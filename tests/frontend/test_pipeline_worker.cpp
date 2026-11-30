@@ -567,6 +567,31 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_GT(mosaic.rows, TILE_HEIGHT);
 }
 
+// 8. La gravité d'un log de step dépend d'abord du statut ("Step X/Y OK/warning/failed") et non du JSON en suffixe.
+TEST(PipelineWorkerSeverityTest, ClassifiesStepStatusBeforeJsonPayload) {
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 OK {"failures":[{"idA":0,"idB":1,"reason":"overlap estimation failed: not enough texture"}],"pairs":3})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 1/6 OK {"file":"tile_warning_failed.tif"})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 warning: checkpoint incomplete (overlap estimation failed), this step will be redone on resume")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 failed: {"error":"no pair could be measured"})")),
+              QStringLiteral("error"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 paused")),
+              QStringLiteral("info"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("warning: cannot write run.json: permission denied")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("cannot restore checkpoint: missing file")),
+              QStringLiteral("error"));
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)

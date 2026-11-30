@@ -28,14 +28,29 @@
 
 namespace {
 
-    // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
-    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
+    // Expression régulière pour décoder les messages backend : "Step X/Y OK", "Step X/Y failed" ou "Step X/Y warning".
+    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(^Step\s+(\d+)/(\d+)\s+([A-Za-z]+)\b)"));
 
     // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
     QString extractSeverity(const QString& message) {
+        // Priorité au statut explicite d'étape : un JSON de résultat réussi (ex. SIFT) peut contenir "failed".
+        const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
+        if (stepMatch.hasMatch()) {
+            const QString status = stepMatch.captured(3);
+            if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("success");
+            }
+            if (status.compare(QLatin1String("warning"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("warning");
+            }
+            if (status.compare(QLatin1String("failed"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("error");
+            }
+            return QStringLiteral("info");
+        }
         if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive) ||
             message.contains(QStringLiteral("avertissement"), Qt::CaseInsensitive)) {
             return QStringLiteral("warning");
@@ -46,11 +61,6 @@ namespace {
             message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive) ||
             message.startsWith(QStringLiteral("cannot "), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
-        }
-        const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
-        if (stepMatch.hasMatch() &&
-            stepMatch.captured(3).compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
-            return QStringLiteral("success");
         }
         return QStringLiteral("info");
     }
@@ -216,6 +226,10 @@ PipelineWorkerClass::PipelineWorkerClass(QObject* parent)
 
 PipelineWorkerClass::~PipelineWorkerClass() {
     requestCancel();
+}
+
+QString PipelineWorkerClass::classifyLogSeverity(const QString& message) {
+    return extractSeverity(message);
 }
 
 void PipelineWorkerClass::requestPause() {

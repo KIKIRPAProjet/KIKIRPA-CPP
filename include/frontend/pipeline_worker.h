@@ -26,6 +26,8 @@ class PipelineWorkerClass : public QObject {
 
         bool isPaused() const { return pauseRequested.load(); }
         bool isCancelled() const { return cancelRequested.load(); }
+        // Catégorise un message backend ("info", "success", "warning", "error") pour le Journal.
+        static QString classifyLogSeverity(const QString& message);
 
     public slots:
         // Construit et lance le pipeline à partir du script JSON fourni.
