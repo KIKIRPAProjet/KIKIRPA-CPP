@@ -30,6 +30,7 @@ private:
     QWidget *m_projectInfoPanel = nullptr;
 
     QLineEdit *m_projectNameEdit = nullptr;
+    QString m_lastSyncedProjectName;
     QLabel *m_projectFolderLabel = nullptr;
     QLabel *m_projectFormatLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;

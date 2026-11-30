@@ -205,6 +205,7 @@ void WorkspaceCenter::createCanvasAndControls()
 
 void WorkspaceCenter::setProjectNameText(const QString &projectName)
 {
+    m_lastSyncedProjectName = projectName;
     if (!m_projectNameEdit)
         return;
     const QSignalBlocker blocker(m_projectNameEdit);
@@ -213,7 +214,9 @@ void WorkspaceCenter::setProjectNameText(const QString &projectName)
 
 void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
 {
-    setProjectNameText(projectName);
+    if (m_lastSyncedProjectName != projectName) {
+        setProjectNameText(projectName);
+    }
 
     m_projectFolderLabel->setText(gridState.tileDirectory.isEmpty()
             ? tr("Dossier sélectionné : aucun dossier")

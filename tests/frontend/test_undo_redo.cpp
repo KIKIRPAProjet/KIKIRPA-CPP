@@ -83,6 +83,7 @@ protected:
         m_window->resize(1000, 700);
         m_window->initializeNewProject(QStringLiteral("TestUndo"), toQString(m_tempDir), m_tilePaths);
         m_window->show();
+        QThreadPool::globalInstance()->waitForDone();
         QApplication::processEvents();
     }
 
