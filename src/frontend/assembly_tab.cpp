@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <QBrush>
 #include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -19,6 +20,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
+#include <QVariant>
 #include <QVBoxLayout>
 
 namespace {
@@ -44,7 +46,13 @@ void setMethodAvailable(QComboBox *combo, int row, bool available, const QString
     const QString baseText = item->data(BASE_TEXT_ROLE).toString();
     item->setEnabled(available);
     item->setText(available ? baseText : baseText + QObject::tr("  (indisponible)"));
-    item->setForeground(available ? QBrush() : QBrush(QColor(QStringLiteral("#6f6f6f"))));
+    if (available) {
+        // Retirer la couleur imposée pour retrouver celle du thème.
+        item->setData(QVariant(), Qt::ForegroundRole);
+    }
+    else {
+        item->setForeground(QBrush(QColor(QStringLiteral("#6f6f6f"))));
+    }
     item->setToolTip(available ? QString() : reason);
 }
 
