@@ -57,10 +57,29 @@ namespace StepsNs {
         // Paramètres du step, relus dans la configuration.
         struct ImportParameters {
             fs::path directory;
+            fs::path outputDirectory;
             std::string format;
             int columns = 0;
             Json tiles;
         };
+
+        // Paramètres relus dans la configuration : un JSON chargé après la construction remplace les valeurs par
+        // défaut. importConfig garantit que chaque paramètre déclaré existe et a le bon type. `parameter` est
+        // StepClass::getParameter, protégé : le step le passe sous forme de lambda.
+        template <typename ParameterReader>
+        ImportParameters readImportParameters(const ParameterReader& parameter) {
+            return {IONs::pathFromUtf8(parameter("path").template get<std::string>()),
+                    IONs::pathFromUtf8(parameter("outputDirectory").template get<std::string>()),
+                    parameter("format").template get<std::string>(), parameter("columns").template get<int>(),
+                    parameter("tiles")};
+        }
+
+        // Dossier des pyramides : <outputDirectory>/.cache/pyramids, ou <path>/.cache/pyramids si outputDirectory est
+        // vide. Le même pour l'écriture (execute) et pour l'empreinte (présence de la pyramide).
+        fs::path pyramidDirectory(const ImportParameters& parameters) {
+            return IONs::pyramidCacheDirectory(parameters.outputDirectory.empty() ? parameters.directory
+                                                                                  : parameters.outputDirectory);
+        }
 
         bool isTiff(const fs::path& path) {
             std::string extension = IONs::pathToUtf8(path.extension());
@@ -167,8 +186,7 @@ namespace StepsNs {
 
         // Dossier des TIFF pyramidaux : créé s'il n'existe pas, puis vérifié (le deuxième appel renvoie false sans
         // erreur si le dossier existe déjà ; une erreur est signalée par errorCode).
-        fs::path prepareOutputDirectory(const fs::path& directory) {
-            const fs::path outputDirectory = IONs::pyramidCacheDirectory(directory);
+        fs::path prepareOutputDirectory(const fs::path& outputDirectory) {
             std::error_code errorCode;
             if (!fs::create_directories(outputDirectory, errorCode) && errorCode)
                 throw std::runtime_error("cannot create output directory " + IONs::pathToUtf8(outputDirectory) + ": " + errorCode.message());
@@ -218,7 +236,8 @@ namespace StepsNs {
         stepConfig.name = "import";
         stepConfig.parameters = {{"string", "path", initialInput.path}, {"string", "format", initialInput.format},
                                  {"int", "columns", initialInput.columns}, {"json", "tiles", initialInput.tiles},
-                                 {"int", "cacheMaxAgeDays", initialInput.cacheMaxAgeDays}};
+                                 {"int", "cacheMaxAgeDays", initialInput.cacheMaxAgeDays},
+                                 {"string", "outputDirectory", initialInput.outputDirectory}};
         stepConfig.outputs = {{"Tiles", "tiles"}};
         configJson = stepConfig;
     }
@@ -234,9 +253,8 @@ namespace StepsNs {
     // réécrit ne change rien.
     Json ImportStepClass::externalInputsFingerprint() const {
         try {
-            const ImportParameters parameters{IONs::pathFromUtf8(getParameter("path").get<std::string>()), getParameter("format").get<std::string>(),
-                                              getParameter("columns").get<int>(), getParameter("tiles")};
-            const fs::path cacheDirectory = IONs::pyramidCacheDirectory(parameters.directory);
+            const ImportParameters parameters = readImportParameters([this](const std::string& name) { return getParameter(name); });
+            const fs::path cacheDirectory = pyramidDirectory(parameters);
             std::map<std::string, Json> filesByName;
             for (const ImageFile& imageFile : listImageFiles(parameters)) {
                 const bool listed = imageFile.cellSource == CellSource::List;
@@ -261,16 +279,14 @@ namespace StepsNs {
     // chaque image, créer son TIFF pyramidal et sa fiche ; 5. relier les voisines ; 6. publier les tuiles.
     bool ImportStepClass::execute() {
         try {
-            // Paramètres relus dans la configuration : un JSON chargé après la construction remplace les valeurs par défaut.
-            const ImportParameters parameters{IONs::pathFromUtf8(getParameter("path").get<std::string>()), getParameter("format").get<std::string>(),
-                                              getParameter("columns").get<int>(), getParameter("tiles")};
+            const ImportParameters parameters = readImportParameters([this](const std::string& name) { return getParameter(name); });
             if (!fs::is_directory(parameters.directory))
                 throw std::invalid_argument("not a directory: " + IONs::pathToUtf8(parameters.directory));
             std::vector<ImageFile> imageFiles = listImageFiles(parameters);
             sortAndCheckGrid(imageFiles);
             // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
-            const fs::path outputDirectory = prepareOutputDirectory(parameters.directory);
+            const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
             DataNs::TileList tiles;
             for (const ImageFile& imageFile : imageFiles) tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
             linkNeighbours(tiles);

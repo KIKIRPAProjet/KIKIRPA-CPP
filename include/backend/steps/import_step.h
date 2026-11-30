@@ -28,6 +28,9 @@ namespace StepsNs {
         // Âge maximal, en jours, des pyramides gardées dans le cache après un import réussi. 0 ou négatif : ne rien
         // supprimer sur l'âge. Les orphelines, dont l'image source a disparu, sont retirées dans tous les cas.
         int cacheMaxAgeDays = 15;
+        // Dossier de sortie du projet : les pyramides vont dans <outputDirectory>/.cache/pyramids. Vide : à côté des
+        // images, dans <path>/.cache/pyramids.
+        std::string outputDirectory;
     };
 
     // Sortie du step.
@@ -45,7 +48,9 @@ namespace StepsNs {
     //     `columns` colonnes : le nom des fichiers n'est jamais exigé.
     // Dans les deux cas, l'identifiant d'une tuile est son rang dans l'ordre ligne par ligne, puis colonne par colonne
     // (0, 1, 2...), calculé par le step.
-    // Pour chaque image, il écrit un TIFF tuilé pyramidal <path>/.cache/pyramids/<nom>_<empreinte du chemin>_pyramid.tif
+    // Pour chaque image, il écrit un TIFF tuilé pyramidal
+    // <outputDirectory>/.cache/pyramids/<nom>_<empreinte du chemin>_pyramid.tif
+    // (ou <path>/.cache/pyramids si outputDirectory est vide).
     // (voir core/io/pyramid_cache.h), ou réutilise celui qui a été produit à partir de la version actuelle de l'image
     // (par un import précédent ou par l'interface) ; les steps suivants lisent la tuile à partir de lui, pas de
     // l'image d'origine. Les voisines (gauche, droite, haut, bas) sont déduites des cases. Une seule image est en
@@ -57,7 +62,7 @@ namespace StepsNs {
     // d'exclusion à tenir. Un échec de ménage ne fait pas échouer l'import.
     //
     // Nom : "import".   Paramètres : path (string), format (string), columns (int), tiles (json),
-    //                               cacheMaxAgeDays (int).
+    //                               cacheMaxAgeDays (int), outputDirectory (string).
     // Entrées : aucune.   Sortie : "Tiles" (clé "tiles").
     // getResult() : "tiles" (nombre de tuiles), "placement" ("list", "fileName" ou "nameOrder") et
     //               "removedCachedFiles" (fichiers retirés du cache à la fin), ou "error".
