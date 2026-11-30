@@ -115,7 +115,10 @@ namespace IONs {
                 !TIFFGetField(tiffFile, TIFFTAG_IMAGELENGTH, &tiffMetadata.height) ||
                 !TIFFGetField(tiffFile, TIFFTAG_SAMPLESPERPIXEL, &tiffMetadata.samplesPerPixel) ||
                 !TIFFGetField(tiffFile, TIFFTAG_BITSPERSAMPLE, &tiffMetadata.bitsPerSample) ||
-                !TIFFGetField(tiffFile, TIFFTAG_PLANARCONFIG, &tiffMetadata.planarConfig)) {
+                // Defaulted : PlanarConfig a une valeur par défaut normative (entrelacé), que beaucoup
+                // d'écrivains omettent. L'exiger faisait refuser des fichiers que la sonde avait pourtant
+                // déclarés lisibles par région, donc un cache sans niveau 0 dont le niveau 0 était illisible.
+                !TIFFGetFieldDefaulted(tiffFile, TIFFTAG_PLANARCONFIG, &tiffMetadata.planarConfig)) {
                 errorMessage = "cannot read TIFF image metadata";
                 return false;
             }
@@ -229,6 +232,16 @@ namespace IONs {
         // servent qu'à lire une région directement dans l'image de l'œuvre, qui est l'organisation habituelle des
         // TIFF d'acquisition.
 
+        // RowsPerStrip vaut très souvent 0xFFFFFFFF : c'est la façon normative d'écrire « toute l'image dans une
+        // seule bande », et le défaut de libtiff dans ce cas. Le convertir tel quel en int donne **-1**, et
+        // « row / -1 » indexe les bandes à l'envers : stripOffsets[-row] dès la première ligne. Borner à la
+        // hauteur de l'image donne la bonne réponse dans tous les cas, celui-là compris : une bande unique
+        // couvre exactement l'image, donc toutes les lignes tombent dans la bande 0.
+        int stripHeightOf(std::uint32_t rowsPerStrip, int imageHeight) {
+            return static_cast<int>(
+                std::min<std::uint32_t>(rowsPerStrip, static_cast<std::uint32_t>(imageHeight)));
+        }
+
         // Chemin ordinaire : libtiff décode les bandes que la région recoupe. Coût proportionnel à la hauteur
         // d'une bande, donc inutilisable sur une image compressée d'une seule bande de plusieurs milliers de
         // lignes : c'est à l'appelant de le savoir avant de choisir ce fichier (voir la sonde du lecteur de tuile).
@@ -249,7 +262,7 @@ namespace IONs {
             const size_t copiedBytes = static_cast<size_t>(region.width) * pixelSize;
             std::vector<std::uint8_t> strip(static_cast<size_t>(stripSize));
 
-            const int stripHeight = static_cast<int>(rowsPerStrip);
+            const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
             for (int firstRow = region.y; firstRow < region.y + region.height;) {
                 const int stripIndex = firstRow / stripHeight;
                 const int stripFirstRow = stripIndex * stripHeight;
@@ -280,7 +293,10 @@ namespace IONs {
         // région. L'ordre des octets doit être celui de la machine, sinon les valeurs 16 bits sortiraient inversées.
         bool canReadRowsByOffset(TIFF* tiffFile) {
             uint16_t compression = COMPRESSION_NONE;
-            return TIFFGetField(tiffFile, TIFFTAG_COMPRESSION, &compression) &&
+            // Defaulted, et non GetField : un TIFF qui omet la compression n'est pas compressé (défaut de la
+            // norme). C'est aussi ce que suppose la sonde de tile_pixel_reader.cpp ; les deux doivent répondre
+            // la même chose, sinon la sonde promet une lecture par région que ce chemin refuse.
+            return TIFFGetFieldDefaulted(tiffFile, TIFFTAG_COMPRESSION, &compression) &&
                    compression == COMPRESSION_NONE && TIFFIsByteSwapped(tiffFile) == 0;
         }
 
@@ -292,7 +308,7 @@ namespace IONs {
             unsupported = true;
             uint32_t rowsPerStrip = 0;
             std::uint64_t* stripOffsets = nullptr;
-            if (!TIFFGetField(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
+            if (!TIFFGetFieldDefaulted(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
                 !TIFFGetField(tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr)
                 return false;
             std::ifstream stream(tiffPath, std::ios::binary);
@@ -303,9 +319,17 @@ namespace IONs {
             const size_t pixelSize = CV_ELEM_SIZE(image.type);
             const size_t imageRowBytes = static_cast<size_t>(image.width) * pixelSize;
             const size_t copiedBytes = static_cast<size_t>(region.width) * pixelSize;
-            const int stripHeight = static_cast<int>(rowsPerStrip);
+            const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
+            const auto stripCount = static_cast<std::uint32_t>(TIFFNumberOfStrips(tiffFile));
             for (int row = region.y; row < region.y + region.height; ++row) {
                 const int stripIndex = row / stripHeight;
+                // stripOffsets est un tableau que libtiff nous prête : on n'y entre jamais sans borne, même si
+                // l'arithmétique ci-dessus est désormais saine. Une incohérence du fichier redevient une
+                // lecture par bandes, pas un accès hors du tableau.
+                if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= stripCount) {
+                    errorMessage = "TIFF strip index is out of range";
+                    return false;
+                }
                 const std::uint64_t offset = stripOffsets[stripIndex] +
                     static_cast<std::uint64_t>(row - stripIndex * stripHeight) * imageRowBytes +
                     static_cast<std::uint64_t>(region.x) * pixelSize;

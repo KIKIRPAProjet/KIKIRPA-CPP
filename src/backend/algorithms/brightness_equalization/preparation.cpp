@@ -69,8 +69,12 @@ namespace BrightnessEqualizationNs {
     cv::Mat PreparationClass::computeLuminance(const cv::Mat& image) {
         cv::Mat luminance;
         image.convertTo(luminance, CV_MAKETYPE(CV_32F, image.channels()), 1.0 / maximumValueOfDepth(image.depth()));
-        if (luminance.channels() == 3) cv::cvtColor(luminance, luminance, cv::COLOR_BGR2GRAY);         // cv::imread : ordre BGR
-        else if (luminance.channels() == 4) cv::cvtColor(luminance, luminance, cv::COLOR_BGRA2GRAY);   // alpha ignoré
+        // RGB, et non BGR : depuis le 24/11/2026 le step intensity-correction prend ses pixels par
+        // IONs::readTileLevel, qui rend toujours du RGB (core/io/tile_pixel_reader.h). Les poids de la
+        // luminance ne sont pas symétriques (0,299 rouge, 0,587 vert, 0,114 bleu) : se tromper d'ordre
+        // échange les poids du rouge et du bleu et fausse les gains, **sans rien casser**.
+        if (luminance.channels() == 3) cv::cvtColor(luminance, luminance, cv::COLOR_RGB2GRAY);
+        else if (luminance.channels() == 4) cv::cvtColor(luminance, luminance, cv::COLOR_RGBA2GRAY);   // alpha ignoré
         else if (luminance.channels() != 1) cv::extractChannel(luminance, luminance, 0);
         return luminance;
     }

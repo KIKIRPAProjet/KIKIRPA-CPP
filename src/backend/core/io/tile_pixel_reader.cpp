@@ -48,13 +48,21 @@ namespace IONs {
 
             std::uint16_t planarConfig = PLANARCONFIG_CONTIG;
             std::uint16_t sampleFormat = SAMPLEFORMAT_UINT;
-            TIFFGetField(tiffFile, TIFFTAG_PLANARCONFIG, &planarConfig);
-            TIFFGetField(tiffFile, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+            // Defaulted, comme getImageMetadata : la sonde et le lecteur doivent répondre la même chose sur le
+            // même fichier, sinon la sonde écarte le niveau 0 du cache en promettant une lecture par région que
+            // le lecteur refuse ensuite — et fusion, qui lit par régions, échoue sur cette œuvre.
+            TIFFGetFieldDefaulted(tiffFile, TIFFTAG_PLANARCONFIG, &planarConfig);
+            TIFFGetFieldDefaulted(tiffFile, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+
+            // Le modèle colorimétrique doit s'accorder au nombre de canaux : un MINISBLACK à trois canaux ou
+            // un RGB à un seul ne décrivent pas ce que le cache dit contenir, et personne ne saurait les lire.
+            const bool photometricMatchesChannels =
+                (photometric == PHOTOMETRIC_MINISBLACK && samplesPerPixel == CHANNEL_COUNT_GRAY) ||
+                (photometric == PHOTOMETRIC_RGB &&
+                 (samplesPerPixel == CHANNEL_COUNT_RGB || samplesPerPixel == CHANNEL_COUNT_RGBA));
 
             return (bitsPerSample == BITS_PER_SAMPLE_8 || bitsPerSample == BITS_PER_SAMPLE_16) &&
-                   (samplesPerPixel == CHANNEL_COUNT_GRAY || samplesPerPixel == CHANNEL_COUNT_RGB ||
-                    samplesPerPixel == CHANNEL_COUNT_RGBA) &&
-                   (photometric == PHOTOMETRIC_MINISBLACK || photometric == PHOTOMETRIC_RGB) &&
+                   photometricMatchesChannels &&
                    planarConfig == PLANARCONFIG_CONTIG && sampleFormat == SAMPLEFORMAT_UINT;
         }
 
@@ -81,9 +89,11 @@ namespace IONs {
 
             std::uint16_t compression = COMPRESSION_NONE;
             std::uint32_t rowsPerStrip = 0;
-            TIFFGetField(tiffFile, TIFFTAG_COMPRESSION, &compression);
+            TIFFGetFieldDefaulted(tiffFile, TIFFTAG_COMPRESSION, &compression);
             if (compression == COMPRESSION_NONE && TIFFIsByteSwapped(tiffFile) == 0) return true;
-            return TIFFGetField(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) != 0 && rowsPerStrip > 0 &&
+            // RowsPerStrip omis vaut 0xFFFFFFFF (toute l'image dans une bande) : largement au-dessus du seuil,
+            // donc la réponse est non, ce qui est bien l'intention.
+            return TIFFGetFieldDefaulted(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) != 0 && rowsPerStrip > 0 &&
                    rowsPerStrip <= MAX_ROWS_PER_STRIP;
         }
 
@@ -207,8 +217,13 @@ namespace IONs {
         return reader.getLevelDimensions(fileLevelOf(level), width, height, errorMessage);
     }
 
+    // Zéro quand le fichier de cache ne se lit pas, même si le niveau 0 vit dans l'œuvre : rendre 1 ferait
+    // passer un cache corrompu pour une pyramide d'un niveau, et preparePyramidCache le garderait au lieu de
+    // le refaire (il lirait ce « niveau 0 » dans la source, avec succès). Un compte de niveaux doit décrire
+    // une pyramide utilisable, pas la seule moitié qu'on sait encore atteindre.
     int TilePixelReaderClass::getLevelCount() const {
         const int cachedLevels = PyramidalTiffReaderClass(pyramidPath).getLevelCount();
+        if (cachedLevels <= 0) return 0;
         return cachedLevels + (levelZeroFromSource ? 1 : 0);
     }
 

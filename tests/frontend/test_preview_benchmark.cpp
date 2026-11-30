@@ -2,6 +2,7 @@
 #include "frontendutils.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include <opencv2/imgproc.hpp>
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -47,7 +48,14 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
         }
     }
 
-    ASSERT_TRUE(IONs::writeImage(rawTiffPath, testImage));
+    // Les deux écritures n'ont pas la même convention : writeImage passe par cv::imwrite, qui échange les
+    // canaux (il attend du BGR et écrit du RGB), tandis que createPyramidalTiledTiff écrit la matrice telle
+    // quelle et la déclare RGB. Sans cette conversion, les deux fichiers portaient des pixels différents et
+    // les deux aperçus n'étaient pas comparables — ce qui ôte son sens à un banc d'essai « même image, deux
+    // méthodes ».
+    cv::Mat bgrForImwrite;
+    cv::cvtColor(testImage, bgrForImwrite, cv::COLOR_RGB2BGR);
+    ASSERT_TRUE(IONs::writeImage(rawTiffPath, bgrForImwrite));
 
     std::string errorMessage;
     ASSERT_TRUE(IONs::createPyramidalTiledTiff(testImage, pyramidTiffPath, errorMessage)) << errorMessage;

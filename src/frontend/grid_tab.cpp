@@ -130,19 +130,29 @@ void GridTab::createCacheActions(QVBoxLayout *layout)
  * ouverture du projet. Rien n'est supprimé pendant un calcul : ce serait provoquer une course avec le pipeline,
  * qui lit ces fichiers.
  */
-bool GridTab::warnIfPipelineRunning()
+bool GridTab::warnIfCacheIsInUse()
 {
-    if (m_mainWindow->pipelineRunner == nullptr || !m_mainWindow->pipelineRunner->isRunning())
-        return false;
-    QMessageBox::information(this, tr("Calcul en cours"),
-                             tr("Attendez la fin du calcul avant de supprimer le cache."));
-    return true;
+    if (m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning()) {
+        QMessageBox::information(this, tr("Calcul en cours"),
+                                 tr("Attendez la fin du calcul avant de supprimer le cache."));
+        return true;
+    }
+    // Le pipeline n'est pas le seul à se servir du cache : l'interface y écrit elle aussi, en arrière-plan,
+    // dès qu'une grille est chargée. Purger pendant cette tâche supprimerait des fichiers en cours d'écriture.
+    if (m_projectGrid->isGeneratingPyramids()) {
+        QMessageBox::information(this, tr("Préparation en cours"),
+                                 tr("Les vignettes sont en cours de préparation. Réessayez quand elle sera "
+                                    "terminée."));
+        return true;
+    }
+    return false;
 }
 
 void GridTab::updateCacheButtonState()
 {
-    m_freeCacheButton->setEnabled(!(m_mainWindow->pipelineRunner != nullptr &&
-                                    m_mainWindow->pipelineRunner->isRunning()) &&
+    const bool pipelineRunning =
+        m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning();
+    m_freeCacheButton->setEnabled(!pipelineRunning && !m_projectGrid->isGeneratingPyramids() &&
                                   !m_projectGrid->state().tileDirectory.isEmpty());
 }
 
@@ -150,7 +160,7 @@ void GridTab::freePyramidCache()
 {
     // Le bouton grisé ne suffit pas : c'est de la signalisation, pas une garantie. L'état du bouton peut
     // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
-    if (warnIfPipelineRunning()) return;
+    if (warnIfCacheIsInUse()) return;
 
     const QString directory = m_projectGrid->state().tileDirectory;
     if (directory.isEmpty()) {
@@ -199,8 +209,8 @@ void GridTab::freePyramidCache()
         return;
 
     // Encore une fois, et c'est celle qui compte : la boîte de confirmation fait tourner la boucle
-    // d'événements, donc un calcul a pu démarrer pendant que la question était à l'écran.
-    if (warnIfPipelineRunning()) return;
+    // d'événements, donc un calcul ou une préparation a pu démarrer pendant que la question était à l'écran.
+    if (warnIfCacheIsInUse()) return;
 
     bool enumerationFailed = false;
     const std::size_t removed = IONs::removeAllPyramids(cacheDirectory, &enumerationFailed);
@@ -350,6 +360,8 @@ void GridTab::setupConnections()
         connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
                 [this](bool) { updateCacheButtonState(); });
     }
+    // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
+    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },

@@ -3,6 +3,7 @@
 // exacte de la source et par version du format, réutilisation sans relire l'image, canaux dans l'ordre que le TIFF
 // déclare (RGB, et non l'ordre BGR de cv::imread), et ménage : orphelines, périmées, ou tout le cache.
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_writer.h"
 
 #include "core/io/file_fingerprint.h"
 #include "core/io/pyramidal_tiff_reader.h"
@@ -264,6 +265,36 @@ TEST(PyramidCacheTest, SweepingEverythingReportsNoEnumerationFailure) {
     enumerationFailed = true;
     EXPECT_EQ(IONs::removeAllPyramids(directory.path / "absent", &enumerationFailed), 0U);
     EXPECT_FALSE(enumerationFailed);
+}
+
+// Un fichier de cache corrompu mais **non vide**, avec une provenance intacte : le cache se déclare valide et
+// ne se lit plus. Il doit être refait, pas réutilisé. Le piège n'apparaît que lorsque le niveau 0 vit dans
+// l'œuvre : les dimensions de la pleine résolution se lisent alors encore (dans la source), et seul le nombre
+// de niveaux dit que le fichier est perdu.
+TEST(PyramidCacheTest, CorruptedPyramidIsRebuiltInsteadOfReused) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "tuilee.tif";
+    std::string errorMessage;
+    // Source tuilée : elle sait servir une région, donc le cache n'aura pas son niveau 0.
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(cv::Mat(IMAGE_SIZE, IMAGE_SIZE, CV_8UC1, cv::Scalar(GREY_LEVEL)),
+                                               source, errorMessage))
+        << errorMessage;
+    const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
+    const IONs::PyramidCacheEntry first = prepare(source, cache);
+    ASSERT_TRUE(first.levelZeroInSource);   // sans ça, le test ne couvrirait pas le cas visé
+
+    // On écrase les pixels sans toucher à la provenance.
+    {
+        std::ofstream stream(first.pyramidPath, std::ios::binary | std::ios::trunc);
+        stream << "ceci n'est pas un TIFF";
+    }
+    ASSERT_TRUE(IONs::isPyramidCacheValid(source, first.pyramidPath));   // la provenance, elle, est intacte
+
+    const IONs::PyramidCacheEntry second = prepare(source, cache);
+    EXPECT_FALSE(second.reused);
+    EXPECT_EQ(second.width, IMAGE_SIZE);
+    EXPECT_EQ(second.height, IMAGE_SIZE);
+    EXPECT_TRUE(IONs::isPyramidCacheValid(source, second.pyramidPath));
 }
 
 // Un TIFF de cache sans provenance : l'âge et le chemin de la source ne se lisent que là, et pathHash est à sens

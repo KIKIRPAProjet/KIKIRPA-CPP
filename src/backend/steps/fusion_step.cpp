@@ -195,8 +195,8 @@ namespace StepsNs {
             return territoryMask;
         }
 
-        // OpenCV range les canaux en BGR (et le TIFF pyramidal les a gardés ainsi) ; la mosaïque est en RGB.
-        // Le TIFF pyramidal contient ce qu'il déclare : du RGB à 3 canaux, du RGBA à 4 (core/io/pyramid_cache.h).
+        // Le TIFF pyramidal contient ce qu'il déclare : du RGB à 3 canaux, du RGBA à 4 (core/io/pyramid_cache.h),
+        // et la mosaïque est en RGB.
         // Il n'y a donc plus d'échange à faire ici, seulement le gris à étaler et l'alpha à laisser tomber.
         cv::Mat convertToRgb(const cv::Mat& image) {
             cv::Mat rgb;

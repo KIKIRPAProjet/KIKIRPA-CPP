@@ -482,6 +482,12 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     emit statusRequested(startMessage);
     emit logRequested(startMessage);
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
+    emit pyramidGenerationChanged();
+}
+
+bool ProjectGrid::isGeneratingPyramids() const
+{
+    return pyramidWatcher.isRunning();
 }
 
 void ProjectGrid::cancelBackgroundPyramidGeneration()
@@ -514,6 +520,8 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 // lancement du calcul : on le note, l'import du backend préparera les pyramides restantes.
 void ProjectGrid::handlePyramidGenerationFinished()
 {
+    // Avant tout retour anticipé : la tâche est finie dans les deux cas, annulée comprise.
+    emit pyramidGenerationChanged();
     const int processed = pyramidSuccesses + pyramidFailures;
     if (pyramidWatcher.isCanceled()) {
         if (pyramidCancelRequested)

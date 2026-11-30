@@ -32,8 +32,9 @@ private:
     void setupConnections();
     // Demande confirmation, en annonçant la place récupérée, puis vide le cache des pyramides du projet.
     void freePyramidCache();
-    // Vrai, et le dit à l'utilisateur, si un calcul tourne : il lit les fichiers qu'on allait supprimer.
-    bool warnIfPipelineRunning();
+    // Vrai, et le dit à l'utilisateur, si quelque chose se sert du cache : le pipeline, qui lit ces fichiers,
+    // ou la préparation des pyramides en arrière-plan, qui les écrit.
+    bool warnIfCacheIsInUse();
     void updateCacheButtonState();
 
     // Les sous-fonctions de mise à jour

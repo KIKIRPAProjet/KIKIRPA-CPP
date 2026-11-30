@@ -306,6 +306,25 @@ namespace {
         std::filesystem::remove(path);
     }
 
+    // RowsPerStrip à 0xFFFFFFFF : c'est la façon normative d'écrire « toute l'image dans une seule bande », et
+    // le défaut de libtiff dans ce cas. Converti tel quel en int il vaut **-1** : l'index de bande devient
+    // négatif et la lecture sort du tableau des décalages dès la première ligne. Les deux chemins doivent le
+    // supporter : les décalages pour une image non compressée, les bandes pour une compressée.
+    TEST(PyramidalTiffReaderClass, ReadsARegionWhenRowsPerStripMeansTheWholeImage) {
+        constexpr uint32_t WHOLE_IMAGE_IN_ONE_STRIP = 0xFFFFFFFFU;
+        const cv::Mat source = makeCoordinateImage(STRIP_SOURCE_WIDTH, STRIP_SOURCE_HEIGHT);
+
+        const auto uncompressed = std::filesystem::temp_directory_path() / "kikirpa_reader_whole_strip_raw.tif";
+        writeStripTiff(uncompressed, source, COMPRESSION_NONE, WHOLE_IMAGE_IN_ONE_STRIP);
+        expectReadsTheSameRegion(uncompressed, source);
+        std::filesystem::remove(uncompressed);
+
+        const auto compressed = std::filesystem::temp_directory_path() / "kikirpa_reader_whole_strip_zip.tif";
+        writeStripTiff(compressed, source, COMPRESSION_ADOBE_DEFLATE, WHOLE_IMAGE_IN_ONE_STRIP);
+        expectReadsTheSameRegion(compressed, source);
+        std::filesystem::remove(compressed);
+    }
+
     // Une image à bandes n'a qu'un niveau : le lecteur ne doit pas prétendre le contraire.
     TEST(PyramidalTiffReaderClass, AStripSourceHasASingleLevel) {
         const auto path = std::filesystem::temp_directory_path() / "kikirpa_reader_strip_levels.tif";

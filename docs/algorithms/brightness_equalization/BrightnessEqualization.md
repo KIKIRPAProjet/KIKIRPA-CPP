@@ -74,7 +74,7 @@ for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
 }
 ```
 
-- **Entrées** : tuiles 8 ou 16 bits, gris ou couleur (BGR / BGRA, comme `cv::imread`), de tailles éventuellement différentes. Les paires sont les voisins directs (droite, dessous) ; leur translation vient du stitching (aucun recalage n'est refait ici).
+- **Entrées** : tuiles 8 ou 16 bits, gris ou couleur **en RGB / RGBA**, l'ordre que rend `IONs::readTileLevel` (depuis le 24/11/2026 ; c'était le BGR de `cv::imread` avant). L'ordre compte : les poids de la luminance ne sont pas symétriques. Tailles éventuellement différentes. Les paires sont les voisins directs (droite, dessous) ; leur translation vient du stitching (aucun recalage n'est refait ici).
 - **`estimate`** : vide si les entrées sont invalides (moins de 2 tuiles, tuile vide, indice hors limites) ou si aucune paire n'a d'échantillon ; `getFailureReason()` donne la raison.
 - **`correctTile`** : tuile entière 8 ou 16 bits → **16 bits** (8 bits × 257, comme le notebook) ; flottant → même type. Même facteur sur les 3 canaux couleur (teinte conservée), canal alpha recopié.
 - **`OutputClass::correctRegion(region, {origine, taille de la tuile}, gain, c)`** : la même correction sur une **région** seulement, r² étant calculé dans le repère de la tuile entière ; corriger région par région redonne exactement `correctTile`. C'est ce qu'utilise `fusion`, qui ne lit d'une tuile que la partie qui tombe dans un bloc.
@@ -124,7 +124,7 @@ Méthode A : même équation sans le terme `c`.
 
 ### 4.2 Étapes
 
-1. **Préparation** (`PreparationClass::reduceTile`) : la tuile est réduite au 1/8 (`INTER_AREA`) **avant** d'être convertie en luminance (BGR → gris pondéré, ramenée dans [0, 1]), puis floutée (σ = 1,5). Une tuile 8 bits passe d'abord en 16 bits pour que la moyenne ne soit pas arrondie au 1/255. Rien n'est jamais copié en flottant à pleine résolution.
+1. **Préparation** (`PreparationClass::reduceTile`) : la tuile est réduite au 1/8 (`INTER_AREA`) **avant** d'être convertie en luminance (RGB → gris pondéré par `COLOR_RGB2GRAY`, ramenée dans [0, 1]), puis floutée (σ = 1,5). Une tuile 8 bits passe d'abord en 16 bits pour que la moyenne ne soit pas arrondie au 1/255. Rien n'est jamais copié en flottant à pleine résolution.
 2. **Échantillons** (`AlgorithmClass::collectSamples`) : pour chaque pixel réduit de A, le point correspondant dans B (B placée à la translation de la paire) est lu par interpolation bilinéaire. Il est gardé s'il est dans les deux tuiles hors de la marge, et ni trop sombre ni saturé dans les deux. On note `r²_A`, `r²_B` et `d = log I_A − log I_B`.
 3. **Moindres carrés robustes** (`AlgorithmClass::solveGains`) : toutes les tuiles à la fois, contrainte de jauge (moyenne des log g nulle, ce qui conserve la luminosité globale de l'œuvre), puis 6 itérations IRLS avec des poids de Huber. Les **équations normales** (taille (n + 1)²) sont accumulées directement, au lieu du système complet (plusieurs millions de lignes) : chaque échantillon n'a que 2 ou 3 coefficients non nuls. Résolution par SVD.
 4. **Bilan** (`AlgorithmClass::computeResiduals`, `AlgorithmClass::measureOverlaps`) : avant, après A et après B (voir §5).

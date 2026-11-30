@@ -78,9 +78,16 @@ public:
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
+    // Une tâche de fond écrit-elle dans .cache/pyramids en ce moment ? Tout ce qui touche à ce dossier doit le
+    // demander : la tâche écrit des fichiers que le pipeline n'a pas lancés, donc le seul état du runner ne dit
+    // pas si le cache est au repos.
+    bool isGeneratingPyramids() const;
 
 signals:
     void gridUpdated();
+    // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
+    // rafraîchir ce qui dépend de l'état du cache.
+    void pyramidGenerationChanged();
     void gridChanged();
     void gridValidated(bool valid);
     void gridValidationCompleted(bool valid, int activeTileCount, const QStringList &errors);

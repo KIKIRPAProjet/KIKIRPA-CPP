@@ -37,7 +37,9 @@ namespace IONs {
 
         // Version du format du fichier produit, écrite dans la provenance et comparée à la relecture. À incrémenter
         // dès qu'un cache écrit par une version antérieure ne peut plus être relu tel quel.
-        //   3 : le niveau 0 n'est écrit que si l'image de l'œuvre ne sait pas servir une région (champ "level0") ;
+        //   3 : le niveau 0 n'est écrit que si l'image de l'œuvre ne sait pas servir une région. La mise en page
+        //       ne se lit **pas** dans la provenance mais dans le nombre de niveaux du fichier (voir
+        //       core/io/tile_pixel_reader.h) ;
         //   2 : canaux dans l'ordre déclaré (RGB / RGBA), compression Deflate avec prédicteur horizontal ;
         //   1 : BGR déclaré RGB, compression LZW. Ces provenances n'ont pas de champ "formatVersion" : l'empreinte
         //       y est à la racine du JSON, donc elles n'ont pas de champ "source" non plus et sont invalides
@@ -154,6 +156,14 @@ namespace IONs {
         // dimensions doivent être celles de la pleine résolution, pas celles du premier niveau du fichier.
         bool readPyramidShape(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
             const TilePixelReaderClass reader(sourcePath, entry.pyramidPath);
+            // La pyramide doit avoir tous ses niveaux. Sans ce contrôle, un fichier de cache corrompu mais non
+            // vide passait : son compte de niveaux tombait à zéro, le niveau 0 était lu dans l'œuvre, et le
+            // cache était « réutilisé » tel quel au lieu d'être refait.
+            if (reader.getLevelCount() != DataNs::LEVEL_COUNT) {
+                errorMessage = "cached pyramid '" + pathToUtf8(entry.pyramidPath) + "' does not have " +
+                               std::to_string(DataNs::LEVEL_COUNT) + " levels";
+                return false;
+            }
             if (!reader.getLevelDimensions(0, entry.width, entry.height, errorMessage)) return false;
             cv::Mat pixel;
             if (!reader.readRegion(reader.getLevelCount() - 1, cv::Rect(0, 0, 1, 1), pixel, errorMessage)) return false;
