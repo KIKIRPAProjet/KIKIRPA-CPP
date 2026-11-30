@@ -23,6 +23,7 @@
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -453,7 +454,9 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
     if (image.isNull()) {
         const cv::Mat mat = IONs::readImage(IONs::pathFromUtf8(path.toStdString()), 1 /* IMREAD_COLOR */);
         if (!mat.empty()) {
-            image = FrontendUtils::matToQImage(mat);
+            cv::Mat rgb;
+            cv::cvtColor(mat, rgb, cv::COLOR_BGR2RGB);
+            image = FrontendUtils::matToQImage(rgb);
         }
     }
     if (!image.isNull() && (image.width() > maximumSize.width() || image.height() > maximumSize.height()))

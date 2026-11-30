@@ -247,7 +247,13 @@ namespace IONs {
         cv::Mat firstPixel;
         if (!reader.readRegion(0, cv::Rect(region.x, region.y, 1, 1), firstPixel, errorMessage)) return false;
 
+        std::vector<std::uint8_t> iccProfile;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
+
         TiledTiffWriterClass writer;
+        writer.setIccProfile(iccProfile);
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
         // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
         // incomplet, et writeBlock l'accepte tel quel.
