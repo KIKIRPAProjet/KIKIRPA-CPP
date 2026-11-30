@@ -239,8 +239,17 @@ bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
     }
     if (!projectData.backendScript.is_object())
         return false;
-    const std::string savedCheckpoints = projectData.backendScript.value("run", nlohmann::json::object())
-                                             .value("checkpointDirectory", std::string());
+    // Types vérifiés avant la lecture : un "run" mal formé (fichier modifié à la main) ferait lever json::value(),
+    // et l'exception sortirait du slot d'ouverture du projet, que Qt ne rattrape pas. Un tel script est retiré.
+    const auto run = projectData.backendScript.find("run");
+    const bool hasCheckpointDirectory = run != projectData.backendScript.end() && run->is_object() &&
+                                        run->contains("checkpointDirectory") &&
+                                        run->at("checkpointDirectory").is_string();
+    if (!hasCheckpointDirectory) {
+        projectData.backendScript = nullptr;
+        return false;
+    }
+    const std::string savedCheckpoints = run->at("checkpointDirectory").get<std::string>();
     const std::filesystem::path expectedCheckpoints =
         (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
     if (savedCheckpoints.empty() || IONs::pathFromUtf8(savedCheckpoints).lexically_normal() != expectedCheckpoints)

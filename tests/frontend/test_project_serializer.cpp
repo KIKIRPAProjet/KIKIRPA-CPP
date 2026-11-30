@@ -179,4 +179,19 @@ TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWhoseCheckpointsAreElsewhe
     EXPECT_TRUE(data.backendScript.is_null());
 }
 
+// "run" mal formé (fichier modifié à la main) : aucune exception ne doit sortir, le script est retiré.
+TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWithMalformedRunMetadata) {
+    for (const nlohmann::json &run : {nlohmann::json("invalide"), nlohmann::json{{"checkpointDirectory", 42}},
+                                      nlohmann::json::object()}) {
+        ProjectData data = project();
+        data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+        data.backendScript["run"] = run;
+
+        EXPECT_NO_THROW(EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data))) << run.dump();
+
+        EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+        EXPECT_TRUE(data.backendScript.is_null()) << run.dump();
+    }
+}
+
 }
