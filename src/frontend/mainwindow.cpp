@@ -237,9 +237,7 @@ void MainWindow::setupPipelineConnections()
             });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         workspaceUI->progressBar()->setValue(0);
-        if (workspaceUI->logPanel())
-            workspaceUI->logPanel()->setVisible(true);
-        sideBarVisible = true;
+        menuBarManager->setLogVisible(true);
     });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
             workspaceUI->progressBar(), &QProgressBar::setValue);
@@ -331,6 +329,9 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::toggleLog, this, [this]() {
         logVisible = !logVisible;
         workspaceUI->logPanel()->setVisible(logVisible);
+    });
+    connect(workspaceUI->logPanel(), &LogPanel::collapseRequested, this, [this]() {
+        menuBarManager->setLogVisible(false);
     });
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),

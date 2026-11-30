@@ -57,10 +57,10 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
 	toggleSideBar->setCheckable(true);
 	toggleSideBar->setChecked(true);
     connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
-    auto *toggleLog = pannelMenu->addAction(tr("Journal"));
-	toggleLog->setCheckable(true);
-	toggleLog->setChecked(false);
-    connect(toggleLog, &QAction::toggled, this, &MenuBarManager::toggleLog);
+    m_logAction = pannelMenu->addAction(tr("Journal"));
+	m_logAction->setCheckable(true);
+	m_logAction->setChecked(false);
+    connect(m_logAction, &QAction::toggled, this, &MenuBarManager::toggleLog);
 	viewMenu->addSeparator();
     auto *zoomIn = viewMenu->addAction(tr("Zoom avant"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);
@@ -85,4 +85,10 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
             &QAction::triggered, this, &MenuBarManager::aboutRequested);
     connect(helpMenu->addAction(tr("Crédits…")),
             &QAction::triggered, this, &MenuBarManager::creditsRequested);
+}
+
+void MenuBarManager::setLogVisible(bool visible)
+{
+    if (m_logAction)
+        m_logAction->setChecked(visible);
 }

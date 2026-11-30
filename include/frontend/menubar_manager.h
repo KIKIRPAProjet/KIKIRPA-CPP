@@ -2,6 +2,7 @@
 
 #include <QObject>
 
+class QAction;
 class QMenuBar;
 
 class MenuBarManager : public QObject
@@ -12,6 +13,7 @@ public:
     explicit MenuBarManager(QObject *parent = nullptr);
 
     void setupMenus(QMenuBar *menuBar);
+    void setLogVisible(bool visible);
 
 signals:
     void newProjectRequested();
@@ -30,4 +32,7 @@ signals:
     void comparisonRequested();
     void aboutRequested();
     void creditsRequested();
+
+private:
+    QAction *m_logAction = nullptr;
 };
