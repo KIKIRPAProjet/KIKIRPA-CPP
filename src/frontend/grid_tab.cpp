@@ -339,6 +339,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
  */
 void GridTab::setupConnections()
 {
+    // Les contrôles éditent ProjectGrid ; gridUpdated renvoie ensuite l'état canonique vers cette vue.
     // Dimensions de la grille
     connect(m_gridRowsSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) { m_projectGrid->setGridRows(value); });
@@ -397,6 +398,7 @@ void GridTab::setupConnections()
  */
 void GridTab::updateParameters(const ProjectGrid::State &gridState)
 {
+    // Les valeurs reçues du modèle sont affichées sans réappeler les setters connectés aux contrôles.
     setSilently(m_gridRowsSpin, &QSpinBox::setValue, gridState.gridRows);
     setSilently(m_gridColumnsSpin, &QSpinBox::setValue, gridState.gridColumns);
     setSilently(m_horizontalOverlapSpin, &QSpinBox::setValue, gridState.horizontalOverlap);

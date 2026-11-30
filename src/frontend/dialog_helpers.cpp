@@ -123,6 +123,7 @@ protected:
 private:
     void rebuildTextBuffer()
     {
+        // Le texte est rendu une fois dans une image haute densité, puis transformé à chaque image d'animation.
         const int logicalWidth = qMax(320, width());
         const double scale= qMax(1.0, devicePixelRatioF());
         const int margin = logicalWidth / 8;
@@ -220,6 +221,7 @@ void DialogHelpers::showReferenceComparisonDialog(QWidget *parent,
                                                    const QImage &referenceImage,
                                                    const QImage &tileImage)
 {
+    // Cette fenêtre sert à l'examen visuel : elle n'évalue ni ne classe automatiquement les deux images.
     QDialog dialog(parent);
     dialog.setWindowTitle(translate("Comparer avec l'image de référence"));
     dialog.resize(980, 620);

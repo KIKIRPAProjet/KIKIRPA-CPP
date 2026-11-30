@@ -38,6 +38,7 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
 
     ArtworkCanvas *canvas = m_centerArea->canvas();
 
+    // L'ordre des onglets est utilisé par MainWindow::setMode pour activer la page qui correspond au mode courant.
     m_gridTab = new GridTab(m_mainWindow, m_projectGrid, canvas, this);
     m_alignmentTab = new AlignmentTab(m_mainWindow, canvas, this);
     m_assemblyTab = new AssemblyTab(m_mainWindow, m_projectGrid, this);

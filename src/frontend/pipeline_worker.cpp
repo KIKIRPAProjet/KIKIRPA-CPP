@@ -217,6 +217,7 @@ void PipelineWorkerClass::requestPause() {
 }
 
 void PipelineWorkerClass::requestCancel() {
+    // Le moteur s'arrête à une frontière d'étape ; cancelRequested distinguera ensuite cet arrêt d'une vraie pause.
     cancelRequested.store(true);
     QMutexLocker locker(&pipelineMutex);
     if (pipeline) pipeline->requestPause();
@@ -236,7 +237,7 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
         return false;
     }
 
-    // Applique les consignes de reprise sur checkpoints (skipCompletedSteps) et de redémarrage ciblé.
+    // Le script est d'abord reconstruit en pipeline validé, puis on lui applique reprise et redémarrage ciblé.
     PipelineNs::RunState runState = pipeline->getRunState();
     runState.skipCompletedSteps = skipCompletedSteps;
     if (!startFromStep.isEmpty()) runState.startFromStep = startFromStep.toStdString();
@@ -249,7 +250,7 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
         // Définit le fichier où le pipeline réécrira le script et l'état après chaque étape
         pipeline->setScriptPath(statePath);
 
-        // En cas de reprise, relit les étapes déjà achevées depuis run.json
+        // En cas de reprise, run.json est la source des étapes achevées, pas le script du projet sauvegardé.
         if (isResume && fs::exists(statePath)) {
             std::ifstream input(statePath, std::ios::binary);
             if (input) {
@@ -301,7 +302,8 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
         const auto& completed = pipeline->getRunState().completedSteps;
         const int count = static_cast<int>(completed.size());
         const QString name = count > 0 ? QString::fromStdString(completed.back()) : QString();
-        emit resultsReady(collectResults(QSize()));   // les paires déjà mesurées restent consultables pendant la pause
+        // Même en pause, publie les résultats intermédiaires pour que l'opérateur puisse les consulter.
+        emit resultsReady(collectResults(QSize()));
         emit pipelinePaused(count, name);
         return;
     }
@@ -327,7 +329,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
     const QString errorText = executionError.empty()
         ? tr("Échec de l'exécution d'une étape du pipeline.")
         : QString::fromStdString(executionError);
-    // Après un échec (une tuile non reliée, par exemple), les paires et leurs raisons d'échec aident à comprendre.
+    // Après un échec (une tuile non reliée, par exemple), les résultats partiels aident à comprendre ce qui a échoué.
     emit resultsReady(collectResults(QSize()));
     emit pipelineFinished(false, errorText, QImage());
 }

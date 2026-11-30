@@ -163,6 +163,7 @@ LeftToolbar::LeftToolbar(QWidget *parent)
 void LeftToolbar::selectTool(int index)
 {
     if (index >= 0 && index < m_toolButtons.size()) {
+        // animateClick suit le même chemin que le clic utilisateur et émet donc toolSelected.
         m_toolButtons.at(index)->animateClick();
     }
 }

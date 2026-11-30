@@ -142,6 +142,8 @@ PairAlignmentInfo pairInfoFromBackend(int pairIndex,
     double sumConfidence = 0.0;
     int inliers = 0;
 
+    // Sans masque fourni, les correspondances sont toutes considérées comme retenues ; un masque court ne rejette pas
+    // non plus les points dont le verdict est absent.
     for (std::size_t i = 0; i < matches.pointsInA.size(); ++i) {
         const bool inlier = (alignment == nullptr ||
                              i >= alignment->inlierMask.size() ||
@@ -202,6 +204,7 @@ QImage matToQImage(const cv::Mat &mat)
         return {};
     }
 
+    // Chaque image Qt est copiée : elle reste valide quand la matrice OpenCV temporaire est détruite.
     if (mat8.channels() == 1) {
         return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
                       QImage::Format_Grayscale8).copy();
@@ -370,6 +373,7 @@ QVector<int> captureOrderCells(int rows, int columns, int order)
 
 QImage readPreviewImage(const QString &path, const QSize &maximumSize)
 {
+    // Réutilise d'abord le cache pyramidal ; si absent ou illisible, QImageReader réduit la source directement.
     const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
     if (!pyramidPath.isEmpty()) {
         const QImage pyramidPreview = FrontendUtils::readPyramidalPreview(path, pyramidPath, maximumSize);

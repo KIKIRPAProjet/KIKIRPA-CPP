@@ -144,6 +144,7 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     running = true;
     paused = false;
 
+    // Un run précédent peut avoir laissé son worker en pause ; on le détruit avant d'en créer un nouveau.
     cleanUpThread();
 
     // Création du QThread et déplacement du worker vers ce thread dédié.

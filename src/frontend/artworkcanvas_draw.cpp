@@ -483,6 +483,7 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
                        qBound(0.0, point.y(), static_cast<double>(size.height())));
     };
 
+    // Chaque repère se choisit d'abord sur A puis sur B ; les coordonnées d'écran sont remappées en pixels de tuile.
     if ((!pairOverlayMode || !m_pendingPointInA.has_value()) && placementA.rect.contains(scenePos)) {
         m_pendingPointInA = clampToTile(placementA.unmap(scenePos), currentPair.tileSizeA);
         emit manualPointsChanged();

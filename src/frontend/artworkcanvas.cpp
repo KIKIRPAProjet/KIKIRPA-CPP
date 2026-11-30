@@ -445,6 +445,7 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
         const qreal newScale = newZoom / 100.0;
         const QPointF center(width() / 2.0, height() / 2.0);
         const QPointF mousePos = event->position();
+        // Compense le pan pour que le point sous le curseur garde la même position visuelle pendant le zoom.
         m_panOffset = mousePos - center - (mousePos - center - m_panOffset) * (newScale / oldScale);
         zoomPercent = newZoom;
         emit zoomChanged(zoomPercent);
@@ -796,6 +797,7 @@ void ArtworkCanvas::applyCrop()
     if (displayedImageRect.isEmpty()) return;
 
     // Coordonnées relatives [0..1] par rapport à l'image actuellement affichée.
+    // Le rectangle normalisé conserve le recadrage source pleine résolution, indépendamment de la taille de l'aperçu.
     const double relativeX = static_cast<double>(m_cropSelectionRect.left() - displayedImageRect.left()) / displayedImageRect.width();
     const double relativeY = static_cast<double>(m_cropSelectionRect.top() - displayedImageRect.top()) / displayedImageRect.height();
     const double relativeWidth = static_cast<double>(m_cropSelectionRect.width()) / displayedImageRect.width();
@@ -807,6 +809,7 @@ void ArtworkCanvas::applyCrop()
     const double clampedHeight = qBound(0.0, relativeHeight, 1.0 - clampedY);
 
     if (m_isCropped) {
+        // Un second recadrage se compose avec le premier dans le repère de l'image source d'origine.
         m_cropNormalizedRect = QRectF(
             m_cropNormalizedRect.x() + clampedX * m_cropNormalizedRect.width(),
             m_cropNormalizedRect.y() + clampedY * m_cropNormalizedRect.height(),

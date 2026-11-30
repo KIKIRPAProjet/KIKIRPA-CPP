@@ -156,6 +156,7 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     }
 
     const QJsonObject project = document.object();
+    // Les projets récents utilisent camelCase ; les anciennes clés snake_case restent acceptées.
     const auto valueFor = [&project](const QString &camelCaseKey,
                                      const QString &legacyKey) {
         return project.contains(camelCaseKey) ? project.value(camelCaseKey)
@@ -217,6 +218,7 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         }
     }
     gridState.selectedGridCell = 0;
+    // La validité dépend des fichiers disponibles sur cette machine : elle sera recalculée après le chargement.
     gridState.gridValidated = false;
 
     *projectData = std::move(loadedProject);
@@ -233,6 +235,7 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
         return false;
     }
+    // Le .kikproj sauvegarde la configuration, pas les résultats calculés ; ceux-ci restent dans le dossier de sortie.
     QJsonObject project;
     project.insert(QStringLiteral("formatVersion"), QStringLiteral("1.0"));
     project.insert(QStringLiteral("projectName"), projectName);
@@ -270,6 +273,7 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     }
     project.insert(QStringLiteral("gridTiles"), grid);
 
+    // QSaveFile remplace la destination seulement après l'écriture complète du JSON.
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         if (errorMessage)
