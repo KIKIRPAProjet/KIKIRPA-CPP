@@ -57,7 +57,8 @@ namespace IONs {
                        std::chrono::system_clock::now().time_since_epoch()).count();
         }
 
-        constexpr std::int64_t SECONDS_PER_DAY = 24 * 60 * 60;
+        constexpr std::int64_t SECONDS_PER_DAY = std::int64_t{24} * 60 * 60;
+        constexpr double HALF_RESOLUTION = 0.5;   // facteur du niveau 1 de la pyramide
         constexpr const char* PYRAMID_SUFFIX = "_pyramid.tif";
 
         bool endsWith(const std::string& text, const std::string& suffix) {
@@ -73,7 +74,7 @@ namespace IONs {
         // chemin qu'on vérifie) on retombe sur la normalisation purement lexicale, qui ne lit pas le disque.
         fs::path normalizedSource(const fs::path& sourcePath) {
             std::error_code errorCode;
-            const fs::path canonicalPath = fs::canonical(sourcePath, errorCode);
+            fs::path canonicalPath = fs::canonical(sourcePath, errorCode);
             if (!errorCode) return canonicalPath;
             const fs::path absolutePath = fs::absolute(sourcePath, errorCode);
             return (errorCode ? sourcePath : absolutePath).lexically_normal();
@@ -171,6 +172,18 @@ namespace IONs {
             return true;
         }
 
+        // Écrit le TIFF de la pyramide. Si le niveau 0 sera lu dans l'image de l'œuvre, le cache ne garde que les
+        // niveaux réduits, un peu plus du quart de ce qu'il pèserait. La demi-résolution est calculée ici exactement
+        // comme le writer l'aurait faite, pour que le niveau 1 de la pyramide soit le même dans les deux cas.
+        // `image` est libérée dès que possible : une seule image pleine résolution à la fois.
+        bool writePyramidFile(cv::Mat& image, const PyramidCacheEntry& entry, std::string& errorMessage) {
+            if (!entry.levelZeroInSource) return createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage);
+            cv::Mat reducedLevel;
+            cv::resize(image, reducedLevel, cv::Size(), HALF_RESOLUTION, HALF_RESOLUTION, cv::INTER_AREA);
+            image.release();
+            return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, DataNs::LEVEL_COUNT - 1);
+        }
+
         bool createPyramid(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
             // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
             // celle de l'ancienne version, et le cache sera refait au prochain passage.
@@ -193,19 +206,7 @@ namespace IONs {
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
-            if (entry.levelZeroInSource) {
-                // Le niveau 0 sera lu dans l'image de l'œuvre : le cache ne garde que les niveaux réduits, un peu
-                // plus du quart de ce qu'il pèserait. La demi-résolution est calculée ici exactement comme le
-                // writer l'aurait faite, pour que le niveau 1 de la pyramide soit le même dans les deux cas.
-                cv::Mat reducedLevel;
-                cv::resize(image, reducedLevel, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
-                image.release();   // une seule image pleine résolution à la fois
-                if (!createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage,
-                                              DataNs::LEVEL_COUNT - 1))
-                    return false;
-            } else if (!createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage)) {
-                return false;
-            }
+            if (!writePyramidFile(image, entry, errorMessage)) return false;
             return writeProvenance(entry.pyramidPath, fingerprint, errorMessage);
         }
 
@@ -238,6 +239,32 @@ namespace IONs {
             }
         }
 
+        // Supprime une pyramide et sa provenance ; rend le nombre de fichiers supprimés. La provenance ne part
+        // **qu'avec** son TIFF. Un TIFF verrouillé (un lecteur l'a ouvert à cet instant) dont on aurait supprimé la
+        // provenance devient irrécupérable : l'âge et le chemin de la source ne se lisent que là, et pathHash est à
+        // sens unique. Le prochain balayage le laisserait donc en place à jamais.
+        std::size_t removePyramidWithProvenance(const fs::path& pyramidPath) {
+            std::error_code removeError;
+            const bool removed = fs::remove(pyramidPath, removeError);
+            if (!removed && fs::exists(pyramidPath, removeError)) return 0;
+            std::size_t removedCount = removed ? 1 : 0;
+            if (fs::remove(provenancePath(pyramidPath), removeError)) ++removedCount;
+            return removedCount;
+        }
+
+        // Le parcours s'est-il interrompu ? Un dossier de cache absent n'est pas un échec de parcours : il n'y a
+        // simplement rien à balayer. Mais fs::exists rend false pour DEUX raisons opposées : le dossier n'est pas
+        // là, ou son état n'a pas pu être lu (un partage réseau qui disparaît en plein ménage, justement le cas à
+        // signaler). C'est le code d'erreur qui les distingue, pas la valeur rendue : [fs.op.exists] efface le code
+        // quand l'état est connu, absence comprise, et le laisse posé quand la question est restée sans réponse.
+        // Sans ce test, le « et » s'annulait dans le seul cas où il comptait, et l'interface annonçait un ménage
+        // terminé après un parcours interrompu.
+        bool walkWasInterrupted(const std::error_code& walkError, const fs::path& cacheDirectory) {
+            std::error_code existsError;
+            const bool directoryIsThere = fs::exists(cacheDirectory, existsError);
+            return static_cast<bool>(walkError) && (directoryIsThere || static_cast<bool>(existsError));
+        }
+
         // Parcourt les pyramides du cache et supprime celles que `shouldRemove` désigne, avec leur provenance.
         // Le suffixe EXACT est indispensable : makeTemporaryPath fabrique « ….tif.<horloge>.<n>.tmp », et un test
         // par « le nom contient _pyramid.tif » attraperait un fichier en cours de publication par un autre
@@ -267,37 +294,16 @@ namespace IONs {
                 // elle ; une demande de l'utilisateur (removeAllPyramids) n'en a pas besoin, et refuser
                 // laisserait sur place un fichier que plus rien ne peut récupérer.
                 const nlohmann::json provenance = readProvenance(entry->path());
-                if (!shouldRemove(entry->path(), provenance)) continue;
-                std::error_code removeError;
-                const bool removed = fs::remove(entry->path(), removeError);
-                // La provenance ne part **qu'avec** son TIFF. Un TIFF verrouillé (un lecteur l'a ouvert à
-                // cet instant) dont on aurait supprimé la provenance devient irrécupérable : l'âge et le
-                // chemin de la source ne se lisent que là, et pathHash est à sens unique. Le prochain
-                // balayage le laisserait donc en place à jamais.
-                if (!removed && fs::exists(entry->path(), removeError)) continue;
-                if (removed) ++removedCount;
-                if (fs::remove(provenancePath(entry->path()), removeError)) ++removedCount;
+                if (shouldRemove(entry->path(), provenance)) removedCount += removePyramidWithProvenance(entry->path());
             }
-            // Un dossier de cache absent n'est pas un échec de parcours : il n'y a simplement rien à balayer.
-            // Mais fs::exists rend false pour DEUX raisons opposées : le dossier n'est pas là, ou son état n'a
-            // pas pu être lu (un partage réseau qui disparaît en plein ménage, justement le cas que ce
-            // drapeau doit signaler). C'est le code d'erreur qui les distingue, pas la valeur rendue :
-            // [fs.op.exists] efface le code quand l'état est connu, absence comprise, et le laisse posé quand
-            // la question est restée sans réponse. Sans ce test, le « et » s'annulait dans le seul cas où il
-            // comptait, et l'interface annonçait un ménage terminé après un parcours interrompu.
-            if (enumerationFailed != nullptr) {
-                std::error_code existsError;   // neuf : entryError peut traîner l'erreur d'une entrée
-                const bool directoryIsThere = fs::exists(cacheDirectory, existsError);
-                *enumerationFailed =
-                    static_cast<bool>(walkError) && (directoryIsThere || static_cast<bool>(existsError));
-            }
+            if (enumerationFailed != nullptr) *enumerationFailed = walkWasInterrupted(walkError, cacheDirectory);
             return removedCount;
         }
 
     }
 
-    fs::path pyramidCacheDirectory(const fs::path& imagesDirectory) {
-        return imagesDirectory / ".cache" / "pyramids";
+    fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
+        return cacheDirectory / "pyramids";
     }
 
     // Deux chemins de même type : l'ordre (dossier du cache, puis source) est celui de toute l'API du cache.

@@ -140,8 +140,8 @@ void validateSettings(const ProjectSetup &setup,
     errors.emplace_back("Le nom du projet est obligatoire.");
   if (!fs::is_directory(setup.inputDirectory))
     errors.emplace_back("Le dossier d'entrée est absent ou invalide.");
-  if (setup.outputDirectory.empty())
-    errors.emplace_back("Le dossier de sortie est obligatoire.");
+  if (setup.cacheDirectory.empty())
+    errors.emplace_back("Le dossier de cache du projet est obligatoire.");
   if (setup.gridRows < 1 || setup.gridColumns < 1 ||
       setup.gridRows > MAX_GRID_DIMENSION ||
       setup.gridColumns > MAX_GRID_DIMENSION)
@@ -214,8 +214,8 @@ Json createProjectJson(const ProjectSetup &setup) {
           {"name", setup.projectName},
           {"inputDirectory",
            IONs::pathToUtf8(fs::absolute(setup.inputDirectory).lexically_normal())},
-          {"outputDirectory",
-           IONs::pathToUtf8(fs::absolute(setup.outputDirectory).lexically_normal())},
+          {"cacheDirectory",
+           IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal())},
           {"grid", createGridJson(setup)}};
 }
 
@@ -235,6 +235,9 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(
         stepJson, "path",
         IONs::pathToUtf8(fs::absolute(setup.inputDirectory).lexically_normal()));
+    replaceParameter(
+        stepJson, "cacheDirectory",
+        IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal()));
     // Les tuiles et leur case viennent de la grille : le format des noms n'est pas utilisé par le backend.
     replaceParameter(stepJson, "tiles", createImportTilesJson(setup));
   } else if (stepName == "phase-correlation") {
@@ -256,17 +259,23 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(stepJson, "corrections", createCorrectionsJson(setup.pipelineChoices.manualCorrections));
   } else if (stepName == "intensity-correction") {
     replaceParameter(stepJson, "method", setup.pipelineChoices.intensityMethod);
+  } else if (stepName == "fusion") {
+    replaceParameter(
+        stepJson, "cacheDirectory",
+        IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal()));
   } else if (stepName == "export") {
+    // mosaic.tif reste dans le cache du projet : c'est la fenêtre d'export de l'interface qui le copie là où
+    // l'utilisateur le veut (par défaut <travail>/<projet>/).
     replaceParameter(
         stepJson, "outputDirectory",
-        IONs::pathToUtf8(fs::absolute(setup.outputDirectory).lexically_normal()));
+        IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal()));
   }
   return stepJson;
 }
 
 Json createRunJson(const ProjectSetup &setup) {
   const fs::path output =
-      fs::absolute(setup.outputDirectory).lexically_normal();
+      fs::absolute(setup.cacheDirectory).lexically_normal();
   return {{"status", "idle"},
           {"completedSteps", Json::array()},
           {"skipCompletedSteps", true},
@@ -382,11 +391,11 @@ Json ProjectSetupModelClass::createBackendScript() const {
 
 fs::path ProjectSetupModelClass::writeBackendScript() const {
   const Json script = createBackendScript();
-  const fs::path outputDirectory =
-      fs::absolute(setup.outputDirectory).lexically_normal();
-  fs::create_directories(outputDirectory);
+  const fs::path cacheDirectory =
+      fs::absolute(setup.cacheDirectory).lexically_normal();
+  fs::create_directories(cacheDirectory);
   const fs::path destination =
-      outputDirectory / IONs::pathFromUtf8(safeFileStem(setup.projectName) + ".json");
+      cacheDirectory / IONs::pathFromUtf8(safeFileStem(setup.projectName) + ".json");
   fs::path temporary = destination;
   temporary += ".tmp";
   {
