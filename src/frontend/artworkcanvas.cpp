@@ -3,10 +3,13 @@
 
 #include <QApplication>
 #include <QEvent>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QResizeEvent>
+#include <QTimer>
 #include <QWheelEvent>
 
 #include <utility>
@@ -25,7 +28,6 @@ constexpr double kZoomWheelFactor = 1.15;
 constexpr qsizetype kImageCacheMaxBytes = 256 * 1024 * 1024; // 256 Mo max pour le cache d'aperçus
 
 // Modes de l'espace de travail (voir FrontendUtils::MODE_NAMES).
-constexpr int kModeGrid = 1;
 constexpr int kModeMasks = 2;
 constexpr int kModePair = 3;
 constexpr int MODE_SEAM = 4;
@@ -42,6 +44,51 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     m_imageCache.setMaxCost(kImageCacheMaxBytes);
+    initializeGridNavigation();
+}
+
+void ArtworkCanvas::setMode(int mode)
+{
+    cancelGridDrag();
+    m_panning = false;
+    modeValue = mode;
+    updateGridNavigation();
+
+    if (modeValue != GRID_MODE)
+        emit zoomChanged(zoomPercent);
+}
+
+void ArtworkCanvas::setZoom(int zoom)
+{
+    if (modeValue == GRID_MODE) {
+        const int boundedZoom = qBound(
+            GRID_MIN_ZOOM_PERCENT, zoom, GRID_MAX_ZOOM_PERCENT);
+        setGridTileWidth(qRound(
+            GRID_DEFAULT_TILE_WIDTH * boundedZoom / 100.0));
+        return;
+    }
+
+    zoomPercent = qBound(kMinZoomPercent, zoom, kMaxZoomPercent);
+    update();
+}
+
+void ArtworkCanvas::setImagePaths(const QStringList& paths)
+{
+    imagePaths = paths;
+    m_imageCache.clear();
+    updateGridNavigation();
+}
+
+void ArtworkCanvas::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    updateGridNavigation();
+}
+
+void ArtworkCanvas::hideEvent(QHideEvent* event)
+{
+    cancelGridDrag();
+    QWidget::hideEvent(event);
 }
 
 //enregistrement de la nouvelle paire choisie + envoie l'update pour afficher les bonnes paires à l'écran
@@ -75,6 +122,11 @@ QTransform ArtworkCanvas::viewTransform() const
 
 void ArtworkCanvas::resetView()
 {
+    if (modeValue == GRID_MODE) {
+        fitGridToViewport();
+        return;
+    }
+
     zoomPercent = 100;
     m_panOffset = QPointF(0.0, 0.0);
     emit zoomChanged(100);
@@ -82,13 +134,24 @@ void ArtworkCanvas::resetView()
 }
 
 void ArtworkCanvas::setGridState(int rows, int columns,
-    const QVector<GridTile>& tiles, int selectedCell)
+    const QVector<GridTile>& tiles,
+    int selectedCell)
 {
+    const bool dimensionsChanged =
+        gridRows != rows || gridColumns != columns;
+    const bool selectionChanged = selectedGridCell != selectedCell;
+
+    if (dimensionsChanged)
+        cancelGridDrag();
+
     gridRows = rows;
     gridColumns = columns;
     gridTiles = tiles;
     selectedGridCell = selectedCell;
-    update();
+    updateGridNavigation();
+
+    if ((dimensionsChanged || selectionChanged) && dragStartCell < 0)
+        ensureGridSelectionVisible();
 }
 
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
@@ -162,18 +225,22 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
     setFocus();
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton) {
-        dragStartCell = gridCellAt(event->pos());
-        if (dragStartCell >= 0) {
-            dragTargetCell = dragStartCell;
-            selectedGridCell = dragStartCell;
-            setCursor(Qt::ClosedHandCursor);
-            if (selectionChangedCallback)
-                selectionChangedCallback(selectedGridCell);
-            update();
-            event->accept();
-            return;
+    if (modeValue == GRID_MODE) {
+        if (event->button() == Qt::LeftButton) {
+            cancelGridDrag();
+            dragStartCell = gridCellAt(event->pos());
+            if (dragStartCell >= 0) {
+                gridPressPosition = event->pos();
+                dragTargetCell = dragStartCell;
+                selectedGridCell = dragStartCell;
+                setCursor(Qt::ClosedHandCursor);
+                if (selectionChangedCallback)
+                    selectionChangedCallback(selectedGridCell);
+                update();
+            }
         }
+        event->accept();
+        return;
     }
 
     if (modeValue == kModeExport && m_activeTool == kCropTool && event->button() == Qt::LeftButton) {
@@ -241,10 +308,22 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    if (modeValue == kModeGrid && dragStartCell >= 0) {
-        const int hovered = gridCellAt(event->pos());
-        if (hovered != dragTargetCell) {
-            dragTargetCell = hovered;
+    if (modeValue == GRID_MODE) {
+        if (dragStartCell >= 0) {
+            if (!(event->buttons() & Qt::LeftButton)) {
+                cancelGridDrag();
+                event->accept();
+                return;
+            }
+
+            const int distance =
+                (event->pos() - gridPressPosition).manhattanLength();
+            if (!gridDragActive && distance >= QApplication::startDragDistance()) {
+                gridDragActive = true;
+                gridAutoScrollTimer->start();
+            }
+
+            dragTargetCell = gridCellAt(event->pos());
             update();
         }
         event->accept();
@@ -383,15 +462,19 @@ void ArtworkCanvas::leaveEvent(QEvent *event)
 
 void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton) {
+    if (modeValue == GRID_MODE) {
+        const int sourceCell = dragStartCell;
         const int targetCell = gridCellAt(event->pos());
-        if (dragStartCell >= 0 && targetCell >= 0 && targetCell != dragStartCell) {
-            if (cellsSwappedCallback)
-                cellsSwappedCallback(dragStartCell, targetCell);
-        }
-        dragStartCell = -1;
-        dragTargetCell = -1;
-        unsetCursor();
+        const bool shouldSwap =
+            event->button() == Qt::LeftButton &&
+            gridDragActive && sourceCell >= 0 &&
+            targetCell >= 0 && targetCell != sourceCell;
+
+        cancelGridDrag();
+
+        if (shouldSwap && cellsSwappedCallback)
+            cellsSwappedCallback(sourceCell, targetCell);
+
         event->accept();
         return;
     }
@@ -432,6 +515,10 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 
 void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 {
+    if (modeValue == GRID_MODE) {
+        handleGridWheel(event);
+        return;
+    }
     const int delta = event->angleDelta().y();
     if (delta == 0) {
         QWidget::wheelEvent(event);
@@ -455,6 +542,11 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 
 void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
 {
+    if (modeValue == GRID_MODE && event->key() == Qt::Key_Escape) {
+        cancelGridDrag();
+        event->accept();
+        return;
+    }
     if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
         if (m_pickingPoints) {
             stopPointPicking();
@@ -484,12 +576,31 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     QWidget::keyPressEvent(event);
 }
 
-int ArtworkCanvas::gridCellAt(const QPoint &point) const
+int ArtworkCanvas::gridCellAt(const QPoint& point) const
 {
-    for (int index = 0; index < gridCellRects.size(); ++index)
-        if (gridCellRects.at(index).contains(point))
-            return index;
-    return -1;
+    if (!hasActiveImages() || !gridViewportRect.contains(point))
+        return -1;
+
+    const QPointF scenePosition =
+        getGridTransform().inverted().map(QPointF(point));
+    const QPointF relativePosition =
+        scenePosition - QPointF(GRID_MARGIN, GRID_MARGIN);
+    if (relativePosition.x() < 0.0 || relativePosition.y() < 0.0)
+        return -1;
+
+    const QSize cellSize = getGridCellSize();
+    const int columnIndex = static_cast<int>(
+        relativePosition.x() / (cellSize.width() + GRID_COLUMN_GAP));
+    const int rowIndex = static_cast<int>(
+        relativePosition.y() / (cellSize.height() + GRID_ROW_GAP));
+
+    if (columnIndex >= qMax(1, gridColumns) ||
+        rowIndex >= qMax(1, gridRows))
+        return -1;
+
+    const int cellIndex = rowIndex * qMax(1, gridColumns) + columnIndex;
+    return QRectF(getGridCellRect(cellIndex)).contains(scenePosition)
+        ? cellIndex : -1;
 }
 
 // Dessine la zone de recouvrement (orange) et les points retenus (verts) / rejetés (rouges) de la paire courante.
@@ -560,7 +671,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
-    if (modeValue == kModeGrid) {
+    if (modeValue == GRID_MODE) {
         drawGrid(p);
         return;
     }

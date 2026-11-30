@@ -805,8 +805,8 @@ void MainWindow::setMode(int mode)
         workspaceUI->canvas()->setVisible(currentMode != 0);
     if (workspaceUI->leftToolbar())
         workspaceUI->leftToolbar()->setVisible(currentMode == 2 || currentMode == 3 || currentMode == kModeExport);
-    if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
-                QStringLiteral("canvasControls"))) {
+    if (auto* canvasControls = workspaceUI->workspace()->findChild<QWidget*>(
+        QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
     }
     const bool isPairMode = (currentMode == 3);
