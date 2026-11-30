@@ -238,6 +238,7 @@ namespace FrontendNs {
                                                              const std::vector<DataNs::PairMatches> &matches,
                                                              const std::vector<nlohmann::json> &stepResults,
                                                              const std::vector<DataNs::PairResidual> &residuals) {
+        // Les résultats des steps sont fusionnés par identifiant de tuiles, car matches et verdicts peuvent manquer.
         StepFindings findings;
         readStepFindings(stepResults, findings);
         const std::map<PairKey, double> norms = residualNorms(residuals);
@@ -248,6 +249,7 @@ namespace FrontendNs {
                                      norm != norms.end() ? std::optional<double>(norm->second) : std::nullopt));
         }
         for (const auto &[key, reason] : findings.failureReasons) {
+            // Une paire sans matches doit quand même apparaître dans la vue avec la raison de son échec.
             const bool alreadyListed = std::any_of(pairs.begin(), pairs.end(), [&key = key](const PairAlignmentInfo &pair) {
                 return pair.tileIndexA == key.first && pair.tileIndexB == key.second;
             });
@@ -368,6 +370,7 @@ namespace FrontendNs {
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale) {
         if (territories.empty() || previewSize.isEmpty() || !(previewScale > 0.0)) return {};
+        // Les territoires pleine résolution sont rasterisés à l'échelle de l'aperçu avant d'en tracer les frontières.
         cv::Mat labels(previewSize.height(), previewSize.width(), CV_32SC1, cv::Scalar(-1));
         for (const DataNs::TileTerritory &territory : territories)
             for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex)

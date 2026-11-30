@@ -46,6 +46,7 @@ void TopToolbars::createModeButtons(QWidget *stages, QHBoxLayout *stageLayout)
     auto *modeGroup = new QButtonGroup(stages);
     modeGroup->setExclusive(true);
 
+    // Les identifiants restent zéro-indexés pour MainWindow ; seul le numéro montré à l'utilisateur commence à 1.
     for (int i = 0; i < FrontendUtils::MODE_NAMES.size(); ++i) {
         const QString label = QStringLiteral("%1   %2").arg(i + 1).arg(FrontendUtils::MODE_NAMES.at(i));
         auto *button = FrontendUtils::makeButton(label, stages);

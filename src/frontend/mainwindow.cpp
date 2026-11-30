@@ -113,6 +113,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         applyWindowsDarkTitleBar(this);
     #endif
 
+    // MainWindow possède l'état du projet et le contrôleur du pipeline ; WorkspaceUI ne fait qu'assembler leurs vues.
     projectGrid = new ProjectGrid(this);
     pipelineRunner = new PipelineRunnerClass(this);
     workspaceUI = new WorkspaceUI(this, new HomePage, projectGrid, pipelineRunner);
@@ -179,6 +180,7 @@ void MainWindow::applyStyleSheet()
 
 void MainWindow::setupProjectGridConnections()
 {
+    // Les signaux de grille séparent les simples rafraîchissements visuels des changements qui invalident les calculs.
     connect(projectGrid, &ProjectGrid::gridUpdated, this, [this]() {
         if (!switchingProject)
             markProjectModified();
@@ -220,6 +222,7 @@ void MainWindow::setupProjectGridConnections()
 
 void MainWindow::setupPipelineConnections()
 {
+    // Le runner renvoie des événements métier ; MainWindow les traduit en mise à jour de l'interface.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
                 pipelineResultsStale = false;
@@ -296,6 +299,7 @@ void MainWindow::setupHomePageConnections()
 
 void MainWindow::setupMenuConnections()
 {
+    // MenuBarManager émet des intentions ; cette classe décide des actions à exécuter dans le contexte du projet.
     connect(menuBarManager, &MenuBarManager::newProjectRequested,
             workspaceUI->homePage(), &HomePage::createProject);
     connect(menuBarManager, &MenuBarManager::openProjectRequested,
@@ -360,6 +364,7 @@ void MainWindow::setupMenuConnections()
 
 void MainWindow::setupPageConnections()
 {
+    // La page d'accueil masque le menu et la barre d'état, qui ne concernent que l'espace de travail.
     connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this](int index) {
         menuBar()->setVisible(index != 0);
         statusBar()->setVisible(index != 0);
@@ -775,6 +780,7 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
+        // Les indices suivent l'ordre défini dans RightPanel : Grille, Chaîne, Paire, Calques.
         const bool isGridMode = (currentMode == 1);
         const bool isPairMode = (currentMode == 3);
         const bool isLayersMode = (currentMode != 1);

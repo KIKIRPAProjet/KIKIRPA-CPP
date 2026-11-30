@@ -61,6 +61,7 @@ void WorkspaceCenter::createProjectMode()
         }
         if (newName == m_mainWindow->projectName)
             return;
+        // Le nom est conservé par MainWindow ; les vues et le titre sont ensuite rafraîchis depuis cette source.
         m_mainWindow->projectName = newName;
         m_mainWindow->markProjectModified();
         m_mainWindow->refreshProjectInfo();
@@ -148,6 +149,7 @@ void WorkspaceCenter::createCanvasAndControls()
     static_cast<QVBoxLayout *>(layout())->addWidget(canvasControls);
 
     auto applyZoom = [this](int targetZoom) {
+        // La même fonction borne et applique le zoom pour les boutons moins/plus et le retour à 100 %.
         m_mainWindow->zoomPercent = qBound(5, targetZoom, 1600);
         m_zoomLabel->setText(QStringLiteral("%1 %").arg(m_mainWindow->zoomPercent));
         m_canvas->setZoom(m_mainWindow->zoomPercent);

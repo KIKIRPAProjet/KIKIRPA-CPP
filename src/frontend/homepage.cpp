@@ -118,9 +118,11 @@ void HomePage::refreshRecentProjects()
         delete item;
     }
 
+    // La liste récente de QSettings ne stocke que des chemins : on retire ceux qui ne pointent plus vers un fichier.
     QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
     QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
     QStringList validPaths;
+    // Le nom et le nombre de tuiles sont relus dans chaque projet pour que les cartes reflètent son contenu actuel.
     for (const QString &path : recentPaths) {
         const QString absolutePath = QFileInfo(path).absoluteFilePath();
         if (QFileInfo::exists(absolutePath) && !validPaths.contains(absolutePath))

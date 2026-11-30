@@ -13,6 +13,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     layersLayout->addWidget(new QLabel(tr("Calques")));
     const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement"),
                                     tr("Tuiles"), tr("Mosaïque"), tr("Masques")};
+    // Les cases actives pilotent directement les calques de la toile ; tuiles et mosaïque restent informatives.
     for (const QString &name : layerNames) {
         auto *check = new QCheckBox(name);
         check->setChecked(true);

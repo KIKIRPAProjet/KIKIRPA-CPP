@@ -82,6 +82,7 @@ const ProjectGrid::State &ProjectGrid::state() const
 
 void ProjectGrid::setState(const State &state)
 {
+    // Les projets chargés sont bornés aux limites de l'interface avant d'être publiés aux vues.
     gridState = state;
     gridState.gridRows = qBound(1, gridState.gridRows, 20);
     gridState.gridColumns = qBound(1, gridState.gridColumns, 20);
@@ -90,6 +91,7 @@ void ProjectGrid::setState(const State &state)
                                       gridState.gridRows * gridState.gridColumns - 1);
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
+    // gridUpdated rafraîchit les vues ; gridChanged signale à MainWindow que les résultats calculés sont périmés.
     emit gridUpdated();
     emit gridChanged();
 }
@@ -168,6 +170,7 @@ void ProjectGrid::importTiles(const QString &directoryPath)
 
     const QVector<int> positions = captureOrderCells(
         gridState.gridRows, gridState.gridColumns, gridState.captureOrder);
+    // Les nouvelles images remplissent les premières cases libres selon l'ordre de capture configuré.
     int positionIndex = 0;
     for (const QString &path : paths) {
         while (positionIndex < positions.size() &&
@@ -244,6 +247,7 @@ void ProjectGrid::compareReferenceImage()
 
 void ProjectGrid::validateGrid()
 {
+    // La validation contrôle à la fois les fichiers, leur unicité, leur présence dans la grille et les cases hors grille.
     QStringList errors;
     const int cellCount = gridState.gridRows * gridState.gridColumns;
     QSet<QString> assignedPaths;
@@ -306,6 +310,7 @@ void ProjectGrid::swapGridTiles(int first, int second)
 void ProjectGrid::setSelectedGridCell(int cell)
 {
     gridState.selectedGridCell = qBound(0, cell, gridState.gridRows * gridState.gridColumns - 1);
+    // La sélection seule change l'affichage, sans invalider les résultats du pipeline.
     emit gridUpdated();
 }
 
@@ -380,6 +385,7 @@ void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
     if (gridState.pipelineChoices == choices)
         return;
     gridState.pipelineChoices = choices;
+    // Les méthodes ne modifient pas la disposition des tuiles, mais changent le calcul à produire.
     emit gridUpdated();
     emit gridChanged();
 }

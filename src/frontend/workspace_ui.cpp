@@ -85,6 +85,8 @@ WorkspaceUI::WorkspaceUI(MainWindow *mainWindow, HomePage *homePage,
       m_homePage(homePage),
       m_pages(new QStackedWidget(mainWindow))
 {
+    // L'accueil et l'espace de travail partagent le même central widget ; MainWindow peut ainsi passer de l'un à
+    // l'autre sans reconstruire les panneaux du projet.
     m_pages->addWidget(m_homePage);
     createWorkspace();
     m_mainWindow->setCentralWidget(m_pages);
@@ -137,6 +139,7 @@ QProgressBar *WorkspaceUI::progressBar() const
 void WorkspaceUI::updateFromGridState(const QString &projectName,
                                       const ProjectGrid::State &gridState)
 {
+    // Un seul point d'entrée propage l'état du projet aux deux vues qui en dépendent : le centre et le panneau droit.
     updateProjectInfo(projectName, gridState);
 
     if (m_centerArea && m_centerArea->canvas()) {
@@ -182,12 +185,14 @@ void WorkspaceUI::createWorkspace()
     m_topToolbars = new TopToolbars(m_mainWindow, m_projectGrid, m_pipelineRunner, m_workspace);
     root->addWidget(m_topToolbars);
 
+    // Le splitter horizontal garde les trois régions redimensionnables ; seule la zone centrale prend l'espace libre.
     auto *body = new QSplitter(Qt::Horizontal);
     body->setHandleWidth(kSplitterHandleWidth);
     body->setChildrenCollapsible(false);
 
     m_centerArea = new WorkspaceCenter(m_mainWindow);
     m_leftToolbar = new LeftToolbar;
+    // Les outils de dessin ne servent qu'aux modes qui autorisent une interaction sur le canevas.
     m_leftToolbar->setVisible(false);
     connect(m_leftToolbar, &LeftToolbar::toolSelected, this,
             [this](int index, const QString &name) {
@@ -221,6 +226,7 @@ void WorkspaceUI::createWorkspace()
     body->setStretchFactor(2, 0);
     body->setSizes({kLeftToolbarWidth, kCenterWidth, kRightPanelWidth});
 
+    // Le journal est caché au repos ; le menu Affichage ou le démarrage du pipeline le rend visible.
     m_logPanel = new LogPanel(m_mainWindow);
     m_logPanel->setVisible(false);
 

@@ -319,6 +319,7 @@ void ProjectSetupModelClass::importTiles() {
   const std::vector<fs::path> paths = collectTiffPaths(setup.inputDirectory);
   const std::optional<std::regex> pattern =
       compilePattern(setup.filenameFormat);
+  // Si les noms ne permettent pas d'extraire les coordonnées, les TIFF sont placés dans l'ordre de lecture.
   setup.tiles = pattern ? tilesFromCoordinates(paths, setup, *pattern)
                         : std::vector<ProjectTile>{};
   if (setup.tiles.empty() && !paths.empty())
@@ -332,6 +333,7 @@ void ProjectSetupModelClass::resizeGrid(int rows, int columns) {
         "La grille doit contenir entre 1 et 20 lignes et colonnes.");
   setup.gridRows = rows;
   setup.gridColumns = columns;
+  // Après redimensionnement, les indices sont remappés en coordonnées pour garder l'ordre des tuiles.
   for (std::size_t index = 0; index < setup.tiles.size(); ++index) {
     setup.tiles[index].row = static_cast<int>(index) / columns;
     setup.tiles[index].column = static_cast<int>(index) % columns;
@@ -346,6 +348,7 @@ void ProjectSetupModelClass::swapTiles(std::size_t firstIndex,
 }
 
 std::vector<std::string> ProjectSetupModelClass::validate() const {
+  // Le script n'est construit que si la grille est complète et si tous ses réglages et fichiers sont valides.
   std::vector<std::string> errors;
   validateSettings(setup, errors);
   const std::size_t cellCount =
@@ -376,6 +379,7 @@ Json ProjectSetupModelClass::createBackendScript() const {
                  {"pipeline", {{"steps", std::move(steps)}}},
                  {"run", createRunJson(setup)}};
 
+  // Le parser/backend valide aussi les paramètres propres aux steps avant qu'on écrive le JSON sur disque.
   static_cast<void>(PipelineNs::buildPipeline(script));
   return script;
 }
@@ -389,6 +393,7 @@ fs::path ProjectSetupModelClass::writeBackendScript() const {
       outputDirectory / IONs::pathFromUtf8(safeFileStem(setup.projectName) + ".json");
   fs::path temporary = destination;
   temporary += ".tmp";
+  // Écriture temporaire puis renommage : un échec d'écriture ne laisse pas un script partiellement remplacé.
   {
     std::ofstream output(temporary, std::ios::binary);
     output << script.dump(2) << '\n';

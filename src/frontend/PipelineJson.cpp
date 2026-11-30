@@ -23,6 +23,7 @@ namespace FrontendNs {
     }
 
     ConfigNs::StepParameter parameterFromText(const std::string& valueType, const std::string& name, const std::string& text) {
+        // La conversion doit consommer toute la chaîne : "12px" ne doit pas être accepté comme entier 12.
         const auto invalid = [&]() {
             return std::invalid_argument("valeur '" + text + "' invalide pour l'option '" + name + "' de type " + valueType);
         };
@@ -52,6 +53,7 @@ namespace FrontendNs {
         }
 
         if (valueType == "bool") {
+            // Accepte les écritures usuelles de booléen, sans distinction de casse.
             std::string lowerCaseText = text;
             std::transform(lowerCaseText.begin(), lowerCaseText.end(), lowerCaseText.begin(), [](unsigned char character) { return std::tolower(character); });
             if (lowerCaseText == "true" || lowerCaseText == "1" || lowerCaseText == "yes" || lowerCaseText == "on") return {valueType, name, true};
@@ -71,6 +73,7 @@ namespace FrontendNs {
     }
 
     void writePipelineJson(const ConfigNs::PipelineConfig& pipeline, const fs::path& file, int indent) {
+        // Crée le dossier parent pour que l'appelant puisse fournir directement un nouveau chemin de sortie.
         if (file.has_parent_path()) fs::create_directories(file.parent_path());
 
         std::ofstream output(file);

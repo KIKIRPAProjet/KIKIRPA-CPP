@@ -43,6 +43,7 @@ void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummar
     CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(state.checkpointDirectory));
     bool invalidPrefix = false;
     const auto &steps = pipeline.getSteps();
+    // Seul un préfixe continu de steps achevés et de checkpoints valides peut être repris sans recalcul.
     for (std::size_t index = 0; index < steps.size(); ++index) {
         const std::string name = steps[index]->getConfigJson().at("name");
         const QString label = QString::fromStdString(name);
@@ -62,6 +63,7 @@ void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummar
 
 ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData)
 {
+    // Produit un diagnostic avant reprise ; cette vérification lit les checkpoints sans les modifier.
     ProjectResumeSummary summary;
     if (!projectData.backendScript.is_object()) {
         summary.issues.append(QStringLiteral("Ancien projet : aucun script backend enregistré. Configurez puis lancez le pipeline."));

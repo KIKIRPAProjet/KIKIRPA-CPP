@@ -316,6 +316,7 @@ void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pai
 {
     m_pairs = pairs;
     m_shortTileNames = shortTileNames(m_pairs);
+    // L'indice reste celui du vecteur source : le tableau peut être trié ou filtré indépendamment.
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
 
     std::array<int, 4> counts{};   // ordre de stateOrder : échec, à vérifier, validée, fiable
@@ -382,6 +383,7 @@ void AlignmentTab::fillRow(int row, const FrontendUtils::PairAlignmentInfo &pair
 
 void AlignmentTab::selectCurrentRow()
 {
+    // La sélection programmatique ne doit pas réémettre pairSelectionRequested et reboucler vers MainWindow.
     const QSignalBlocker blocker(m_table);
     m_table->clearSelection();
     for (int row = 0; row < m_table->rowCount(); ++row) {
@@ -436,6 +438,7 @@ void AlignmentTab::startInteractiveCorrection()
     if (m_currentPairIndex < 0 || m_currentPairIndex >= m_pairs.size())
         return;
     const auto &pair = m_pairs.at(m_currentPairIndex);
+    // Sans images complètes, le pointage dans le canevas est impossible : on propose alors une correction dx/dy.
     if (pair.imagePathA.isEmpty() || pair.imagePathB.isEmpty()
         || pair.tileSizeA.isEmpty() || pair.tileSizeB.isEmpty()) {
         showManualAdjustmentDialog();
@@ -447,6 +450,7 @@ void AlignmentTab::startInteractiveCorrection()
     m_pickingBar->setVisible(true);
     const bool alreadyManual = pair.status == FrontendUtils::PairStatus::Validated
                                && pair.statusReason.contains(QStringLiteral("main"));
+    // Une correction manuelle existante se recharge pour permettre de l'ajuster au lieu de la recommencer.
     if (alreadyManual)
         m_canvas->startPointPicking(pair.pointsInA, pair.pointsInB);
     else
