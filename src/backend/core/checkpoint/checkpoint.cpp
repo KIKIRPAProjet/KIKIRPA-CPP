@@ -11,6 +11,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -25,6 +26,8 @@ namespace CheckpointNs {
 
     using Json = nlohmann::json;
     namespace fs = std::filesystem;
+
+    constexpr std::size_t STEP_DIRECTORY_PREFIX_BUFFER_SIZE = 32;
 
     namespace {
 
@@ -78,7 +81,7 @@ namespace CheckpointNs {
     // Ex. index 0 et nom "import" -> <racine>/00_import. Le préfixe numérique garde l'ordre des steps et permet à
     // removeFrom de retrouver l'index d'un dossier.
     fs::path CheckpointClass::stepDir(size_t stepIndex, const std::string& stepName) const {
-        char prefix[32];
+        char prefix[STEP_DIRECTORY_PREFIX_BUFFER_SIZE];
         std::snprintf(prefix, sizeof prefix, "%02zu_", stepIndex);
         return rootDirectory / (prefix + stepName);
     }
@@ -91,7 +94,6 @@ namespace CheckpointNs {
         const fs::path directory = stepDir(stepIndex, stepConfig.name);
         fs::remove_all(directory);
         fs::create_directories(directory);
-
         bool complete = true;
         Json outputs = Json::array();   // sorties effectivement sauvegardées, listées dans le manifest
         for (const ConfigNs::DataSlot& outputSlot : stepConfig.outputs) {
@@ -130,6 +132,7 @@ namespace CheckpointNs {
     }
 
     // Retrouve la sortie dans le manifest du step, puis délègue la lecture au chargeur de son type.
+    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- keep the checkpoint API stable.
     void CheckpointClass::load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType,
                         StepNs::DataStoreClass& dataStore) const {
         const fs::path directory = stepDir(stepIndex, step.getConfigJson().value("name", ""));
