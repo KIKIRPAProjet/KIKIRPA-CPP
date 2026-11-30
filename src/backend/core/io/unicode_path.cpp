@@ -6,7 +6,6 @@
 #include <tiffio.h>
 
 #include <chrono>
-#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <ios>

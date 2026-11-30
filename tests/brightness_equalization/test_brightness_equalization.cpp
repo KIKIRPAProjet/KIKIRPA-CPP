@@ -9,6 +9,7 @@
 #include "algorithms/brightness_equalization/brightness_equalizer.h"
 #include "algorithms/brightness_equalization/output.h"
 #include "algorithms/brightness_equalization/preparation.h"
+#include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
 #include <gtest/gtest.h>
 #include <opencv2/imgproc.hpp>
@@ -19,6 +20,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+#include <algorithm>
+#include <utility>
 
 namespace {
 

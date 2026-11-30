@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <opencv2/core/base.hpp>
 
 namespace {
 

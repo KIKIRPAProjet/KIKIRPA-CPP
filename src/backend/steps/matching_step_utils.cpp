@@ -13,7 +13,6 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/types.hpp>
 #include <nlohmann/json_fwd.hpp>
-#include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
 #include <cmath>

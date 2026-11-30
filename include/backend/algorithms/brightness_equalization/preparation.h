@@ -3,10 +3,11 @@
 
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
-#include <opencv2/core.hpp>
 
 #include <string>
 #include <vector>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace BrightnessEqualizationNs {
 
