@@ -19,6 +19,7 @@ public:
     QLabel *zoomLabel() const { return m_zoomLabel; }
 
     void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
+    void setProjectNameText(const QString &projectName);
 
 private:
     void createProjectMode();

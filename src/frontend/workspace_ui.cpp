@@ -192,12 +192,17 @@ void WorkspaceUI::createWorkspace()
     connect(m_leftToolbar, &LeftToolbar::toolSelected, this,
             [this](int index, const QString &name) {
         m_mainWindow->updateStatus(tr("Outil actif : %1").arg(name));
-        if (m_mainWindow->currentMode == kMaskMode
-                && index >= kPaintToolFirst && index <= kPaintToolLast) {
-            m_centerArea->canvas()->toggleMask();
-        }
         if (m_centerArea && m_centerArea->canvas()) {
-            m_centerArea->canvas()->setActiveTool(index);
+            ArtworkCanvas *canvas = m_centerArea->canvas();
+            if (m_mainWindow->currentMode == kMaskMode
+                    && index >= kPaintToolFirst && index <= kPaintToolLast) {
+                m_mainWindow->applyLayerVisibilityChange(
+                    tr("Basculer l'affichage des masques"),
+                    canvas->isSeamVisible(),
+                    canvas->isAlignmentErrorVisible(),
+                    !canvas->isMaskVisible());
+            }
+            canvas->setActiveTool(index);
         }
     });
     m_rightPanel = new RightPanel(m_mainWindow, m_projectGrid, m_centerArea);

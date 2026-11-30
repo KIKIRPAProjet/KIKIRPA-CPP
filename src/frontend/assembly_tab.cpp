@@ -187,7 +187,9 @@ void AssemblyTab::applyChoices()
     choices.seamStep = selectedData(m_seamCombo);
     if (choices == m_projectGrid->state().pipelineChoices)
         return;
-    m_projectGrid->setPipelineChoices(choices);   // le projet prévient l'interface, qui rappelle updateChoices
+    m_mainWindow->applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, choices]() {
+        m_projectGrid->setPipelineChoices(choices);   // le projet prévient l'interface, qui rappelle updateChoices
+    });
     m_mainWindow->updateStatus(tr("Méthodes modifiées, les étapes suivantes sont à refaire."));
 }
 

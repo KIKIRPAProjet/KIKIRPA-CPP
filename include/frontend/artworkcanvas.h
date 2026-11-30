@@ -32,8 +32,51 @@ class QWheelEvent;
 class ArtworkCanvas final : public QWidget
 {
     Q_OBJECT
+    friend class UndoRedoTestFixture;
 
 public:
+    struct PointPickingState
+    {
+        QVector<QPointF> pointsInA;
+        QVector<QPointF> pointsInB;
+        std::optional<QPointF> pendingPointInA;
+
+        bool operator==(const PointPickingState &other) const
+        {
+            return pointsInA == other.pointsInA
+                   && pointsInB == other.pointsInB
+                   && pendingPointInA == other.pendingPointInA;
+        }
+
+        bool operator!=(const PointPickingState &other) const
+        {
+            return !(*this == other);
+        }
+    };
+
+    struct MosaicCropState
+    {
+        QImage mosaicPreview;
+        bool isCropped = false;
+        QRectF cropNormalizedRect = QRectF(0, 0, 1, 1);
+        QRect cropSelectionRect;
+        quint64 revision = 0;
+
+        bool operator==(const MosaicCropState &other) const
+        {
+            return revision == other.revision
+                   && isCropped == other.isCropped
+                   && cropNormalizedRect == other.cropNormalizedRect
+                   && cropSelectionRect == other.cropSelectionRect
+                   && mosaicPreview.cacheKey() == other.mosaicPreview.cacheKey();
+        }
+
+        bool operator!=(const MosaicCropState &other) const
+        {
+            return !(*this == other);
+        }
+    };
+
     explicit ArtworkCanvas(QWidget *parent = nullptr);
 
     void setMode(int mode) { modeValue = mode; update(); }
@@ -51,8 +94,11 @@ public:
 
     // Retourne l'aperçu actuel de la mosaïque (recadré ou original).
     const QImage &mosaicPreview() const { return m_mosaicPreview; }
+    const QImage &originalMosaicPreview() const { return m_originalMosaicPreview; }
     // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Assemblage et Ligne de couture.
     void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
+    const SeamLines &seamLines() const { return m_seamLines; }
+    const QVector<ResultTile> &resultTiles() const { return m_resultTiles; }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
     void setAlignmentOverview(const QVector<ResultTile> &tiles, const QVector<FrontendUtils::PairAlignmentInfo> &pairs)
     {
@@ -65,6 +111,9 @@ public:
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture dans les modes Assemblage et Export
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
+    bool isMaskVisible() const { return maskVisible; }
+    bool isSeamVisible() const { return seamVisible; }
+    bool isAlignmentErrorVisible() const { return alignmentErrorVisible; }
     void setPairOverlayMode(bool enabled); //superposer les deux tuiles (différence) en vue Paire
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
     bool isPairIsolated() const { return m_pairIsolated; }
@@ -73,6 +122,8 @@ public:
     void undoLastPickedPoint();
     void stopPointPicking();
     bool isPickingPoints() const { return m_pickingPoints; }
+    PointPickingState pointPickingState() const;
+    void setPointPickingState(const PointPickingState &state);
     const QVector<QPointF> &pickedPointsInA() const { return m_manualPointsA; }
     const QVector<QPointF> &pickedPointsInB() const { return m_manualPointsB; }
     bool hasPendingPointInA() const { return m_pendingPointInA.has_value(); }
@@ -94,6 +145,10 @@ public:
 
     // Retourne le rectangle de recadrage normalisé entre 0.0 et 1.0 par rapport à l'image pleine résolution.
     QRectF cropNormalizedRect() const { return m_cropNormalizedRect; }
+    MosaicCropState mosaicCropState() const;
+    void setMosaicCropState(const MosaicCropState &state);
+    void restoreMosaicPreview(const QImage &original, const MosaicCropState &cropState);
+    quint64 mosaicRevision() const { return m_mosaicRevision; }
 
     // Valide et applique la sélection de recadrage actuelle sur l'image affichée.
     void applyCrop();
@@ -114,7 +169,15 @@ public:
         void pairClicked(int pairIndex);
         void pairViewModeChanged();
         void manualPointsChanged();
+        void pointPickingStarted();
+        void pointPickingStopped();
         void pointPickingCancelled();
+        void pointPickingEdited(const QString &description,
+                                const ArtworkCanvas::PointPickingState &before,
+                                const ArtworkCanvas::PointPickingState &after);
+        void cropStateEdited(const QString &description,
+                             const ArtworkCanvas::MosaicCropState &before,
+                             const ArtworkCanvas::MosaicCropState &after);
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -218,4 +281,6 @@ private:
     CropHandle m_activeHandle = CropHandle::None;
     QPoint m_cropDragStart;
     QRect m_cropRectAtDragStart;
+    MosaicCropState m_cropStateAtPress;
+    quint64 m_mosaicRevision = 0;
 };

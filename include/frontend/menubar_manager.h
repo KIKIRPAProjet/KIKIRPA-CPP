@@ -2,6 +2,7 @@
 
 #include <QObject>
 
+class QAction;
 class QMenuBar;
 
 class MenuBarManager : public QObject
@@ -11,7 +12,7 @@ class MenuBarManager : public QObject
 public:
     explicit MenuBarManager(QObject *parent = nullptr);
 
-    void setupMenus(QMenuBar *menuBar);
+    void setupMenus(QMenuBar *menuBar, QAction *undoAction = nullptr, QAction *redoAction = nullptr);
 
 signals:
     void newProjectRequested();

@@ -38,6 +38,7 @@
 #include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QUndoStack>
 #include <QVBoxLayout>
 
 #include <array>
@@ -296,7 +297,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
         if (m_canvas)
             m_canvas->undoLastPickedPoint();
     });
-    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingUi);
+    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
     connect(m_applyPointsButton, &QPushButton::clicked, this, [this]() {
         if (!m_canvas)
             return;
@@ -308,7 +309,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     });
     if (m_canvas) {
         connect(m_canvas, &ArtworkCanvas::manualPointsChanged, this, &AlignmentTab::refreshPickingUi);
-        connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingUi);
+        connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingByUser);
     }
 }
 
@@ -478,6 +479,36 @@ void AlignmentTab::cancelPointPickingUi()
         m_pickingBar->setVisible(false);
     if (m_actionsBar)
         m_actionsBar->setVisible(true);
+}
+
+void AlignmentTab::cancelPointPickingByUser()
+{
+    if (!m_canvas || !m_canvas->isPickingPoints()) {
+        cancelPointPickingUi();
+        return;
+    }
+    const bool hadEdits = m_mainWindow && m_mainWindow->m_pickingUndoStack
+                          && m_mainWindow->m_pickingUndoStack->count() > 0;
+    const ArtworkCanvas::PointPickingState savedState = m_canvas->pointPickingState();
+    const int pairIndex = m_currentPairIndex;
+    cancelPointPickingUi();
+    if (hadEdits && m_mainWindow) {
+        m_mainWindow->recordCancelledPointPicking(
+            pairIndex, savedState.pointsInA, savedState.pointsInB, savedState.pendingPointInA);
+    }
+}
+
+void AlignmentTab::resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
+                                               const QVector<QPointF> &pointsInB,
+                                               const std::optional<QPointF> &pendingPointInA)
+{
+    if (m_currentPairIndex < 0 || m_currentPairIndex >= m_pairs.size() || !m_canvas)
+        return;
+    m_actionsBar->setVisible(false);
+    m_pickingBar->setVisible(true);
+    m_canvas->startPointPicking(pointsInA, pointsInB);
+    m_canvas->setPointPickingState({pointsInA, pointsInB, pendingPointInA});
+    refreshPickingUi();
 }
 
 // Ouvre une fenêtre permettant à l'opérateur de corriger manuellement le décalage (dx, dy) de la paire sélectionnée.

@@ -25,7 +25,7 @@ MenuBarManager::MenuBarManager(QObject *parent)
 {
 }
 
-void MenuBarManager::setupMenus(QMenuBar *menuBar)
+void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction *redoAction)
 {
     auto *fileMenu = menuBar->addMenu(tr("Fichier"));
     auto *newAction = fileMenu->addAction(tr("Nouveau projet…"));
@@ -50,6 +50,14 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
+
+    if (undoAction || redoAction) {
+        auto *editMenu = menuBar->addMenu(tr("Édition"));
+        if (undoAction)
+            editMenu->addAction(undoAction);
+        if (redoAction)
+            editMenu->addAction(redoAction);
+    }
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
 	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));

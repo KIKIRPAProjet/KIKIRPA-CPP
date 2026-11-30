@@ -21,6 +21,7 @@ public:
     void updateDubiousState(int dubiousCount);
     // Affiche ou masque le bouton d'exportation de la mosaïque finale selon sa disponibilité.
     void setExportVisible(bool visible);
+    bool isExportVisible() const { return m_exportVisible; }
 
 public slots:
     // Aligne l'intitulé du bouton principal (Lancer / Pause / Reprendre) sur l'état du runner.
@@ -41,4 +42,5 @@ private:
     QPushButton *m_runButton = nullptr;
     QPushButton *m_stopButton = nullptr;
     QPushButton *m_exportButton = nullptr;
+    bool m_exportVisible = false;
 };

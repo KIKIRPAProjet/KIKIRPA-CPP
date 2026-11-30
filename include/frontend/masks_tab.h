@@ -4,6 +4,7 @@
 
 class MainWindow;
 class ArtworkCanvas;
+class QCheckBox;
 
 class MasksTab : public QWidget
 {
@@ -11,7 +12,12 @@ class MasksTab : public QWidget
 public:
     explicit MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent = nullptr);
 
+    void setLayerVisibility(bool seamVisible, bool alignmentErrorVisible, bool maskVisible);
+
 private:
     MainWindow *m_mainWindow;
     ArtworkCanvas *m_canvas;
+    QCheckBox *m_seamCheck = nullptr;
+    QCheckBox *m_alignmentErrorCheck = nullptr;
+    QCheckBox *m_maskCheck = nullptr;
 };

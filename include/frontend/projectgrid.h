@@ -17,6 +17,19 @@ struct GridTile
     int rotation = 0;
     bool flipped = false;
     bool empty = false;
+
+    bool operator==(const GridTile &other) const
+    {
+        return path == other.path
+               && rotation == other.rotation
+               && flipped == other.flipped
+               && empty == other.empty;
+    }
+
+    bool operator!=(const GridTile &other) const
+    {
+        return !(*this == other);
+    }
 };
 
 // Résultat de la préparation d'une pyramide en arrière-plan (une par image), remis au thread de l'interface.
@@ -48,6 +61,30 @@ public:
         bool automaticUncertainty = true;
         bool gridValidated = false;
         FrontendNs::PipelineChoices pipelineChoices;   // méthodes choisies dans l'onglet Chaîne, enregistrées avec le projet
+
+        bool operator==(const State &other) const
+        {
+            return tileDirectory == other.tileDirectory
+                   && tilePaths == other.tilePaths
+                   && gridTiles == other.gridTiles
+                   && referenceImagePath == other.referenceImagePath
+                   && gridRows == other.gridRows
+                   && gridColumns == other.gridColumns
+                   && captureOrder == other.captureOrder
+                   && selectedGridCell == other.selectedGridCell
+                   && horizontalOverlap == other.horizontalOverlap
+                   && verticalOverlap == other.verticalOverlap
+                   && overlapsLinked == other.overlapsLinked
+                   && qFuzzyCompare(1.0 + uncertaintyMargin, 1.0 + other.uncertaintyMargin)
+                   && automaticUncertainty == other.automaticUncertainty
+                   && gridValidated == other.gridValidated
+                   && pipelineChoices == other.pipelineChoices;
+        }
+
+        bool operator!=(const State &other) const
+        {
+            return !(*this == other);
+        }
     };
 
     explicit ProjectGrid(QObject *parent = nullptr);

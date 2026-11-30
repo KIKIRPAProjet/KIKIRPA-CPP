@@ -45,6 +45,7 @@ public:
     QTabWidget *rightTabs() const;
     LogPanel *logPanel() const { return m_logPanel; }
     RightPanel *rightPanel() const { return m_rightPanel; }
+    WorkspaceCenter *centerArea() const { return m_centerArea; }
     TopToolbars *topToolbars() const { return m_topToolbars; }
     LeftToolbar *leftToolbar() const { return m_leftToolbar; }
     WorkspaceStatusBar *workspaceStatusBar() const { return m_statusBar; }

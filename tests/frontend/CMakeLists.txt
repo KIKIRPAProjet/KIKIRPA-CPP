@@ -42,3 +42,12 @@ kikirpa_copy_onnxruntime_dlls(test_frontend_project_cache)
 target_link_libraries(test_frontend_project_cache PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_project_cache PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_project_cache PROPERTIES LABELS "unit")
+
+add_executable(test_frontend_undo_redo test_undo_redo.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_undo_redo)
+target_link_libraries(test_frontend_undo_redo PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_undo_redo PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_undo_redo PROPERTIES
+    LABELS "unit"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+)
