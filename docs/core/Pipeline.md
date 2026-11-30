@@ -31,7 +31,7 @@ Ajouter `.exe` sous Windows. Sans argument (ou avec des options de Qt comme `-pl
 - Avec `--resume`, les steps déjà faits dont le checkpoint est encore valide (mêmes paramètres, mêmes entrées) sont sautés, et le run reprend au premier step à refaire. On peut donc corriger le paramètre d'un step qui a échoué, puis reprendre : seuls ce step et les suivants sont refaits.
 - Sans `--resume`, tous les steps sont refaits et les anciens checkpoints sont remplacés.
 - `run.startFromStep` n'a d'effet qu'avec `--resume`.
-- `fusion` sans `outputDirectory` est refait à chaque reprise (voir [FusionStep.md](../steps/FusionStep.md#checkpoint)).
+- **Dossier de cache.** `import` et `fusion` écrivent dans leur paramètre `cacheDirectory`. Si le script ne le donne pas (ou le laisse vide), `stitching` y met `<Documents>/KIK-IRPA Assemblage/.cache/<nom du script>_<empreinte de son chemin>` (`PipelineNs::fillEmptyCacheDirectory`, `core/io/work_directory.h`) : le même script retrouve son cache à chaque lancement, et rien n'est écrit dans le dossier des photos. `KIKIRPA_WORK_DIRECTORY` remplace la racine (tests).
 
 ### Depuis le code
 

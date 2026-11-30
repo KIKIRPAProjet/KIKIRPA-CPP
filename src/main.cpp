@@ -1,5 +1,6 @@
 // src/main.cpp
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/pipeline/run_state.h"
@@ -53,6 +54,8 @@ namespace {
         "  stitching --help                             show this help\n"
         "\n"
         "Relative paths in the script are read from the script's directory.\n"
+        "Steps whose cacheDirectory is not given write their cache (pyramids, intermediate mosaic) in\n"
+        "<Documents>/KIK-IRPA Assemblage/.cache/<script name>_<id>, never next to the images.\n"
         "--resume continues the previous run of the script from its last completed step; it needs\n"
         "run.checkpointDirectory in the script. Without --resume, every step is run again.\n"
         "\n"
@@ -235,7 +238,11 @@ namespace {
     }
 
     int runPipeline(const CommandLine& commandLine) {
-        PipelineNs::PipelineClass pipeline = PipelineNs::buildPipelineFromFile(enterScriptDirectory(commandLine.scriptPath));
+        // Les steps qui écrivent dans le cache (import, fusion) et dont le script ne donne pas le dossier écrivent dans
+        // celui du script, sous le dossier de travail : jamais à côté des photos (core/io/work_directory.h).
+        const fs::path scriptFile = enterScriptDirectory(commandLine.scriptPath);
+        PipelineNs::PipelineClass pipeline =
+            PipelineNs::buildPipelineFromFile(scriptFile, IONs::cacheDirectoryForKey(IONs::scriptCacheKey(scriptFile)));
         prepareRunState(pipeline, commandLine.isResumeRequested);
         if (executePipeline(pipeline)) return EXIT_SUCCESS;
         reportFailedStep(pipeline, commandLine.scriptPath);
