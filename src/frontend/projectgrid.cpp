@@ -34,7 +34,7 @@
 
 namespace {
 
-// Image dont la pyramide est à préparer : la source et le dossier du cache, à côté d'elle (là où l'aperçu la cherche).
+// Image dont la pyramide est à préparer : la source et le dossier du cache du projet.
 struct PyramidTask
 {
     std::filesystem::path source;
@@ -476,13 +476,15 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     pyramidWatcher.cancel();
     pyramidCancelRequested = false;
 
+    // Le dossier est lu une fois, au lancement : la tâche de fond écrit là, même si un autre projet est ouvert
+    // entre-temps (ouvrir un projet annule de toute façon la tâche après l'image en cours).
+    const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
     QVector<PyramidTask> tasks;
     int reusedCount = 0;
     for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
         if (tile.path.isEmpty() || tile.empty)
             continue;
         const std::filesystem::path source = IONs::pathFromUtf8(tile.path.toStdString());
-        const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(source.parent_path());
         if (IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             ++reusedCount;
         else

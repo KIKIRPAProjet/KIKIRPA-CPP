@@ -107,16 +107,24 @@ namespace {
         return {{"valueType", "string"}, {"name", name}, {"value", value}};
     }
 
+    // Cache d'un jeu de tuiles, propre au test : <dossier des tuiles>_cache, à côté (et non dans) le dossier des
+    // tuiles. Le cache par défaut du dossier de travail est partagé par les tests qui tournent en parallèle.
+    fs::path cacheFor(const fs::path& tilesDirectory) {
+        return tilesDirectory.parent_path() / (tilesDirectory.filename().string() + "_cache");
+    }
+
     // Chaîne complète : import, phase-correlation, absolute-pos, graphcut, fusion, export.
     Json makeScript(const fs::path& tilesDirectory, const fs::path& outputDirectory, const fs::path& checkpointDirectory) {
+        const std::string cacheDirectory = IONs::pathToUtf8(cacheFor(tilesDirectory));
         const Json steps = Json::array({
             {{"name", "import"},
              {"parameters", Json::array({parameter("path", IONs::pathToUtf8(tilesDirectory)),
-                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif")})}},
+                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif"),
+                                         parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "phase-correlation"}},
             {{"name", "absolute-pos"}},
             {{"name", "graphcut"}},
-            {{"name", "fusion"}},
+            {{"name", "fusion"}, {"parameters", Json::array({parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "export"},
              {"parameters", Json::array({parameter("outputDirectory", IONs::pathToUtf8(outputDirectory))})}}
         });
@@ -275,9 +283,8 @@ TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const QString projectPath = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "resume.kikproj"));
     ProjectGrid::State grid;
     grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
-    const QString savedOutput = QString::fromStdString(IONs::pathToUtf8(outputDirectory));
-    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"),
-                                            savedOutput, 3, grid, nullptr, script));
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"), QStringLiteral("Reprise_0000"),
+                                            QString(), 3, grid, nullptr, script));
     ProjectData reopened;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath, &reopened));
     const auto summary = ProjectSerializer::summarize(reopened);
@@ -449,7 +456,7 @@ TEST_F(PipelineWorkerTestClass, ImportAndImmediatePipelineRunConcurrentExecution
     for (const auto& entry : fs::directory_iterator(tilesDirectory))
         if (entry.is_regular_file() && entry.path().extension() == ".tif") sources.push_back(entry.path());
     ASSERT_FALSE(sources.empty());
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tilesDirectory);
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(cacheFor(tilesDirectory));
 
     std::atomic<bool> stopBackgroundThread{false};
     std::thread backgroundPyramidGenerator([&]() {
@@ -536,8 +543,9 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_TRUE(finishedSuccess) << finishedError.toStdString();
     EXPECT_FALSE(generatedPreview.isNull());
 
-    // Vérifie que les 4 tuiles ont bien leurs pyramides dans .cache/pyramids
-    const fs::path pyramidDir = dir2x2 / ".cache" / "pyramids";
+    // Vérifie que les 4 tuiles ont bien leurs pyramides dans le cache, et rien dans le dossier des tuiles
+    const fs::path pyramidDir = IONs::pyramidCacheDirectory(cacheFor(dir2x2));
+    EXPECT_FALSE(fs::exists(dir2x2 / ".cache"));
     EXPECT_TRUE(fs::is_directory(pyramidDir));
     int pyramidCount = 0;
     for (const auto& entry : fs::directory_iterator(pyramidDir)) {

@@ -15,7 +15,7 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 
 - **Lit** les images données par la liste `tiles`, ou, si elle est vide, les images du dossier `path`. Le step n'a aucune entrée dans le DataStore : c'est le premier.
 - **Écrit** dans `tiles` une fiche par image, dans l'ordre ligne puis colonne. Une fiche ne contient aucun pixel : seulement l'identifiant, la case, les chemins de la source et du TIFF pyramidal, les dimensions, le type OpenCV et les voisines (voir « Ce que contient une fiche »).
-- **Écrit aussi sur le disque**, hors du DataStore, un TIFF pyramidal par image : `<path>/.cache/pyramids/<nom>_<empreinte>_pyramid.tif`, où l'empreinte (8 chiffres hexadécimaux) est calculée sur le chemin complet de l'image. Le nom est donc unique même pour deux images de même nom (`a.tif` et `a.tiff`, ou deux dossiers différents dans la liste), et ne dépend pas de la case : une grille réorganisée réutilise ses pyramides. À côté, `<pyramide>.source.json` garde la provenance (chemin, taille, date de la source). Les règles sont dans `core/io/pyramid_cache.h`, partagé avec l'interface, qui prépare les mêmes fichiers en arrière-plan dès l'import des tuiles.
+- **Écrit aussi sur le disque**, hors du DataStore, un TIFF pyramidal par image : `<cacheDirectory>/pyramids/<nom>_<empreinte>_pyramid.tif` — jamais dans le dossier des photos (issue #204), où l'empreinte (8 chiffres hexadécimaux) est calculée sur le chemin complet de l'image. Le nom est donc unique même pour deux images de même nom (`a.tif` et `a.tiff`, ou deux dossiers différents dans la liste), et ne dépend pas de la case : une grille réorganisée réutilise ses pyramides. À côté, `<pyramide>.source.json` garde la provenance (chemin, taille, date de la source). Les règles sont dans `core/io/pyramid_cache.h`, partagé avec l'interface, qui prépare les mêmes fichiers en arrière-plan dès l'import des tuiles.
 
 `getResult()` : `tiles` (nombre de tuiles créées), `placement` (d'où viennent les cases : `list`, `fileName` ou `nameOrder`) et `removedCachedFiles` (fichiers retirés du cache par le ménage de fin), ou `error`.
 
@@ -23,7 +23,8 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
-| `path` | string | `images/` | dossier des images (non récursif) ; les fichiers relatifs de `tiles` y sont cherchés, et le cache `.cache/pyramids` y est créé |
+| `path` | string | `images/` | dossier des images (non récursif) ; les fichiers relatifs de `tiles` y sont cherchés. Le step n'y écrit **rien** |
+| `cacheDirectory` | string | vide | dossier de cache du projet (`core/io/work_directory.h`) : les pyramides vont dans `<cacheDirectory>/pyramids`. L'interface y met `<Documents>/KIK-IRPA Assemblage/.cache/<projet>_<id>`, la ligne de commande celui du script (`.cache/<script>_<id>`). Vide : `<travail>/.cache/_default` |
 | `tiles` | json | `[]` | **liste des tuiles** : pour chacune, son fichier et sa case (voir ci-dessous). Vide : on utilise `format` |
 | `format` | string | `img_C(\d+)_R(\d+)\.tif` | utilisé seulement si `tiles` est vide : expression régulière sur le **nom complet** du fichier, insensible à la casse, **groupe 1 = colonne, groupe 2 = ligne** |
 | `columns` | int | `0` | utilisé seulement si `tiles` est vide **et** qu'aucun nom ne correspond à `format` : nombre de colonnes de la grille, que les images remplissent dans l'ordre de leurs noms. `0` = non donné |
@@ -90,10 +91,10 @@ Le TIFF pyramidal est **réécrit à chaque exécution** du step, même s'il exi
 ```json
 [
   { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
-    "tiff": "D:/oeuvre/tuiles/.cache/pyramids/2_no filter_3f1c9a07_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2 },
   { "id": 1, "source": "D:/oeuvre/tuiles/3_no filter.tif", "row": 0, "column": 1,
-    "tiff": "D:/oeuvre/tuiles/.cache/pyramids/3_no filter_8b42d5e1_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": 0, "right": -1, "top": -1, "bottom": 3 }
 ]
 ```

@@ -33,7 +33,7 @@ protected:
             std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
     fs::remove_all(root);
     fs::create_directories(root / "input");
-    fs::create_directories(root / "output");
+    fs::create_directories(root / "cache");
     for (int row = 0; row < 3; ++row) {
       for (int column = 0; column < 2; ++column) {
         std::ofstream(root / "input" /
@@ -45,7 +45,7 @@ protected:
     FrontendNs::ProjectSetup setup;
     setup.projectName = "Parcours Nathan";
     setup.inputDirectory = root / "input";
-    setup.outputDirectory = root / "output";
+    setup.cacheDirectory = root / "cache";
     model.setSetup(setup);
     model.importTiles();
   }
@@ -80,7 +80,27 @@ TEST_F(ProjectSetupTestClass, CreatesBackendAcceptedJsonForThreeByTwoGrid) {
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.2);
   EXPECT_EQ(parameterValue(phaseStep, "niveau"), 0);
   EXPECT_EQ(script.at("run").at("checkpointDirectory"),
-            (fs::absolute(root / "output") / "checkpoints").string());
+            (fs::absolute(root / "cache") / "checkpoints").string());
+}
+
+// Issue #204 : tout ce que le calcul écrit va dans le cache du projet, jamais dans le dossier des photos. Même le
+// mosaic.tif du step export : c'est la fenêtre d'export qui le copie ensuite où l'utilisateur le veut.
+TEST_F(ProjectSetupTestClass, SendsEveryWritingStepToTheProjectCache) {
+  const FrontendNs::Json script = model.createBackendScript();
+  const std::string cacheDirectory = fs::absolute(root / "cache").lexically_normal().string();
+  int checkedSteps = 0;
+  for (const FrontendNs::Json &step : script.at("pipeline").at("steps")) {
+    const std::string name = step.at("name");
+    if (name == "import" || name == "fusion") {
+      EXPECT_EQ(parameterValue(step, "cacheDirectory"), cacheDirectory) << name;
+      ++checkedSteps;
+    } else if (name == "export") {
+      EXPECT_EQ(parameterValue(step, "outputDirectory"), cacheDirectory);
+      ++checkedSteps;
+    }
+  }
+  EXPECT_EQ(checkedSteps, 3);
+  EXPECT_EQ(model.writeBackendScript().parent_path(), fs::absolute(root / "cache").lexically_normal());
 }
 
 TEST_F(ProjectSetupTestClass, WritesJsonAtomically) {
