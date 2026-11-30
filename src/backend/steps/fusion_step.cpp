@@ -7,8 +7,10 @@
 #include "core/data/mosaic_corners.h"
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
-#include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/tiled_tiff_writer.h"
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "core/step/data_store.h"
 
 #include <nlohmann/json.hpp>
@@ -24,10 +26,13 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -58,21 +63,25 @@ namespace StepsNs {
             const DataNs::IntensityCorrection* intensityCorrection = nullptr;   // nul : pas de correction
         };
 
-        // Dossier demandé par le paramètre outputDirectory ; chemin vide si le paramètre est vide.
-        fs::path configuredOutputDirectory(const Json& configJson) {
+        // Dossier des trois TIFF : <cacheDirectory>/mosaic, à côté des pyramides du même cache. Sans cacheDirectory :
+        // le cache par défaut du dossier de travail (core/io/work_directory.h), jamais le dossier des images. Il ne
+        // dépend pas des tuiles : l'empreinte est donc connue avant execute(), et une reprise peut sauter fusion.
+        fs::path resolveMosaicDirectory(const Json& configJson) {
             std::string directory;
             for (const Json& parameter : configJson.at("parameters"))
-                if (parameter.at("name") == "outputDirectory") directory = parameter.at("value").get<std::string>();
-            return fs::u8path(directory);
+                if (parameter.at("name") == "cacheDirectory") directory = parameter.at("value").get<std::string>();
+            const fs::path cacheDirectory = directory.empty() ? IONs::defaultCacheDirectory() : IONs::pathFromUtf8(directory);
+            return cacheDirectory / "mosaic";
         }
 
-        // Sans outputDirectory : <dossier des images>/.cache/mosaic, à côté du cache d'import (.cache/pyramids). Un
-        // dossier par œuvre, sur le disque des données : deux pipelines ne s'écrasent pas, et rien ne s'accumule dans
-        // le dossier temporaire du système. `tiles` ne doit pas être vide.
-        fs::path resolveOutputDirectory(const Json& configJson, const DataNs::TileList& tiles) {
-            fs::path configuredDirectory = configuredOutputDirectory(configJson);
-            if (!configuredDirectory.empty()) return configuredDirectory;
-            return tiles.front()->getSource().parent_path() / ".cache" / "mosaic";
+        // Crée le dossier et y dépose DataNs::MOSAIC_CACHE_MARKER : export saura que ces fichiers sont un cache.
+        void markAsMosaicCache(const fs::path& directory) {
+            std::error_code errorCode;
+            fs::create_directories(directory, errorCode);
+            if (errorCode)
+                throw std::runtime_error("cannot create " + IONs::pathToUtf8(directory) + ": " + errorCode.message());
+            std::ofstream marker(directory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
+            if (!marker) throw std::runtime_error("cannot write the cache marker in " + IONs::pathToUtf8(directory));
         }
 
         DataNs::Mosaic makeMosaicPaths(const fs::path& directory, cv::Size canvasSize) {
@@ -142,7 +151,11 @@ namespace StepsNs {
             const DataNs::Level& fullResolution = tile.getLevel(0);
             PlacedTile placedTile;
             placedTile.tileId = tile.getId();
+            placedTile.sourcePath = tile.getSource();
             placedTile.tiffPath = tile.getTiff();
+            // Décidé une fois par tuile : readCorrectedRgb est appelé à chaque bloc de la mosaïque.
+            placedTile.levelZeroInSource =
+                IONs::TilePixelReaderClass(placedTile.sourcePath, placedTile.tiffPath).readsLevelZeroFromSource();
             placedTile.mosaicRect = cv::Rect(corner, cv::Size(fullResolution.width, fullResolution.height));
             return placedTile;
         }
@@ -191,13 +204,15 @@ namespace StepsNs {
             return territoryMask;
         }
 
-        // OpenCV range les canaux en BGR (et le TIFF pyramidal les a gardés ainsi) ; la mosaïque est en RGB.
+        // Le TIFF pyramidal contient ce qu'il déclare : du RGB à 3 canaux, du RGBA à 4 (core/io/pyramid_cache.h),
+        // et la mosaïque est en RGB.
+        // Il n'y a donc plus d'échange à faire ici, seulement le gris à étaler et l'alpha à laisser tomber.
         cv::Mat convertToRgb(const cv::Mat& image) {
             cv::Mat rgb;
             switch (image.channels()) {
                 case CHANNEL_COUNT_GRAY: cv::cvtColor(image, rgb, cv::COLOR_GRAY2RGB); break;
-                case CHANNEL_COUNT_COLOR: cv::cvtColor(image, rgb, cv::COLOR_BGR2RGB); break;
-                case CHANNEL_COUNT_COLOR_ALPHA: cv::cvtColor(image, rgb, cv::COLOR_BGRA2RGB); break;
+                case CHANNEL_COUNT_COLOR: return image;
+                case CHANNEL_COUNT_COLOR_ALPHA: cv::cvtColor(image, rgb, cv::COLOR_RGBA2RGB); break;
                 default: throw std::runtime_error("fusion: unsupported tile channel count");
             }
             return rgb;
@@ -209,7 +224,8 @@ namespace StepsNs {
             const cv::Rect regionInTile(overlap.tl() - tile.mosaicRect.tl(), overlap.size());
             cv::Mat region;
             std::string errorMessage;
-            if (!IONs::PyramidalTiffReaderClass(tile.tiffPath).readRegion(0, regionInTile, region, errorMessage))
+            const IONs::TilePixelReaderClass reader(tile.sourcePath, tile.tiffPath, tile.levelZeroInSource);
+            if (!reader.readRegion(0, regionInTile, region, errorMessage))
                 throw std::runtime_error("fusion: cannot read tile " + std::to_string(tile.tileId) + ": " + errorMessage);
             if (region.depth() != CV_8U && region.depth() != CV_16U)
                 throw std::runtime_error("fusion: tile " + std::to_string(tile.tileId) + " is not an 8 or 16-bit image");
@@ -292,20 +308,16 @@ namespace StepsNs {
     FusionStepClass::FusionStepClass(const FusionInput& initialInput) {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "fusion";
-        stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory}};
+        stepConfig.parameters = {{"string", "cacheDirectory", initialInput.cacheDirectory}};
         stepConfig.inputs = {{"Tiles", "tiles"}, {"Positions", "positions"}, {"Territories", "territories"}};
         stepConfig.outputs = {{output.type, output.key}};
         configJson = stepConfig;
     }
 
-    // Sans outputDirectory, le dossier dépend des tuiles, que le step ne connaît que pendant execute() : l'empreinte
-    // suit alors les fichiers du dernier execute(). Un step qui n'a pas encore tourné (reprise dans un nouveau
-    // processus) n'a pas d'empreinte : son checkpoint est périmé et fusion est refait.
+    // Le dossier ne dépend que de la configuration : l'empreinte est connue même avant le premier execute() d'un
+    // nouveau processus, et une reprise saute fusion tant que les trois fichiers n'ont pas changé.
     Json FusionStepClass::externalInputsFingerprint() const {
-        const fs::path configuredDirectory = configuredOutputDirectory(configJson);
-        const DataNs::Mosaic mosaic = configuredDirectory.empty() ? output.value
-                                                                  : makeMosaicPaths(configuredDirectory, {});
-        if (mosaic.imagePath.empty()) return Json();
+        const DataNs::Mosaic mosaic = makeMosaicPaths(resolveMosaicDirectory(configJson), {});
         return Json::array({IONs::computeFileFingerprint(mosaic.imagePath),
                             IONs::computeFileFingerprint(mosaic.provenancePath),
                             IONs::computeFileFingerprint(mosaic.maskPath)});
@@ -320,7 +332,9 @@ namespace StepsNs {
             dataStore->replace(output.key, DataNs::Mosaic{});
             const FusionInputs inputs = readInputs(*dataStore);
             const FusionContext context = buildFusionContext(inputs);
-            output.value = makeMosaicPaths(resolveOutputDirectory(configJson, inputs.tiles), context.canvasSize);
+            const fs::path mosaicDirectory = resolveMosaicDirectory(configJson);
+            markAsMosaicCache(mosaicDirectory);
+            output.value = makeMosaicPaths(mosaicDirectory, context.canvasSize);
             writeMosaic(context, output.value);
             dataStore->replace(output.key, output.value);
             result["image"] = output.value.imagePath.u8string();
