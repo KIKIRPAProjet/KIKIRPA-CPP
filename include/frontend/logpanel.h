@@ -9,6 +9,7 @@ class MainWindow;
 class QCheckBox;
 class QPushButton;
 class QTextBrowser;
+class QUrl;
 
 /**
  * Panneau affichant le journal d'exécution avec filtrage par gravité et compteurs.
@@ -38,13 +39,20 @@ private:
     struct LogEntry
     {
         QString message;
+        // JSON indenté prêt à l'affichage ; vide si l'entrée ne contient pas de JSON valide.
+        QString formattedJson;
+        int jsonByteSize = 0;
+        bool isJsonExpanded = false;
         LogSeverity severity = LogSeverity::Info;
         QString time;
     };
 
     static LogSeverity parseSeverity(const QString &level);
     bool isEntryVisible(const LogEntry &entry) const;
-    QString formatEntry(const LogEntry &entry) const;
+    // Formate une entrée en HTML ; l'index identifie les liens de dépliage et de copie du JSON.
+    QString formatEntry(const LogEntry &entry, int entryIndex) const;
+    // Gère le clic sur les liens internes ("toggle:<index>" ou "copy:<index>").
+    void handleAnchorClicked(const QUrl &link);
     void updateFilterLabels();
     void refreshLog();
 

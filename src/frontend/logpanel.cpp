@@ -10,12 +10,18 @@
 #include "logpanel.h"
 
 #include <QCheckBox>
+#include <QClipboard>
 #include <QDateTime>
 #include <QFontDatabase>
+#include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonParseError>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSizePolicy>
 #include <QTextBrowser>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -27,9 +33,18 @@ constexpr auto LOG_BORDER_COLOR = "#3e3e3e";
 constexpr auto TIME_COLOR = "#8e949e";
 constexpr auto BODY_TEXT_COLOR = "#e2e6ea";
 constexpr auto JSON_SUFFIX_COLOR = "#858b94";
+constexpr auto JSON_LINK_COLOR = "#6cb6ff";
+constexpr auto JSON_BLOCK_BACKGROUND = "#1c1e22";
+constexpr auto JSON_KEY_COLOR = "#79c0ff";
+constexpr auto JSON_STRING_COLOR = "#98c379";
+constexpr auto JSON_NUMBER_COLOR = "#e5c07b";
+constexpr auto JSON_LITERAL_COLOR = "#c678dd";
 constexpr auto ERROR_ROW_BACKGROUND = "#352022";
 constexpr auto CHECKBOX_BASE_STYLE = "QCheckBox { spacing: 4px; }";
+constexpr auto TOGGLE_LINK_SCHEME = "toggle";
+constexpr auto COPY_LINK_SCHEME = "copy";
 constexpr int FILTER_LAYOUT_SPACING_PX = 26;
+constexpr int BYTES_PER_KILOBYTE = 1024;
 
 struct SeverityStyle
 {
@@ -58,20 +73,190 @@ SeverityStyle styleForSeverity(const QString &infoBadge,
     }
 }
 
-// Atténue le JSON brut ajouté en fin de ligne par le moteur pour laisser ressortir le texte principal.
-QString formatMessageBody(const QString &message)
+struct ParsedLogMessage
 {
-    const QString textColor = QString::fromLatin1(BODY_TEXT_COLOR);
+    QString mainText;
+    QString formattedJson;
+    int jsonByteSize = 0;
+};
+
+// Valide un éventuel suffixe JSON en fin de message pour éviter les faux positifs sur les accolades de texte.
+ParsedLogMessage parseLogMessage(const QString &message)
+{
     const int jsonStart = message.indexOf(QStringLiteral(" {"));
-    if (jsonStart <= 0 || !message.endsWith(QStringLiteral("}"))) {
-        return QStringLiteral("<span style=\"color:%1;\">%2</span>")
-            .arg(textColor, message.toHtmlEscaped());
+    if (jsonStart <= 0 || !message.endsWith(QLatin1Char('}'))) {
+        return {message, QString(), 0};
     }
 
-    const QString mainPart = message.left(jsonStart).toHtmlEscaped();
-    const QString jsonPart = message.mid(jsonStart).toHtmlEscaped();
-    return QStringLiteral("<span style=\"color:%1;\">%2</span><span style=\"color:%3;\">%4</span>")
-        .arg(textColor, mainPart, QString::fromLatin1(JSON_SUFFIX_COLOR), jsonPart);
+    const QByteArray rawJson = message.mid(jsonStart + 1).toUtf8();
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(rawJson, &parseError);
+    if (parseError.error != QJsonParseError::NoError || document.isNull()) {
+        return {message, QString(), 0};
+    }
+
+    return {
+        message.left(jsonStart),
+        QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed(),
+        static_cast<int>(rawJson.size())
+    };
+}
+
+// Formate une taille en octets ou kilooctets pour l'aperçu du JSON rétracté.
+QString formatByteSize(int byteCount)
+{
+    if (byteCount < BYTES_PER_KILOBYTE) {
+        return QStringLiteral("%1 o").arg(byteCount);
+    }
+
+    const double kilobytes = static_cast<double>(byteCount) / BYTES_PER_KILOBYTE;
+    return QStringLiteral("%1 Ko").arg(kilobytes, 0, 'f', 1);
+}
+
+// Retourne l'index juste après le guillemet fermant d'une chaîne JSON en tenant compte des échappements.
+int findStringEnd(const QString &json, int startIndex)
+{
+    int index = startIndex + 1;
+    while (index < json.size()) {
+        if (json.at(index) == QLatin1Char('\\')) {
+            index += 2;
+            continue;
+        }
+        if (json.at(index) == QLatin1Char('"')) {
+            return index + 1;
+        }
+        ++index;
+    }
+    return json.size();
+}
+
+// Distingue une clé JSON d'une valeur chaîne grâce au ':' qui suit après les espaces.
+bool isKeyToken(const QString &json, int afterQuoteIndex)
+{
+    int index = afterQuoteIndex;
+    while (index < json.size() && json.at(index).isSpace()) {
+        ++index;
+    }
+    return index < json.size() && json.at(index) == QLatin1Char(':');
+}
+
+// Repère la fin d'un nombre JSON en incluant exposants et signes (ex. 1.5e-3).
+int findNumberEnd(const QString &json, int startIndex)
+{
+    int end = startIndex + 1;
+    while (end < json.size()) {
+        const QChar character = json.at(end);
+        const bool isNumberPart = character.isDigit() || character == QLatin1Char('.') ||
+                                  character == QLatin1Char('e') || character == QLatin1Char('E') ||
+                                  character == QLatin1Char('+') || character == QLatin1Char('-');
+        if (!isNumberPart) {
+            break;
+        }
+        ++end;
+    }
+    return end;
+}
+
+// Repère la fin d'un mot-clé JSON (true, false, null) ; la validité est déjà assurée par QJsonDocument.
+int findLiteralEnd(const QString &json, int startIndex)
+{
+    int end = startIndex + 1;
+    while (end < json.size() && json.at(end).isLetter()) {
+        ++end;
+    }
+    return end;
+}
+
+// Échappe le texte avant coloration pour empêcher toute interprétation HTML dans QTextBrowser.
+QString colorSpan(const QString &text, const char *color)
+{
+    return QStringLiteral("<span style=\"color:%1;\">%2</span>")
+        .arg(QString::fromLatin1(color), text.toHtmlEscaped());
+}
+
+// Consomme le prochain jeton JSON depuis index afin de préserver les espaces et retours à la ligne autour.
+QString readNextJsonToken(const QString &json, int &index)
+{
+    const QChar current = json.at(index);
+    if (current == QLatin1Char('"')) {
+        const int end = findStringEnd(json, index);
+        const char *color = isKeyToken(json, end) ? JSON_KEY_COLOR : JSON_STRING_COLOR;
+        const QString token = colorSpan(json.mid(index, end - index), color);
+        index = end;
+        return token;
+    }
+    if (current.isDigit() || current == QLatin1Char('-')) {
+        const int end = findNumberEnd(json, index);
+        const QString token = colorSpan(json.mid(index, end - index), JSON_NUMBER_COLOR);
+        index = end;
+        return token;
+    }
+    if (current.isLetter()) {
+        const int end = findLiteralEnd(json, index);
+        const QString token = colorSpan(json.mid(index, end - index), JSON_LITERAL_COLOR);
+        index = end;
+        return token;
+    }
+    ++index;
+    return QString(current).toHtmlEscaped();
+}
+
+// Colore syntaxiquement un JSON déjà indenté pour l'affichage dans QTextBrowser.
+QString highlightJsonHtml(const QString &formattedJson)
+{
+    QString html;
+    html.reserve(formattedJson.size() * 2);
+    for (int index = 0; index < formattedJson.size();) {
+        html += readNextJsonToken(formattedJson, index);
+    }
+    return html;
+}
+
+// Génère le lien compact affiché lorsque le JSON est rétracté par défaut.
+QString formatCollapsedJsonLink(int entryIndex, int jsonByteSize)
+{
+    const QString sizeLabel = formatByteSize(jsonByteSize);
+    return QStringLiteral(
+        " <a href=\"%1:%2\" style=\"color:%3; text-decoration:none;\">&#9654; {&#8230;}</a>"
+        " <span style=\"color:%4;\">(%5)</span>")
+        .arg(QString::fromLatin1(TOGGLE_LINK_SCHEME))
+        .arg(entryIndex)
+        .arg(QString::fromLatin1(JSON_LINK_COLOR),
+             QString::fromLatin1(JSON_SUFFIX_COLOR),
+             sizeLabel);
+}
+
+// Génère les liens de contrôle au-dessus d'un bloc JSON déplié.
+QString formatExpandedJsonHeader(int entryIndex,
+                                 const QString &hideLabel,
+                                 const QString &copyLabel)
+{
+    return QStringLiteral(
+        " <a href=\"%1:%2\" style=\"color:%3; text-decoration:none;\">&#9660; %4</a>"
+        " <a href=\"%5:%2\" style=\"color:%6; text-decoration:none;\">[%7]</a>")
+        .arg(QString::fromLatin1(TOGGLE_LINK_SCHEME))
+        .arg(entryIndex)
+        .arg(QString::fromLatin1(JSON_LINK_COLOR),
+             hideLabel,
+             QString::fromLatin1(COPY_LINK_SCHEME),
+             QString::fromLatin1(JSON_SUFFIX_COLOR),
+             copyLabel);
+}
+
+// Encapsule le JSON dans un tableau HTML car QTextBrowser gère mieux fond et bordure sur <table> que sur <pre>.
+QString formatJsonCodeTable(const QString &formattedJson, const QString &monoFontFamily)
+{
+    const QString highlightedJson = highlightJsonHtml(formattedJson);
+    return QStringLiteral(
+        "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" "
+        "style=\"margin-top:4px; background-color:%1; border:1px solid %2;\">"
+        "<tr><td><pre style=\"margin:0; white-space:pre-wrap; font-family:'%3'; color:%4;\">%5</pre></td></tr>"
+        "</table>")
+        .arg(QString::fromLatin1(JSON_BLOCK_BACKGROUND),
+             QString::fromLatin1(LOG_BORDER_COLOR),
+             monoFontFamily,
+             QString::fromLatin1(BODY_TEXT_COLOR),
+             highlightedJson);
 }
 
 } // namespace
@@ -111,6 +296,8 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
 
     textBrowser = new QTextBrowser(content);
     textBrowser->setReadOnly(true);
+    // Désactive la navigation automatique pour traiter nos liens internes ("toggle:" / "copy:").
+    textBrowser->setOpenLinks(false);
     textBrowser->setStyleSheet(
         QStringLiteral("QTextBrowser { background-color:%1; color:#d5d5d5; border:1px solid %2; padding:6px; }")
             .arg(QString::fromLatin1(LOG_BACKGROUND_COLOR), QString::fromLatin1(LOG_BORDER_COLOR)));
@@ -125,19 +312,25 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
     connect(warningCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(errorCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(clearButton, &QPushButton::clicked, this, &LogPanel::clearLog);
+    connect(textBrowser, &QTextBrowser::anchorClicked, this, &LogPanel::handleAnchorClicked);
 }
 
 void LogPanel::appendLog(const QString &message, const QString &level)
 {
+    const ParsedLogMessage parsed = parseLogMessage(message);
     const LogEntry entry{
-        message,
+        parsed.mainText,
+        parsed.formattedJson,
+        parsed.jsonByteSize,
+        false,
         parseSeverity(level),
         QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))
     };
     entries.append(entry);
     updateFilterLabels();
     if (isEntryVisible(entry)) {
-        textBrowser->append(formatEntry(entry));
+        const int entryIndex = static_cast<int>(entries.size()) - 1;
+        textBrowser->append(formatEntry(entry, entryIndex));
     }
 }
 
@@ -175,7 +368,7 @@ bool LogPanel::isEntryVisible(const LogEntry &entry) const
     return true;
 }
 
-QString LogPanel::formatEntry(const LogEntry &entry) const
+QString LogPanel::formatEntry(const LogEntry &entry, int entryIndex) const
 {
     const SeverityStyle style = styleForSeverity(
         QStringLiteral("[INFO]&nbsp;&nbsp;"),
@@ -196,9 +389,38 @@ QString LogPanel::formatEntry(const LogEntry &entry) const
         "</span>")
         .arg(monoFontFamily, QString::fromLatin1(TIME_COLOR), entry.time, style.badgeColor, style.badgeHtml);
 
-    const QString bodyHtml = formatMessageBody(entry.message);
+    QString bodyHtml = QStringLiteral("<span style=\"color:%1;\">%2</span>")
+        .arg(QString::fromLatin1(BODY_TEXT_COLOR), entry.message.toHtmlEscaped());
+    if (!entry.formattedJson.isEmpty()) {
+        bodyHtml += entry.isJsonExpanded
+            ? formatExpandedJsonHeader(entryIndex, tr("Masquer JSON"), tr("Copier")) +
+                  formatJsonCodeTable(entry.formattedJson, monoFontFamily)
+            : formatCollapsedJsonLink(entryIndex, entry.jsonByteSize);
+    }
+
     return QStringLiteral("<div style=\"margin-bottom:3px;%1\">%2 %3</div>")
         .arg(rowBackground, headerHtml, bodyHtml);
+}
+
+void LogPanel::handleAnchorClicked(const QUrl &link)
+{
+    bool isValidIndex = false;
+    const int entryIndex = link.path().toInt(&isValidIndex);
+    if (!isValidIndex || entryIndex < 0 || entryIndex >= entries.size()) {
+        return;
+    }
+
+    if (link.scheme() == QLatin1String(TOGGLE_LINK_SCHEME)) {
+        entries[entryIndex].isJsonExpanded = !entries.at(entryIndex).isJsonExpanded;
+        refreshLog();
+        return;
+    }
+
+    if (link.scheme() == QLatin1String(COPY_LINK_SCHEME)) {
+        if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+            clipboard->setText(entries.at(entryIndex).formattedJson);
+        }
+    }
 }
 
 void LogPanel::updateFilterLabels()
@@ -242,11 +464,21 @@ void LogPanel::updateFilterLabels()
 
 void LogPanel::refreshLog()
 {
+    // Conserve la position de défilement afin d'éviter un saut de vue lors du dépliage d'un JSON.
+    QScrollBar *scrollBar = textBrowser->verticalScrollBar();
+    const int previousScrollValue = scrollBar != nullptr ? scrollBar->value() : 0;
+
     textBrowser->clear();
-    for (const LogEntry &entry : entries) {
+    const int entryCount = static_cast<int>(entries.size());
+    for (int entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
+        const LogEntry &entry = entries.at(entryIndex);
         if (isEntryVisible(entry)) {
-            textBrowser->append(formatEntry(entry));
+            textBrowser->append(formatEntry(entry, entryIndex));
         }
+    }
+
+    if (scrollBar != nullptr) {
+        scrollBar->setValue(previousScrollValue);
     }
 }
 
