@@ -64,6 +64,7 @@ protected:
         const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
         m_tempDir = fs::temp_directory_path() / ("kikirpa-undo-test-" + std::to_string(stamp));
         fs::create_directories(m_tempDir);
+        qputenv("KIKIRPA_WORK_DIRECTORY", QByteArray::fromStdString(IONs::pathToUtf8(m_tempDir / "work")));
 
         QStringList tilePaths;
         for (int i = 0; i < 4; ++i) {
@@ -76,8 +77,7 @@ protected:
 
         m_window = std::make_unique<MainWindow>();
         m_window->resize(1000, 700);
-        m_window->initializeNewProject(QStringLiteral("TestUndo"), toQString(m_tempDir),
-                                       toQString(m_tempDir / "output"), m_tilePaths);
+        m_window->initializeNewProject(QStringLiteral("TestUndo"), toQString(m_tempDir), m_tilePaths);
         m_window->show();
         QApplication::processEvents();
     }
@@ -108,7 +108,8 @@ protected:
     }
     void initializeNewProject(const QString &name)
     {
-        m_window->initializeNewProject(name, toQString(m_tempDir), toQString(m_tempDir / "output"), m_tilePaths);
+        m_window->projectModified = false;
+        m_window->initializeNewProject(name, toQString(m_tempDir), m_tilePaths);
     }
     QRect mosaicDisplayedRect() const { return canvas()->mosaicDisplayedRect(); }
     QRect cropSelectionRect() const { return canvas()->m_cropSelectionRect; }
@@ -418,13 +419,12 @@ TEST_F(UndoRedoTestFixture, ProjectRenameUndoRedo)
 
 TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
 {
-    setupSampleResults();
-    setMode(3);
-
     // D'abord une modification de grille pour vérifier l'isolation pendant la saisie de points.
-    grid()->setGridRows(3);
     applyGridChange(QStringLiteral("Recouvrement"), [this]() { grid()->setHorizontalOverlap(25); });
     ASSERT_EQ(grid()->state().horizontalOverlap, 25);
+
+    setupSampleResults();
+    setMode(3);
 
     auto findPairButton = [this](const QString &text) -> QPushButton * {
         for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
