@@ -454,10 +454,14 @@ void ProjectGrid::reportPyramidProgress(const QString& message)
     const int totalCount = pyramidReusedCount + pyramidTotal;
     const int processedCount =
         pyramidReusedCount + pyramidSuccesses + pyramidFailures;
-    const int percentage = totalCount > 0
+    const int roundedPercentage = totalCount > 0
         ? qRound(static_cast<double>(COMPLETE_PERCENTAGE) *
             processedCount / totalCount)
         : 0;
+
+    const int percentage = processedCount < totalCount
+        ? qMin(roundedPercentage, COMPLETE_PERCENTAGE - 1)
+        : roundedPercentage;
 
     emit pyramidProgressChanged(message, percentage);
 }
