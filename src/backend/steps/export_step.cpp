@@ -234,13 +234,15 @@ namespace StepsNs {
         // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
         // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
         // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
-        // `fusion` écrit normalement dans <dossier des images>/.cache/mosaic, mais son paramètre
-        // outputDirectory permet de l'envoyer où l'utilisateur veut. Là, ce ne sont plus des fichiers de
-        // cache : ce sont les siens, dans son dossier à lui, et un « libérer le cache » n'a pas à y toucher
-        // — encore moins à supprimer le dossier. On ne reconnaît un cache qu'à son emplacement.
+        // `fusion` écrit toujours dans <cacheDirectory>/mosaic, sous les noms mosaic_image.tif,
+        // mosaic_provenance.tif et mosaic_mask.tif. Une mosaïque venue d'ailleurs (un checkpoint d'une version
+        // qui écrivait dans un dossier choisi par l'utilisateur) n'est pas un cache : on ne la reconnaît qu'à
+        // son emplacement et à son nom, et un fichier qui ne les a pas n'est jamais supprimé.
         bool isInMosaicCache(const fs::path& path) {
-            const fs::path directory = path.parent_path();
-            return directory.filename() == "mosaic" && directory.parent_path().filename() == ".cache";
+            const std::string fileName = IONs::pathToUtf8(path.filename());
+            const bool isFusionFile =
+                fileName == "mosaic_image.tif" || fileName == "mosaic_provenance.tif" || fileName == "mosaic_mask.tif";
+            return isFusionFile && path.parent_path().filename() == "mosaic";
         }
 
         std::size_t removeMosaicCacheFiles(const DataNs::Mosaic& mosaic, const fs::path& exportedPath) {

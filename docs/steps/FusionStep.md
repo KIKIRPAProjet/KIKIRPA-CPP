@@ -32,9 +32,9 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
-| `outputDirectory` | string | vide | dossier des trois TIFF, créé si besoin. Vide : `<dossier des images>/.cache/mosaic/`, à côté du cache d'import (`.cache/pyramids/`). Il faut de la place sur ce disque : l'image seule fait environ 6 octets par pixel avant compression |
+| `cacheDirectory` | string | vide | dossier de cache du projet (`core/io/work_directory.h`) : les trois TIFF vont dans `<cacheDirectory>/mosaic/`, à côté des pyramides d'`import` (`<cacheDirectory>/pyramids/`), créé si besoin. Vide : `<travail>/.cache/_default/mosaic/`. Jamais dans le dossier des images (issue #204). Il faut de la place sur ce disque : l'image seule fait environ 6 octets par pixel avant compression |
 
-**Dossier par défaut.** Le « dossier des images » est celui du fichier source de la première tuile (`getSource()`), c'est-à-dire le `path` donné à `import`. La mosaïque d'une œuvre reste ainsi avec ses données, sur le même disque, et deux œuvres ne partagent jamais le même dossier. `import` ne lit que les fichiers placés directement dans le dossier des images : il ne voit pas `.cache/`. Le dossier n'est jamais vidé par le pipeline ; un nouvel assemblage remplace les trois fichiers.
+**Dossier.** Il ne dépend que de `cacheDirectory`, et non plus des tuiles : l'empreinte des trois fichiers est donc connue avant le premier `execute()`, et une reprise dans un nouveau processus saute `fusion` tant qu'ils n'ont pas changé. L'interface donne le cache du projet ; la ligne de commande, celui du script quand le script n'en donne pas.
 
 ## Fonctionnement
 
@@ -68,9 +68,9 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 `Mosaic` est sérialisé dans `pipelineTypes()` ; les pixels restent dans les TIFF.
 
 ```json
-{ "imagePath": "D:/oeuvre/.cache/mosaic/mosaic_image.tif",
-  "provenancePath": "D:/oeuvre/.cache/mosaic/mosaic_provenance.tif",
-  "maskPath": "D:/oeuvre/.cache/mosaic/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 
@@ -102,6 +102,6 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 - échecs : position manquante (aucune mosaïque publiée, aucun fichier) ; un nom de fichier libre est accepté ;
 - `graphcut` utilise les mêmes coins (`processImages`), et une origine fractionnaire et négative (-12,005) ne laisse ni colonne 0 vide ni pixel de trop ;
 - bout en bout `fusion` → `export` ; empreinte qui suit les fichiers produits ; chaînage accepté après `graphcut`, refusé sans ;
-- sans `outputDirectory` : les trois fichiers vont dans `<dossier des images>/.cache/mosaic/`, et l'empreinte, nulle avant `execute()`, suit ensuite les fichiers.
+- le dossier ne dépend que de `cacheDirectory` : l'empreinte est connue avant `execute()`, y compris dans un nouveau processus.
 
 `tests/brightness_equalization/test_region_correction.cpp` vérifie que corriger une tuile région par région redonne `correctTile`.

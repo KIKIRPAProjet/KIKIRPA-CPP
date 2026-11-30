@@ -21,6 +21,7 @@
 #include "steps/sift_step.h"
 #include "steps/vote_2d_step.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -61,6 +62,8 @@ namespace PipelineNs {
             };
             return registry;
         }
+
+        constexpr const char* CACHE_DIRECTORY_PARAMETER = "cacheDirectory";
 
         // Structure générale du script : un objet dont "pipeline.steps" est un tableau.
         void validateScriptStructure(const Json& scriptJson) {
@@ -138,8 +141,40 @@ namespace PipelineNs {
         return pipeline;
     }
 
+    // Un step déclare le paramètre s'il est dans sa configuration par défaut ; le nom n'est écrit nulle part ici,
+    // pour qu'un futur step qui écrit dans le cache en profite sans toucher à cette fonction.
+    void fillEmptyCacheDirectory(Json& scriptJson, const std::filesystem::path& cacheDirectory) {
+        if (cacheDirectory.empty() || !scriptJson.is_object() || !scriptJson.contains("pipeline") ||
+            !scriptJson.at("pipeline").is_object() || !scriptJson.at("pipeline").contains("steps") ||
+            !scriptJson.at("pipeline").at("steps").is_array())
+            return;   // buildPipeline signalera le script mal formé
+        const std::string cacheDirectoryText = IONs::pathToUtf8(cacheDirectory);
+        for (Json& stepJson : scriptJson.at("pipeline").at("steps")) {
+            if (!stepJson.is_object() || !stepJson.contains("name") || !stepJson.at("name").is_string()) continue;
+            const auto registryEntry = stepRegistry().find(stepJson.at("name").get<std::string>());
+            if (registryEntry == stepRegistry().end()) continue;
+            const ConfigNs::StepConfig defaultConfig = registryEntry->second()->getConfigJson().get<ConfigNs::StepConfig>();
+            const bool declaresCacheDirectory =
+                std::any_of(defaultConfig.parameters.begin(), defaultConfig.parameters.end(),
+                            [](const ConfigNs::StepParameter& parameter) { return parameter.name == CACHE_DIRECTORY_PARAMETER; });
+            if (!declaresCacheDirectory) continue;
+            if (!stepJson.contains("parameters") || !stepJson.at("parameters").is_array())
+                stepJson["parameters"] = Json::array();
+            Json& parameters = stepJson.at("parameters");
+            const auto parameter = std::find_if(parameters.begin(), parameters.end(), [](const Json& candidate) {
+                return candidate.is_object() && candidate.value("name", "") == CACHE_DIRECTORY_PARAMETER;
+            });
+            if (parameter == parameters.end())
+                parameters.push_back({{"valueType", "string"}, {"name", CACHE_DIRECTORY_PARAMETER}, {"value", cacheDirectoryText}});
+            else if (parameter->contains("value") && parameter->at("value") == "")
+                (*parameter)["value"] = cacheDirectoryText;
+        }
+    }
+
     // Trois étapes : ouvrir le fichier, l'analyser en JSON, construire le pipeline. Chaque erreur nomme le fichier.
-    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile) {
+    // Deux chemins de même type : le script, puis le dossier de cache par défaut (ordre de la déclaration).
+    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile,  // NOLINT(bugprone-easily-swappable-parameters)
+                                        const std::filesystem::path& defaultCacheDirectory) {
         std::ifstream input(scriptFile, std::ios::binary);
         if (!input) throw std::runtime_error("cannot open " + IONs::pathToUtf8(scriptFile));
         Json scriptJson;
@@ -148,6 +183,7 @@ namespace PipelineNs {
         } catch (const Json::parse_error& exception) {
             throw std::runtime_error("invalid JSON in " + IONs::pathToUtf8(scriptFile) + ": " + exception.what());
         }
+        fillEmptyCacheDirectory(scriptJson, defaultCacheDirectory);
         try {
             return buildPipeline(scriptJson);
         } catch (const std::invalid_argument& exception) {

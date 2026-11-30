@@ -5,6 +5,7 @@
 #include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <nlohmann/json.hpp>
 
@@ -57,7 +58,7 @@ namespace StepsNs {
         // Paramètres du step, relus dans la configuration.
         struct ImportParameters {
             fs::path directory;
-            fs::path outputDirectory;
+            fs::path cacheDirectory;
             std::string format;
             int columns = 0;
             Json tiles;
@@ -69,16 +70,17 @@ namespace StepsNs {
         template <typename ParameterReader>
         ImportParameters readImportParameters(const ParameterReader& parameter) {
             return {IONs::pathFromUtf8(parameter("path").template get<std::string>()),
-                    IONs::pathFromUtf8(parameter("outputDirectory").template get<std::string>()),
+                    IONs::pathFromUtf8(parameter("cacheDirectory").template get<std::string>()),
                     parameter("format").template get<std::string>(), parameter("columns").template get<int>(),
                     parameter("tiles")};
         }
 
-        // Dossier des pyramides : <outputDirectory>/.cache/pyramids, ou <path>/.cache/pyramids si outputDirectory est
-        // vide. Le même pour l'écriture (execute) et pour l'empreinte (présence de la pyramide).
+        // Dossier des pyramides : <cacheDirectory>/pyramids, ou celui du cache par défaut du dossier de travail si
+        // cacheDirectory est vide (jamais à côté des images). Le même pour l'écriture (execute) et pour l'empreinte
+        // (présence de la pyramide).
         fs::path pyramidDirectory(const ImportParameters& parameters) {
-            return IONs::pyramidCacheDirectory(parameters.outputDirectory.empty() ? parameters.directory
-                                                                                  : parameters.outputDirectory);
+            return IONs::pyramidCacheDirectory(parameters.cacheDirectory.empty() ? IONs::defaultCacheDirectory()
+                                                                                 : parameters.cacheDirectory);
         }
 
         bool isTiff(const fs::path& path) {
@@ -237,7 +239,7 @@ namespace StepsNs {
         stepConfig.parameters = {{"string", "path", initialInput.path}, {"string", "format", initialInput.format},
                                  {"int", "columns", initialInput.columns}, {"json", "tiles", initialInput.tiles},
                                  {"int", "cacheMaxAgeDays", initialInput.cacheMaxAgeDays},
-                                 {"string", "outputDirectory", initialInput.outputDirectory}};
+                                 {"string", "cacheDirectory", initialInput.cacheDirectory}};
         stepConfig.outputs = {{"Tiles", "tiles"}};
         configJson = stepConfig;
     }

@@ -6,8 +6,8 @@ add_executable(test_frontend_project_serializer test_project_serializer.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_project_serializer)
 target_link_libraries(test_frontend_project_serializer PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_project_serializer PRIVATE cxx_std_17)
-gtest_discover_tests(test_frontend_project_serializer PROPERTIES LABELS "unit")
-gtest_discover_tests(test_frontend_project_setup)
+gtest_discover_tests(test_frontend_project_serializer PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(test_frontend_project_setup PROPERTIES ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_pipeline_worker test_pipeline_worker.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_pipeline_worker)
@@ -15,6 +15,7 @@ target_link_libraries(test_frontend_pipeline_worker PRIVATE kikirpa_frontend GTe
 target_compile_features(test_frontend_pipeline_worker PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}"
 )
 
 add_executable(test_frontend_preview_benchmark test_preview_benchmark.cpp)
@@ -23,22 +24,23 @@ target_link_libraries(test_frontend_preview_benchmark PRIVATE kikirpa_frontend G
 target_compile_features(test_frontend_preview_benchmark PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_preview_benchmark PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}"
 )
 
 add_executable(test_frontend_pipeline_results test_pipeline_results.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_pipeline_results)
 target_link_libraries(test_frontend_pipeline_results PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_pipeline_results PRIVATE cxx_std_17)
-gtest_discover_tests(test_frontend_pipeline_results PROPERTIES LABELS "unit")
+gtest_discover_tests(test_frontend_pipeline_results PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_image_conversion test_image_conversion.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_image_conversion)
 target_link_libraries(test_frontend_image_conversion PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_image_conversion PRIVATE cxx_std_17)
-gtest_discover_tests(test_frontend_image_conversion PROPERTIES LABELS "unit")
+gtest_discover_tests(test_frontend_image_conversion PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_project_cache test_project_cache.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_project_cache)
 target_link_libraries(test_frontend_project_cache PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_project_cache PRIVATE cxx_std_17)
-gtest_discover_tests(test_frontend_project_cache PROPERTIES LABELS "unit")
+gtest_discover_tests(test_frontend_project_cache PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")

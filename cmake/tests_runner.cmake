@@ -27,6 +27,14 @@ if(BUILD_TESTING)
     # ctest --preset windows-aqt
     set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 
+    # Dossier de travail des tests (core/io/work_directory.h) : les steps lancés sans dossier de cache écrivent
+    # dans <travail>/.cache/_default. Sans cette variable, ce serait les Documents de la personne qui lance les
+    # tests. Chaque déclaration de test (gtest_discover_tests, set_tests_properties) ajoute
+    # ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}" ; un nouveau dossier de tests doit faire de même.
+    # Un exécutable de test lancé à la main, hors CTest, n'a pas la variable.
+    set(KIKIRPA_TEST_WORK_DIRECTORY "${CMAKE_BINARY_DIR}/test_work_directory")
+    set(KIKIRPA_TEST_ENVIRONMENT "KIKIRPA_WORK_DIRECTORY=set:${KIKIRPA_TEST_WORK_DIRECTORY}")
+
     # Ajoute les sous-répertoires contenant les différents ensembles de tests.
     # Chaque sous-répertoire possède son propre CMakeLists.txt et définit
     # les exécutables de tests associés.

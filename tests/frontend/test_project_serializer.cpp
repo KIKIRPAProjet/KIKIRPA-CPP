@@ -32,7 +32,6 @@ protected:
 
     ProjectData project() const {
         ProjectData data;
-        data.outputDirectory = directory.path();
         data.backendScript = script();
         return data;
     }
@@ -42,9 +41,11 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     state.pipelineChoices.matchingStep = "sift";
     state.pipelineChoices.manualCorrections = {{0, 1, {{500.5, 40.0}, {510.0, 300.0}}, {{20.5, 42.0}, {30.0, 302.0}}}};
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
-        directory.path(), 3, state, nullptr, script()));
+        QStringLiteral("Étude_3f9a2c1b"), directory.filePath(QStringLiteral("exports")), 3, state, nullptr, script()));
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.cacheKey, QStringLiteral("Étude_3f9a2c1b"));
+    EXPECT_EQ(loaded.lastExportDirectory, directory.filePath(QStringLiteral("exports")));
     EXPECT_EQ(loaded.mode, 3);
     EXPECT_EQ(loaded.backendScript, script());
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
@@ -107,12 +108,14 @@ TEST_F(ProjectSerializerTestClass, ReportsMissingImage) {
     EXPECT_EQ(summary.issues.size(), 1);
 }
 
-TEST_F(ProjectSerializerTestClass, ReportsInaccessibleOutput) {
-    auto data = project();
-    data.outputDirectory = directory.filePath(QStringLiteral("absent"));
-    const auto summary = ProjectSerializer::summarize(data);
-    EXPECT_FALSE(summary.canResume);
-    EXPECT_EQ(summary.issues.size(), 1);
+// Un projet d'avant le dossier de travail n'a pas de clé de cache : elle est lue vide, et l'interface en tire une
+// nouvelle (pas de reprise de l'ancien cache, qui était à côté des photos).
+TEST_F(ProjectSerializerTestClass, LoadsAnEmptyCacheKeyFromAnOlderProject) {
+    writeJson(projectPath(), {{"projectName", "Ancien"}, {"outputDirectory", "C:/ancien/output"}});
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_TRUE(loaded.cacheKey.isEmpty());
+    EXPECT_TRUE(loaded.lastExportDirectory.isEmpty());
 }
 
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {

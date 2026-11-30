@@ -1,0 +1,148 @@
+// src/backend/core/io/work_directory.cpp
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+#include "core/io/work_directory.h"
+
+#include "core/io/unicode_path.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+#endif
+
+namespace IONs {
+
+    namespace fs = std::filesystem;
+
+    namespace {
+
+        constexpr const char* WORK_DIRECTORY_VARIABLE = "KIKIRPA_WORK_DIRECTORY";
+        constexpr const char* CACHE_DIRECTORY_NAME = ".cache";
+        constexpr const char* DEFAULT_CACHE_KEY = "_default";
+        constexpr std::size_t KEY_TEXT_SIZE = 9;   // 8 chiffres hexadécimaux et le zéro final
+        constexpr unsigned char FIRST_PRINTABLE_CHARACTER = 0x20;   // en dessous : caractères de contrôle
+        constexpr unsigned char DELETE_CHARACTER = 0x7F;
+
+        // FNV-1a sur 32 bits, comme la clé des pyramides (pyramid_cache.cpp) : une empreinte courte et stable.
+        constexpr std::uint32_t FNV_OFFSET_BASIS = 2166136261U;
+        constexpr std::uint32_t FNV_PRIME = 16777619U;
+
+        std::string hexadecimal(std::uint32_t value) {
+            std::array<char, KEY_TEXT_SIZE> text{};
+            std::snprintf(text.data(), text.size(), "%08x", static_cast<unsigned int>(value));
+            return text.data();
+        }
+
+        // Variable d'environnement en UTF-8 ; vide si elle n'est pas définie.
+        std::string environmentVariable(const char* name) {
+#ifdef _WIN32
+            const std::wstring wideName(name, name + std::char_traits<char>::length(name));
+            const wchar_t* value = _wgetenv(wideName.c_str());
+            return (value != nullptr) ? pathToUtf8(fs::path(value)) : std::string();
+#else
+            const char* value = std::getenv(name);
+            return (value != nullptr) ? std::string(value) : std::string();
+#endif
+        }
+
+        // Dossier Documents de l'utilisateur : le dossier connu de Windows (qui suit une redirection vers OneDrive
+        // ou un partage), sinon <profil>/Documents ; ailleurs $HOME/Documents.
+        fs::path documentsDirectory() {
+#ifdef _WIN32
+            PWSTR knownFolderPath = nullptr;
+            const HRESULT result = SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &knownFolderPath);
+            if (SUCCEEDED(result) && knownFolderPath != nullptr) {
+                const fs::path path(knownFolderPath);
+                CoTaskMemFree(knownFolderPath);
+                return path;
+            }
+            if (knownFolderPath != nullptr) CoTaskMemFree(knownFolderPath);
+            const std::string profilePath = environmentVariable("USERPROFILE");
+            if (!profilePath.empty()) return pathFromUtf8(profilePath) / "Documents";
+#else
+            const std::string homePath = environmentVariable("HOME");
+            if (!homePath.empty()) return pathFromUtf8(homePath) / "Documents";
+#endif
+            throw std::runtime_error("cannot resolve the current user's Documents directory");
+        }
+
+        bool isForbiddenInFileName(unsigned char character) {
+            if (character < FIRST_PRINTABLE_CHARACTER || character == DELETE_CHARACTER) return true;
+            switch (character) {
+                case '\\': case '/': case ':': case '*': case '?': case '"': case '<': case '>': case '|':
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+    }
+
+    fs::path workDirectory() {
+        const std::string overridden = environmentVariable(WORK_DIRECTORY_VARIABLE);
+        if (!overridden.empty()) return pathFromUtf8(overridden);
+        return documentsDirectory() / pathFromUtf8(WORK_DIRECTORY_NAME);
+    }
+
+    fs::path cacheDirectoryForKey(const std::string& cacheKey) {
+        if (cacheKey.empty()) throw std::invalid_argument("empty cache key");
+        return workDirectory() / CACHE_DIRECTORY_NAME / pathFromUtf8(cacheKey);
+    }
+
+    fs::path defaultCacheDirectory() {
+        return cacheDirectoryForKey(DEFAULT_CACHE_KEY);
+    }
+
+    fs::path projectDirectory(const std::string& projectName) {
+        return workDirectory() / pathFromUtf8(safeFileStem(projectName));
+    }
+
+    // Octet par octet : un caractère UTF-8 hors ASCII n'a que des octets >= 0x80, jamais confondus avec un
+    // caractère interdit, et il est gardé tel quel.
+    std::string safeFileStem(const std::string& name) {
+        std::string result;
+        result.reserve(name.size());
+        for (const unsigned char character : name) {
+            if (!isForbiddenInFileName(character)) result.push_back(static_cast<char>(character));
+            else if (!result.empty() && result.back() != '-') result.push_back('-');
+        }
+        // Windows refuse un nom qui finit par un espace ou un point, et un nom fait de points (".", "..").
+        while (!result.empty() && (result.back() == ' ' || result.back() == '.' || result.back() == '-'))
+            result.pop_back();
+        while (!result.empty() && (result.front() == ' ' || result.front() == '.'))
+            result.erase(result.begin());
+        return result.empty() ? "projet" : result;
+    }
+
+    std::string newProjectCacheKey(const std::string& projectName) {
+        std::random_device randomDevice;
+        std::uniform_int_distribution<std::uint32_t> distribution;
+        return safeFileStem(projectName) + "_" + hexadecimal(distribution(randomDevice));
+    }
+
+    std::string scriptCacheKey(const fs::path& scriptFile) {
+        std::error_code errorCode;
+        const fs::path absolutePath = fs::absolute(scriptFile, errorCode);
+        std::uint32_t hash = FNV_OFFSET_BASIS;
+        for (const char character : pathToUtf8((errorCode ? scriptFile : absolutePath).lexically_normal())) {
+            hash ^= static_cast<unsigned char>(character);
+            hash *= FNV_PRIME;
+        }
+        return safeFileStem(pathToUtf8(scriptFile.stem())) + "_" + hexadecimal(hash);
+    }
+
+}

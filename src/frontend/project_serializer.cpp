@@ -165,8 +165,8 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     loadedProject.projectName = valueFor(QStringLiteral("projectName"),
                                          QStringLiteral("project_name"))
                                     .toString(QFileInfo(path).completeBaseName());
-    loadedProject.outputDirectory =
-        valueFor(QStringLiteral("outputDirectory"), QStringLiteral("output_directory")).toString();
+    loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
+    loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
     if (!readResumeData(project, loadedProject, errorMessage)) return false;
 
     ProjectGrid::State &gridState = loadedProject.gridState;
@@ -224,7 +224,7 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
 }
 
 bool ProjectSerializer::saveToFile(const QString &path, const QString &projectName,
-                                   const QString &outputDirectory, int mode,
+                                   const QString &cacheKey, const QString &lastExportDirectory, int mode,
                                    const ProjectGrid::State &gridState,
                                    QString *errorMessage,
                                    const nlohmann::json &backendScript)
@@ -239,7 +239,8 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     project.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODate));
     project.insert(QStringLiteral("mode"), mode);
     project.insert(QStringLiteral("tileDirectory"), gridState.tileDirectory);
-    project.insert(QStringLiteral("outputDirectory"), outputDirectory);
+    project.insert(QStringLiteral("cacheKey"), cacheKey);
+    project.insert(QStringLiteral("lastExportDirectory"), lastExportDirectory);
     project.insert(QStringLiteral("gridRows"), gridState.gridRows);
     project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
     project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);

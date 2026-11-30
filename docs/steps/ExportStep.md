@@ -42,7 +42,7 @@ Les fichiers annexes d'anciennes exécutions ne sont pas supprimés.
 
 ## Supprimer le cache de la mosaïque
 
-Avec `removeMosaicCache` à `true`, les **trois** TIFF écrits par `fusion` dans `<dossier des images>/.cache/mosaic`
+Avec `removeMosaicCache` à `true`, les **trois** TIFF écrits par `fusion` dans `<cacheDirectory>/mosaic`
 (image, provenance, masque) sont supprimés après une copie réussie, et leur dossier avec eux s'il ne reste rien
 dedans. Sur une grille 10 × 10, c'est **40 à 60 Gio** récupérés pour une perte quasi nulle : l'image publiée est une
 copie exacte de la mosaïque, et `fusion` sait la refaire.
@@ -50,9 +50,10 @@ copie exacte de la mosaïque, et `fusion` sait la refaire.
 Deux garde-fous :
 
 - **après** la copie, jamais avant : la mosaïque n'est jetable qu'une fois publiée ailleurs ;
-- **seulement dans un vrai dossier de cache** : `fusion` a un paramètre `outputDirectory`, donc la mosaïque peut
-  vivre où l'utilisateur veut. Hors d'un dossier `.cache/mosaic`, ce ne sont plus des fichiers de cache mais les
-  siens : rien n'est supprimé et `removedMosaicCacheFiles` vaut 0 ;
+- **seulement dans un vrai dossier de cache** : `fusion` écrit toujours dans `<cacheDirectory>/mosaic`, sous les
+  noms `mosaic_image.tif`, `mosaic_provenance.tif` et `mosaic_mask.tif`. Un fichier qui n'a pas cet emplacement et
+  ce nom (checkpoint d'une version qui écrivait ailleurs) n'est pas un cache : rien n'est supprimé et
+  `removedMosaicCacheFiles` vaut 0 ;
 - **jamais le fichier qui vient d'être publié**. Si le dossier de sortie tombe sur le cache, la destination peut
   être l'un des trois fichiers, et `copyFileReplacing` n'a alors rien copié : le supprimer détruirait l'export.
   La numérotation du nom rend ce cas pratiquement inatteignable aujourd'hui, mais une option `overwrite` (prévue
@@ -84,9 +85,9 @@ L'export n'a pas de sortie dans le DataStore. Son empreinte de reprise (`externa
 L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/checkpoint_types.cpp`) : seuls les chemins et les dimensions sont écrits, les pixels restent dans les TIFF.
 
 ```json
-{ "imagePath": "D:/oeuvre/tuiles/.cache/fusion/mosaic_image.tif",
-  "provenancePath": "D:/oeuvre/tuiles/.cache/fusion/mosaic_provenance.tif",
-  "maskPath": "D:/oeuvre/tuiles/.cache/fusion/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 

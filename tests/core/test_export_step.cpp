@@ -125,9 +125,9 @@ namespace {
 
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
-        // `fusion` écrit dans <dossier des images>/.cache/mosaic, et removeMosaicCache ne reconnaît un cache
-        // qu’à cet emplacement : la fixture doit donc le reproduire, sinon elle testerait autre chose.
-        fs::path fusionDirectory = temporaryDirectory.path / ".cache" / "mosaic";
+        // `fusion` écrit dans <cacheDirectory>/mosaic, et removeMosaicCache ne reconnaît un cache qu’à cet
+        // emplacement : la fixture doit donc le reproduire, sinon elle testerait autre chose.
+        fs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
         fs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
         StepsNs::ExportStepClass step;
@@ -299,9 +299,9 @@ TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
     EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
 }
 
-// `fusion` a un paramètre outputDirectory : la mosaïque peut donc vivre ailleurs que dans .cache/mosaic, par
-// exemple dans un dossier de travail choisi par l'utilisateur. Ce ne sont alors plus des fichiers de cache mais
-// les siens, et « libérer le cache » n'a pas à les effacer, ni à supprimer son dossier.
+// Une mosaïque qui n'est pas dans un dossier « mosaic » (checkpoint d'une version où fusion écrivait dans un dossier
+// choisi par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les
+// effacer, ni à supprimer son dossier.
 TEST(ExportStepTest, DoesNotRemoveAMosaicThatLivesOutsideTheCache) {
     TemporaryDirectoryClass temporaryDirectory;
     const fs::path chosenByTheUser = temporaryDirectory.path / "travail";

@@ -38,7 +38,7 @@ produit un fichier **19 % plus gros que les pixels bruts** (mesuré le 24/11/202
 avant `TIFFTAG_COMPRESSION`. À la lecture, il n'y a rien à faire : `TIFFReadEncodedTile` défait le
 prédicteur et la compression. Les pyramides écrites en LZW avant ce changement restent donc
 lisibles, mais elles ne sont réécrites que si leur source change : pour en profiter, supprimer
-`<dossier des images>/.cache`.
+`<cacheDirectory>/pyramids`, sous le dossier de travail (`core/io/work_directory.h`), jamais dans le dossier des images.
 
 Les niveaux réduits sont créés successivement avec `cv::INTER_AREA`. Les dimensions sont donc
 arrondies vers le bas, comme dans `TileClass`.

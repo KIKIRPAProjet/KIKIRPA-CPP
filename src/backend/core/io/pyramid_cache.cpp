@@ -296,8 +296,8 @@ namespace IONs {
 
     }
 
-    fs::path pyramidCacheDirectory(const fs::path& imagesDirectory) {
-        return imagesDirectory / ".cache" / "pyramids";
+    fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
+        return cacheDirectory / "pyramids";
     }
 
     // Deux chemins de même type : l'ordre (dossier du cache, puis source) est celui de toute l'API du cache.

@@ -262,8 +262,7 @@ void HomePage::createProject()
     for (const QFileInfo &tileFile : tileFiles)
         tilePaths.append(tileFile.absoluteFilePath());
 
-    emit projectCreationRequested(name, selectedTileDirectory,
-                                  QString(), tilePaths);
+    emit projectCreationRequested(name, selectedTileDirectory, tilePaths);
 }
 
 void HomePage::openProject()

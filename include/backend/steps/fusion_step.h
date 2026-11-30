@@ -15,8 +15,9 @@ namespace StepsNs {
     using Json = StepNs::Json;
 
     struct FusionInput {
-        // Dossier des trois TIFF de la mosaïque. Vide : <dossier des images>/.cache/mosaic.
-        std::string outputDirectory;
+        // Dossier de cache du projet (core/io/work_directory.h) : les trois TIFF vont dans <cacheDirectory>/mosaic.
+        // Vide : <travail>/.cache/_default/mosaic. Jamais à côté des images.
+        std::string cacheDirectory;
     };
 
     // Sortie du step : la description de la mosaïque écrite sur disque, et sa clé et son type dans le DataStore.
@@ -62,7 +63,8 @@ namespace StepsNs {
     // mémoire. Chaque bloc est calculé par renderBlock puis écrit aussitôt dans trois TIFF tuilés (image RGB 16 bits,
     // provenance 16 bits, masque 8 bits) avec IONs::TiledTiffWriterClass. Le DataStore ne reçoit que leurs chemins.
     //
-    // Nom : "fusion". Paramètre : outputDirectory (string, vide = <dossier des images>/.cache/mosaic).
+    // Nom : "fusion". Paramètre : cacheDirectory (string ; les TIFF vont dans <cacheDirectory>/mosaic,
+    // vide = <travail>/.cache/_default/mosaic).
     // Entrées : "Tiles" ("tiles"), "Positions" ("positions"), "Territories" ("territories") ; "intensityCorrection"
     // est appliquée si un step précédent l'a produite (lue sans être déclarée : le moteur n'a pas d'entrée facultative).
     // Sortie : "Mosaic" ("mosaic").
@@ -71,8 +73,8 @@ namespace StepsNs {
         public:
             explicit FusionStepClass(const FusionInput& initialInput = {});
             bool execute() override;
-            // Empreinte des trois TIFF produits : le step est refait si l'un d'eux disparaît ou change. Sans
-            // outputDirectory, elle n'est connue qu'après execute() (nulle avant).
+            // Empreinte des trois TIFF produits : le step est refait si l'un d'eux disparaît ou change. Leur dossier
+            // ne dépend que de cacheDirectory : elle est connue même avant le premier execute().
             Json externalInputsFingerprint() const override;
             const FusionOutput& getOutput() const { return output; }
 
