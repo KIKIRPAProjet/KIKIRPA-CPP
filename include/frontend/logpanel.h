@@ -5,6 +5,8 @@
 #include <QTabWidget>
 #include <QVector>
 
+#include <cstdint>
+
 class MainWindow;
 class QCheckBox;
 class QPushButton;
@@ -28,7 +30,7 @@ public slots:
     void clearLog();
 
 private:
-    enum class LogSeverity
+    enum class LogSeverity : std::uint8_t
     {
         Info,
         Success,
