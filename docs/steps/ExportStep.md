@@ -50,6 +50,9 @@ copie exacte de la mosaïque, et `fusion` sait la refaire.
 Deux garde-fous :
 
 - **après** la copie, jamais avant : la mosaïque n'est jetable qu'une fois publiée ailleurs ;
+- **seulement dans un vrai dossier de cache** : `fusion` a un paramètre `outputDirectory`, donc la mosaïque peut
+  vivre où l'utilisateur veut. Hors d'un dossier `.cache/mosaic`, ce ne sont plus des fichiers de cache mais les
+  siens : rien n'est supprimé et `removedMosaicCacheFiles` vaut 0 ;
 - **jamais le fichier qui vient d'être publié**. Si le dossier de sortie tombe sur le cache, la destination peut
   être l'un des trois fichiers, et `copyFileReplacing` n'a alors rien copié : le supprimer détruirait l'export.
   La numérotation du nom rend ce cas pratiquement inatteignable aujourd'hui, mais une option `overwrite` (prévue

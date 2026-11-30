@@ -234,15 +234,25 @@ namespace StepsNs {
         // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
         // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
         // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
+        // `fusion` écrit normalement dans <dossier des images>/.cache/mosaic, mais son paramètre
+        // outputDirectory permet de l'envoyer où l'utilisateur veut. Là, ce ne sont plus des fichiers de
+        // cache : ce sont les siens, dans son dossier à lui, et un « libérer le cache » n'a pas à y toucher
+        // — encore moins à supprimer le dossier. On ne reconnaît un cache qu'à son emplacement.
+        bool isInMosaicCache(const fs::path& path) {
+            const fs::path directory = path.parent_path();
+            return directory.filename() == "mosaic" && directory.parent_path().filename() == ".cache";
+        }
+
         std::size_t removeMosaicCacheFiles(const DataNs::Mosaic& mosaic, const fs::path& exportedPath) {
             std::size_t removedCount = 0;
             std::error_code errorCode;
             for (const fs::path& path : {mosaic.imagePath, mosaic.provenancePath, mosaic.maskPath}) {
-                if (path.empty() || fs::equivalent(path, exportedPath, errorCode)) continue;
+                if (path.empty() || !isInMosaicCache(path) || fs::equivalent(path, exportedPath, errorCode))
+                    continue;
                 if (fs::remove(path, errorCode)) ++removedCount;
             }
             // fs::remove sur un dossier ne réussit que s'il est vide : il peut contenir autre chose.
-            if (removedCount > 0 && !mosaic.imagePath.empty())
+            if (removedCount > 0 && !mosaic.imagePath.empty() && isInMosaicCache(mosaic.imagePath))
                 fs::remove(mosaic.imagePath.parent_path(), errorCode);
             return removedCount;
         }

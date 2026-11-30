@@ -181,40 +181,59 @@ namespace IONs {
     // Un autre fil (l'interface qui reconstruit ses pyramides, un import concurrent) peut l'avoir republié
     // avec une autre mise en page, si la source a changé d'organisation. La renumérotation serait alors
     // décalée d'un niveau et rendrait des pixels de la mauvaise échelle **sans erreur** : on refuse.
+    //
+    // `fileLevelCount` vient de l'ouverture qui a servi à lire les pixels, et de nulle part ailleurs : c'est
+    // ce qui rend la vérification solide. La compter sur une ouverture à part laisserait passer une
+    // republication survenue entre les deux, et ne dirait rien du fichier dont on tient les pixels.
     // Un compte nul n'est pas un changement de mise en page mais un fichier illisible à cet instant
-    // (publication en cours) : la lecture qui suit échouera d'elle-même, avec sa propre cause.
-    bool TilePixelReaderClass::cacheLayoutStillMatches(std::string& errorMessage) const {
-        const int cachedLevels = PyramidalTiffReaderClass(pyramidPath).getLevelCount();
-        if (cachedLevels <= 0 || cachedLevels == expectedCacheLevelCount()) return true;
+    // (publication en cours) : la lecture a déjà échoué de son côté, avec sa propre cause.
+    bool TilePixelReaderClass::cacheLayoutMatched(const fs::path& readFile, int fileLevelCount,
+                                                  std::string& errorMessage) const {
+        // Le niveau 0 lu dans l'image de l'œuvre n'a rien à vérifier : la pleine résolution de l'œuvre est le
+        // niveau 0 de la pyramide par définition, quelle que soit la mise en page du cache à cet instant.
+        if (readFile != pyramidPath || fileLevelCount <= 0 ||
+            fileLevelCount == expectedCacheLevelCount())
+            return true;
         errorMessage = "cache layout of '" + pathToUtf8(pyramidPath) + "' changed while it was open: " +
-                       std::to_string(cachedLevels) + " levels instead of " +
+                       std::to_string(fileLevelCount) + " levels instead of " +
                        std::to_string(expectedCacheLevelCount()) + "; not reading it at the wrong scale";
         return false;
     }
 
-    // Le niveau 0 lu dans l'image de l'œuvre n'a rien à vérifier : la pleine résolution de l'œuvre est le
-    // niveau 0 de la pyramide par définition, quelle que soit la mise en page du cache à cet instant.
     bool TilePixelReaderClass::readRegion(int level, const cv::Rect& region, cv::Mat& output,
                                           std::string& errorMessage) const {
         const fs::path file = fileOf(level);
-        if (file == pyramidPath && !cacheLayoutStillMatches(errorMessage)) return false;
-        const PyramidalTiffReaderClass reader(file);
-        return reader.readRegion(fileLevelOf(level), region, output, errorMessage);
+        int fileLevelCount = 0;
+        if (!PyramidalTiffReaderClass(file).readRegion(fileLevelOf(level), region, output, errorMessage,
+                                                       &fileLevelCount))
+            return false;
+        if (cacheLayoutMatched(file, fileLevelCount, errorMessage)) return true;
+        output.release();   // les pixels sont là, mais ils ne sont pas à l'échelle demandée
+        return false;
     }
 
     bool TilePixelReaderClass::readLevel(int level, cv::Mat& output, std::string& errorMessage) const {
         const fs::path file = fileOf(level);
-        if (file == pyramidPath && !cacheLayoutStillMatches(errorMessage)) return false;
-        const PyramidalTiffReaderClass reader(file);
-        return reader.readLevel(fileLevelOf(level), output, errorMessage);
+        int fileLevelCount = 0;
+        if (!PyramidalTiffReaderClass(file).readLevel(fileLevelOf(level), output, errorMessage,
+                                                      &fileLevelCount))
+            return false;
+        if (cacheLayoutMatched(file, fileLevelCount, errorMessage)) return true;
+        output.release();
+        return false;
     }
 
     bool TilePixelReaderClass::getLevelDimensions(int level, int& width, int& height,
                                                   std::string& errorMessage) const {
         const fs::path file = fileOf(level);
-        if (file == pyramidPath && !cacheLayoutStillMatches(errorMessage)) return false;
-        const PyramidalTiffReaderClass reader(file);
-        return reader.getLevelDimensions(fileLevelOf(level), width, height, errorMessage);
+        int fileLevelCount = 0;
+        if (!PyramidalTiffReaderClass(file).getLevelDimensions(fileLevelOf(level), width, height,
+                                                               errorMessage, &fileLevelCount))
+            return false;
+        if (cacheLayoutMatched(file, fileLevelCount, errorMessage)) return true;
+        width = 0;
+        height = 0;
+        return false;
     }
 
     // Zéro quand le fichier de cache ne se lit pas, même si le niveau 0 vit dans l'œuvre : rendre 1 ferait

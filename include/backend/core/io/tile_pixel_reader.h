@@ -47,8 +47,11 @@ namespace IONs {
     // un autre fil peut republier le fichier entre-temps, et une décision périmée ferait rendre le niveau 1
     // pour la pleine résolution, ou l'inverse, **sans erreur**. Une lecture dont la mise en page a changé
     // échoue donc, au lieu de rendre des pixels de la mauvaise échelle ; `readTileLevel` retombe alors sur
-    // l'image de l'œuvre. Le coût est une ouverture de plus par lecture du cache (le compte de niveaux se
-    // lit dans le premier IFD), négligeable devant le décodage d'un bloc.
+    // l'image de l'œuvre.
+    //
+    // La vérification porte sur le nombre de niveaux que la lecture a compté **sur sa propre ouverture** du
+    // fichier : compter à part laisserait passer une republication survenue entre les deux ouvertures, et ne
+    // dirait rien du fichier réellement lu. Elle ne coûte donc aucune ouverture supplémentaire.
     //
     // Même contrat que PyramidalTiffReaderClass pour chaque méthode ; chaque lecture ouvre et ferme son fichier.
     class TilePixelReaderClass {
@@ -74,9 +77,11 @@ namespace IONs {
             int fileLevelOf(int level) const;
             bool decideLevelZeroFromSource() const;
             // Niveaux que le FICHIER de cache doit contenir si la mise en page constatée à la construction
-            // vaut toujours, et le refus de lire quand ce n'est plus le cas.
+            // vaut toujours, et le refus de rendre les pixels quand ce n'est plus le cas. `fileLevelCount` est
+            // celui que la lecture a compté **sur sa propre ouverture** du fichier.
             int expectedCacheLevelCount() const;
-            bool cacheLayoutStillMatches(std::string& errorMessage) const;
+            bool cacheLayoutMatched(const std::filesystem::path& readFile, int fileLevelCount,
+                                    std::string& errorMessage) const;
 
             std::filesystem::path sourcePath;
             std::filesystem::path pyramidPath;

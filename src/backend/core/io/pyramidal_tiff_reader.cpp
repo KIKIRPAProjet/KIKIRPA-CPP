@@ -74,6 +74,18 @@ namespace IONs {
             uint32_t tileOriginY
         );
 
+        // Nombre de niveaux d'un fichier **déjà ouvert**. C'est ce qui permet à l'appelant de vérifier la mise
+        // en page du fichier qu'il vient de lire, et non d'un autre, ouvert un instant plus tôt : entre deux
+        // ouvertures, le cache peut avoir été republié, et c'est précisément ce qu'on cherche à détecter.
+        int levelCountOfOpenFile(TIFF* tiffFile) {
+            if (!TIFFSetDirectory(tiffFile, 0)) return 0;
+            uint16_t subIfdCount = 0;
+            toff_t* subIfdOffsets = nullptr;
+            if (TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets))
+                return 1 + static_cast<int>(subIfdCount);
+            return 1;
+        }
+
         bool selectLevel(TIFF* tiffFile, int level, std::string& errorMessage) {
             if (!TIFFSetDirectory(tiffFile, 0)) {
                 errorMessage = "cannot select TIFF base directory";
@@ -391,7 +403,8 @@ namespace IONs {
     bool PyramidalTiffReaderClass::readLevel(
         int level,
         cv::Mat& output,
-        std::string& errorMessage
+        std::string& errorMessage,
+        int* fileLevelCount
     ) const {
         errorMessage.clear();
         output.release();
@@ -405,6 +418,10 @@ namespace IONs {
             errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
             return false;
         }
+
+        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
+        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
+        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
 
         if (!selectLevel(tiffFile, level, errorMessage)) {
             TIFFClose(tiffFile);
@@ -428,7 +445,8 @@ namespace IONs {
         int level,
         int& width,
         int& height,
-        std::string& errorMessage
+        std::string& errorMessage,
+        int* fileLevelCount
     ) const {
         errorMessage.clear();
         width = 0;
@@ -443,6 +461,10 @@ namespace IONs {
             errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
             return false;
         }
+
+        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
+        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
+        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
 
         if (!selectLevel(tiffFile, level, errorMessage)) {
             TIFFClose(tiffFile);
@@ -462,26 +484,17 @@ namespace IONs {
     int PyramidalTiffReaderClass::getLevelCount() const {
         TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
         if (tiffFile == nullptr) return 0;
-        if (!TIFFSetDirectory(tiffFile, 0)) {
-            TIFFClose(tiffFile);
-            return 0;
-        }
-
-        uint16_t subIfdCount = 0;
-        toff_t* subIfdOffsets = nullptr;
-        if (TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets)) {
-            TIFFClose(tiffFile);
-            return 1 + static_cast<int>(subIfdCount);
-        }
+        const int levelCount = levelCountOfOpenFile(tiffFile);
         TIFFClose(tiffFile);
-        return 1;
+        return levelCount;
     }
 
     bool PyramidalTiffReaderClass::readRegion(
         int level,
         const cv::Rect& region,
         cv::Mat& output,
-        std::string& errorMessage
+        std::string& errorMessage,
+        int* fileLevelCount
     ) const {
         errorMessage.clear();
         output.release();
@@ -499,6 +512,10 @@ namespace IONs {
             errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
             return false;
         }
+
+        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
+        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
+        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
 
         const ReadRequest request{level, region};
         const bool success = readOpenedRegion(tiffPath, tiffFile, request, output, errorMessage);
