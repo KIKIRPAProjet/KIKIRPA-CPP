@@ -235,6 +235,8 @@ namespace IONs {
         temporaryPath.clear();
     }
 
+    // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
+    // incomplet, et writeBlock l'accepte tel quel.
     bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,
                                std::string& errorMessage) {
         errorMessage.clear();
@@ -255,8 +257,6 @@ namespace IONs {
         TiledTiffWriterClass writer;
         writer.setIccProfile(iccProfile);
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
-        // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
-        // incomplet, et writeBlock l'accepte tel quel.
         for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
             for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
                 const cv::Rect blockInRegion(left, top,

@@ -189,9 +189,11 @@ namespace IONs {
             return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, reducedOptions);
         }
 
+        // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
+        // celle de l'ancienne version, et le cache sera refait au prochain passage.
+        // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
+        // bloquant : la pyramide est alors écrite sans profil.
         bool createPyramid(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
-            // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
-            // celle de l'ancienne version, et le cache sera refait au prochain passage.
             const nlohmann::json fingerprint = sourceFingerprint(sourcePath);
             // La sonde décide, image par image, si le niveau 0 peut rester dans l'œuvre : voir
             // core/io/tile_pixel_reader.h.
@@ -204,8 +206,6 @@ namespace IONs {
             swapToDeclaredChannelOrder(image);   // BGR d'OpenCV -> RGB déclaré par le TIFF ; les dimensions et le
                                                  // type ne changent pas, entry les garde tels quels.
 
-            // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
-            // bloquant : la pyramide est alors écrite sans profil.
             PyramidalTiffOptions options;
             double scaleX = 1.0;
             double scaleY = 1.0;
