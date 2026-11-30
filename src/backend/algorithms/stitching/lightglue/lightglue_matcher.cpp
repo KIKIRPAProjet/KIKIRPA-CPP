@@ -92,13 +92,13 @@ namespace LightGlueNs {
         cv::Mat convertChannels(const cv::Mat& image, bool isGreyscale) {
             cv::Mat converted = image;
             if (isGreyscale && image.channels() == 3) {
-                cv::cvtColor(image, converted, cv::COLOR_BGR2GRAY);
+                cv::cvtColor(image, converted, cv::COLOR_RGB2GRAY);
             } else if (isGreyscale && image.channels() == 4) {
-                cv::cvtColor(image, converted, cv::COLOR_BGRA2GRAY);
+                cv::cvtColor(image, converted, cv::COLOR_RGBA2GRAY);
             } else if (!isGreyscale && image.channels() == 1) {
-                cv::cvtColor(image, converted, cv::COLOR_GRAY2BGR);
+                cv::cvtColor(image, converted, cv::COLOR_GRAY2RGB);
             } else if (!isGreyscale && image.channels() == 4) {
-                cv::cvtColor(image, converted, cv::COLOR_BGRA2BGR);
+                cv::cvtColor(image, converted, cv::COLOR_RGBA2RGB);
             }
             return converted;
         }
@@ -129,7 +129,11 @@ namespace LightGlueNs {
             finalImage.convertTo(finalImage, CV_32F, 1.0 / maximumValue);
 
             PreparedImage prepared;
-            prepared.blob = cv::dnn::blobFromImage(finalImage, 1.0, cv::Size(), cv::Scalar(), !isGreyscale, false);
+            // swapRB = false : convertChannels rend déjà du RGB, l'ordre que le modèle attend. Échanger ici
+            // redonnerait du BGR — sans effet aujourd'hui, où le modèle est en niveaux de gris (le blob n'a
+            // qu'un canal, et swapRB ne s'applique qu'à trois ou quatre), mais faux dès qu'un modèle couleur
+            // sera employé. Les pixels viennent de IONs::readTileLevel, donc en RGB depuis le 24/11/2026.
+            prepared.blob = cv::dnn::blobFromImage(finalImage, 1.0, cv::Size(), cv::Scalar(), false, false);
             prepared.scaleX = static_cast<float>(modelSize.width) / static_cast<float>(image.cols);
             prepared.scaleY = static_cast<float>(modelSize.height) / static_cast<float>(image.rows);
             return prepared;
