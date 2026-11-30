@@ -177,12 +177,16 @@ namespace IONs {
         // niveaux réduits, un peu plus du quart de ce qu'il pèserait. La demi-résolution est calculée ici exactement
         // comme le writer l'aurait faite, pour que le niveau 1 de la pyramide soit le même dans les deux cas.
         // `image` est libérée dès que possible : une seule image pleine résolution à la fois.
-        bool writePyramidFile(cv::Mat& image, const PyramidCacheEntry& entry, std::string& errorMessage) {
-            if (!entry.levelZeroInSource) return createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage);
+        bool writePyramidFile(cv::Mat& image, const PyramidCacheEntry& entry, const PyramidalTiffOptions& options,
+                              std::string& errorMessage) {
+            if (!entry.levelZeroInSource)
+                return createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage, options);
             cv::Mat reducedLevel;
             cv::resize(image, reducedLevel, cv::Size(), HALF_RESOLUTION, HALF_RESOLUTION, cv::INTER_AREA);
             image.release();
-            return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, DataNs::LEVEL_COUNT - 1);
+            PyramidalTiffOptions reducedOptions = options;
+            reducedOptions.levelCount = DataNs::LEVEL_COUNT - 1;
+            return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, reducedOptions);
         }
 
         bool createPyramid(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
@@ -200,8 +204,8 @@ namespace IONs {
             swapToDeclaredChannelOrder(image);   // BGR d'OpenCV -> RGB déclaré par le TIFF ; les dimensions et le
                                                  // type ne changent pas, entry les garde tels quels.
 
-            // Profil ICC de l'œuvre, reporté dans la pyramide écrite (les deux chemins ci-dessous). Un échec de
-            // lecture des métadonnées n'est pas bloquant : la pyramide est alors écrite sans profil.
+            // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
+            // bloquant : la pyramide est alors écrite sans profil.
             PyramidalTiffOptions options;
             double scaleX = 1.0;
             double scaleY = 1.0;
@@ -216,20 +220,7 @@ namespace IONs {
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
-            if (entry.levelZeroInSource) {
-                // Le niveau 0 sera lu dans l'image de l'œuvre : le cache ne garde que les niveaux réduits, un peu
-                // plus du quart de ce qu'il pèserait. La demi-résolution est calculée ici exactement comme le
-                // writer l'aurait faite, pour que le niveau 1 de la pyramide soit le même dans les deux cas.
-                cv::Mat reducedLevel;
-                cv::resize(image, reducedLevel, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
-                image.release();   // une seule image pleine résolution à la fois
-                options.levelCount = DataNs::LEVEL_COUNT - 1;
-                if (!createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, options))
-                    return false;
-            } else if (!createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage, options)) {
-                return false;
-            }
-            if (!writePyramidFile(image, entry, errorMessage)) return false;
+            if (!writePyramidFile(image, entry, options, errorMessage)) return false;
             return writeProvenance(entry.pyramidPath, fingerprint, errorMessage);
         }
 
