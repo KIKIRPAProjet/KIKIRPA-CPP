@@ -59,7 +59,8 @@ protected:
 TEST_F(ProjectSetupTestClass, CreatesBackendAcceptedJsonForThreeByTwoGrid) {
   const FrontendNs::Json script = model.createBackendScript();
   const FrontendNs::Json &importStep = script.at("pipeline").at("steps").at(0);
-  const FrontendNs::Json &phaseStep = script.at("pipeline").at("steps").at(1);
+  const FrontendNs::Json &overlapStep = script.at("pipeline").at("steps").at(1);
+  const FrontendNs::Json &phaseStep = script.at("pipeline").at("steps").at(2);
   EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
   EXPECT_EQ(script.at("project").at("grid").at("rows"), 3);
   EXPECT_EQ(script.at("project").at("grid").at("columns"), 2);
@@ -76,6 +77,8 @@ TEST_F(ProjectSetupTestClass, CreatesBackendAcceptedJsonForThreeByTwoGrid) {
             fs::absolute(root / "input" / "img_C0_R0.tif").string());
   EXPECT_EQ(tiles.at(5).at("row"), 2);
   EXPECT_EQ(tiles.at(5).at("column"), 1);
+  EXPECT_EQ(overlapStep.at("name"), "overlap-estimation");
+  EXPECT_DOUBLE_EQ(parameterValue(overlapStep, "overlap"), 0.2);
   EXPECT_EQ(phaseStep.at("name"), "phase-correlation");
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.2);
   EXPECT_EQ(parameterValue(phaseStep, "niveau"), 0);
