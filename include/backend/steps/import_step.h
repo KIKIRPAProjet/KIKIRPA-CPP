@@ -13,6 +13,9 @@ namespace StepsNs {
 
     using Json = nlohmann::json;
 
+    // Âge maximal par défaut, en jours, des pyramides gardées dans le cache (paramètre cacheMaxAgeDays).
+    constexpr int DEFAULT_CACHE_MAX_AGE_DAYS = 15;
+
     // Valeurs initiales des paramètres du step.
     struct ImportInput {
         std::string path = "images/";   // dossier contenant les images
@@ -27,7 +30,10 @@ namespace StepsNs {
         Json tiles = Json::array();
         // Âge maximal, en jours, des pyramides gardées dans le cache après un import réussi. 0 ou négatif : ne rien
         // supprimer sur l'âge. Les orphelines, dont l'image source a disparu, sont retirées dans tous les cas.
-        int cacheMaxAgeDays = 15;
+        int cacheMaxAgeDays = DEFAULT_CACHE_MAX_AGE_DAYS;
+        // Dossier de cache du projet (core/io/work_directory.h) : les pyramides vont dans <cacheDirectory>/pyramids.
+        // Vide : le cache par défaut du dossier de travail, <travail>/.cache/_default. Jamais à côté des images.
+        std::string cacheDirectory;
     };
 
     // Sortie du step.
@@ -45,7 +51,8 @@ namespace StepsNs {
     //     `columns` colonnes : le nom des fichiers n'est jamais exigé.
     // Dans les deux cas, l'identifiant d'une tuile est son rang dans l'ordre ligne par ligne, puis colonne par colonne
     // (0, 1, 2...), calculé par le step.
-    // Pour chaque image, il écrit un TIFF tuilé pyramidal <path>/.cache/pyramids/<nom>_<empreinte du chemin>_pyramid.tif
+    // Pour chaque image, il écrit un TIFF tuilé pyramidal <cacheDirectory>/pyramids/<nom>_<empreinte du chemin>_pyramid.tif
+    // (cacheDirectory vide : <travail>/.cache/_default, voir core/io/work_directory.h)
     // (voir core/io/pyramid_cache.h), ou réutilise celui qui a été produit à partir de la version actuelle de l'image
     // (par un import précédent ou par l'interface) ; les steps suivants lisent la tuile à partir de lui, pas de
     // l'image d'origine. Les voisines (gauche, droite, haut, bas) sont déduites des cases. Une seule image est en
@@ -57,7 +64,7 @@ namespace StepsNs {
     // d'exclusion à tenir. Un échec de ménage ne fait pas échouer l'import.
     //
     // Nom : "import".   Paramètres : path (string), format (string), columns (int), tiles (json),
-    //                               cacheMaxAgeDays (int).
+    //                               cacheMaxAgeDays (int), cacheDirectory (string).
     // Entrées : aucune.   Sortie : "Tiles" (clé "tiles").
     // getResult() : "tiles" (nombre de tuiles), "placement" ("list", "fileName" ou "nameOrder") et
     //               "removedCachedFiles" (fichiers retirés du cache à la fin), ou "error".
