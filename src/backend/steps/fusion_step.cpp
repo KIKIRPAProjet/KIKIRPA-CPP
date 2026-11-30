@@ -298,11 +298,13 @@ namespace StepsNs {
         configJson = stepConfig;
     }
 
-    // Sans outputDirectory, le dossier dépend des tuiles, que le step ne connaît que pendant execute() : l'empreinte
-    // suit alors les fichiers du dernier execute(). Un step qui n'a pas encore tourné (reprise dans un nouveau
-    // processus) n'a pas d'empreinte : son checkpoint est périmé et fusion est refait.
+    // À la réouverture, les tuiles restaurées permettent de retrouver le dossier automatique sans refaire la fusion.
     Json FusionStepClass::externalInputsFingerprint() const {
-        const fs::path configuredDirectory = configuredOutputDirectory(configJson);
+        fs::path configuredDirectory = configuredOutputDirectory(configJson);
+        if (configuredDirectory.empty() && dataStore && dataStore->has("tiles")) {
+            const auto& tiles = dataStore->get<DataNs::TileList>("tiles");
+            if (!tiles.empty()) configuredDirectory = resolveOutputDirectory(configJson, tiles);
+        }
         const DataNs::Mosaic mosaic = configuredDirectory.empty() ? output.value
                                                                   : makeMosaicPaths(configuredDirectory, {});
         if (mosaic.imagePath.empty()) return Json();

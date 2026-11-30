@@ -42,6 +42,8 @@ namespace CheckpointNs {
             // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres et même
             // empreinte des entrées externes (externalInputsFingerprint) qu'à la sauvegarde.
             bool valid(size_t stepIndex, const StepNs::StepClass& step) const;
+            // Ancien manifest sans compte rendu : le résultat du step reste un objet vide.
+            void loadResult(size_t stepIndex, StepNs::StepClass& step) const;
 
             // Recharge dans le dataStore la sortie `key` de type `dataType` sauvegardée par le step `stepIndex`.
             // Lève std::runtime_error si le checkpoint est illisible.

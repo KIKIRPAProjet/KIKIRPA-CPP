@@ -9,6 +9,7 @@
 #include <QMutex>
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -30,6 +31,8 @@ class PipelineWorkerClass : public QObject {
     public slots:
         // Construit et lance le pipeline à partir du script JSON fourni.
         void runPipeline(const QString& scriptJsonText, const QString& startFromStep = QString(), bool skipCompletedSteps = true, bool isResume = false);
+        // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
+        void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
         // Demande l'arrêt d'urgence du pipeline en cours.
         void requestCancel();
@@ -46,6 +49,8 @@ class PipelineWorkerClass : public QObject {
         void mosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
         void resultsReady(const PipelineResults& results);
+        void savedPreviewReady(const QImage& image);
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage);
 
     private:
         // Parse et valide la configuration avant exécution.
@@ -57,6 +62,8 @@ class PipelineWorkerClass : public QObject {
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        std::size_t restoreResults();
+        void publishRestoredResults();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;

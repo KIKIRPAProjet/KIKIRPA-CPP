@@ -53,6 +53,7 @@ private:
     void applyStyleSheet();
     void setupProjectGridConnections();
     void setupPipelineConnections();
+    void setupSavedResultsConnections();
     void setupHomePageConnections();
     void setupMenuConnections();
     void setupPageConnections();
@@ -76,6 +77,7 @@ private:
                                  const QImage &referenceImage, const QImage &tileImage);
     void setMode(int mode);
     void refreshProjectInfo();
+    void refreshResultNavigation();
     void invalidatePipelineResults();
     void saveProject();
     bool saveProjectToFile();
@@ -85,6 +87,9 @@ private:
     bool projectModified = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    bool hasResultTiles = false;
+    bool hasSeamResults = false;
+    bool hasFinalMosaic = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
     void requestRun(int firstStep);

@@ -349,12 +349,57 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     bool success = false;
     std::string executionError;
     try {
+        if (isResume) {
+            const std::size_t restoredCount = restoreResults();
+            auto state = pipeline->getRunState();
+            // Un fichier supprimé après le dernier run doit faire recalculer son step, pas bloquer la reprise.
+            state.completedSteps.resize(restoredCount);
+            pipeline->setRunState(state);
+        }
         success = pipeline->run(logger);
     } catch (const std::exception& exception) {
         executionError = exception.what();
     }
 
     processExecutionResult(success, executionError);
+}
+
+void PipelineWorkerClass::publishRestoredResults() {
+    const QImage preview = generatePreviewImage();
+    const auto& dataStore = pipeline->getDataStore();
+    if (dataStore.has("mosaic")) {
+        const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+        if (std::filesystem::is_regular_file(mosaic.imagePath))
+            emit mosaicFileReady(QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
+    }
+    emit resultsReady(collectResults(preview.size()));
+    emit savedPreviewReady(preview);
+}
+
+std::size_t PipelineWorkerClass::restoreResults() {
+    const std::size_t count = pipeline->restoreCompletedCheckpoints([this](const std::string& message) {
+        const QString text = QString::fromStdString(message);
+        emit logMessageReceived(text, extractSeverity(text));
+    });
+    publishRestoredResults();
+    const auto total = static_cast<int>(pipeline->getSteps().size());
+    emit progressChanged(static_cast<int>(count) * 100 / qMax(1, total));
+    return count;
+}
+
+void PipelineWorkerClass::loadSavedResults(const QString& scriptJsonText) {
+    try {
+        auto restored = std::make_unique<PipelineNs::PipelineClass>(
+            PipelineNs::buildPipeline(nlohmann::json::parse(scriptJsonText.toStdString())));
+        {
+            QMutexLocker locker(&pipelineMutex);
+            pipeline = std::move(restored);
+        }
+        const std::size_t count = restoreResults();
+        emit savedResultsLoaded(true, count > 0 && count == pipeline->getSteps().size(), QString());
+    } catch (const std::exception& exception) {
+        emit savedResultsLoaded(false, false, QString::fromUtf8(exception.what()));
+    }
 }
 
 QImage PipelineWorkerClass::generatePreviewImage() {

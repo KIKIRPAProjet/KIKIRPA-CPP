@@ -45,6 +45,9 @@ namespace PipelineNs {
             // de redémarrer plus tôt. Lève std::invalid_argument si startFromStep est inconnu ou situé après le premier
             // step à refaire. Les messages vont à `log` ; sans `log`, seuls les échecs vont sur std::cerr.
             bool run(const Logger& log = {});
+            // Recharge le préfixe terminé et lisible sans exécuter de step ni modifier les fichiers du run.
+            // Une sortie illisible arrête la lecture ; les résultats des steps précédents restent consultables.
+            size_t restoreCompletedCheckpoints(const Logger& log = {});
 
             // Demande une pause, prise en compte entre deux steps (le step en cours va jusqu'au bout). Thread-safe.
             void requestPause() { pauseRequested->store(true); }

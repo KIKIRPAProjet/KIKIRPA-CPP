@@ -1,8 +1,6 @@
 // src/frontend/project_resume_summary.cpp
 #include "project_serializer.h"
 
-#include "core/checkpoint/checkpoint.h"
-#include "core/io/unicode_path.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 
@@ -36,24 +34,23 @@ nlohmann::json latestScript(const ProjectData &project)
     return script;
 }
 
-void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummary &summary)
+void inspectSteps(PipelineNs::PipelineClass &pipeline, ProjectResumeSummary &summary)
 {
     const auto &state = pipeline.getRunState();
     summary.runStatus = QString::fromStdString(nlohmann::json(state.status).get<std::string>());
-    CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(state.checkpointDirectory));
-    bool invalidPrefix = false;
     const auto &steps = pipeline.getSteps();
+    summary.restoredStepCount = static_cast<int>(pipeline.restoreCompletedCheckpoints([](const std::string&) {}));
+    summary.totalStepCount = static_cast<int>(steps.size());
+    summary.isComplete = !steps.empty() && summary.restoredStepCount == summary.totalStepCount;
     for (std::size_t index = 0; index < steps.size(); ++index) {
         const std::string name = steps[index]->getConfigJson().at("name");
         const QString label = QString::fromStdString(name);
-        if (index >= state.completedSteps.size() || state.completedSteps[index] != name) {
-            summary.neverRunSteps.append(label);
-            invalidPrefix = true;
-        } else if (!invalidPrefix && checkpoint.valid(index, *steps[index])) {
+        if (index < static_cast<std::size_t>(summary.restoredStepCount)) {
             summary.upToDateSteps.append(label);
+        } else if (index >= state.completedSteps.size() || state.completedSteps[index] != name) {
+            summary.neverRunSteps.append(label);
         } else {
             summary.stepsToVerify.append(label);
-            invalidPrefix = true;
         }
     }
 }
@@ -74,9 +71,10 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
     if (!output.isDir() || !output.isWritable())
         summary.issues.append(QStringLiteral("Dossier de sortie inaccessible : %1").arg(projectData.outputDirectory));
     try {
-        const auto pipeline = PipelineNs::buildPipeline(latestScript(projectData));
+        summary.backendScript = latestScript(projectData);
+        auto pipeline = PipelineNs::buildPipeline(summary.backendScript);
         inspectSteps(pipeline, summary);
-        summary.canResume = summary.issues.isEmpty();
+        summary.canResume = summary.issues.isEmpty() && !summary.isComplete;
     } catch (const std::exception &exception) {
         summary.issues.append(QString::fromUtf8(exception.what()));
     }
@@ -85,8 +83,10 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
 
 QString ProjectResumeSummary::text() const
 {
-    return QStringLiteral("État : %1\nÀ jour : %2\nÀ recalculer : %3\nNon terminées : %4\n%5")
-        .arg(runStatus, upToDateSteps.join(QStringLiteral(", ")),
+    return QStringLiteral("État : %1\nRésultats disponibles : %2/%3\nÀ jour : %4\nÀ recalculer : %5\nNon terminées : %6\n%7")
+        .arg(isComplete ? QStringLiteral("Terminé — ouverture sans recalcul") : runStatus)
+        .arg(restoredStepCount).arg(totalStepCount)
+        .arg(upToDateSteps.join(QStringLiteral(", ")),
              stepsToVerify.join(QStringLiteral(", ")), neverRunSteps.join(QStringLiteral(", ")),
              issues.join(QLatin1Char('\n')));
 }

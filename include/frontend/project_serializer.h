@@ -24,6 +24,10 @@ struct ProjectResumeSummary
     QStringList neverRunSteps;
     QStringList issues;
     QString runStatus;
+    nlohmann::json backendScript; // configuration accompagnée de l'état le plus récent de run.json
+    int restoredStepCount = 0;
+    int totalStepCount = 0;
+    bool isComplete = false;
     bool canResume = false;
     QString text() const;
 };

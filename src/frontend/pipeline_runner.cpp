@@ -88,6 +88,7 @@ void PipelineRunnerClass::setupProgressConnections() {
 void PipelineRunnerClass::setupStateConnections() {
     connect(worker, &PipelineWorkerClass::mosaicFileReady, this, &PipelineRunnerClass::mosaicFileReady);
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
+    connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
     // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
     connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name) {
         running = false;
@@ -134,7 +135,7 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
 }
 
 void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
-    if (running) {
+    if (isBusy()) {
         emit statusChanged(tr("Une exécution du pipeline est déjà en cours."));
         return;
     }
@@ -161,6 +162,33 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
         worker->runPipeline(script, startStep, true, isResume);
     });
 
+    workerThread->start();
+}
+
+void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText, bool resumeAfterLoad) {
+    if (isBusy()) return;
+    cleanUpThread();
+    scriptJson = scriptJsonText;
+    startFromStepName.clear();
+    loadingSavedResults = true;
+    paused = false;
+    emit pausedStateChanged(false);
+    workerThread = new QThread(this);
+    worker = new PipelineWorkerClass();
+    worker->moveToThread(workerThread);
+    setupProgressConnections();
+    setupStateConnections();
+    connect(worker, &PipelineWorkerClass::savedResultsLoaded, this,
+            [this, resumeAfterLoad](bool success, bool complete, const QString& error) {
+        loadingSavedResults = false;
+        cleanUpThread();
+        emit savedResultsLoaded(success, complete, error);
+        if (success && resumeAfterLoad && !complete) startRun(1, true);
+    });
+    connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
+        worker->loadSavedResults(scriptJsonText);
+    });
+    emit statusChanged(tr("Chargement des résultats enregistrés sans recalcul…"));
     workerThread->start();
 }
 

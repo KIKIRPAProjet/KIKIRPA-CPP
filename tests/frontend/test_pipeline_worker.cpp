@@ -5,6 +5,8 @@
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
+#include "mainwindow.h"
+#include "artworkcanvas.h"
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
@@ -26,6 +28,10 @@
 #include <QtCore/qglobal.h>
 #include <QtGui/QImage>
 #include <QtWidgets/QApplication>
+#include <QDialog>
+#include <QPushButton>
+#include <QSettings>
+#include <QTemporaryDir>
 
 #include <atomic>
 #include <chrono>
@@ -33,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <map>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -153,8 +160,207 @@ namespace {
             fs::path outputDirectory;
             fs::path checkpointDirectory;
 
+            ProjectData saveAndReopen(const Json& script) {
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
+                ProjectGrid::State grid;
+                grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
+                const QString output = QString::fromStdString(IONs::pathToUtf8(outputDirectory));
+                EXPECT_TRUE(ProjectSerializer::saveToFile(path, QStringLiteral("Saved"), output,
+                                                         LAST_STEP_INDEX, grid, nullptr, script));
+                ProjectData project;
+                EXPECT_TRUE(ProjectSerializer::loadFromFile(path, &project));
+                return project;
+            }
+
+            std::map<fs::path, fs::file_time_type> fileTimes() const {
+                std::map<fs::path, fs::file_time_type> times;
+                for (const auto& entry : fs::recursive_directory_iterator(rootDirectory))
+                    if (entry.is_regular_file()) times.emplace(entry.path(), entry.last_write_time());
+                return times;
+            }
+
     };
 
+}
+
+TEST_F(PipelineWorkerTestClass, ReopenCompletedProjectRestoresResultsWithoutRunningOrWriting) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    PipelineResults expected;
+    QImage expectedPreview;
+    QObject::connect(&initial, &PipelineWorkerClass::resultsReady,
+                     [&](const PipelineResults& results) { expected = results; });
+    QObject::connect(&initial, &PipelineWorkerClass::pipelineFinished,
+                     [&](bool success, const QString&, const QImage& preview) {
+        EXPECT_TRUE(success);
+        expectedPreview = preview;
+    });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_FALSE(expected.pairs.isEmpty());
+    const auto project = saveAndReopen(script);
+    const auto before = fileTimes();
+    const auto summary = ProjectSerializer::summarize(project);
+    ASSERT_TRUE(summary.isComplete) << summary.text().toStdString();
+    EXPECT_FALSE(summary.canResume);
+    EXPECT_EQ(summary.restoredStepCount, TOTAL_PIPELINE_STEPS);
+    PipelineRunnerClass reopened;
+    bool loaded = false;
+    bool started = false;
+    bool receivedResults = false;
+    bool receivedPreview = false;
+    QEventLoop loop;
+    QObject::connect(&reopened, &PipelineRunnerClass::runStarted, [&]() { started = true; });
+    QObject::connect(&reopened, &PipelineRunnerClass::resultsReady, [&](const PipelineResults& results) {
+        receivedResults = true;
+        ASSERT_FALSE(results.pairs.isEmpty());
+        EXPECT_FALSE(results.seams.isEmpty());
+        EXPECT_EQ(results.tiles.size(), 2);
+        EXPECT_EQ(results.pairs.front().pointsInA, expected.pairs.front().pointsInA);
+        EXPECT_EQ(results.pairs.front().status, expected.pairs.front().status);
+        EXPECT_EQ(results.pairs.front().statusReason, expected.pairs.front().statusReason);
+        EXPECT_EQ(results.pairs.front().nccScore, expected.pairs.front().nccScore);
+        EXPECT_EQ(results.seams.lines, expected.seams.lines);
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::savedPreviewReady,
+                     [&](const QImage& image) { receivedPreview = true; EXPECT_EQ(image, expectedPreview); });
+    QObject::connect(&reopened, &PipelineRunnerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString& error) {
+        loaded = true;
+        EXPECT_TRUE(success) << error.toStdString();
+        EXPECT_TRUE(complete);
+        loop.quit();
+    });
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()), true);
+    EXPECT_TRUE(reopened.isBusy());
+    loop.exec();
+    EXPECT_TRUE(loaded);
+    EXPECT_TRUE(receivedResults && receivedPreview);
+    EXPECT_FALSE(started);
+    EXPECT_FALSE(reopened.isBusy());
+    EXPECT_EQ(fileTimes(), before);
+}
+
+TEST_F(PipelineWorkerTestClass, ReopenPartialProjectLoadsPairsBeforeResumingRemainingSteps) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    QObject::connect(&initial, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { if (step == 3) initial.requestPause(); });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    ASSERT_FALSE(summary.isComplete);
+    ASSERT_TRUE(summary.canResume) << summary.text().toStdString();
+    ASSERT_EQ(summary.restoredStepCount, 3);
+    PipelineWorkerClass reopened;
+    bool loaded = false;
+    QObject::connect(&reopened, &PipelineWorkerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString&) { loaded = success && !complete; });
+    QObject::connect(&reopened, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
+        EXPECT_FALSE(results.pairs.isEmpty());
+    });
+    const auto before = fileTimes();
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+    EXPECT_TRUE(loaded);
+    EXPECT_EQ(fileTimes(), before);
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{4, 5, 6}));
+    EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+}
+
+TEST_F(PipelineWorkerTestClass, MissingCheckpointOutputRestoresPrefixAndRecalculatesFromDamagedStep) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    ASSERT_FALSE(summary.isComplete);
+    ASSERT_TRUE(summary.canResume);
+    EXPECT_EQ(summary.restoredStepCount, 1);
+    PipelineWorkerClass reopened;
+    bool loadedPrefix = false;
+    QObject::connect(&reopened, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
+        loadedPrefix = loadedPrefix || (results.tiles.size() == 2 && results.pairs.isEmpty());
+    });
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+    EXPECT_TRUE(loadedPrefix);
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{2, 3, 4, 5, 6}));
+}
+
+TEST_F(PipelineWorkerTestClass, AsyncReopenPublishesPartialResultsBeforeStartingRequestedResume) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    QObject::connect(&initial, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { if (step == 3) initial.requestPause(); });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    ASSERT_TRUE(summary.canResume);
+    PipelineRunnerClass reopened;
+    bool loaded = false;
+    bool started = false;
+    bool finished = false;
+    QEventLoop loop;
+    QObject::connect(&reopened, &PipelineRunnerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString&) { loaded = success && !complete; });
+    QObject::connect(&reopened, &PipelineRunnerClass::runStarted, [&]() {
+        EXPECT_TRUE(loaded);
+        started = true;
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::runFinished, [&]() { finished = true; loop.quit(); });
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()), true);
+    loop.exec();
+    EXPECT_TRUE(loaded && started && finished);
+    EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+}
+
+TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesResume) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    saveAndReopen(script);
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    ASSERT_NE(runner, nullptr);
+    bool loaded = false;
+    bool dialogChecked = false;
+    QEventLoop loop;
+    QObject::connect(runner, &PipelineRunnerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString&) { loaded = success && complete; loop.quit(); });
+    QTimer chooseOpen;
+    QObject::connect(&chooseOpen, &QTimer::timeout, [&]() {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        for (auto* button : dialog->findChildren<QPushButton*>()) {
+            if (button->text() == QStringLiteral("Ouvrir et reprendre")) EXPECT_TRUE(button->isHidden());
+            if (button->text() == QStringLiteral("Ouvrir")) {
+                dialogChecked = true;
+                chooseOpen.stop();
+                button->click();
+            }
+        }
+    });
+    chooseOpen.start(1);
+    const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
+    ASSERT_TRUE(QMetaObject::invokeMethod(&window, "applyLoadedProject", Qt::QueuedConnection, Q_ARG(QString, path)));
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    loop.exec();
+    EXPECT_TRUE(dialogChecked);
+    ASSERT_TRUE(loaded);
+    auto* canvas = window.findChild<ArtworkCanvas*>();
+    ASSERT_NE(canvas, nullptr);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    for (int mode = 3; mode <= LAST_STEP_INDEX; ++mode) {
+        auto* button = window.findChild<QPushButton*>(QStringLiteral("mode%1").arg(mode));
+        ASSERT_NE(button, nullptr);
+        EXPECT_TRUE(button->isEnabled());
+    }
 }
 
 // 1. Exécution complète : started, stepStarted, stepCompleted, progressChanged (100%), pipelineFinished (succès + mosaïque)
@@ -562,6 +768,10 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)
+    // L'ouverture d'un projet de test ne doit pas modifier les projets récents de l'utilisateur.
+    QTemporaryDir settingsDirectory;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

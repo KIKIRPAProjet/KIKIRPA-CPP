@@ -219,6 +219,7 @@ void MainWindow::setupProjectGridConnections()
 
 void MainWindow::setupPipelineConnections()
 {
+    setupSavedResultsConnections();
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
                 pipelineResultsStale = false;
@@ -233,6 +234,8 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
                 mosaicFilePath.clear();
+                hasFinalMosaic = false;
+                refreshResultNavigation();
                 projectGrid->cancelBackgroundPyramidGeneration();
             });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
@@ -270,10 +273,38 @@ void MainWindow::setupPipelineConnections()
             this, [this](const QImage &image) {
                 if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
                     canvas->setMosaicPreview(image);
+                    hasFinalMosaic = !image.isNull();
+                    refreshResultNavigation();
                     setMode(kModeExport); // Image finale : forcera l'affichage de l'image
                     updateStatus(tr("Mosaïque finale générée."));
                     // L'export est accessible via le bouton "Exporter…" dans la barre supérieure.
                 }
+    });
+}
+
+void MainWindow::setupSavedResultsConnections()
+{
+    connect(pipelineRunner, &PipelineRunnerClass::savedPreviewReady, this, [this](const QImage &image) {
+        if (!pipelineResultsStale)
+            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setMosaicPreview(image);
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, this,
+            [this](bool success, bool complete, const QString &error) {
+        if (pipelineResultsStale)
+            return;
+        const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        workspaceUI->topToolbars()->setExportVisible(hasFinalMosaic);
+        refreshResultNavigation();
+        if (auto *button = workspaceUI->workspace()->findChild<QPushButton *>(
+                QStringLiteral("mode%1").arg(currentMode)); button && !button->isEnabled()) {
+            switchingProject = true;
+            setMode(1);
+            switchingProject = false;
+        }
+        updateStatus(success ? (complete ? tr("Projet terminé : résultats chargés sans recalcul.")
+                                        : tr("Résultats disponibles chargés. Le calcul peut être repris."))
+                             : tr("Chargement des résultats impossible : %1").arg(error));
     });
 }
 
@@ -559,18 +590,26 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
     if (pipelineResultsStale)
         return;
     m_pairs = results.pairs;
+    hasResultTiles = !results.tiles.isEmpty();
+    hasSeamResults = !results.seams.isEmpty();
     m_currentPairIndex = 0;
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs);
     }
     refreshPairViews();
+    refreshResultNavigation();
 }
 
 void MainWindow::invalidatePipelineResults()
 {
     pipelineResultsStale = true;
+    hasResultTiles = false;
+    hasSeamResults = false;
+    hasFinalMosaic = false;
+    workspaceUI->topToolbars()->setExportVisible(false);
     m_pairs.clear();
+    refreshResultNavigation();
     m_currentPairIndex = 0;
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setSeamLines(SeamLines());
@@ -587,9 +626,13 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
                                       const QString &selectedOutputDirectory,
                                       const QStringList &newTilePaths)
 {
+    if (pipelineRunner->isBusy())
+        return;
     if (!confirmDiscardUnsavedChanges())
         return;
     switchingProject = true;
+    pipelineResultsStale = false;
+    hasFinalMosaic = false;
     mosaicFilePath.clear();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
@@ -624,7 +667,7 @@ void MainWindow::applyLoadedProject(const QString &path)
 {
     if (!confirmDiscardUnsavedChanges())
         return;
-    if (pipelineRunner->isRunning()) {
+    if (pipelineRunner->isBusy()) {
         updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
         return;
     }
@@ -684,6 +727,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     auto *resumeBtn = new QPushButton(tr("Ouvrir et reprendre"), &dialog);
     resumeBtn->setCursor(Qt::PointingHandCursor);
     resumeBtn->setEnabled(summary.canResume);
+    resumeBtn->setVisible(!summary.isComplete);
     if (summary.canResume) {
         resumeBtn->setProperty("primary", true);
     }
@@ -710,6 +754,8 @@ void MainWindow::applyLoadedProject(const QString &path)
         return;
     
     switchingProject = true;
+    pipelineResultsStale = false;
+    hasFinalMosaic = false;
     mosaicFilePath.clear();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
@@ -733,14 +779,12 @@ void MainWindow::applyLoadedProject(const QString &path)
         projectCreated, projectPath, projectName, projectGrid->state().tilePaths.size());
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
-    if (resume) {
-        pipelineRunner->setScriptJson(QString::fromStdString(projectData.backendScript.dump()));
-        pipelineRunner->setStartFromStepName(QString());
-        pipelineRunner->startRun(1, true);
-    }
     switchingProject = false;
     projectModified = false;
     refreshWindowTitle();
+    // Même « Ouvrir » recharge les données calculées ; seule la reprise exécute les étapes restantes.
+    if (!summary.backendScript.is_null())
+        pipelineRunner->loadSavedResults(QString::fromStdString(summary.backendScript.dump()), resume);
 }
 
 void MainWindow::openCurrentProjectFromHome()
@@ -861,15 +905,25 @@ void MainWindow::refreshProjectInfo()
 
     const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
     const QString lockedTip = hasTiles ? QString() : tr("Importez d'abord un dossier de tuiles");
-    for (int m = 2; m <= 5; ++m) {
-        if (auto *btn = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("mode%1").arg(m))) {
-            btn->setEnabled(hasTiles);
-            btn->setToolTip(lockedTip);
-        }
+    if (auto *btn = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("mode2"))) {
+        btn->setEnabled(hasTiles);
+        btn->setToolTip(lockedTip);
     }
+    refreshResultNavigation();
     if (auto *runBtn = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("runPipelineButton"))) {
         runBtn->setEnabled(hasTiles);
         runBtn->setToolTip(lockedTip);
+    }
+}
+
+void MainWindow::refreshResultNavigation()
+{
+    const bool available[] = {!m_pairs.isEmpty(), hasSeamResults, hasResultTiles, hasFinalMosaic};
+    for (int mode = 3; mode <= 6; ++mode) {
+        if (auto *button = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("mode%1").arg(mode))) {
+            button->setEnabled(available[mode - 3]);
+            button->setToolTip(available[mode - 3] ? QString() : tr("Aucun résultat calculé disponible pour cette page."));
+        }
     }
 }
 
@@ -1100,7 +1154,7 @@ QString MainWindow::generatePipelineScript(int firstStep) const
 
 void MainWindow::requestRun(int firstStep)
 {
-    if (pipelineRunner->isRunning()) {
+    if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
     }
