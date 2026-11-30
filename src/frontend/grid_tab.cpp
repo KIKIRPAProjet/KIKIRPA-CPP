@@ -5,8 +5,18 @@
 #include "mainwindow.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "pipeline_runner.h"
+
+#include "core/io/pyramid_cache.h"
+#include "core/io/unicode_path.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <system_error>
+#include <vector>
+#include <QLocale>
+#include <QMessageBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -24,6 +34,25 @@ constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
 constexpr double kMaxUncertainty = 1000000.0;
 constexpr int kUncertaintyDecimals = 3;
+
+// Place occupée par un dossier de cache. Boucle explicite, et non « for (… : directory_iterator(…, errorCode)) » :
+// l'error_code ne couvre que la construction, et l'incrément, lui, **lève**. Une erreur d'énumération remonterait
+// donc en std::filesystem_error dans un slot Qt, qui ne rattrape pas les exceptions.
+std::uintmax_t pyramidCacheSize(const std::filesystem::path &cacheDirectory, std::error_code &errorCode)
+{
+    std::uintmax_t total = 0;
+    std::error_code entryError;
+    auto entry = std::filesystem::directory_iterator(cacheDirectory, errorCode);
+    for (const auto end = std::filesystem::directory_iterator(); !errorCode && entry != end;
+         entry.increment(errorCode)) {
+        // file_size rend (uintmax_t)-1 en cas d'erreur : sans ce test, un fichier illisible ferait un
+        // total absurde, annoncé à l'utilisateur dans la question.
+        if (!entry->is_regular_file(entryError) || entryError) continue;
+        const std::uintmax_t size = entry->file_size(entryError);
+        if (!entryError) total += size;
+    }
+    return total;
+}
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -63,6 +92,7 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     gridLayout->addWidget(createGridCaptureGroup(m_gridTabPage));
 
     createReferenceActions(gridLayout);
+    createCacheActions(gridLayout);
     gridLayout->addStretch();
 
     setWidget(m_gridTabPage);
@@ -103,6 +133,121 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
     layout->addWidget(m_validateGridButton);
+}
+
+/**
+ * Construit le bouton qui vide le cache des pyramides du projet.
+ */
+void GridTab::createCacheActions(QVBoxLayout *layout)
+{
+    m_freeCacheButton = FrontendUtils::makeButton(tr("Libérer l'espace du cache"), m_gridTabPage);
+    layout->addWidget(m_freeCacheButton);
+}
+
+/**
+ * Vide le cache des pyramides du projet, après avoir annoncé la place récupérée et demandé confirmation.
+ * Les pyramides sont des données dérivées : elles sont reconstruites au prochain calcul ou à la prochaine
+ * ouverture du projet. Rien n'est supprimé pendant un calcul : ce serait provoquer une course avec le pipeline,
+ * qui lit ces fichiers.
+ */
+bool GridTab::warnIfCacheIsInUse()
+{
+    if (m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning()) {
+        QMessageBox::information(this, tr("Calcul en cours"),
+                                 tr("Attendez la fin du calcul avant de supprimer le cache."));
+        return true;
+    }
+    // Le pipeline n'est pas le seul à se servir du cache : l'interface y écrit elle aussi, en arrière-plan,
+    // dès qu'une grille est chargée. Purger pendant cette tâche supprimerait des fichiers en cours d'écriture.
+    if (m_projectGrid->isGeneratingPyramids()) {
+        QMessageBox::information(this, tr("Préparation en cours"),
+                                 tr("Les vignettes sont en cours de préparation. Réessayez quand elle sera "
+                                    "terminée."));
+        return true;
+    }
+    return false;
+}
+
+void GridTab::updateCacheButtonState()
+{
+    const bool pipelineRunning =
+        m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning();
+    m_freeCacheButton->setEnabled(!pipelineRunning && !m_projectGrid->isGeneratingPyramids() &&
+                                  !m_projectGrid->state().tileDirectory.isEmpty());
+}
+
+void GridTab::freePyramidCache()
+{
+    // Le bouton grisé ne suffit pas : c'est de la signalisation, pas une garantie. L'état du bouton peut
+    // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
+    if (warnIfCacheIsInUse()) return;
+
+    const ProjectGrid::State &projectState = m_projectGrid->state();
+    if (projectState.tileDirectory.isEmpty()) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Aucun projet ouvert."));
+        return;
+    }
+    // Un projet peut avoir importé des tuiles de plusieurs dossiers, et chaque pyramide vit à côté de son
+    // image : il y a donc un cache par dossier, et tileDirectory ne nomme que le dernier importé.
+    const std::vector<std::filesystem::path> cacheDirectories =
+        FrontendUtils::projectCacheDirectories(projectState.tileDirectory, projectState.tilePaths);
+
+    // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
+    std::uintmax_t total = 0;
+    std::error_code errorCode;
+    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
+        // exists efface l'error_code dès qu'il sait répondre : un code posé ici veut dire « statut inconnu »
+        // (partage réseau disparu, droits refusés), et non « pas de cache ». Passer outre reviendrait à annoncer
+        // un total amputé d'un dossier, sans le dire — et un dossier lisible suivant effacerait même le code.
+        std::error_code existsError;
+        const bool directoryIsThere = std::filesystem::exists(cacheDirectory, existsError);
+        if (existsError) {
+            errorCode = existsError;
+            break;
+        }
+        if (!directoryIsThere) continue;
+        total += pyramidCacheSize(cacheDirectory, errorCode);
+        if (errorCode) break;
+    }
+    if (errorCode) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("Le cache n'a pas pu être parcouru : %1")
+                                 .arg(QString::fromStdString(errorCode.message())));
+        return;
+    }
+    if (total == 0) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Le cache est déjà vide."));
+        return;
+    }
+
+    const QString question = tr("Supprimer %1 de pyramides en cache ? Elles seront reconstruites au prochain "
+                                "calcul ou à la prochaine ouverture du projet.")
+                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)));
+    if (QMessageBox::question(this, tr("Libérer l'espace"), question) != QMessageBox::Yes)
+        return;
+
+    // Encore une fois, et c'est celle qui compte : la boîte de confirmation fait tourner la boucle
+    // d'événements, donc un calcul ou une préparation a pu démarrer pendant que la question était à l'écran.
+    if (warnIfCacheIsInUse()) return;
+
+    bool enumerationFailed = false;
+    std::size_t removed = 0;
+    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
+        bool directoryFailed = false;
+        removed += IONs::removeAllPyramids(cacheDirectory, &directoryFailed);
+        enumerationFailed = enumerationFailed || directoryFailed;
+    }
+    // Un parcours interrompu ne doit pas être annoncé comme un ménage terminé : il reste des fichiers, et
+    // c'est un deuxième appui sur le bouton qui les emportera.
+    if (enumerationFailed) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%n fichier(s) supprimé(s), mais le cache n'a pas pu être parcouru en entier. "
+                                "Réessayez pour supprimer le reste.",
+                                "", static_cast<int>(removed)));
+        return;
+    }
+    QMessageBox::information(this, tr("Libérer l'espace"),
+                             tr("%n fichier(s) supprimé(s) du cache.", "", static_cast<int>(removed)));
 }
 
 /**
@@ -226,6 +371,20 @@ void GridTab::setupConnections()
             m_projectGrid, &ProjectGrid::compareReferenceImage);
     connect(m_validateGridButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::validateGrid);
+    connect(m_freeCacheButton, &QPushButton::clicked, this, &GridTab::freePyramidCache);
+
+    // L'état de la grille ne change pas quand un calcul démarre : sans ces quatre signaux, le bouton
+    // resterait actif pendant tout le run.
+    if (m_mainWindow->pipelineRunner != nullptr) {
+        for (void (PipelineRunnerClass::*signal)() :
+             {&PipelineRunnerClass::runStarted, &PipelineRunnerClass::runFinished,
+              &PipelineRunnerClass::runCancelled})
+            connect(m_mainWindow->pipelineRunner, signal, this, &GridTab::updateCacheButtonState);
+        connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
+                [this](bool) { updateCacheButtonState(); });
+    }
+    // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
+    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
@@ -316,6 +475,9 @@ void GridTab::updateReferenceLabel(const ProjectGrid::State &gridState)
 
 void GridTab::updateState(const ProjectGrid::State &gridState)
 {
+    // Pas de suppression pendant un calcul : le pipeline lit ces mêmes fichiers.
+    updateCacheButtonState();
+
     updateParameters(gridState);
     updateSummary(gridState);
 }

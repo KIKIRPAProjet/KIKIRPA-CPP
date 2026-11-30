@@ -39,7 +39,10 @@ namespace IONs {
         }
 
         // Dimensions, canaux, bits par canal, origine en haut à gauche, canaux entrelacés (RGBRGB et non RRRGGGBBB),
-        // modèle colorimétrique, compression LZW et taille des blocs. TIFFSetField renvoie 0 en cas d'échec.
+        // modèle colorimétrique, compression Deflate avec prédicteur horizontal et taille des blocs.
+        // Le prédicteur est un champ du codec : libtiff le refuse s'il arrive avant TIFFTAG_COMPRESSION.
+        // Sans lui, sur du 16 bits bruité, la compression fait grossir le fichier (mesuré : +19 % en LZW seul).
+        // TIFFSetField renvoie 0 en cas d'échec.
         bool setBaseFields(TIFF* tiffFile, const cv::Mat& levelImage, std::string& errorMessage) {
             const auto channels = static_cast<uint16_t>(levelImage.channels());
             const auto bitsPerSample = static_cast<uint16_t>(levelImage.elemSize1() * BITS_PER_BYTE);
@@ -51,7 +54,8 @@ namespace IONs {
                 !TIFFSetField(tiffFile, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) ||
                 !TIFFSetField(tiffFile, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) ||
                 !TIFFSetField(tiffFile, TIFFTAG_PHOTOMETRIC, photometric) ||
-                !TIFFSetField(tiffFile, TIFFTAG_COMPRESSION, COMPRESSION_LZW) ||
+                !TIFFSetField(tiffFile, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE) ||
+                !TIFFSetField(tiffFile, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL) ||
                 !TIFFSetField(tiffFile, TIFFTAG_TILEWIDTH, TILE_SIZE) ||
                 !TIFFSetField(tiffFile, TIFFTAG_TILELENGTH, TILE_SIZE)) {
                 errorMessage = "cannot configure TIFF directory";
@@ -153,10 +157,24 @@ namespace IONs {
             return true;
         }
 
-        // Écrit les niveaux 1 à PYRAMID_LEVELS-1 : chacun est le précédent réduit de moitié.
-        bool writeReducedLevels(TIFF* tiffFile, const cv::Mat& image, std::string& errorMessage) {
+        // Nombre de niveaux réellement écrits : celui demandé, ou la pyramide complète s'il n'est pas positif.
+        // La borne supérieure est contrôlée par validateLevelCount, avant toute écriture.
+        int effectiveLevelCount(const PyramidalTiffOptions& options) {
+            return options.levelCount > 0 ? options.levelCount : PYRAMID_LEVELS;
+        }
+
+        bool validateLevelCount(const PyramidalTiffOptions& options, std::string& errorMessage) {
+            if (effectiveLevelCount(options) > PYRAMID_LEVELS) {
+                errorMessage = "level count must not exceed DataNs::LEVEL_COUNT";
+                return false;
+            }
+            return true;
+        }
+
+        // Écrit les niveaux 1 à levels-1 : chacun est le précédent réduit de moitié.
+        bool writeReducedLevels(TIFF* tiffFile, const cv::Mat& image, std::string& errorMessage, int levels) {
             cv::Mat previousLevel = image;
-            for (int levelIndex = 1; levelIndex < PYRAMID_LEVELS; ++levelIndex) {
+            for (int levelIndex = 1; levelIndex < levels; ++levelIndex) {
                 cv::Mat reducedLevel;
                 // INTER_AREA moyenne les pixels : la meilleure interpolation pour réduire une image.
                 cv::resize(previousLevel, reducedLevel, cv::Size(), REDUCTION_FACTOR, REDUCTION_FACTOR, cv::INTER_AREA);
@@ -173,18 +191,20 @@ namespace IONs {
             return true;
         }
 
-        // Écrit toute la pyramide : réserve les sous-répertoires (SubIFD) des niveaux réduits, puis le niveau 0 (l'image
-        // d'origine, avec le profil ICC) et enfin les niveaux réduits.
+        // Écrit toute la pyramide : réserve les sous-répertoires (SubIFD) des niveaux réduits, puis le premier niveau
+        // du fichier (l'image fournie, avec le profil ICC) et enfin les niveaux réduits. Avec un seul niveau, il n'y
+        // a pas de sous-répertoire et le tag n'est pas posé.
         bool writePyramid(TIFF* tiffFile, const cv::Mat& image, std::string& errorMessage,
-                          const std::vector<std::uint8_t>& iccProfile) {
+                          const PyramidalTiffOptions& options) {
+            const int levels = effectiveLevelCount(options);
             toff_t subIfdOffsets[PYRAMID_LEVELS - 1] = {};
-            if (!TIFFSetField(tiffFile, TIFFTAG_SUBIFD, PYRAMID_LEVELS - 1, subIfdOffsets)) {
+            if (levels > 1 && !TIFFSetField(tiffFile, TIFFTAG_SUBIFD, levels - 1, subIfdOffsets)) {
                 errorMessage = "cannot configure TIFF pyramid directories";
                 return false;
             }
-            return setDirectoryFields(tiffFile, image, errorMessage, iccProfile) &&
+            return setDirectoryFields(tiffFile, image, errorMessage, options.iccProfile) &&
                    writeLevel(tiffFile, image, errorMessage) &&
-                   writeReducedLevels(tiffFile, image, errorMessage);
+                   writeReducedLevels(tiffFile, image, errorMessage, levels);
         }
 
         bool validateInputImage(const cv::Mat& image, std::string& errorMessage) {
@@ -217,12 +237,15 @@ namespace IONs {
         const cv::Mat& image,
         const std::filesystem::path& outputPath,
         std::string& errorMessage,
-        const std::vector<std::uint8_t>& iccProfile
+        const PyramidalTiffOptions& options
     ) {
-        // 1. Contrôle de l'image ; 2. création du dossier et ouverture du TIFF ; 3. écriture des niveaux ; 4. fermeture,
-        // et suppression du fichier si une étape a échoué.
+        // 1. Contrôle de l'image et des options ; 2. création du dossier et ouverture du TIFF ; 3. écriture des
+        // niveaux ; 4. fermeture, et suppression du fichier si une étape a échoué.
         errorMessage.clear();
-        if (!validateInputImage(image, errorMessage) || !createOutputDirectory(outputPath, errorMessage)) return false;
+        if (!validateInputImage(image, errorMessage) || !validateLevelCount(options, errorMessage) ||
+            !createOutputDirectory(outputPath, errorMessage)) {
+            return false;
+        }
 
         // Écriture dans un fichier temporaire unique pour éviter tout conflit concurrent
         const auto tempPath = IONs::makeTemporaryPath(outputPath);
@@ -232,7 +255,7 @@ namespace IONs {
             return false;
         }
 
-        const bool isWritten = writePyramid(tiffFile, image, errorMessage, iccProfile);
+        const bool isWritten = writePyramid(tiffFile, image, errorMessage, options);
         TIFFClose(tiffFile);
 
         // Publication atomique : on remplace outputPath par tempPath. Si l'écriture ou la publication a échoué, on

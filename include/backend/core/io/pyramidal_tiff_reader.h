@@ -23,7 +23,8 @@ namespace IONs {
             bool readLevel(
                 int level,
                 cv::Mat& output,
-                std::string& errorMessage
+                std::string& errorMessage,
+                int* fileLevelCount = nullptr
             ) const;
 
             // Récupère les dimensions d'un niveau donné.
@@ -31,7 +32,8 @@ namespace IONs {
                 int level,
                 int& width,
                 int& height,
-                std::string& errorMessage
+                std::string& errorMessage,
+                int* fileLevelCount = nullptr
             ) const;
 
             // Nombre total de niveaux dans la pyramide (1 si non pyramidal).
@@ -43,7 +45,8 @@ namespace IONs {
                 int level,
                 const cv::Rect& region,
                 cv::Mat& output,
-                std::string& errorMessage
+                std::string& errorMessage,
+                int* fileLevelCount = nullptr
             ) const;
 
             // Récupère le profil ICC (si présent) et les échelles de résolution (X et Y).

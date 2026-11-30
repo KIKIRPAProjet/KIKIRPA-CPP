@@ -9,8 +9,8 @@
 #include "core/step/data_store.h"
 #include "core/io/unicode_path.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tile_pixel_reader.h"
 #include "frontendutils.h"
-#include "image_layer_loader.h"
 
 #include <filesystem>
 #include <fstream>
@@ -81,7 +81,8 @@ namespace {
         const auto& tiffPath = tile.getTiff();
         if (!tiffPath.empty() && std::filesystem::exists(tiffPath)) {
             // Utilise le TIFF pyramidal : le plus petit niveau encore au moins aussi large que la tuile dessinée.
-            IONs::PyramidalTiffReaderClass reader(tiffPath);
+            // Par le lecteur de tuile : les niveaux sont ceux de TileClass, que le cache porte le niveau 0 ou non.
+            const IONs::TilePixelReaderClass reader(tile.getSource(), tiffPath);
             const double drawnWidth = tile.getLevel(0).width * scale;
             int chosenLevel = 0;
             for (int level = DataNs::LEVEL_COUNT - 1; level > 0; --level) {
@@ -186,7 +187,7 @@ namespace {
         if (tiles.empty()) return QImage();
         const auto& firstTile = tiles.front();
         if (!firstTile->getTiff().empty() && std::filesystem::exists(firstTile->getTiff())) {
-            IONs::PyramidalTiffReaderClass reader(firstTile->getTiff());
+            const IONs::TilePixelReaderClass reader(firstTile->getSource(), firstTile->getTiff());
             cv::Mat levelMat;
             std::string err;
             const int level = qMin(2, DataNs::LEVEL_COUNT - 1);
@@ -306,14 +307,6 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
     }
 
     if (success) {
-        const QImage preview = generatePreviewImage();
-        QRectF layerBounds;
-        const auto layers = collectImageLayers(layerBounds);
-        if (cancelRequested.load()) {
-            emit pipelineCancelled();
-            return;
-        }
-
         const auto& dataStore = pipeline->getDataStore();
 
         if (dataStore.has("mosaic")) {
@@ -325,8 +318,8 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             }
         }
         emit progressChanged(100);
+        const QImage preview = generatePreviewImage();
         emit resultsReady(collectResults(preview.size()));
-        emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
     }
@@ -364,27 +357,6 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     }
 
     processExecutionResult(success, executionError);
-}
-
-QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
-{
-    const auto& dataStore = pipeline->getDataStore();
-    if (!dataStore.has("positions") || !dataStore.has("tiles")) return {};
-    try {
-        const auto& tiles = dataStore.get<DataNs::TileList>("tiles");
-        const auto& positions = dataStore.get<std::vector<DataNs::TilePositionData>>("positions");
-        if (positions.empty()) return {};
-        auto layers = buildImageLayers(tiles, positions, 3, &bounds);
-        if (layers.size() != static_cast<qsizetype>(tiles.size())) {
-            emit logMessageReceived(tr("Les tuiles en rotation sont omises de la superposition TIFF."),
-                                    QStringLiteral("warning"));
-        }
-        return layers;
-    } catch (const std::exception& exception) {
-        emit logMessageReceived(tr("Impossible de charger les calques TIFF : %1").arg(exception.what()),
-                                QStringLiteral("warning"));
-    }
-    return {};
 }
 
 QImage PipelineWorkerClass::generatePreviewImage() {

@@ -25,14 +25,20 @@ gtest_discover_tests(test_frontend_preview_benchmark PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
-add_executable(test_frontend_image_layer_loader test_image_layer_loader.cpp)
-kikirpa_copy_onnxruntime_dlls(test_frontend_image_layer_loader)
-target_link_libraries(test_frontend_image_layer_loader PRIVATE kikirpa_frontend GTest::gtest_main)
-target_compile_features(test_frontend_image_layer_loader PRIVATE cxx_std_17)
-gtest_discover_tests(test_frontend_image_layer_loader PROPERTIES LABELS unit)
-
 add_executable(test_frontend_pipeline_results test_pipeline_results.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_pipeline_results)
 target_link_libraries(test_frontend_pipeline_results PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_pipeline_results PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_pipeline_results PROPERTIES LABELS "unit")
+
+add_executable(test_frontend_image_conversion test_image_conversion.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_image_conversion)
+target_link_libraries(test_frontend_image_conversion PRIVATE kikirpa_frontend GTest::gtest_main)
+target_compile_features(test_frontend_image_conversion PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_image_conversion PROPERTIES LABELS "unit")
+
+add_executable(test_frontend_project_cache test_project_cache.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_project_cache)
+target_link_libraries(test_frontend_project_cache PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_project_cache PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_project_cache PROPERTIES LABELS "unit")
