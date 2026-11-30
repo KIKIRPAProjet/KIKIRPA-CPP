@@ -22,6 +22,7 @@ public:
 
     void updateGridState(const ProjectGrid::State &gridState);
     void setActiveStep(int stepNumber);
+    void showSavedState(int savedStepCount);
 
 private:
     MainWindow *m_mainWindow;
