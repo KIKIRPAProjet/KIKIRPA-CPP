@@ -203,6 +203,14 @@ void MainWindow::setupProjectGridConnections()
             this, &MainWindow::showGridMessage);
     connect(projectGrid, &ProjectGrid::statusRequested,
             this, &MainWindow::updateStatus);
+    connect(projectGrid, &ProjectGrid::pyramidProgressChanged,
+        this, [this](const QString& message, int percentage) {
+            // Le pipeline garde la priorité sur la barre commune.
+            if (pipelineRunner->isRunning())
+                return;
+
+            updateProgress(message, percentage);
+        });
     connect(projectGrid, &ProjectGrid::logRequested,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(projectGrid, &ProjectGrid::tilesImported,
@@ -236,11 +244,11 @@ void MainWindow::setupPipelineConnections()
                 projectGrid->cancelBackgroundPyramidGeneration();
             });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-        workspaceUI->progressBar()->setValue(0);
+        updateProgress(tr("Démarrage du calcul…"), 0);
         if (workspaceUI->logPanel())
             workspaceUI->logPanel()->setVisible(true);
         sideBarVisible = true;
-    });
+        });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
             workspaceUI->progressBar(), &QProgressBar::setValue);
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
