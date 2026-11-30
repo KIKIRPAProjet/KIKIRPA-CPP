@@ -193,20 +193,42 @@ namespace FrontendNs {
             return norms;
         }
 
-        // Pixels dont un voisin (droite ou dessous) appartient au territoire d'une autre tuile.
-        cv::Mat seamMask(const cv::Mat &labels) {
-            cv::Mat mask = cv::Mat::zeros(labels.size(), CV_8UC1);
+        struct SeamEdge {
+            int first = 0;
+            int second = 0;
+            bool used = false;
+        };
+
+        struct SeamGraph {
+            int stride = 0;
+            std::vector<SeamEdge> edges;
+            std::map<int, std::vector<std::size_t>> incident;
+
+            void addEdge(int first, int second) {
+                const std::size_t index = edges.size();
+                edges.push_back({first, second, false});
+                incident[first].push_back(index);
+                incident[second].push_back(index);
+            }
+        };
+
+        // Arêtes entre deux pixels voisins appartenant à des tuiles différentes (sommets de la grille).
+        SeamGraph buildSeamGraph(const cv::Mat &labels) {
+            SeamGraph graph{labels.cols + 1, {}, {}};
             for (int row = 0; row < labels.rows; ++row) {
                 for (int column = 0; column < labels.cols; ++column) {
                     const int label = labels.at<int>(row, column);
-                    const bool rightSeam = column + 1 < labels.cols && label >= 0 && labels.at<int>(row, column + 1) >= 0 &&
-                                           labels.at<int>(row, column + 1) != label;
-                    const bool bottomSeam = row + 1 < labels.rows && label >= 0 && labels.at<int>(row + 1, column) >= 0 &&
-                                            labels.at<int>(row + 1, column) != label;
-                    if (rightSeam || bottomSeam) mask.at<std::uint8_t>(row, column) = 1;
+                    if (label < 0) continue;
+                    const int bottomRight = (row + 1) * graph.stride + (column + 1);
+                    if (column + 1 < labels.cols && labels.at<int>(row, column + 1) >= 0 &&
+                        labels.at<int>(row, column + 1) != label)
+                        graph.addEdge(row * graph.stride + (column + 1), bottomRight);
+                    if (row + 1 < labels.rows && labels.at<int>(row + 1, column) >= 0 &&
+                        labels.at<int>(row + 1, column) != label)
+                        graph.addEdge((row + 1) * graph.stride + column, bottomRight);
                 }
             }
-            return mask;
+            return graph;
         }
 
         // Contour extérieur et trous ensemble : fillPoly remplit en pair-impair, les trous restent vides.
@@ -218,6 +240,33 @@ namespace FrontendNs {
             for (auto &contour : contours)
                 for (cv::Point &point : contour) point = cv::Point(cvRound(point.x * scale), cvRound(point.y * scale));
             return contours;
+        }
+
+        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, int startVertex, std::size_t firstEdge) {
+            std::vector<cv::Point> chain{{startVertex % graph.stride, startVertex / graph.stride}};
+            int current = startVertex;
+            std::size_t edgeIndex = firstEdge;
+            while (true) {
+                SeamEdge &edge = graph.edges[edgeIndex];
+                edge.used = true;
+                current = (edge.first == current) ? edge.second : edge.first;
+                chain.emplace_back(current % graph.stride, current / graph.stride);
+                const auto &neighbours = graph.incident[current];
+                if (neighbours.size() != 2) break;
+                const std::size_t nextEdge = (neighbours[0] == edgeIndex) ? neighbours[1] : neighbours[0];
+                if (graph.edges[nextEdge].used) break;
+                edgeIndex = nextEdge;
+            }
+            return chain;
+        }
+
+        void appendSeamLine(const std::vector<cv::Point> &chain, QVector<QPolygonF> &lines) {
+            if (chain.size() < 2) return;
+            std::vector<cv::Point> simplified;
+            cv::approxPolyDP(chain, simplified, SEAM_SIMPLIFICATION_PX, false);
+            QPolygonF line;
+            for (const cv::Point &point : simplified) line << QPointF(point.x, point.y);
+            lines.append(line);
         }
 
     }
@@ -364,7 +413,7 @@ namespace FrontendNs {
         return corrections;
     }
 
-    // Le masque des coutures fait un pixel de large : son contour en fait l'aller-retour, qui se trace comme une ligne.
+    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, de jonction en jonction (sans aller-retour).
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale) {
         if (territories.empty() || previewSize.isEmpty() || !(previewScale > 0.0)) return {};
@@ -372,16 +421,16 @@ namespace FrontendNs {
         for (const DataNs::TileTerritory &territory : territories)
             for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex)
                 cv::fillPoly(labels, scaledContours(territory, polygonIndex, previewScale), cv::Scalar(territory.tileIndex));
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(seamMask(labels), contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+        SeamGraph graph = buildSeamGraph(labels);
         SeamLines seams{previewSize, {}};
-        for (const std::vector<cv::Point> &contour : contours) {
-            std::vector<cv::Point> simplified;
-            cv::approxPolyDP(contour, simplified, SEAM_SIMPLIFICATION_PX, false);
-            QPolygonF line;
-            for (const cv::Point &point : simplified) line << QPointF(point.x + 0.5, point.y + 0.5);   // centre du pixel
-            seams.lines.append(line);
+        for (const auto &[vertex, edges] : graph.incident) {
+            if (edges.size() == 2) continue;
+            for (std::size_t edgeIndex : edges)
+                if (!graph.edges[edgeIndex].used) appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), seams.lines);
         }
+        for (std::size_t edgeIndex = 0; edgeIndex < graph.edges.size(); ++edgeIndex)
+            if (!graph.edges[edgeIndex].used)
+                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), seams.lines);
         return seams;
     }
 
