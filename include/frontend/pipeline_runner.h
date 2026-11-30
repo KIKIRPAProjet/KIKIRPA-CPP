@@ -33,7 +33,6 @@ class PipelineRunnerClass : public QObject {
         void setStartFromStepName(const QString& stepName) { startFromStepName = stepName; }
         const QString& getStartFromStepName() const { return startFromStepName; }
 
-        // Retire les couches lorsque le projet ou ses tuiles changent pendant un calcul.
         void invalidateImageLayers();
 
     public slots:

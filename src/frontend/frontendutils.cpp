@@ -17,11 +17,13 @@
 #include "frontendutils.h"
 
 #include "core/io/pyramid_cache.h"
-#include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+
+#include <algorithm>
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -203,13 +205,16 @@ QImage matToQImage(const cv::Mat &mat)
         return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
                       QImage::Format_Grayscale8).copy();
     }
+    // Les trois appelants lisent un niveau d'un TIFF pyramidal, qui contient ce qu'il déclare : du RGB à 3 canaux,
+    // du RGBA à 4 (core/io/pyramid_cache.h). Les formats Qt sont donc ceux de l'ordre des octets R, G, B, A, et non
+    // Format_BGR888 / Format_ARGB32, qui attendent l'ordre BGR(A) d'OpenCV.
     if (mat8.channels() == 3) {
         return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
-                      QImage::Format_BGR888).copy();
+                      QImage::Format_RGB888).copy();
     }
     if (mat8.channels() == 4) {
         return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
-                      QImage::Format_ARGB32).copy();
+                      QImage::Format_RGBA8888).copy();
     }
     return {};
 }
@@ -236,12 +241,41 @@ QString findPyramidPathForSource(const QString &sourcePath)
     return QString::fromStdString(IONs::pathToUtf8(pyramid));
 }
 
-QImage readPyramidalPreview(const QString &pyramidPath, const QSize &maximumSize)
+std::vector<std::filesystem::path> projectCacheDirectories(const QString &tileDirectory,
+                                                           const QStringList &tilePaths)
+{
+    std::vector<std::filesystem::path> cacheDirectories;
+    const auto remember = [&cacheDirectories](const std::filesystem::path &imagesDirectory) {
+        if (imagesDirectory.empty())
+            return;
+        // lexically_normal : deux écritures du même dossier (séparateurs, « . ») ne doivent pas compter deux fois,
+        // sinon la place annoncée à l'utilisateur est doublée.
+        const std::filesystem::path cacheDirectory =
+            IONs::pyramidCacheDirectory(imagesDirectory).lexically_normal();
+        if (std::find(cacheDirectories.begin(), cacheDirectories.end(), cacheDirectory) == cacheDirectories.end())
+            cacheDirectories.push_back(cacheDirectory);
+    };
+
+    // Le dossier du projet d'abord : c'est celui que l'interface montre, et il a un cache même si aucune de ses
+    // images n'est encore placée dans la grille.
+    if (!tileDirectory.isEmpty())
+        remember(IONs::pathFromUtf8(tileDirectory.toStdString()));
+    for (const QString &tilePath : tilePaths) {
+        if (tilePath.isEmpty())
+            continue;
+        remember(IONs::pathFromUtf8(tilePath.toStdString()).parent_path());
+    }
+    return cacheDirectories;
+}
+
+QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPath, const QSize &maximumSize)
 {
     if (pyramidPath.isEmpty())
         return {};
 
-    IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(pyramidPath.toStdString()));
+    // Par le lecteur de tuile : les niveaux sont ceux de la pyramide, que le cache contienne le niveau 0 ou non.
+    const IONs::TilePixelReaderClass reader(IONs::pathFromUtf8(sourcePath.toStdString()),
+                                            IONs::pathFromUtf8(pyramidPath.toStdString()));
     const int levelCount = reader.getLevelCount();
     if (levelCount <= 0)
         return {};
@@ -337,7 +371,7 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
 {
     const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
     if (!pyramidPath.isEmpty()) {
-        const QImage pyramidPreview = FrontendUtils::readPyramidalPreview(pyramidPath, maximumSize);
+        const QImage pyramidPreview = FrontendUtils::readPyramidalPreview(path, pyramidPath, maximumSize);
         if (!pyramidPreview.isNull())
             return pyramidPreview;
     }

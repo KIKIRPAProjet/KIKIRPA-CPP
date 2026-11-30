@@ -5,8 +5,8 @@
 #include <QVector>
 #include <QWidget>
 
-class ArtworkCanvas;
 class MainWindow;
+class ArtworkCanvas;
 class QCheckBox;
 class QComboBox;
 class QGroupBox;

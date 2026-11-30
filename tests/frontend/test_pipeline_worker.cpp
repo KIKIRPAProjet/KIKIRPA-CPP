@@ -27,9 +27,6 @@
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
 #include <QtCore/QString>
-#include <QtCore/QStringList>
-#include <QtCore/QPoint>
-#include <QtCore/QVector>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
 #include <QtGui/QColor>
@@ -43,7 +40,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -148,7 +144,6 @@ namespace {
     constexpr int DOUBLE_ZOOM = 200;
     constexpr int CROP_TOOL = 9;
 
-    // Les plages unies sont en dehors du recouvrement texturé utilisé pour calculer la translation.
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;
         constexpr int patchHeight = 112;
@@ -694,6 +689,19 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     const QPoint zoomedProbe(canvas->width() / 8, firstPixel.y());
     EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
     EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
+
+    canvas->resetView();
+    const QImage beforeGridChange = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
+    auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(alignment, nullptr);
+    alignment->click();
+    grid->swapGridTiles(0, 1);
+    assembly->click();
+    QApplication::processEvents();
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+    EXPECT_NE(beforeGridChange.pixelColor(firstPixel),
+              canvas->grab().toImage().pixelColor(firstPixel));
 }
 
 TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {

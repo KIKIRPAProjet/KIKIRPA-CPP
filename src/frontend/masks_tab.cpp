@@ -1,23 +1,19 @@
-// src/frontend/masks_tab.cpp
 #include "masks_tab.h"
-
-#include "artworkcanvas.h"
 #include "mainwindow.h"
+#include "artworkcanvas.h"
 
+#include <QVBoxLayout>
+#include <QLabel>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
-#include <QLabel>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStringList>
-#include <QVBoxLayout>
 
 namespace {
-
-    constexpr int MAX_OPACITY_PERCENT = 100;
-
+constexpr int MAX_OPACITY_PERCENT = 100;
 }
 
 MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
@@ -79,7 +75,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     connect(layerOpacitySlider, &QSlider::valueChanged, this, [this](int percent) {
         if (layerSelector->currentIndex() >= 0) {
             m_canvas->setImageLayerOpacity(layerSelector->currentData().toString(),
-                                          static_cast<qreal>(percent) / MAX_OPACITY_PERCENT);
+                                           static_cast<qreal>(percent) / MAX_OPACITY_PERCENT);
         }
     });
     connect(layerVisibilityCheck, &QCheckBox::toggled, this, [this](bool visible) {
@@ -97,9 +93,8 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
     const QSignalBlocker blockSelection(layerSelector);
     const QSignalBlocker blockGlobalOpacity(globalOpacitySlider);
     layerSelector->clear();
-    for (const ImageLayer &layer : layers) {
+    for (const ImageLayer &layer : layers)
         layerSelector->addItem(layer.name, layer.id);
-    }
 
     fusedMosaicCheck->setChecked(false);
     globalOpacitySlider->setValue(MAX_OPACITY_PERCENT);
@@ -110,7 +105,6 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
 
 void MasksTab::syncSelectedLayerControls()
 {
-    // Une nouvelle sélection relit les valeurs du canvas sans les réécrire.
     const ImageLayer *layer = layerSelector->currentIndex() >= 0
         ? m_canvas->findImageLayer(layerSelector->currentData().toString())
         : nullptr;

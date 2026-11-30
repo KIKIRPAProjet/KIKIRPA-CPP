@@ -2,7 +2,7 @@
 #include "image_layer_loader.h"
 
 #include "core/data/algorithm_types.h"
-#include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
 #include "frontendutils.h"
 
@@ -25,23 +25,19 @@ QRectF layerWorldRect(const DataNs::TileClass& tile, const DataNs::TilePositionD
 }
 }
 
-ImageLayer loadLowResolutionLayer(
-    const DataNs::TileClass& tile,
-    const DataNs::TilePositionData& position,
-    int level)
+ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
+                                  const DataNs::TilePositionData& position,
+                                  int level)
 {
     const int tileId = tile.getId();
     const std::string context = "Tile ID " + std::to_string(tileId) +
                                 ", TIFF level " + std::to_string(level);
-    if (level < 0 || level >= DataNs::LEVEL_COUNT) {
+    if (level < 0 || level >= DataNs::LEVEL_COUNT)
         throw std::invalid_argument(context + ": invalid pyramid level");
-    }
-    if (position.tileId != tileId) {
+    if (position.tileId != tileId)
         throw std::invalid_argument(context + ": position belongs to tile ID " +
                                     std::to_string(position.tileId));
-    }
 
-    // Le rectangle de la couche ne représente qu'une translation.
     if (position.rotationRadians != 0.0) {
         qWarning().noquote() << "Skipping image layer for tile ID" << tileId
                              << "because its rotation is unsupported (radians):"
@@ -49,20 +45,17 @@ ImageLayer loadLowResolutionLayer(
         return {};
     }
 
-    const IONs::PyramidalTiffReaderClass reader(tile.getTiff());
     cv::Mat pixels;
     std::string errorMessage;
-    if (!reader.readLevel(level, pixels, errorMessage)) {
+    const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
+    if (!reader.readLevel(level, pixels, errorMessage))
         throw std::runtime_error(context + ": cannot read '" +
                                  IONs::pathToUtf8(tile.getTiff()) + "': " + errorMessage);
-    }
 
     const QImage preview = FrontendUtils::matToQImage(pixels);
-    if (preview.isNull()) {
+    if (preview.isNull())
         throw std::runtime_error(context + ": cannot convert TIFF pixels to a preview");
-    }
 
-    // La position absolue est exprimée en pixels de pleine résolution.
     ImageLayer layer;
     layer.id = QString::number(tileId);
     layer.name = QString::fromStdString(IONs::pathToUtf8(tile.getSource().filename()));
@@ -71,39 +64,32 @@ ImageLayer loadLowResolutionLayer(
     return layer;
 }
 
-QVector<ImageLayer> buildImageLayers(
-    const DataNs::TileList& tiles,
-    const std::vector<DataNs::TilePositionData>& positions,
-    int level,
-    QRectF* bounds)
+QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
+                                     const std::vector<DataNs::TilePositionData>& positions,
+                                     int level,
+                                     QRectF* bounds)
 {
     std::map<int, const DataNs::TilePositionData*> positionsById;
     for (const auto& position : positions) {
-        if (!positionsById.emplace(position.tileId, &position).second) {
+        if (!positionsById.emplace(position.tileId, &position).second)
             throw std::invalid_argument("Duplicate position for tile ID " +
                                         std::to_string(position.tileId));
-        }
     }
 
     std::set<int> tileIds;
     for (const auto& tile : tiles) {
-        if (!tile) {
+        if (!tile)
             throw std::invalid_argument("Tile list contains a null tile");
-        }
         const int tileId = tile->getId();
-        if (!tileIds.insert(tileId).second) {
+        if (!tileIds.insert(tileId).second)
             throw std::invalid_argument("Duplicate tile ID " + std::to_string(tileId));
-        }
-        if (positionsById.count(tileId) == 0) {
+        if (positionsById.count(tileId) == 0)
             throw std::invalid_argument("Missing position for tile ID " + std::to_string(tileId));
-        }
     }
-
     for (const auto& position : positions) {
-        if (tileIds.count(position.tileId) == 0) {
+        if (tileIds.count(position.tileId) == 0)
             throw std::invalid_argument("Position has no matching tile for ID " +
                                         std::to_string(position.tileId));
-        }
     }
 
     QVector<ImageLayer> layers;
@@ -111,11 +97,12 @@ QVector<ImageLayer> buildImageLayers(
     for (const auto& tile : tiles) {
         const auto& position = *positionsById.at(tile->getId());
         ImageLayer layer = loadLowResolutionLayer(*tile, position, level);
-        if (bounds) worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
-        if (!layer.image.isNull()) {
+        if (bounds)
+            worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
+        if (!layer.image.isNull())
             layers.push_back(std::move(layer));
-        }
     }
-    if (bounds) *bounds = worldBounds;
+    if (bounds)
+        *bounds = worldBounds;
     return layers;
 }

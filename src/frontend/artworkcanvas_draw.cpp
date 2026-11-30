@@ -304,7 +304,7 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     const QRect target = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     // Réduction en conservant le ratio, puis dessin centré à la taille obtenue.
     // (drawImage(target, ...) ré-étirerait l'image pour remplir tout le rectangle.)
-    const QImage fitted = m_originalMosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const QImage fitted = m_mosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
     const QPoint topLeft(target.left() + (target.width() - fitted.width()) / 2,
                          target.top() + (target.height() - fitted.height()) / 2);
     p.drawImage(topLeft, fitted);

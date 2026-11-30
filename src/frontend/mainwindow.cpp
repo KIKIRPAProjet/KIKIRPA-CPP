@@ -574,6 +574,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 void MainWindow::invalidatePipelineResults()
 {
     pipelineResultsStale = true;
+    pipelineRunner->invalidateImageLayers();
     m_pairs.clear();
     m_currentPairIndex = 0;
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {

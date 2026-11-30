@@ -553,6 +553,11 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
+    if (!hasActiveImages()) {
+        drawEmptyState(p);
+        return;
+    }
+
     // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
     if (modeValue == MODE_SEAM) {
         beginViewTransform();
@@ -565,11 +570,6 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
             return;
         }
     }
-    if (!hasActiveImages()) {
-        drawEmptyState(p);
-        return;
-    }
-
     if (modeValue == MODE_SEAM) {
         drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
