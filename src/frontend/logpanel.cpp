@@ -23,6 +23,7 @@
 #include <QHBoxLayout>
 #include <QSizePolicy>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -51,6 +52,14 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
     layout->addWidget(textBrowser);
     addTab(content, tr("Journal"));
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+    auto *collapseButton = new QToolButton(this);
+    collapseButton->setText(QStringLiteral("−"));
+    collapseButton->setToolTip(tr("Réduire le journal"));
+    collapseButton->setAccessibleName(tr("Réduire le journal"));
+    collapseButton->setAutoRaise(true);
+    setCornerWidget(collapseButton, Qt::TopRightCorner);
+    connect(collapseButton, &QToolButton::clicked, this, &LogPanel::collapseRequested);
 
     connect(infoCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(warningCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);

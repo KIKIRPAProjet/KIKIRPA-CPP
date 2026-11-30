@@ -15,6 +15,7 @@ public:
     void setupMenus(QMenuBar *menuBar);
     void setResumeAvailable(bool available);
     void setPauseAvailable(bool available);
+    void setLogVisible(bool visible);
 
 signals:
     void newProjectRequested();
@@ -25,7 +26,7 @@ signals:
     void homeRequested();
     void quitRequested();
     void toggleSideBar();
-    void toggleLog();
+    void logVisibilityChanged(bool visible);
     void zoomInRequested();
     void zoomOutRequested();
     void fitToWindowRequested();
@@ -39,4 +40,5 @@ signals:
 private:
     QAction *m_resumeAction = nullptr;
     QAction *m_pauseAction = nullptr;
+    QAction *m_logAction = nullptr;
 };

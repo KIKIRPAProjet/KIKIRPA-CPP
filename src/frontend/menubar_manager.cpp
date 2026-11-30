@@ -52,16 +52,16 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
-	toggleSideBar->setCheckable(true);
-	toggleSideBar->setChecked(true);
+    auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+    auto *toggleSideBar = pannelMenu->addAction(tr("Panneau"));
+    toggleSideBar->setCheckable(true);
+    toggleSideBar->setChecked(true);
     connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
-    auto *toggleLog = pannelMenu->addAction(tr("Journal"));
-	toggleLog->setCheckable(true);
-	toggleLog->setChecked(false);
-    connect(toggleLog, &QAction::toggled, this, &MenuBarManager::toggleLog);
-	viewMenu->addSeparator();
+    m_logAction = viewMenu->addAction(tr("Journal"));
+    m_logAction->setCheckable(true);
+    m_logAction->setChecked(false);
+    connect(m_logAction, &QAction::toggled, this, &MenuBarManager::logVisibilityChanged);
+    viewMenu->addSeparator();
     auto *zoomIn = viewMenu->addAction(tr("Zoom avant"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);
     connect(zoomIn, &QAction::triggered, this, &MenuBarManager::zoomInRequested);
@@ -91,6 +91,12 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
             &QAction::triggered, this, &MenuBarManager::aboutRequested);
     connect(helpMenu->addAction(tr("Crédits…")),
             &QAction::triggered, this, &MenuBarManager::creditsRequested);
+}
+
+void MenuBarManager::setLogVisible(bool visible)
+{
+    if (m_logAction)
+        m_logAction->setChecked(visible);
 }
 
 void MenuBarManager::setResumeAvailable(bool available)
