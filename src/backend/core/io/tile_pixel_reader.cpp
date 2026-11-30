@@ -18,6 +18,8 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace IONs {
 

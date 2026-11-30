@@ -1,5 +1,6 @@
 // src/backend/algorithms/brightness_equalization/preparation.cpp
 #include "algorithms/brightness_equalization/preparation.h"
+#include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -7,6 +8,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
+#include <opencv2/core/fast_math.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+#include <string>
+#include <vector>
 
 namespace BrightnessEqualizationNs {
 
