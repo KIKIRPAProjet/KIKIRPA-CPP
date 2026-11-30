@@ -115,9 +115,7 @@ void TopToolbars::handleRunButtonClicked()
     if (m_pipelineRunner->isRunning()) {
         m_pipelineRunner->pauseRun();
     } else if (m_pipelineRunner->isPaused()) {
-        const int nextStep = m_pipelineRunner->pausedStep() + 1;
-        m_pipelineRunner->resetPausedState();
-        m_mainWindow->requestRun(nextStep);   
+        m_mainWindow->requestResume();
     } else {
         m_mainWindow->requestRun(1);
     }
@@ -130,7 +128,7 @@ void TopToolbars::updateRunButtonState()
     // Met à jour l'icône et l'intitulé du bouton selon l'état réel du runner backend (+ afficher / masquer le bouton Stop).
     if (m_pipelineRunner->isRunning()) {
         m_runButton->setText(tr("Pause"));
-        if (m_stopButton) m_stopButton->setVisible(false); // Masqué pendant le calcul : seul Pause est affiché
+        if (m_stopButton) m_stopButton->setVisible(true);
     } else if (m_pipelineRunner->isPaused()) {
         m_runButton->setText(tr("Reprendre"));
         if (m_stopButton) m_stopButton->setVisible(true);  // Affiché lorsque le calcul est en pause
@@ -182,5 +180,8 @@ void TopToolbars::updateDubiousState(int dubiousCount)
         } else {
             alignBtn->setText(QStringLiteral("4   %1").arg(FrontendUtils::MODE_NAMES.at(3)));
         }
+    }
+    if (auto *nextDubiousBtn = findChild<QPushButton *>(QStringLiteral("nextDubiousButton"))) {
+        nextDubiousBtn->setEnabled(dubiousCount > 0);
     }
 }
