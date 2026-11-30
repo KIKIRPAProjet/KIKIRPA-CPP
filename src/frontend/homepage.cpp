@@ -1,3 +1,4 @@
+// src/frontend/homepage.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : conserver les projets récents simplifie le retour vers un projet existant ;
@@ -22,10 +23,13 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -39,7 +43,26 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSize>
+#include <QStackedLayout>
+#include <QTimer>
 #include <QVBoxLayout>
+
+#include <memory>
+#include <vector>
+namespace {
+
+    constexpr int RECENT_CARD_MIN_WIDTH = 210;
+    constexpr int RECENT_CARD_MAX_WIDTH = 260;
+    constexpr int RECENT_CARD_HEIGHT = 150;
+    constexpr int RECENT_CARD_SPACING = 16;
+    constexpr int RECENT_AREA_HORIZONTAL_MARGIN = 30;
+    constexpr int RECENT_AREA_TOP_MARGIN = 26;
+    constexpr int RECENT_AREA_BOTTOM_MARGIN = 24;
+    constexpr int HOME_LOGO_SIZE = 400;
+    constexpr qreal HOME_LOGO_OPACITY = 0.12;
+
+}
 
 HomePage::HomePage(QWidget *parent)
     : QWidget(parent)
@@ -75,30 +98,7 @@ HomePage::HomePage(QWidget *parent)
         tr("À propos"), side));
     layout->addWidget(side);
 
-    auto *recentArea = new QWidget(this);
-    auto *recentLayout = new QVBoxLayout(recentArea);
-    recentLayout->setContentsMargins(30, 26, 30, 24);
-    recentLayout->addWidget(new QLabel(tr("Projets récents"), recentArea));
-    recentEmptyLabel = FrontendUtils::mutedLabel(tr("Aucun projet récent."), recentArea);
-    recentLayout->addWidget(recentEmptyLabel);
-
-    auto *cardsScroll = new QScrollArea(recentArea);
-    cardsScroll->setWidgetResizable(true);
-    cardsScroll->setFrameShape(QFrame::NoFrame);
-    cardsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    cardsScroll->setMinimumHeight(135);
-    auto *cardsContainer = new QWidget(cardsScroll);
-    recentCardsLayout = new QHBoxLayout(cardsContainer);
-    recentCardsLayout->setContentsMargins(0, 0, 0, 0);
-    recentCardsLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-    cardsScroll->setWidget(cardsContainer);   // sinon la zone de défilement, hors mise en page, recouvre les titres
-    recentLayout->addWidget(cardsScroll);
-    // Au milieu de l'espace libre : le logo en grand, gris et sans fond (resources/logo/logo_home.png).
-    recentLayout->addStretch(1);
-    recentLayout->addWidget(FrontendUtils::logoLabel(400, recentArea, QStringLiteral(":/logo/logo_home.png")),
-                            0, Qt::AlignHCenter);
-    recentLayout->addStretch(1);
-    layout->addWidget(recentArea, 1);
+    layout->addWidget(createRecentProjectsArea(), 1);
 
     connect(newProject, &QPushButton::clicked, this, &HomePage::createProject);
     connect(open, &QPushButton::clicked, this, &HomePage::openProject);
@@ -110,12 +110,12 @@ void HomePage::refreshRecentProjects()
     if (!recentCardsLayout || !recentEmptyLabel)
         return;
 
-    while (QLayoutItem *item = recentCardsLayout->takeAt(0)) {
-        if (QWidget *widget = item->widget()) {
+    while (QLayoutItem* layoutItem = recentCardsLayout->takeAt(0)) {
+        const std::unique_ptr<QLayoutItem> ownedItem(layoutItem);
+        if (QWidget* widget = ownedItem->widget()) {
             widget->hide();
             widget->deleteLater();
         }
-        delete item;
     }
 
     QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
@@ -140,8 +140,7 @@ void HomePage::refreshRecentProjects()
     int cardCount = 0;
     if (currentProjectCreated && currentProjectPath.isEmpty()) {
         auto *card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
-        card->setMinimumSize(210, 105);
-        card->setMaximumWidth(260);
+        card->setToolTip(currentProjectName);
         card->setStyleSheet(QStringLiteral(
             "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
             "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
@@ -161,7 +160,7 @@ void HomePage::refreshRecentProjects()
         details->setAttribute(Qt::WA_TransparentForMouseEvents);
         cardLayout->addWidget(name);
         cardLayout->addWidget(details);
-        recentCardsLayout->addWidget(card);
+        recentCardsLayout->addWidget(card, cardCount, 0);
         connect(card, &QPushButton::clicked, this, &HomePage::currentProjectRequested);
         ++cardCount;
     }
@@ -183,9 +182,8 @@ void HomePage::refreshRecentProjects()
             }
         }
 
-        auto *card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
-        card->setMinimumSize(210, 105);
-        card->setMaximumWidth(260);
+        auto* card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
+        card->setToolTip(recentName + QStringLiteral("\n") + path);
         card->setStyleSheet(QStringLiteral(
             "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
             "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
@@ -205,15 +203,15 @@ void HomePage::refreshRecentProjects()
         details->setAttribute(Qt::WA_TransparentForMouseEvents);
         cardLayout->addWidget(name);
         cardLayout->addWidget(details);
-        recentCardsLayout->addWidget(card);
+        recentCardsLayout->addWidget(card, cardCount, 0);
         connect(card, &QPushButton::clicked, this, [this, path]() {
             loadProjectFromPath(path);
         });
         ++cardCount;
     }
 
-    recentCardsLayout->addStretch();
     recentEmptyLabel->setVisible(cardCount == 0);
+    arrangeRecentProjectCards();
 }
 
 void HomePage::rememberRecentProject(const QString &path)
@@ -277,4 +275,129 @@ void HomePage::openProject()
 void HomePage::loadProjectFromPath(const QString &path)
 {
     emit projectLoaded(path);
+}
+
+QWidget* HomePage::createRecentProjectsArea()
+{
+    auto* recentArea = std::make_unique<QWidget>(this).release();
+    auto* recentLayout =
+        std::make_unique<QVBoxLayout>(recentArea).release();
+    recentLayout->setContentsMargins(
+        RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_TOP_MARGIN,
+        RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_BOTTOM_MARGIN);
+
+    auto* title =
+        std::make_unique<QLabel>(tr("Projets récents"), recentArea).release();
+    recentLayout->addWidget(title);
+
+    recentEmptyLabel =
+        FrontendUtils::mutedLabel(tr("Aucun projet récent."), recentArea);
+    recentLayout->addWidget(recentEmptyLabel);
+    recentLayout->addWidget(createRecentProjectsSurface(recentArea), 1);
+    return recentArea;
+}
+
+QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
+{
+    auto* surface = std::make_unique<QWidget>(parent).release();
+    auto* layers = std::make_unique<QStackedLayout>(surface).release();
+    layers->setContentsMargins(0, 0, 0, 0);
+    layers->setStackingMode(QStackedLayout::StackAll);
+
+    auto* watermark = FrontendUtils::logoLabel(
+        HOME_LOGO_SIZE, surface, QStringLiteral(":/logo/logo_home.png"));
+    watermark->setMinimumSize(0, 0);
+    watermark->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    watermark->setAlignment(Qt::AlignCenter);
+    watermark->setAttribute(Qt::WA_TransparentForMouseEvents);
+    watermark->setStyleSheet(QStringLiteral("background:transparent; border:none;"));
+    auto* opacity =
+        std::make_unique<QGraphicsOpacityEffect>(watermark).release();
+    opacity->setOpacity(HOME_LOGO_OPACITY);
+    watermark->setGraphicsEffect(opacity);
+    layers->addWidget(watermark);
+
+    recentCardsScroll = std::make_unique<QScrollArea>(surface).release();
+    recentCardsScroll->setObjectName(QStringLiteral("recentProjectsScroll"));
+    recentCardsScroll->setWidgetResizable(true);
+    recentCardsScroll->setFrameShape(QFrame::NoFrame);
+    recentCardsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    recentCardsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    recentCardsScroll->viewport()->setObjectName(
+        QStringLiteral("recentProjectsViewport"));
+    recentCardsScroll->viewport()->installEventFilter(this);
+
+    auto* cardsContainer =
+        std::make_unique<QWidget>(recentCardsScroll).release();
+    cardsContainer->setObjectName(QStringLiteral("recentProjectsContainer"));
+    recentCardsLayout =
+        std::make_unique<QGridLayout>(cardsContainer).release();
+    recentCardsLayout->setContentsMargins(0, 0, 0, 0);
+    recentCardsLayout->setSpacing(RECENT_CARD_SPACING);
+    recentCardsLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    recentCardsLayout->setSizeConstraint(QLayout::SetNoConstraint);
+    recentCardsScroll->setWidget(cardsContainer);
+
+    // Seuls les fonds de la zone défilante sont transparents, pas les cartes.
+    recentCardsScroll->setStyleSheet(QStringLiteral(
+        "QScrollArea#recentProjectsScroll,"
+        "QWidget#recentProjectsViewport,"
+        "QWidget#recentProjectsContainer { background:transparent; border:none; }"));
+    recentCardsScroll->viewport()->setAutoFillBackground(false);
+    cardsContainer->setAutoFillBackground(false);
+
+    layers->addWidget(recentCardsScroll);
+    layers->setCurrentWidget(recentCardsScroll);
+    return surface;
+}
+
+bool HomePage::eventFilter(QObject* watched, QEvent* event)
+{
+    if (recentCardsScroll &&
+        watched == recentCardsScroll->viewport() &&
+        event->type() == QEvent::Resize) {
+        // Attendre que Qt ait terminé le redimensionnement, notamment
+        // l'apparition ou la disparition de la barre verticale.
+        QTimer::singleShot(0, this, &HomePage::arrangeRecentProjectCards);
+    }
+
+    return QWidget::eventFilter(watched, event);
+}
+
+void HomePage::arrangeRecentProjectCards()
+{
+    if (!recentCardsLayout || !recentCardsScroll)
+        return;
+
+    const int availableWidth =
+        qMax(1, recentCardsScroll->viewport()->width());
+    const int columnCount = qMax(
+        1, (availableWidth + RECENT_CARD_SPACING) /
+        (RECENT_CARD_MIN_WIDTH + RECENT_CARD_SPACING));
+    const int cardWidth = qMin(
+        RECENT_CARD_MAX_WIDTH,
+        qMax(1, (availableWidth -
+            (columnCount - 1) * RECENT_CARD_SPACING) / columnCount));
+
+    std::vector<QWidget*> cards;
+    while (QLayoutItem* layoutItem = recentCardsLayout->takeAt(0)) {
+        const std::unique_ptr<QLayoutItem> ownedItem(layoutItem);
+        if (QWidget* card = ownedItem->widget())
+            cards.push_back(card);
+    }
+
+    const int cardCount = static_cast<int>(cards.size());
+    for (int cardIndex = 0; cardIndex < cardCount; ++cardIndex) {
+        QWidget* card = cards.at(static_cast<std::size_t>(cardIndex));
+        card->setFixedSize(cardWidth, RECENT_CARD_HEIGHT);
+        recentCardsLayout->addWidget(
+            card, cardIndex / columnCount, cardIndex % columnCount);
+    }
+
+    const int rowCount = (cardCount + columnCount - 1) / columnCount;
+    const int contentHeight = rowCount > 0
+        ? rowCount * RECENT_CARD_HEIGHT +
+        (rowCount - 1) * RECENT_CARD_SPACING
+        : 0;
+    recentCardsLayout->parentWidget()->setMinimumHeight(contentHeight);
 }

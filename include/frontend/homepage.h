@@ -1,13 +1,14 @@
-/**
- * @brief page d'accueil de l'application, permettant de créer un nouveau projet ou d'ouvrir un projet existant
- */
+// include/frontend/homepage.h
 #pragma once
 
 #include <QStringList>
 #include <QWidget>
 
-class QHBoxLayout;
+class QEvent;
+class QGridLayout;
 class QLabel;
+class QObject;
+class QScrollArea;
 
 class HomePage : public QWidget
 {
@@ -30,14 +31,24 @@ signals:
     void projectLoaded(const QString &path);
     void currentProjectRequested();
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     void refreshRecentProjects();
     void loadProjectFromPath(const QString &path);
 
-    QHBoxLayout *recentCardsLayout = nullptr;
+    QGridLayout* recentCardsLayout = nullptr;
+    QScrollArea* recentCardsScroll = nullptr;
     QLabel *recentEmptyLabel = nullptr;
     bool currentProjectCreated = false;
     QString currentProjectPath;
     QString currentProjectName;
     int currentTileCount = 0;
+    // Construit la zone des projets et son fond indépendant du défilement.
+    QWidget* createRecentProjectsArea();
+    QWidget* createRecentProjectsSurface(QWidget* parent);
+
+    // Repositionne les cartes selon la largeur disponible, sans les recréer.
+    void arrangeRecentProjectCards();
 };
