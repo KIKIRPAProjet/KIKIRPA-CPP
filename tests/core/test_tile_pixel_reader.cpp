@@ -15,6 +15,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
@@ -76,6 +77,42 @@ namespace {
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, compression));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, rowsPerStrip));
+        for (int row = 0; row < image.rows; ++row) {
+            void* rowData = const_cast<void*>(static_cast<const void*>(image.ptr(row)));
+            ASSERT_NE(TIFFWriteScanline(file, rowData, static_cast<std::uint32_t>(row), 0), -1);
+        }
+        TIFFClose(file);
+    }
+
+    // Deux moitiés qui ne diffèrent que par le VERT : c'est le seul canal qu'un échange RGB/BGR laisse en place,
+    // donc une ligne lue au mauvais endroit se distingue d'une ligne lue dans le mauvais ordre de canaux.
+    constexpr std::uint8_t TOP_GREEN = 10;
+    constexpr std::uint8_t BOTTOM_GREEN = 200;
+
+    cv::Mat makeTwoHalvesImage() {
+        cv::Mat image(SOURCE_HEIGHT, SOURCE_WIDTH, CV_8UC3, cv::Scalar(RED_LEVEL, TOP_GREEN, BLUE_LEVEL));
+        image.rowRange(SOURCE_HEIGHT / 2, SOURCE_HEIGHT).setTo(cv::Scalar(RED_LEVEL, BOTTOM_GREEN, BLUE_LEVEL));
+        return image;
+    }
+
+    // Écrit un TIFF 8 bits non compressé à bandes courtes — tout ce que la sonde demande par ailleurs — en
+    // laissant choisir ce qu'on veut éprouver : l'orientation déclarée, et la nature de l'alpha s'il y en a un.
+    void writeEightBitTiff(const fs::path& path, const cv::Mat& image, std::uint16_t orientation,
+                           const std::uint16_t* extraSample) {
+        TIFF* file = IONs::openTiff(path, "w");
+        ASSERT_NE(file, nullptr);
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_IMAGEWIDTH, static_cast<std::uint32_t>(image.cols)));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_IMAGELENGTH, static_cast<std::uint32_t>(image.rows)));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_SAMPLESPERPIXEL, static_cast<std::uint16_t>(image.channels())));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_BITSPERSAMPLE, static_cast<std::uint16_t>(8)));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ORIENTATION, orientation));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, COMPRESSION_NONE));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, SHORT_STRIP_ROWS));
+        if (extraSample != nullptr)
+            ASSERT_TRUE(TIFFSetField(file, TIFFTAG_EXTRASAMPLES, static_cast<std::uint16_t>(1), extraSample));
         for (int row = 0; row < image.rows; ++row) {
             void* rowData = const_cast<void*>(static_cast<const void*>(image.ptr(row)));
             ASSERT_NE(TIFFWriteScanline(file, rowData, static_cast<std::uint32_t>(row), 0), -1);
@@ -222,6 +259,61 @@ TEST(TilePixelReaderTest, LayoutChangedUnderTheReaderIsRefused) {
 }
 
 // La sonde, organisation par organisation.
+// Le niveau 0 ne quitte le cache que si l'image de l'œuvre se décode COMME les niveaux réduits : eux viennent du
+// décodeur d'OpenCV, lui serait lu par libtiff. Premier écart : l'orientation. OpenCV applique bien ce tag — son
+// décodeur TIFF appelle fixOrientation à chaque lecture, et le « Ignore EXIF orientation » d'IMREAD_UNCHANGED ne
+// parle que de l'Exif d'un JPEG. Le test le vérifie sur un fichier plutôt que de s'en remettre à la lecture du
+// code : sans ce refus, le niveau 0 sortirait à l'endroit et les niveaux réduits retournés, sans aucune erreur.
+TEST(TilePixelReaderTest, SourceWithATurnedOrientationKeepsLevelZeroInTheCache) {
+    const TestDirectory directory;
+    const cv::Mat image = makeTwoHalvesImage();
+    const fs::path upright = directory.path / "a_l_endroit.tif";
+    const fs::path turned = directory.path / "retournee.tif";
+    writeEightBitTiff(upright, image, ORIENTATION_TOPLEFT, nullptr);
+    writeEightBitTiff(turned, image, ORIENTATION_BOTLEFT, nullptr);
+
+    // Ce que fait vraiment OpenCV du tag : la première ligne rendue est la dernière ligne stockée.
+    const cv::Mat decodedTurned = IONs::readImage(turned, cv::IMREAD_UNCHANGED);
+    const cv::Mat decodedUpright = IONs::readImage(upright, cv::IMREAD_UNCHANGED);
+    ASSERT_FALSE(decodedTurned.empty());
+    ASSERT_FALSE(decodedUpright.empty());
+    EXPECT_EQ(decodedTurned.at<cv::Vec3b>(0, 0)[1], BOTTOM_GREEN);
+    EXPECT_EQ(decodedUpright.at<cv::Vec3b>(0, 0)[1], TOP_GREEN);
+
+    // Donc : l'image retournée garde son niveau 0 dans le cache, l'autre non.
+    EXPECT_FALSE(IONs::probeSource(turned).servesRegionsCheaply);
+    EXPECT_TRUE(IONs::probeSource(upright).servesRegionsCheaply);
+    const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
+    EXPECT_EQ(cachedLevelCount(prepare(turned, cache).pyramidPath), DataNs::LEVEL_COUNT);
+    EXPECT_EQ(cachedLevelCount(prepare(upright, cache).pyramidPath), DataNs::LEVEL_COUNT - 1);
+}
+
+// Deuxième écart : un alpha déclaré non associé. En 8 bits, OpenCV décode par TIFFReadRGBA*, et libtiff y
+// prémultiplie les canaux par l'alpha ; le niveau 0 lu directement garderait les valeurs stockées. Les deux
+// représentations se mélangeraient dans une même pyramide, sans erreur. Un alpha prémultiplié, lui, arrive
+// identique par les deux chemins : il reste accepté.
+TEST(TilePixelReaderTest, SourceWithUnassociatedAlphaKeepsLevelZeroInTheCache) {
+    const TestDirectory directory;
+    constexpr std::uint8_t HALF_OPAQUE = 128;
+    const cv::Mat image(SOURCE_HEIGHT, SOURCE_WIDTH, CV_8UC4,
+                        cv::Scalar(RED_LEVEL, GREEN_LEVEL, BLUE_LEVEL, HALF_OPAQUE));
+    constexpr std::uint16_t UNASSOCIATED = EXTRASAMPLE_UNASSALPHA;
+    constexpr std::uint16_t ASSOCIATED = EXTRASAMPLE_ASSOCALPHA;
+    const fs::path unassociated = directory.path / "alpha_non_associe.tif";
+    const fs::path associated = directory.path / "alpha_premultiplie.tif";
+    writeEightBitTiff(unassociated, image, ORIENTATION_TOPLEFT, &UNASSOCIATED);
+    writeEightBitTiff(associated, image, ORIENTATION_TOPLEFT, &ASSOCIATED);
+
+    // La raison du refus, vérifiée sur le fichier : le vert stocké vaut GREEN_LEVEL, OpenCV en rend la moitié.
+    const cv::Mat decoded = IONs::readImage(unassociated, cv::IMREAD_UNCHANGED);
+    ASSERT_FALSE(decoded.empty());
+    ASSERT_EQ(decoded.channels(), 4);
+    EXPECT_LT(decoded.at<cv::Vec4b>(0, 0)[1], GREEN_LEVEL);
+
+    EXPECT_FALSE(IONs::probeSource(unassociated).servesRegionsCheaply);
+    EXPECT_TRUE(IONs::probeSource(associated).servesRegionsCheaply);
+}
+
 TEST(TilePixelReaderTest, ProbeAnswersForEachOrganisation) {
     const TestDirectory directory;
     const cv::Mat image = makeColourImage();

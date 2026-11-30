@@ -23,10 +23,21 @@ l'image** ?
 | TIFF à bandes de **256 lignes au plus** | oui | les bandes recoupées sont décodées |
 | TIFF à **une seule bande compressée** | non | chaque région coûterait l'image entière |
 | canaux séparés, palette, YCbCr, CMJN | non | les canaux ne sont pas utilisables tels quels |
+| **orientation** autre que `TOPLEFT` | non | OpenCV applique ce tag, notre lecteur non : les niveaux ne concorderaient pas |
+| **alpha non associé** en 8 bits | non | OpenCV prémultiplie alors les canaux par l'alpha, notre lecteur non |
 | pas un TIFF lisible (JPEG, PNG) | non | libtiff ne l'ouvre pas |
 
 « Oui » implique que `PyramidalTiffReaderClass` sait lire ce fichier : profondeur, nombre de canaux et format
 d'échantillon sont vérifiés en même temps. La sonde ne lève jamais.
+
+Les deux dernières lignes ne parlent pas du coût mais de la **concordance** : dire oui, c'est lire le niveau 0 par
+libtiff alors que les niveaux réduits viennent du décodeur d'OpenCV. Tout ce que ces deux chemins ne rendent pas à
+l'identique donnerait une pyramide dont les niveaux ne montrent pas la même chose, **sans aucune erreur** — une
+œuvre à l'endroit au niveau 0 et retournée aux niveaux réduits, ou des couleurs prémultipliées d'un niveau à
+l'autre. Dire non ne coûte que la place du niveau 0 dans le cache, écrit par ce même décodage que les niveaux
+réduits. Le « Ignore EXIF orientation » documenté pour `IMREAD_UNCHANGED` ne concerne que l'Exif d'un JPEG : le
+décodeur TIFF d'OpenCV, lui, applique bien `TIFFTAG_ORIENTATION` (vérifié sur un fichier par
+`SourceWithATurnedOrientationKeepsLevelZeroInTheCache`).
 
 Les deux jeux réels répondent oui : `02-Philadelphia` est non compressé (une bande de 8 700 lignes), et `01-Nominal`
 est en LZW avec 25 lignes par bande.

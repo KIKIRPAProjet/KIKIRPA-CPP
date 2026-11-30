@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <system_error>
+#include <vector>
 #include <QLocale>
 #include <QMessageBox>
 #include <QVBoxLayout>
@@ -33,6 +34,25 @@ constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
 constexpr double kMaxUncertainty = 1000000.0;
 constexpr int kUncertaintyDecimals = 3;
+
+// Place occupée par un dossier de cache. Boucle explicite, et non « for (… : directory_iterator(…, errorCode)) » :
+// l'error_code ne couvre que la construction, et l'incrément, lui, **lève**. Une erreur d'énumération remonterait
+// donc en std::filesystem_error dans un slot Qt, qui ne rattrape pas les exceptions.
+std::uintmax_t pyramidCacheSize(const std::filesystem::path &cacheDirectory, std::error_code &errorCode)
+{
+    std::uintmax_t total = 0;
+    std::error_code entryError;
+    auto entry = std::filesystem::directory_iterator(cacheDirectory, errorCode);
+    for (const auto end = std::filesystem::directory_iterator(); !errorCode && entry != end;
+         entry.increment(errorCode)) {
+        // file_size rend (uintmax_t)-1 en cas d'erreur : sans ce test, un fichier illisible ferait un
+        // total absurde, annoncé à l'utilisateur dans la question.
+        if (!entry->is_regular_file(entryError) || entryError) continue;
+        const std::uintmax_t size = entry->file_size(entryError);
+        if (!entryError) total += size;
+    }
+    return total;
+}
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -162,34 +182,32 @@ void GridTab::freePyramidCache()
     // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
     if (warnIfCacheIsInUse()) return;
 
-    const QString directory = m_projectGrid->state().tileDirectory;
-    if (directory.isEmpty()) {
+    const ProjectGrid::State &projectState = m_projectGrid->state();
+    if (projectState.tileDirectory.isEmpty()) {
         QMessageBox::information(this, tr("Libérer l'espace"), tr("Aucun projet ouvert."));
         return;
     }
-    const std::filesystem::path cacheDirectory =
-        IONs::pyramidCacheDirectory(IONs::pathFromUtf8(directory.toStdString()));
-
-    std::error_code errorCode;
-    if (!std::filesystem::exists(cacheDirectory, errorCode)) {
-        QMessageBox::information(this, tr("Libérer l'espace"), tr("Le cache est déjà vide."));
-        return;
-    }
+    // Un projet peut avoir importé des tuiles de plusieurs dossiers, et chaque pyramide vit à côté de son
+    // image : il y a donc un cache par dossier, et tileDirectory ne nomme que le dernier importé.
+    const std::vector<std::filesystem::path> cacheDirectories =
+        FrontendUtils::projectCacheDirectories(projectState.tileDirectory, projectState.tilePaths);
 
     // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
-    // Boucle explicite, et non « for (… : directory_iterator(…, errorCode)) » : l'error_code ne couvre que
-    // la construction, et l'incrément, lui, **lève**. Une erreur d'énumération remonterait donc en
-    // std::filesystem_error dans un slot Qt, qui ne rattrape pas les exceptions.
     std::uintmax_t total = 0;
-    std::error_code entryError;
-    auto entry = std::filesystem::directory_iterator(cacheDirectory, errorCode);
-    for (const auto end = std::filesystem::directory_iterator(); !errorCode && entry != end;
-         entry.increment(errorCode)) {
-        // file_size rend (uintmax_t)-1 en cas d'erreur : sans ce test, un fichier illisible ferait un
-        // total absurde, annoncé à l'utilisateur dans la question.
-        if (!entry->is_regular_file(entryError) || entryError) continue;
-        const std::uintmax_t size = entry->file_size(entryError);
-        if (!entryError) total += size;
+    std::error_code errorCode;
+    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
+        // exists efface l'error_code dès qu'il sait répondre : un code posé ici veut dire « statut inconnu »
+        // (partage réseau disparu, droits refusés), et non « pas de cache ». Passer outre reviendrait à annoncer
+        // un total amputé d'un dossier, sans le dire — et un dossier lisible suivant effacerait même le code.
+        std::error_code existsError;
+        const bool directoryIsThere = std::filesystem::exists(cacheDirectory, existsError);
+        if (existsError) {
+            errorCode = existsError;
+            break;
+        }
+        if (!directoryIsThere) continue;
+        total += pyramidCacheSize(cacheDirectory, errorCode);
+        if (errorCode) break;
     }
     if (errorCode) {
         QMessageBox::warning(this, tr("Libérer l'espace"),
@@ -213,7 +231,12 @@ void GridTab::freePyramidCache()
     if (warnIfCacheIsInUse()) return;
 
     bool enumerationFailed = false;
-    const std::size_t removed = IONs::removeAllPyramids(cacheDirectory, &enumerationFailed);
+    std::size_t removed = 0;
+    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
+        bool directoryFailed = false;
+        removed += IONs::removeAllPyramids(cacheDirectory, &directoryFailed);
+        enumerationFailed = enumerationFailed || directoryFailed;
+    }
     // Un parcours interrompu ne doit pas être annoncé comme un ménage terminé : il reste des fichiers, et
     // c'est un deuxième appui sur le bouton qui les emportera.
     if (enumerationFailed) {

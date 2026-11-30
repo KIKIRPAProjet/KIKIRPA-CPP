@@ -481,13 +481,46 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     const QString startMessage = tr("Préparation des vignettes optimisées (0/%1)...").arg(pyramidTotal);
     emit statusRequested(startMessage);
     emit logRequested(startMessage);
+    retireCurrentPyramidTask();
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
+    pyramidTaskStarted = true;
     emit pyramidGenerationChanged();
+}
+
+// cancel() demande l'arrêt, il ne l'obtient pas : la tâche annulée finit l'image qu'elle avait commencée, et
+// preparePyramidCache en publie le fichier de cache. setFuture, lui, cesse immédiatement de la surveiller : plus
+// personne ne saurait qu'elle écrit encore, isGeneratingPyramids() retomberait à faux dès que la NOUVELLE tâche se
+// termine, et « Libérer l'espace » supprimerait pendant une écriture — ou verrait réapparaître des fichiers juste
+// après son ménage. Chaque tâche écartée garde donc son propre surveillant jusqu'à sa vraie fin, qui le détruit et
+// rafraîchit l'interface (le bouton peut se rallumer).
+void ProjectGrid::retireCurrentPyramidTask()
+{
+    if (!pyramidTaskStarted)
+        return;
+    const QFuture<PyramidGenerationResult> task = pyramidWatcher.future();
+    if (task.isFinished())
+        return;   // finie : elle ne peut plus rien écrire
+    auto *retired = new QFutureWatcher<PyramidGenerationResult>(this);
+    connect(retired, &QFutureWatcher<PyramidGenerationResult>::finished, this, [this, retired] {
+        retiredPyramidWatchers.removeAll(retired);
+        retired->deleteLater();
+        emit pyramidGenerationChanged();
+    });
+    retired->setFuture(task);
+    retiredPyramidWatchers.append(retired);
 }
 
 bool ProjectGrid::isGeneratingPyramids() const
 {
-    return pyramidWatcher.isRunning();
+    if (pyramidWatcher.isRunning())
+        return true;
+    // isFinished, et non isRunning : une tâche écartée avant même d'avoir démarré (le pool était occupé) n'est pas
+    // « en cours », mais elle s'exécutera et écrira. Tant qu'elle n'est pas finie, le cache n'est pas au repos.
+    for (const QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers)) {
+        if (!retired->future().isFinished())
+            return true;
+    }
+    return false;
 }
 
 void ProjectGrid::cancelBackgroundPyramidGeneration()

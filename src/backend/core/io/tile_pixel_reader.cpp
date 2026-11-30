@@ -37,8 +37,23 @@ namespace IONs {
         constexpr std::uint16_t CHANNEL_COUNT_RGB = 3;
         constexpr std::uint16_t CHANNEL_COUNT_RGBA = 4;
 
+        // Un seul échantillon supplémentaire, déclaré « alpha prémultiplié » : la seule forme d'alpha que les deux
+        // chemins de lecture rendent à l'identique en 8 bits (voir hasReadableFormat).
+        bool hasAssociatedAlpha(TIFF* tiffFile) {
+            std::uint16_t extraSampleCount = 0;
+            std::uint16_t* extraSamples = nullptr;
+            if (TIFFGetField(tiffFile, TIFFTAG_EXTRASAMPLES, &extraSampleCount, &extraSamples) == 0) return false;
+            return extraSampleCount == 1 && extraSamples != nullptr && extraSamples[0] == EXTRASAMPLE_ASSOCALPHA;
+        }
+
         // Les mêmes conditions que PyramidalTiffReaderClass, plus le modèle colorimétrique : une palette, du YCbCr ou
         // du CMJN ne donnent pas des canaux utilisables tels quels, et le reader les rendrait sans le dire.
+        //
+        // S'y ajoute tout ce que les DEUX chemins ne décodent pas pareil. Dire oui ici, c'est sortir le niveau 0 du
+        // cache et le lire directement dans l'image de l'œuvre, par libtiff, tandis que les niveaux réduits viennent
+        // du décodage d'OpenCV : ce qui les sépare donne une pyramide dont les niveaux ne montrent pas la même chose,
+        // **sans aucune erreur**. Dire non ne coûte que la place du niveau 0 dans le cache, écrit par ce même
+        // décodage que les niveaux réduits — donc cohérent.
         bool hasReadableFormat(TIFF* tiffFile) {
             std::uint16_t bitsPerSample = 0;
             std::uint16_t samplesPerPixel = 0;
@@ -63,8 +78,27 @@ namespace IONs {
                 (photometric == PHOTOMETRIC_RGB &&
                  (samplesPerPixel == CHANNEL_COUNT_RGB || samplesPerPixel == CHANNEL_COUNT_RGBA));
 
+            // L'orientation : OpenCV l'applique. Son décodeur TIFF appelle fixOrientation à chaque lecture, sans
+            // regarder les options (`grfmt_tiff.cpp`) ; le « Ignore EXIF orientation » documenté pour
+            // IMREAD_UNCHANGED ne parle que de l'Exif d'un JPEG, pas de ce tag-ci — ce commentaire a d'abord
+            // affirmé le contraire ici. PyramidalTiffReaderClass, lui, rend le raster tel qu'il est stocké. Les
+            // deux chemins ne concordent donc que pour TOPLEFT : ailleurs le niveau 0 sortirait à l'endroit et les
+            // niveaux réduits retournés, et pour une orientation transposée (5 à 8) les dimensions elles-mêmes ne
+            // correspondraient plus.
+            std::uint16_t orientation = ORIENTATION_TOPLEFT;
+            TIFFGetFieldDefaulted(tiffFile, TIFFTAG_ORIENTATION, &orientation);
+
+            // L'alpha : en 8 bits, OpenCV décode par TIFFReadRGBA*, et libtiff y prémultiplie les canaux par un
+            // alpha déclaré non associé (`putRGBUAcontig8bittile`), ce qu'aucun échange de canaux ne défait. Un
+            // pixel (200, 100, 50, 128) resterait tel quel au niveau 0 et vaudrait (100, 50, 25, 128) aux niveaux
+            // réduits. En 16 bits OpenCV lit les bandes telles quelles : rien à écarter.
+            const bool alphaDecodesTheSameWay = bitsPerSample != BITS_PER_SAMPLE_8 ||
+                                                samplesPerPixel != CHANNEL_COUNT_RGBA ||
+                                                hasAssociatedAlpha(tiffFile);
+
             return (bitsPerSample == BITS_PER_SAMPLE_8 || bitsPerSample == BITS_PER_SAMPLE_16) &&
-                   photometricMatchesChannels &&
+                   photometricMatchesChannels && orientation == ORIENTATION_TOPLEFT &&
+                   alphaDecodesTheSameWay &&
                    planarConfig == PLANARCONFIG_CONTIG && sampleFormat == SAMPLEFORMAT_UINT;
         }
 
@@ -77,12 +111,6 @@ namespace IONs {
             if (!stream.read(magic, sizeof(magic))) return false;
             return (magic[0] == 'I' && magic[1] == 'I') || (magic[0] == 'M' && magic[1] == 'M');
         }
-
-        // TIFFTAG_ORIENTATION n'est volontairement pas examiné : les deux chemins l'ignorent, donc ils
-        // concordent. PyramidalTiffReaderClass rend les octets stockés tels quels, et les niveaux réduits
-        // viennent de readImage(..., IMREAD_UNCHANGED), dont OpenCV documente qu'il ignore l'orientation
-        // (imgcodecs.hpp : « Ignore EXIF orientation »). Une œuvre stockée à l'envers l'est donc à tous les
-        // niveaux, ce qui est cohérent : le pipeline ne travaille qu'en géométrie relative.
 
         // Une région se lit-elle sans décoder toute l'image ? Voir le détail dans core/io/pyramidal_tiff_reader.cpp,
         // qui choisit le même chemin de lecture à partir des mêmes tags.

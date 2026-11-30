@@ -23,6 +23,8 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 
+#include <algorithm>
+
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -238,6 +240,33 @@ QString findPyramidPathForSource(const QString &sourcePath)
     if (!IONs::isPyramidCacheValid(source, pyramid))
         return {};
     return QString::fromStdString(IONs::pathToUtf8(pyramid));
+}
+
+std::vector<std::filesystem::path> projectCacheDirectories(const QString &tileDirectory,
+                                                           const QStringList &tilePaths)
+{
+    std::vector<std::filesystem::path> cacheDirectories;
+    const auto remember = [&cacheDirectories](const std::filesystem::path &imagesDirectory) {
+        if (imagesDirectory.empty())
+            return;
+        // lexically_normal : deux écritures du même dossier (séparateurs, « . ») ne doivent pas compter deux fois,
+        // sinon la place annoncée à l'utilisateur est doublée.
+        const std::filesystem::path cacheDirectory =
+            IONs::pyramidCacheDirectory(imagesDirectory).lexically_normal();
+        if (std::find(cacheDirectories.begin(), cacheDirectories.end(), cacheDirectory) == cacheDirectories.end())
+            cacheDirectories.push_back(cacheDirectory);
+    };
+
+    // Le dossier du projet d'abord : c'est celui que l'interface montre, et il a un cache même si aucune de ses
+    // images n'est encore placée dans la grille.
+    if (!tileDirectory.isEmpty())
+        remember(IONs::pathFromUtf8(tileDirectory.toStdString()));
+    for (const QString &tilePath : tilePaths) {
+        if (tilePath.isEmpty())
+            continue;
+        remember(IONs::pathFromUtf8(tilePath.toStdString()).parent_path());
+    }
+    return cacheDirectories;
 }
 
 QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPath, const QSize &maximumSize)

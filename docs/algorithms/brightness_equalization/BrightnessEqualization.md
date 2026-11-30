@@ -59,7 +59,15 @@ Utilisation type, **une tuile en mémoire à la fois** :
 ```cpp
 BrightnessEqualizerClass equalizer;
 std::vector<ReducedTile> reducedTiles;
-for (const auto& path : paths) reducedTiles.push_back(equalizer.reduceTile(cv::imread(path, cv::IMREAD_UNCHANGED)));
+// Les canaux doivent arriver en RGB : les poids de la luminance ne sont pas symétriques, et du BGR donnerait au
+// rouge le poids du bleu, sans erreur. Dans le pipeline, les pixels viennent de `IONs::readTileLevel`, qui rend
+// déjà du RGB ; ici c'est `cv::imread` qui les lit, donc en BGR, et il faut les remettre dans l'ordre.
+for (const auto& path : paths) {
+    cv::Mat tile = cv::imread(path, cv::IMREAD_UNCHANGED);
+    if (tile.channels() == 3) cv::cvtColor(tile, tile, cv::COLOR_BGR2RGB);     // le gris n'a rien à échanger
+    if (tile.channels() == 4) cv::cvtColor(tile, tile, cv::COLOR_BGRA2RGBA);
+    reducedTiles.push_back(equalizer.reduceTile(tile));
+}
 
 // Translations du stitching : coin haut-gauche de B dans le repère de A (Matches::translationX, translationY de la
 // corrélation de phase), ou positions globales (TilePositionData) converties par buildPairsFromPositions
@@ -67,6 +75,8 @@ const auto result = equalizer.estimate(reducedTiles, pairs);
 if (!result) { /* result["error"] = equalizer.getFailureReason() */ return; }
 const std::string report = OutputClass::buildReport(*result);   // pour le journal
 
+// Pas de conversion ici : `correctTile` applique le même facteur aux trois canaux et recopie l'alpha, donc
+// l'ordre lui est indifférent — la tuile relue en BGR est réécrite en BGR par `cv::imwrite`.
 for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
     const cv::Mat corrected = BrightnessEqualizerClass::correctTile(cv::imread(paths[tileIndex], cv::IMREAD_UNCHANGED),
                                                                     *result, tileIndex, CorrectionMethod::GainAndField);

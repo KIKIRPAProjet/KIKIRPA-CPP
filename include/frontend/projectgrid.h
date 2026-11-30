@@ -3,6 +3,7 @@
 #include "project_setup_model.h"
 
 #include <QFutureWatcher>
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -80,7 +81,7 @@ public:
     void cancelBackgroundPyramidGeneration();
     // Une tâche de fond écrit-elle dans .cache/pyramids en ce moment ? Tout ce qui touche à ce dossier doit le
     // demander : la tâche écrit des fichiers que le pipeline n'a pas lancés, donc le seul état du runner ne dit
-    // pas si le cache est au repos.
+    // pas si le cache est au repos. Vrai tant qu'une tâche **annulée** peut encore publier un fichier.
     bool isGeneratingPyramids() const;
 
 signals:
@@ -102,13 +103,18 @@ signals:
 
 private:
     void startBackgroundPyramidGeneration();
+    void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();
 
     State gridState;
     QFutureWatcher<PyramidGenerationResult> pyramidWatcher;   // tâche en cours ; ses signaux arrivent dans ce thread
+    // Tâches annulées que pyramidWatcher ne surveille plus, et qui peuvent encore écrire dans le cache : chacune
+    // garde son propre QFutureWatcher jusqu'à sa vraie fin (voir retireCurrentPyramidTask).
+    QList<QFutureWatcher<PyramidGenerationResult> *> retiredPyramidWatchers;
     int pyramidTotal = 0;      // pyramides à préparer dans la tâche en cours
     int pyramidSuccesses = 0;
     int pyramidFailures = 0;
     bool pyramidCancelRequested = false;   // annulée par cancelBackgroundPyramidGeneration (lancement du calcul)
+    bool pyramidTaskStarted = false;       // une tâche a déjà été confiée à pyramidWatcher (sinon sa QFuture est nulle)
 };

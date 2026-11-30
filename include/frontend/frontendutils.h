@@ -46,6 +46,14 @@ std::filesystem::path lightGlueModelPath();
 // Détection et lecture d'un TIFF pyramidal pour l'affichage fluide
 QImage matToQImage(const cv::Mat &mat);
 QString findPyramidPathForSource(const QString &sourcePath);
+
+// Dossiers de cache d'un projet, sans doublon et dans un ordre stable. Une pyramide est écrite **à côté de son
+// image** (`ProjectGrid::startBackgroundPyramidGeneration` comme `findPyramidPathForSource` la cherchent là), et un
+// projet peut avoir importé des tuiles de plusieurs dossiers : `importTiles` ajoute aux tuiles déjà présentes et ne
+// retient que le dernier dossier dans `tileDirectory`. Ne regarder que celui-là — pour annoncer la place occupée
+// comme pour la libérer — laisserait les autres caches pleins sans rien en dire.
+std::vector<std::filesystem::path> projectCacheDirectories(const QString &tileDirectory,
+                                                           const QStringList &tilePaths);
 // `sourcePath` peut être vide : le niveau 0 est alors cherché dans le cache, comme avant que l'image de l'œuvre
 // puisse le porter (core/io/tile_pixel_reader.h).
 QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPath, const QSize &maximumSize);
