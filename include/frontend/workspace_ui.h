@@ -1,10 +1,8 @@
 #pragma once
 
-#include "image_layer.h"
 #include "projectgrid.h"
 
 #include <QObject>
-#include <QVector>
 
 class QComboBox;
 class QLabel;
@@ -16,7 +14,7 @@ class HomePage;
 class MainWindow;
 class PipelineRunnerClass;
 class ArtworkCanvas;
-class BottomTabs;
+class LogPanel;
 class GridTab;
 class WorkspaceStatusBar;
 class WorkspaceCenter;
@@ -34,7 +32,6 @@ public:
 
     void updateFromGridState(const QString &projectName,
                              const ProjectGrid::State &gridState);
-    void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
 
     HomePage *homePage() const { return m_homePage; }
     QStackedWidget *pages() const { return m_pages; }
@@ -45,9 +42,8 @@ public:
     QWidget *projectInfoPanel() const;
     QLabel *zoomLabel() const;
     QTabWidget *rightTabs() const;
-    QTabWidget *bottomTabs() const;
+    LogPanel *logPanel() const { return m_logPanel; }
     RightPanel *rightPanel() const { return m_rightPanel; }
-    BottomTabs *bottomTabsPanel() const { return m_bottomTabs; }
     TopToolbars *topToolbars() const { return m_topToolbars; }
     LeftToolbar *leftToolbar() const { return m_leftToolbar; }
     WorkspaceStatusBar *workspaceStatusBar() const { return m_statusBar; }
@@ -71,7 +67,7 @@ private:
     HomePage *m_homePage = nullptr;
     QStackedWidget *m_pages = nullptr;
     QWidget *m_workspace = nullptr;
-    BottomTabs *m_bottomTabs = nullptr;
+    LogPanel *m_logPanel = nullptr;
     WorkspaceStatusBar *m_statusBar = nullptr;
     WorkspaceCenter *m_centerArea = nullptr;
     LeftToolbar *m_leftToolbar = nullptr;
