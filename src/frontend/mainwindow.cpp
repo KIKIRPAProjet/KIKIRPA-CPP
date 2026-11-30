@@ -262,7 +262,7 @@ void MainWindow::setupPipelineConnections()
             this, [this](bool visible) {
         static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setComparisonVisible(visible);
     });
-    connect(pipelineRunner, &PipelineRunnerClass::logMessage,
+    connect(pipelineRunner, &PipelineRunnerClass::logMessageWithSeverity,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(pipelineRunner, &PipelineRunnerClass::resultsReady,
             this, &MainWindow::applyPipelineResults);
@@ -594,6 +594,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
+    if (LogPanel *log = workspaceUI->logPanel()) {
+        // Efface le journal du projet précédent avant d'enregistrer les événements du nouveau projet.
+        log->clearLog();
+    }
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a généré de mosaïque pour ce nouveau projet.
         top->setExportVisible(false);
@@ -714,6 +718,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
+    if (LogPanel *log = workspaceUI->logPanel()) {
+        // Efface le journal du projet précédent avant de charger et éventuellement reprendre celui-ci.
+        log->clearLog();
+    }
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a été exécuté dans la session.
         top->setExportVisible(false);
@@ -963,7 +971,7 @@ void MainWindow::handleTilesImported(const QString &directory, int importedCount
     const QString msg = tr("%1 photo(s) importée(s) depuis « %2 ».")
         .arg(importedCount).arg(QFileInfo(directory).fileName());
     updateStatus(msg);
-    workspaceUI->appendLog(msg);
+    workspaceUI->appendLog(msg, QStringLiteral("success"));
 }
 
 void MainWindow::saveProject()
@@ -987,7 +995,8 @@ bool MainWindow::saveProjectToFile()
     } catch (const std::exception &exception) {
         // Un projet en cours de configuration reste enregistrable sans script exécutable.
         workspaceUI->appendLog(tr("Projet enregistré sans script exécutable : %1")
-                                   .arg(QString::fromUtf8(exception.what())));
+                                   .arg(QString::fromUtf8(exception.what())),
+                               QStringLiteral("warning"));
     }
     if (!ProjectSerializer::saveToFile(
             path, projectName, outputDirectory, currentMode, gridState, &errorMessage, backendScript)) {

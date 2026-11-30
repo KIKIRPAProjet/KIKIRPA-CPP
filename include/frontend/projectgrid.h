@@ -89,7 +89,8 @@ signals:
     void tilesImported(const QString &directory, int importedCount);
     void messageRequested(const QString &title, const QString &message, bool warning);
     void statusRequested(const QString &message);
-    void logRequested(const QString &message);
+    // Demande l'ajout d'une entrée dans le journal avec sa gravité ("info", "success", "warning", "error").
+    void logRequested(const QString &message, const QString &level);
     void comparisonReady(const QString &referencePath, const QString &tilePath,
                          const QImage &referenceImage, const QImage &tileImage);
 

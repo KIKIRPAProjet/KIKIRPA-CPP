@@ -473,14 +473,14 @@ void ProjectGrid::startBackgroundPyramidGeneration()
             const QString cachedMessage = tr("Vignettes optimisées déjà présentes (%1 tuiles réutilisées).")
                 .arg(reusedCount);
             emit statusRequested(cachedMessage);
-            emit logRequested(cachedMessage);
+            emit logRequested(cachedMessage, QStringLiteral("info"));
         }
         return;
     }
 
     const QString startMessage = tr("Préparation des vignettes optimisées (0/%1)...").arg(pyramidTotal);
     emit statusRequested(startMessage);
-    emit logRequested(startMessage);
+    emit logRequested(startMessage, QStringLiteral("info"));
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
 }
 
@@ -503,7 +503,7 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
         emit gridUpdated();
     } else {
         ++pyramidFailures;
-        emit logRequested(tr("Erreur vignette (%1) : %2").arg(result.fileName, result.errorMessage));
+        emit logRequested(tr("Erreur vignette (%1) : %2").arg(result.fileName, result.errorMessage), QStringLiteral("error"));
     }
     const int processed = pyramidSuccesses + pyramidFailures;
     if (processed < pyramidTotal)
@@ -518,12 +518,14 @@ void ProjectGrid::handlePyramidGenerationFinished()
     if (pyramidWatcher.isCanceled()) {
         if (pyramidCancelRequested)
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
-                                  .arg(processed).arg(pyramidTotal));
+                                .arg(processed).arg(pyramidTotal),
+                                QStringLiteral("warning"));
         return;
     }
-    const QString finalMessage = pyramidFailures == 0
-        ? tr("%1 vignettes optimisées (TIFF pyramidaux prêts).").arg(pyramidSuccesses)
-        : tr("%1 vignettes optimisées, %2 échec(s).").arg(pyramidSuccesses).arg(pyramidFailures);
+    const bool hasFailures = pyramidFailures > 0;
+    const QString finalMessage = hasFailures
+        ? tr("%1 vignettes optimisées, %2 échec(s).").arg(pyramidSuccesses).arg(pyramidFailures)
+        : tr("%1 vignettes optimisées (TIFF pyramidaux prêts).").arg(pyramidSuccesses);
     emit statusRequested(finalMessage);
-    emit logRequested(finalMessage);
+    emit logRequested(finalMessage, hasFailures ? QStringLiteral("warning") : QStringLiteral("success"));
 }

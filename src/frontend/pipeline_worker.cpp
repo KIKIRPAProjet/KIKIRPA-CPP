@@ -35,17 +35,25 @@ namespace {
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
     QString extractSeverity(const QString& message) {
-        if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive)) {
+        if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive) ||
+            message.contains(QStringLiteral("avertissement"), Qt::CaseInsensitive)) {
             return QStringLiteral("warning");
         }
         if (message.contains(QStringLiteral("failed"), Qt::CaseInsensitive) ||
             message.startsWith(QStringLiteral("error"), Qt::CaseInsensitive) ||
-            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive)) {
+            message.startsWith(QStringLiteral("erreur"), Qt::CaseInsensitive) ||
+            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive) ||
+            message.startsWith(QStringLiteral("cannot "), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
+        }
+        const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
+        if (stepMatch.hasMatch() &&
+            stepMatch.captured(3).compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
+            return QStringLiteral("success");
         }
         return QStringLiteral("info");
     }
-
+    
     // Boîte englobante de l'ensemble des tuiles repositionnées dans le repère absolu.
     struct BoundingBox {
         double minX = std::numeric_limits<double>::max();

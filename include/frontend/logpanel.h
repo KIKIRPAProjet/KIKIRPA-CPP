@@ -1,18 +1,18 @@
-/**
- * @class LogPanel
- * @brief Panneau de journalisation pour afficher les messages du backend
- */
+// include/frontend/logpanel.h
 #pragma once
 
-#include <QDockWidget>
 #include <QString>
-#include <QVector>
 #include <QTabWidget>
+#include <QVector>
 
 class MainWindow;
 class QCheckBox;
+class QPushButton;
 class QTextBrowser;
 
+/**
+ * Panneau affichant le journal d'exécution avec filtrage par gravité et compteurs.
+ */
 class LogPanel : public QTabWidget
 {
     Q_OBJECT
@@ -21,30 +21,40 @@ public:
     explicit LogPanel(MainWindow *mainWindow, QWidget *parent = nullptr);
 
 public slots:
+    // Ajoute une entrée horodatée au journal selon sa gravité ("info", "success", "warning", "error").
     void appendLog(const QString &message, const QString &level);
-/**
- *  @brief reçoit un message du backend de l'étape en cours et l'ajouté à l'affichage du journal
- * @param message le message à afficher
- * @param level le niveau du message (info, warning, error)
- */
+    // Vide les entrées affichées et réinitialise les compteurs (ex. lors d'un changement de projet).
+    void clearLog();
 
 private:
+    enum class LogSeverity
+    {
+        Info,
+        Success,
+        Warning,
+        Error
+    };
+
     struct LogEntry
     {
         QString message;
-        QString level;
+        LogSeverity severity = LogSeverity::Info;
         QString time;
     };
 
+    static LogSeverity parseSeverity(const QString &level);
     bool isEntryVisible(const LogEntry &entry) const;
     QString formatEntry(const LogEntry &entry) const;
+    void updateFilterLabels();
     void refreshLog();
 
     QCheckBox *infoCheckBox = nullptr;
+    QCheckBox *successCheckBox = nullptr;
     QCheckBox *warningCheckBox = nullptr;
     QCheckBox *errorCheckBox = nullptr;
+    QPushButton *clearButton = nullptr;
     QTextBrowser *textBrowser = nullptr;
     QVector<LogEntry> entries;
-
-	MainWindow *m_mainWindow;
+    QString monoFontFamily;
+    MainWindow *m_mainWindow = nullptr;
 };
