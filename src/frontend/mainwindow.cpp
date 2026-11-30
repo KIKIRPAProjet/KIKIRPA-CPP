@@ -1322,7 +1322,7 @@ void MainWindow::removeCancelRunButton()
 
 void MainWindow::updateStatus(const QString &message)
 {
-    if (workspaceUI->statusLabel())
+    if (workspaceUI && workspaceUI->statusLabel())
         workspaceUI->statusLabel()->setText(message);
     statusBar()->showMessage(message, 5000);
 }

@@ -22,6 +22,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -35,9 +36,12 @@
 #include <QTimer>
 #include <QUndoGroup>
 #include <QUndoStack>
+#include <QtGlobal>
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string>
 #include <system_error>
 
@@ -177,7 +181,9 @@ protected:
 
     void setupSampleResults()
     {
+        m_window->pipelineResultsStale = false;
         m_window->applyPipelineResults(makeSampleResults());
+        ASSERT_EQ(pairs().size(), 1);
         QImage preview(200, 160, QImage::Format_RGB888);
         preview.fill(Qt::darkGray);
         canvas()->setMosaicPreview(preview);
