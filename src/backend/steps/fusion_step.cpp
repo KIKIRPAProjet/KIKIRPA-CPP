@@ -7,6 +7,7 @@
 #include "core/data/mosaic_corners.h"
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/step/data_store.h"

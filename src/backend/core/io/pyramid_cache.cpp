@@ -4,6 +4,7 @@
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
