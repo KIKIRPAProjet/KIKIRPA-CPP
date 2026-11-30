@@ -637,7 +637,10 @@ void MainWindow::applyLoadedProject(const QString &path)
         QMessageBox::warning(this, tr("Ouverture impossible"), errorMessage);
         return;
     }
-    
+    // Avant le résumé : un projet sans cache valide, ou dont le script vise d'autres dossiers, ne peut pas être
+    // repris, seulement recalculé dans son cache.
+    const bool newCacheKey = ProjectSerializer::bindToProjectCache(projectData);
+
     const ProjectResumeSummary summary = ProjectSerializer::summarize(projectData);
 
     QDialog dialog(this);
@@ -722,11 +725,11 @@ void MainWindow::applyLoadedProject(const QString &path)
         top->setExportVisible(false);
     }
     projectName = projectData.projectName;
-    // Un projet d'avant le dossier de travail n'a pas de clé : il en reçoit une neuve, enregistrée à la prochaine
-    // sauvegarde. Son ancien cache, à côté des photos, n'est pas repris.
-    const bool hadNoCacheKey = projectData.cacheKey.isEmpty();
-    useProjectCache(hadNoCacheKey ? QString::fromStdString(IONs::newProjectCacheKey(projectName.toStdString()))
-                                  : projectData.cacheKey);
+    // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
+    useProjectCache(projectData.cacheKey);
+    if (newCacheKey)
+        workspaceUI->appendLog(tr("Projet sans cache valide : un nouveau cache est créé, le calcul précédent "
+                                  "n'est pas repris."));
     lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
@@ -747,7 +750,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         pipelineRunner->startRun(1, true);
     }
     switchingProject = false;
-    projectModified = hadNoCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
+    projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     refreshWindowTitle();
 }
 

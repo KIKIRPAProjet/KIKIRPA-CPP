@@ -8,5 +8,5 @@ kikirpa_copy_onnxruntime_dlls(region_correction_tests)
 target_link_libraries(region_correction_tests PRIVATE kikirpa_backend GTest::gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(brightness_equalization_tests PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
-gtest_discover_tests(region_correction_tests PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(brightness_equalization_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(region_correction_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")

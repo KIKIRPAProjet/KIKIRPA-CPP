@@ -16,6 +16,9 @@
 //  charge et enregistre les projets au format JSON
 #include "project_serializer.h"
 
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
+
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
@@ -26,6 +29,8 @@
 #include <QSaveFile>
 
 #include <array>
+#include <filesystem>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -221,6 +226,26 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
 
     *projectData = std::move(loadedProject);
     return true;
+}
+
+bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
+{
+    const std::string key = projectData.cacheKey.toStdString();
+    if (!IONs::isValidCacheKey(key)) {
+        projectData.cacheKey =
+            QString::fromStdString(IONs::newProjectCacheKey(projectData.projectName.toStdString()));
+        projectData.backendScript = nullptr;
+        return true;
+    }
+    if (!projectData.backendScript.is_object())
+        return false;
+    const std::string savedCheckpoints = projectData.backendScript.value("run", nlohmann::json::object())
+                                             .value("checkpointDirectory", std::string());
+    const std::filesystem::path expectedCheckpoints =
+        (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
+    if (savedCheckpoints.empty() || IONs::pathFromUtf8(savedCheckpoints).lexically_normal() != expectedCheckpoints)
+        projectData.backendScript = nullptr;
+    return false;
 }
 
 bool ProjectSerializer::saveToFile(const QString &path, const QString &projectName,

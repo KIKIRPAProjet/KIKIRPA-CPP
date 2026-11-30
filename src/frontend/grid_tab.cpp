@@ -9,6 +9,7 @@
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -170,6 +171,15 @@ void GridTab::freePyramidCache()
     // Un seul dossier : le cache du projet ouvert, sous le dossier de travail (core/io/work_directory.h). Les
     // caches des autres projets n'y sont pas touchés.
     const std::filesystem::path cacheDirectory = FrontendUtils::projectCacheDirectory();
+    const QString shownDirectory = QString::fromStdString(IONs::pathToUtf8(cacheDirectory));
+    // Garde de la suppression : seul un sous-dossier direct de <travail>/.cache, nommé par une clé valide et sans
+    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .kikproj, que n'importe qui peut modifier.
+    if (!IONs::isProjectCacheDirectory(cacheDirectory)) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%1 n'est pas un dossier de cache de projet : rien n'a été supprimé.")
+                                 .arg(shownDirectory));
+        return;
+    }
 
     // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
     std::error_code errorCode;
@@ -185,10 +195,10 @@ void GridTab::freePyramidCache()
         return;
     }
 
-    const QString question = tr("Supprimer les %1 du cache de ce projet ? Les pyramides, la mosaïque calculée et "
-                                "les points de reprise seront effacés : le prochain calcul repartira du début, et "
-                                "l'image finale ne pourra plus être exportée avant ce calcul.")
-                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)));
+    const QString question = tr("Supprimer les %1 du cache de ce projet ?\n%2\n\nLes pyramides, la mosaïque "
+                                "calculée et les points de reprise seront effacés : le prochain calcul repartira du "
+                                "début, et l'image finale ne pourra plus être exportée avant ce calcul.")
+                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)), shownDirectory);
     if (QMessageBox::question(this, tr("Libérer l'espace"), question) != QMessageBox::Yes)
         return;
 

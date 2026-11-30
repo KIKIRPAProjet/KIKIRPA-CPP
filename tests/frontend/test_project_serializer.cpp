@@ -1,6 +1,9 @@
 // tests/frontend/test_project_serializer.cpp
 #include "project_serializer.h"
 
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
+
 #include <gtest/gtest.h>
 
 #include <QDir>
@@ -122,6 +125,58 @@ TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {
     ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("checkpoints"))));
     writeJson(directory.filePath(QStringLiteral("checkpoints/run.json")), {{"invalid", true}});
     EXPECT_FALSE(ProjectSerializer::summarize(project()).canResume);
+}
+
+
+// Revue de la #268 : un projet sans cache valide ne doit ni viser un autre dossier, ni reprendre un calcul dont les
+// checkpoints sont ailleurs. Clé « .. » (fichier modifié) : clé neuve, script retiré.
+TEST_F(ProjectSerializerTestClass, BindingReplacesAnInvalidKeyAndDropsTheScript) {
+    ProjectData data = project();
+    data.projectName = QStringLiteral("Étude");
+    data.cacheKey = QStringLiteral("..");
+
+    EXPECT_TRUE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_TRUE(IONs::isValidCacheKey(data.cacheKey.toStdString())) << data.cacheKey.toStdString();
+    EXPECT_TRUE(data.backendScript.is_null());
+    EXPECT_FALSE(ProjectSerializer::summarize(data).canResume);
+}
+
+// Ancien projet (sans clé) avec un script : pas de reprise, le calcul sera refait dans le nouveau cache.
+TEST_F(ProjectSerializerTestClass, BindingGivesALegacyProjectAKeyWithoutResume) {
+    ProjectData data = project();
+    data.projectName = QStringLiteral("Ancien");
+
+    EXPECT_TRUE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_TRUE(data.cacheKey.startsWith(QStringLiteral("Ancien_")));
+    EXPECT_TRUE(data.backendScript.is_null());
+    EXPECT_FALSE(ProjectSerializer::summarize(data).canResume);
+}
+
+// Clé valide, script écrit pour ce cache : rien ne change, la reprise reste possible.
+TEST_F(ProjectSerializerTestClass, BindingKeepsAScriptWrittenForThisCache) {
+    ProjectData data = project();
+    data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+    data.backendScript["run"]["checkpointDirectory"] =
+        IONs::pathToUtf8(IONs::cacheDirectoryForKey("Etude_0a1b2c3d") / "checkpoints");
+    const nlohmann::json saved = data.backendScript;
+
+    EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+    EXPECT_EQ(data.backendScript, saved);
+}
+
+// Clé valide, mais script dont les checkpoints sont ailleurs (projet copié d'une autre machine) : script retiré.
+TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWhoseCheckpointsAreElsewhere) {
+    ProjectData data = project();   // checkpoints dans le dossier temporaire du test
+    data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+
+    EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+    EXPECT_TRUE(data.backendScript.is_null());
 }
 
 }

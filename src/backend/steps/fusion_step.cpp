@@ -26,10 +26,13 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -69,6 +72,16 @@ namespace StepsNs {
                 if (parameter.at("name") == "cacheDirectory") directory = parameter.at("value").get<std::string>();
             const fs::path cacheDirectory = directory.empty() ? IONs::defaultCacheDirectory() : IONs::pathFromUtf8(directory);
             return cacheDirectory / "mosaic";
+        }
+
+        // Crée le dossier et y dépose DataNs::MOSAIC_CACHE_MARKER : export saura que ces fichiers sont un cache.
+        void markAsMosaicCache(const fs::path& directory) {
+            std::error_code errorCode;
+            fs::create_directories(directory, errorCode);
+            if (errorCode)
+                throw std::runtime_error("cannot create " + IONs::pathToUtf8(directory) + ": " + errorCode.message());
+            std::ofstream marker(directory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
+            if (!marker) throw std::runtime_error("cannot write the cache marker in " + IONs::pathToUtf8(directory));
         }
 
         DataNs::Mosaic makeMosaicPaths(const fs::path& directory, cv::Size canvasSize) {
@@ -319,7 +332,9 @@ namespace StepsNs {
             dataStore->replace(output.key, DataNs::Mosaic{});
             const FusionInputs inputs = readInputs(*dataStore);
             const FusionContext context = buildFusionContext(inputs);
-            output.value = makeMosaicPaths(resolveMosaicDirectory(configJson), context.canvasSize);
+            const fs::path mosaicDirectory = resolveMosaicDirectory(configJson);
+            markAsMosaicCache(mosaicDirectory);
+            output.value = makeMosaicPaths(mosaicDirectory, context.canvasSize);
             writeMosaic(context, output.value);
             dataStore->replace(output.key, output.value);
             result["image"] = output.value.imagePath.u8string();

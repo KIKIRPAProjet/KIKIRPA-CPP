@@ -19,6 +19,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -125,8 +126,9 @@ namespace {
 
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
-        // `fusion` écrit dans <cacheDirectory>/mosaic, et removeMosaicCache ne reconnaît un cache qu’à cet
-        // emplacement : la fixture doit donc le reproduire, sinon elle testerait autre chose.
+        // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
+        // ne reconnaît un cache qu’à ce marqueur : la fixture doit donc le reproduire, sinon elle testerait autre
+        // chose.
         fs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
         fs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
@@ -134,6 +136,7 @@ namespace {
 
         explicit ExportFixture(int imageType) {
             dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+            const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
         }
@@ -299,27 +302,40 @@ TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
     EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
 }
 
-// Une mosaïque qui n'est pas dans un dossier « mosaic » (checkpoint d'une version où fusion écrivait dans un dossier
-// choisi par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les
-// effacer, ni à supprimer son dossier.
+namespace {
+
+    // Une mosaïque sans le marqueur de fusion (checkpoint d'une version où fusion écrivait dans un dossier choisi
+    // par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les effacer,
+    // ni à supprimer leur dossier — quel que soit le nom de ce dossier.
+    void expectMosaicKeptIn(const std::string& folderName) {
+        TemporaryDirectoryClass temporaryDirectory;
+        const fs::path chosenByTheUser = temporaryDirectory.path / folderName;
+        const fs::path outputDirectory = temporaryDirectory.path / "output";
+        StepNs::DataStoreClass dataStore;
+        dataStore.replace("mosaic", makeMosaic(chosenByTheUser, CV_16UC3));
+        StepsNs::ExportStepClass step;
+        step.setDataStore(dataStore);
+        configureCacheRemoval(step, outputDirectory, true);
+        const fs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+        ASSERT_TRUE(fs::exists(mosaicImage));
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+        EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
+        EXPECT_TRUE(fs::exists(mosaicImage));
+        EXPECT_TRUE(fs::exists(chosenByTheUser));
+        EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+    }
+
+}
+
 TEST(ExportStepTest, DoesNotRemoveAMosaicThatLivesOutsideTheCache) {
-    TemporaryDirectoryClass temporaryDirectory;
-    const fs::path chosenByTheUser = temporaryDirectory.path / "travail";
-    const fs::path outputDirectory = temporaryDirectory.path / "output";
-    StepNs::DataStoreClass dataStore;
-    dataStore.replace("mosaic", makeMosaic(chosenByTheUser, CV_16UC3));
-    StepsNs::ExportStepClass step;
-    step.setDataStore(dataStore);
-    configureCacheRemoval(step, outputDirectory, true);
-    const fs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
-    ASSERT_TRUE(fs::exists(mosaicImage));
+    expectMosaicKeptIn("travail");
+}
 
-    ASSERT_TRUE(step.execute()) << step.getResult().dump();
-
-    EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
-    EXPECT_TRUE(fs::exists(mosaicImage));
-    EXPECT_TRUE(fs::exists(chosenByTheUser));
-    EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+// Le nom du dossier ne suffit pas : un dossier de l'utilisateur nommé « mosaic » n'a pas le marqueur de fusion.
+TEST(ExportStepTest, DoesNotRemoveAMosaicFromAFolderMerelyNamedMosaic) {
+    expectMosaicKeptIn("mosaic");
 }
 
 // Par défaut, rien n'est supprimé et le résultat ne parle pas de suppression.

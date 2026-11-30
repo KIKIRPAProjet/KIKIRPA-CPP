@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/pipeline/pipeline.h"
+#include "core/step/step.h"
 
 #include <filesystem>
 #include <memory>

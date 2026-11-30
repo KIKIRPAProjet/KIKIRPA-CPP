@@ -12,7 +12,10 @@
 #include <filesystem>
 #include <optional>
 #include <regex>
+#include <stdexcept>
 #include <string>
+
+#include <stdlib.h>   // setenv, unsetenv (POSIX) et _putenv_s (MSVC) : absents de <cstdlib>
 
 namespace {
 
@@ -124,4 +127,48 @@ TEST(WorkDirectoryTest, FillsOnlyMissingOrEmptyCacheDirectories) {
     for (const Json& step : script.at("pipeline").at("steps"))
         EXPECT_NO_THROW(PipelineNs::createStep(step.at("name").get<std::string>())->importConfig(step))
             << step.at("name");
+}
+
+// Un .kikproj modifié ne doit jamais faire viser autre chose qu'un sous-dossier direct du cache.
+TEST(WorkDirectoryTest, OnlySingleSafeFolderNamesAreValidCacheKeys) {
+    EXPECT_TRUE(IONs::isValidCacheKey("Philadelphia_3f9a2c1b"));
+    EXPECT_TRUE(IONs::isValidCacheKey("Œuvre été_0a1b2c3d"));
+    EXPECT_TRUE(IONs::isValidCacheKey(IONs::newProjectCacheKey("../../Documents")));
+    for (const char* invalid : {"", ".", "..", "../autre", "a/b", "a\\b", "C:", "C:/Windows", " espace", "fin.",
+                                      "CON", "aux.txt"})
+        EXPECT_FALSE(IONs::isValidCacheKey(invalid)) << invalid;
+    EXPECT_THROW(static_cast<void>(IONs::cacheDirectoryForKey("..")), std::invalid_argument);
+}
+
+TEST(WorkDirectoryTest, ReservedWindowsNamesArePrefixed) {
+    EXPECT_EQ(IONs::safeFileStem("CON"), "_CON");
+    EXPECT_EQ(IONs::safeFileStem("aux.etude"), "_aux.etude");
+    EXPECT_EQ(IONs::safeFileStem("LPT1"), "_LPT1");
+    EXPECT_EQ(IONs::safeFileStem("COM0"), "COM0");      // seuls COM1 à COM9 sont réservés
+    EXPECT_EQ(IONs::safeFileStem("Console"), "Console");
+}
+
+// Garde de « Libérer l'espace » : un sous-dossier direct de <travail>/.cache, rien d'autre.
+TEST(WorkDirectoryTest, OnlyDirectChildrenOfTheCacheRootAreProjectCaches) {
+    const fs::path work = fs::temp_directory_path() / "kikirpa-work-directory-test";
+    const ScopedWorkDirectoryClass scoped(work.string());
+    EXPECT_TRUE(IONs::isProjectCacheDirectory(work / ".cache" / "Projet_0a1b2c3d"));
+    EXPECT_FALSE(IONs::isProjectCacheDirectory(work / ".cache"));
+    EXPECT_FALSE(IONs::isProjectCacheDirectory(work));
+    EXPECT_FALSE(IONs::isProjectCacheDirectory(work / ".cache" / ".."));
+    EXPECT_FALSE(IONs::isProjectCacheDirectory(work / ".cache" / "Projet_0a1b2c3d" / "pyramids"));
+    EXPECT_FALSE(IONs::isProjectCacheDirectory(work / "Projet_0a1b2c3d"));
+}
+
+// Un "parameters" mal formé est laissé tel quel : la construction du pipeline doit le refuser, au lieu de lancer
+// le step avec ses réglages par défaut.
+TEST(WorkDirectoryTest, MalformedParametersAreLeftForValidation) {
+    Json script = {{"pipeline", {{"steps", Json::array({
+        {{"name", "import"}, {"parameters", {{"cacheDirectory", "custom-cache"}}}},
+    })}}}};
+
+    PipelineNs::fillEmptyCacheDirectory(script, fs::path("C:/travail/.cache/script_01234567"));
+
+    EXPECT_EQ(script.at("pipeline").at("steps").at(0).at("parameters"), Json({{"cacheDirectory", "custom-cache"}}));
+    EXPECT_THROW(static_cast<void>(PipelineNs::buildPipeline(script)), std::invalid_argument);
 }

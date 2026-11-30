@@ -434,6 +434,8 @@ TEST(FusionStepTest, WritesInTheMosaicFolderOfTheCacheDirectory) {
     EXPECT_EQ(mosaic.provenancePath, cacheDirectory / "mosaic" / "mosaic_provenance.tif");
     EXPECT_EQ(mosaic.maskPath, cacheDirectory / "mosaic" / "mosaic_mask.tif");
     EXPECT_TRUE(fs::exists(mosaic.imagePath));
+    // Le marqueur qui permet à export (removeMosaicCache) de reconnaître ce dossier comme un cache.
+    EXPECT_TRUE(fs::is_regular_file(cacheDirectory / "mosaic" / DataNs::MOSAIC_CACHE_MARKER));
 }
 
 // Sans cacheDirectory, fusion n'écrit pas à côté des images (issue #204) : elle prend le cache par défaut du dossier

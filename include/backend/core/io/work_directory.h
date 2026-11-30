@@ -27,8 +27,17 @@ namespace IONs {
     // Documents de l'utilisateur ne peut pas être déterminé.
     std::filesystem::path workDirectory();
 
-    // <travail>/.cache/<cacheKey>. `cacheKey` ne doit pas être vide.
+    // <travail>/.cache/<cacheKey>. Lève std::invalid_argument si la clé n'est pas valide (isValidCacheKey) : une
+    // clé lue dans un .kikproj ne doit jamais désigner autre chose qu'un sous-dossier direct du cache.
     std::filesystem::path cacheDirectoryForKey(const std::string& cacheKey);
+
+    // Une clé de cache est un seul nom de dossier, déjà sûr : non vide, sans séparateur ni caractère interdit, ni
+    // « . » ou « .. », ni nom réservé par Windows (safeFileStem la rend inchangée).
+    bool isValidCacheKey(const std::string& cacheKey);
+
+    // true si `directory` est un sous-dossier direct de <travail>/.cache, nommé par une clé valide, une fois les
+    // liens et jonctions résolus. Garde des suppressions : « Libérer l'espace » ne vide rien d'autre.
+    bool isProjectCacheDirectory(const std::filesystem::path& directory);
 
     // <travail>/.cache/_default : cache des steps dont le paramètre cacheDirectory est vide.
     std::filesystem::path defaultCacheDirectory();
@@ -37,8 +46,9 @@ namespace IONs {
     std::filesystem::path projectDirectory(const std::string& projectName);
 
     // Nom utilisable comme nom de dossier ou de fichier sur tous les systèmes : les caractères interdits par Windows
-    // (\ / : * ? " < > | et les caractères de contrôle) deviennent des tirets, les espaces et points de fin sont
-    // retirés. Les lettres accentuées sont gardées. Vide : "projet".
+    // (\ / : * ? " < > | et les caractères de contrôle) deviennent des tirets, les espaces et points de début et de
+    // fin sont retirés, et un nom réservé par Windows (CON, PRN, AUX, NUL, COM1 à COM9, LPT1 à LPT9, même suivi
+    // d'une extension) reçoit un « _ » devant. Les lettres accentuées sont gardées. Vide : "projet".
     std::string safeFileStem(const std::string& name);
 
     // Clé de cache d'un nouveau projet : "<nom sûr>_<8 chiffres hexadécimaux aléatoires>". Tirée une fois, à la

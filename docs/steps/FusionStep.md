@@ -76,7 +76,7 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 
 `externalInputsFingerprint()` suit l'existence, la taille et la date des trois fichiers : si l'un disparaît ou change, le checkpoint est périmé et l'assemblage est refait à la reprise.
 
-**Reprise avec le dossier par défaut.** Sans `outputDirectory`, le dossier dépend des tuiles, que le step ne connaît que pendant `execute()`. Or le moteur demande l'empreinte **avant** de restaurer les données (`resolveStart`). Dans le processus qui a exécuté `fusion`, l'empreinte suit les fichiers écrits. Dans un **nouveau processus**, elle est inconnue (JSON nul) : le checkpoint de `fusion` est tenu pour périmé et l'assemblage est **refait**, ainsi que les steps suivants. Le résultat est correct, mais le temps d'assemblage est payé une seconde fois. Pour qu'une reprise saute `fusion`, donner `outputDirectory` dans le script.
+**Reprise dans un nouveau processus.** Le dossier ne dépend que de `cacheDirectory`, jamais des tuiles : l'empreinte des trois fichiers est donc connue **avant** que le moteur restaure les données (`resolveStart`). Tant que les trois fichiers du cache n'ont pas changé, une reprise saute `fusion` et garde la mosaïque déjà écrite ; s'ils ont été supprimés (« Libérer l'espace ») ou modifiés, l'assemblage est refait.
 
 ## Mémoire
 
@@ -88,7 +88,7 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
 - Deux pipelines lancés en même temps **sur le même dossier d'images** avec le dossier par défaut écriraient au même endroit.
-- Avec le dossier par défaut, une reprise dans un nouveau processus refait `fusion` (voir « Checkpoint »).
+- `fusion` dépose un fichier vide `.fusion-cache` (`DataNs::MOSAIC_CACHE_MARKER`) dans le dossier des trois TIFF : c'est à lui, et non au nom du dossier, qu'`export` reconnaît un cache qu'il peut supprimer (`removeMosaicCache`).
 
 ## Tests
 

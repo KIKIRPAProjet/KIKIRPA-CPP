@@ -13,6 +13,9 @@ namespace StepsNs {
 
     using Json = nlohmann::json;
 
+    // Âge maximal par défaut, en jours, des pyramides gardées dans le cache (paramètre cacheMaxAgeDays).
+    constexpr int DEFAULT_CACHE_MAX_AGE_DAYS = 15;
+
     // Valeurs initiales des paramètres du step.
     struct ImportInput {
         std::string path = "images/";   // dossier contenant les images
@@ -27,7 +30,7 @@ namespace StepsNs {
         Json tiles = Json::array();
         // Âge maximal, en jours, des pyramides gardées dans le cache après un import réussi. 0 ou négatif : ne rien
         // supprimer sur l'âge. Les orphelines, dont l'image source a disparu, sont retirées dans tous les cas.
-        int cacheMaxAgeDays = 15;
+        int cacheMaxAgeDays = DEFAULT_CACHE_MAX_AGE_DAYS;
         // Dossier de cache du projet (core/io/work_directory.h) : les pyramides vont dans <cacheDirectory>/pyramids.
         // Vide : le cache par défaut du dossier de travail, <travail>/.cache/_default. Jamais à côté des images.
         std::string cacheDirectory;

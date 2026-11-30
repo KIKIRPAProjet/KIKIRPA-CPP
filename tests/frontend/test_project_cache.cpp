@@ -107,6 +107,8 @@ TEST(ProjectCacheTest, ClearingRemovesEverythingTheRunWroteAndOnlyForThisProject
     writeFile(project / "mosaic", "mosaic_image.tif", 10);
     writeFile(project / "checkpoints", "import.json", 10);
     writeFile(project, "mosaic.tif", 10);
+    // Un temporaire abandonné dans pyramids/ : removeAllPyramids ne le reconnaît pas, le vidage doit l'emporter.
+    writeFile(IONs::pyramidCacheDirectory(project), "tuile_pyramid.tif.123.0.tmp", 10);
 
     bool failed = true;
     EXPECT_GT(FrontendUtils::clearProjectCache(project, &failed), 0U);

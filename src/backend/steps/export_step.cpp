@@ -234,15 +234,13 @@ namespace StepsNs {
         // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
         // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
         // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
-        // `fusion` écrit toujours dans <cacheDirectory>/mosaic, sous les noms mosaic_image.tif,
-        // mosaic_provenance.tif et mosaic_mask.tif. Une mosaïque venue d'ailleurs (un checkpoint d'une version
-        // qui écrivait dans un dossier choisi par l'utilisateur) n'est pas un cache : on ne la reconnaît qu'à
-        // son emplacement et à son nom, et un fichier qui ne les a pas n'est jamais supprimé.
+        // Un fichier n'est un cache que si `fusion` l'a dit : son dossier porte DataNs::MOSAIC_CACHE_MARKER, déposé
+        // par fusion là où il écrit. Le nom du dossier ne suffit pas : une mosaïque venue d'ailleurs (checkpoint
+        // d'une version qui écrivait dans un dossier choisi par l'utilisateur, même nommé « mosaic ») n'a pas ce
+        // marqueur, et elle n'est jamais supprimée.
         bool isInMosaicCache(const fs::path& path) {
-            const std::string fileName = IONs::pathToUtf8(path.filename());
-            const bool isFusionFile =
-                fileName == "mosaic_image.tif" || fileName == "mosaic_provenance.tif" || fileName == "mosaic_mask.tif";
-            return isFusionFile && path.parent_path().filename() == "mosaic";
+            std::error_code errorCode;
+            return !path.empty() && fs::is_regular_file(path.parent_path() / DataNs::MOSAIC_CACHE_MARKER, errorCode);
         }
 
         std::size_t removeMosaicCacheFiles(const DataNs::Mosaic& mosaic, const fs::path& exportedPath) {
@@ -253,9 +251,15 @@ namespace StepsNs {
                     continue;
                 if (fs::remove(path, errorCode)) ++removedCount;
             }
-            // fs::remove sur un dossier ne réussit que s'il est vide : il peut contenir autre chose.
-            if (removedCount > 0 && !mosaic.imagePath.empty() && isInMosaicCache(mosaic.imagePath))
-                fs::remove(mosaic.imagePath.parent_path(), errorCode);
+            // Le marqueur ne part qu'une fois les trois fichiers partis (il doit continuer à les désigner sinon),
+            // puis le dossier, que fs::remove ne supprime que s'il est vide : il peut contenir autre chose.
+            const bool allGone = !fs::exists(mosaic.imagePath, errorCode) &&
+                                 !fs::exists(mosaic.provenancePath, errorCode) && !fs::exists(mosaic.maskPath, errorCode);
+            if (removedCount > 0 && allGone) {
+                const fs::path directory = mosaic.imagePath.parent_path();
+                fs::remove(directory / DataNs::MOSAIC_CACHE_MARKER, errorCode);
+                fs::remove(directory, errorCode);
+            }
             return removedCount;
         }
 

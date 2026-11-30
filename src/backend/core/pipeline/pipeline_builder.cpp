@@ -158,8 +158,10 @@ namespace PipelineNs {
                 std::any_of(defaultConfig.parameters.begin(), defaultConfig.parameters.end(),
                             [](const ConfigNs::StepParameter& parameter) { return parameter.name == CACHE_DIRECTORY_PARAMETER; });
             if (!declaresCacheDirectory) continue;
-            if (!stepJson.contains("parameters") || !stepJson.at("parameters").is_array())
-                stepJson["parameters"] = Json::array();
+            // Un "parameters" présent mais mal formé est laissé tel quel : buildPipeline le refusera, au lieu que le
+            // step parte avec ses réglages par défaut.
+            if (!stepJson.contains("parameters")) stepJson["parameters"] = Json::array();
+            if (!stepJson.at("parameters").is_array()) continue;
             Json& parameters = stepJson.at("parameters");
             const auto parameter = std::find_if(parameters.begin(), parameters.end(), [](const Json& candidate) {
                 return candidate.is_object() && candidate.value("name", "") == CACHE_DIRECTORY_PARAMETER;

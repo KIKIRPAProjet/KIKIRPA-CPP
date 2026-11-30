@@ -315,12 +315,10 @@ std::size_t clearProjectCache(const std::filesystem::path &cacheDirectory, bool 
         anyFailure = anyFailure || static_cast<bool>(existsError);
     }
     for (const std::filesystem::path &entry : entries) {
+        // pyramids/ compris : removeAllPyramids n'emporte que les pyramides et leur provenance, et ne signale pas un
+        // fichier verrouillé. Ce qui reste (fichier verrouillé, temporaire abandonné) part ici, ou l'échec est
+        // signalé : un vidage incomplet ne doit pas être annoncé comme terminé.
         std::error_code removeError;
-        if (entry == pyramids) {
-            // Vide à présent, sauf si un fichier n'a pas pu partir : remove ne supprime qu'un dossier vide.
-            std::filesystem::remove(entry, removeError);
-            continue;
-        }
         const std::uintmax_t count = std::filesystem::remove_all(entry, removeError);
         if (removeError)
             anyFailure = true;

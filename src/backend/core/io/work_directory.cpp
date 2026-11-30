@@ -8,11 +8,14 @@
 
 #include "core/io/unicode_path.h"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
@@ -80,6 +83,20 @@ namespace IONs {
             throw std::runtime_error("cannot resolve the current user's Documents directory");
         }
 
+        // Noms de périphériques réservés par Windows, quelle que soit la casse, même suivis d'une extension
+        // (« AUX.etude » est refusé comme « AUX »).
+        bool isReservedWindowsName(const std::string& name) {
+            std::string baseName = name.substr(0, name.find('.'));
+            while (!baseName.empty() && baseName.back() == ' ') baseName.pop_back();
+            std::transform(baseName.begin(), baseName.end(), baseName.begin(),
+                           [](unsigned char character) { return static_cast<char>(std::toupper(character)); });
+            if (baseName == "CON" || baseName == "PRN" || baseName == "AUX" || baseName == "NUL") return true;
+            constexpr std::size_t NUMBERED_NAME_LENGTH = 4;   // COM1, LPT9
+            return baseName.size() == NUMBERED_NAME_LENGTH &&
+                   (baseName.compare(0, 3, "COM") == 0 || baseName.compare(0, 3, "LPT") == 0) &&
+                   baseName[3] >= '1' && baseName[3] <= '9';
+        }
+
         bool isForbiddenInFileName(unsigned char character) {
             if (character < FIRST_PRINTABLE_CHARACTER || character == DELETE_CHARACTER) return true;
             switch (character) {
@@ -99,8 +116,31 @@ namespace IONs {
     }
 
     fs::path cacheDirectoryForKey(const std::string& cacheKey) {
-        if (cacheKey.empty()) throw std::invalid_argument("empty cache key");
+        if (!isValidCacheKey(cacheKey)) throw std::invalid_argument("invalid cache key '" + cacheKey + "'");
         return workDirectory() / CACHE_DIRECTORY_NAME / pathFromUtf8(cacheKey);
+    }
+
+    // safeFileStem ne laisse ni séparateur, ni caractère interdit, ni « . » / « .. » (réduits à "projet"), ni nom
+    // réservé : une clé qu'il rend inchangée est donc un seul nom de dossier, utilisable tel quel.
+    bool isValidCacheKey(const std::string& cacheKey) {
+        return !cacheKey.empty() && safeFileStem(cacheKey) == cacheKey;
+    }
+
+    // Comparaison sur les chemins canoniques : un dossier de cache qui serait un lien ou une jonction vers
+    // ailleurs est résolu avant d'être comparé, et n'est donc pas reconnu comme un cache.
+    bool isProjectCacheDirectory(const fs::path& directory) {
+        try {
+            if (!isValidCacheKey(pathToUtf8(directory.lexically_normal().filename()))) return false;
+            std::error_code errorCode;
+            const fs::path resolvedDirectory = fs::weakly_canonical(directory, errorCode);
+            if (errorCode) return false;
+            const fs::path resolvedCacheRoot = fs::weakly_canonical(workDirectory() / CACHE_DIRECTORY_NAME, errorCode);
+            if (errorCode) return false;
+            return resolvedDirectory.parent_path() == resolvedCacheRoot &&
+                   resolvedDirectory.filename() == directory.lexically_normal().filename();
+        } catch (const std::exception&) {
+            return false;   // dossier Documents introuvable : rien n'est reconnu, donc rien n'est supprimé
+        }
     }
 
     fs::path defaultCacheDirectory() {
@@ -125,7 +165,8 @@ namespace IONs {
             result.pop_back();
         while (!result.empty() && (result.front() == ' ' || result.front() == '.'))
             result.erase(result.begin());
-        return result.empty() ? "projet" : result;
+        if (result.empty()) return "projet";
+        return isReservedWindowsName(result) ? "_" + result : result;
     }
 
     std::string newProjectCacheKey(const std::string& projectName) {

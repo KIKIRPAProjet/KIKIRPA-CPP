@@ -15,4 +15,4 @@ kikirpa_copy_onnxruntime_dlls(seam_tests)
 target_link_libraries(seam_tests PRIVATE kikirpa_backend GTest::gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(seam_tests PROPERTIES LABELS "unit" ENVIRONMENT_MODIFICATION "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(seam_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")

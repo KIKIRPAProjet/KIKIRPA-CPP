@@ -50,10 +50,10 @@ copie exacte de la mosaïque, et `fusion` sait la refaire.
 Deux garde-fous :
 
 - **après** la copie, jamais avant : la mosaïque n'est jetable qu'une fois publiée ailleurs ;
-- **seulement dans un vrai dossier de cache** : `fusion` écrit toujours dans `<cacheDirectory>/mosaic`, sous les
-  noms `mosaic_image.tif`, `mosaic_provenance.tif` et `mosaic_mask.tif`. Un fichier qui n'a pas cet emplacement et
-  ce nom (checkpoint d'une version qui écrivait ailleurs) n'est pas un cache : rien n'est supprimé et
-  `removedMosaicCacheFiles` vaut 0 ;
+- **seulement dans un vrai dossier de cache** : `fusion` dépose un fichier vide `.fusion-cache`
+  (`DataNs::MOSAIC_CACHE_MARKER`) dans le dossier où il écrit. Un fichier dont le dossier n'a pas ce marqueur
+  (checkpoint d'une version qui écrivait ailleurs, même dans un dossier nommé `mosaic`) n'est pas un cache : rien
+  n'est supprimé et `removedMosaicCacheFiles` vaut 0. Le marqueur ne part qu'avec les trois fichiers ;
 - **jamais le fichier qui vient d'être publié**. Si le dossier de sortie tombe sur le cache, la destination peut
   être l'un des trois fichiers, et `copyFileReplacing` n'a alors rien copié : le supprimer détruirait l'export.
   La numérotation du nom rend ce cas pratiquement inatteignable aujourd'hui, mais une option `overwrite` (prévue
