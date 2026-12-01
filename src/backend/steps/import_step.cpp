@@ -31,6 +31,9 @@ namespace StepsNs {
 
     namespace {
 
+        // Identifiant de phase transmis à StepClass::reportProgress pendant la création des pyramides.
+        constexpr const char* PYRAMID_PROGRESS_PHASE = "pyramids";
+
         // D'où vient la case d'une tuile.
         enum class CellSource : std::uint8_t {
             List,        // la liste `tiles`
@@ -289,8 +292,15 @@ namespace StepsNs {
             // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
             const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
+            const int totalTiles = static_cast<int>(imageFiles.size());
+            // Annonce 0/N dès le début de la boucle : l'interface affiche tout de suite la préparation en cours.
+            reportProgress(0, totalTiles, PYRAMID_PROGRESS_PHASE);
             DataNs::TileList tiles;
-            for (const ImageFile& imageFile : imageFiles) tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
+            tiles.reserve(imageFiles.size());
+            for (const ImageFile& imageFile : imageFiles) {
+                tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
+                reportProgress(static_cast<int>(tiles.size()), totalTiles, PYRAMID_PROGRESS_PHASE);
+            }
             linkNeighbours(tiles);
             output.tiles = std::move(tiles);
             // Ménage à la fin, et pas au début : les pyramides de ce run viennent d'avoir un dernier emploi neuf,

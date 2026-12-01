@@ -121,7 +121,7 @@ namespace PipelineNs {
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
-    bool PipelineClass::run(const Logger& log) {
+    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
         const size_t stepCount = steps.size();
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
 
@@ -169,6 +169,14 @@ namespace PipelineNs {
             }
 
             step->setDataStore(dataStore);
+            if (progressCallback) {
+                // On passe le rang 1-based du step et le total pour que l'interface situe l'étape dans le pipeline.
+                step->setProgressCallback(
+                    [&progressCallback, stepIndex, stepCount](int completedCount, int totalCount, const std::string& phase) {
+                        progressCallback({static_cast<int>(stepIndex + 1), static_cast<int>(stepCount),
+                                          completedCount, totalCount, phase});
+                    });
+            }
             bool succeeded = false;
             std::string errorMessage;
             try {
@@ -176,6 +184,7 @@ namespace PipelineNs {
             } catch (const std::exception& exception) {   // une exception d'un step = un step en échec, pas un crash
                 errorMessage = exception.what();
             }
+            step->setProgressCallback({});
             if (!succeeded) {
                 report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
                 runState.status = RunStatus::Failed;

@@ -283,6 +283,41 @@ TEST_F(PipelineWorkerTestClass, FullRunCompletesSuccessfullyAndGeneratesPreview)
     EXPECT_TRUE(fs::exists(checkpointDirectory / "run.json"));
 }
 
+// 1 bis. Progression interne de l'étape import : remonte "Préparation des TIFF pyramidaux : X/N" sans multiplier stepStarted.
+TEST_F(PipelineWorkerTestClass, ReportsPyramidProgressDuringImportStep) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    const QString scriptText = QString::fromStdString(script.dump());
+
+    PipelineWorkerClass worker;
+
+    struct ProgressUpdate {
+        int stepIndex = 0;
+        QString label;
+        int percentage = 0;
+    };
+    std::vector<ProgressUpdate> updates;
+    int stepStartedCount = 0;
+
+    QObject::connect(&worker, &PipelineWorkerClass::stepStarted, [&](int /*stepIndex*/, int /*total*/, const QString& /*name*/) {
+        ++stepStartedCount;
+    });
+    QObject::connect(&worker, &PipelineWorkerClass::stepProgressChanged,
+                     [&](int stepIndex, const QString& label, int percentage) {
+                         updates.push_back({stepIndex, label, percentage});
+                     });
+
+    worker.runPipeline(scriptText, QString(), true, false);
+
+    EXPECT_EQ(static_cast<std::size_t>(stepStartedCount), TOTAL_PIPELINE_STEPS);
+    ASSERT_EQ(updates.size(), 3U);
+    EXPECT_EQ(updates[0].stepIndex, 1);
+    EXPECT_EQ(updates[0].label, QStringLiteral("Préparation des TIFF pyramidaux : 0/2"));
+    EXPECT_EQ(updates[0].percentage, 0);
+    EXPECT_EQ(updates[1].label, QStringLiteral("Préparation des TIFF pyramidaux : 1/2"));
+    EXPECT_EQ(updates[2].label, QStringLiteral("Préparation des TIFF pyramidaux : 2/2"));
+    EXPECT_EQ(updates[2].percentage, FULL_PROGRESS_PERCENT / static_cast<int>(TOTAL_PIPELINE_STEPS));
+}
+
 // 2. Pause après la 1ère étape, puis reprise jusqu'à l'achèvement complet
 TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);

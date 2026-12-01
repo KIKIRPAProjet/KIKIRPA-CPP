@@ -810,8 +810,13 @@ void MainWindow::applyLoadedProject(const QString &path)
     lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
-    if (!hasSavedGrid)
+    if (!hasSavedGrid) {
         projectGrid->initializeGridFromPaths();
+    } else if (!resume) {
+        // Une grille sauvegardée peut avoir un cache absent ou purgé : on lance la même préparation
+        // en tâche de fond qu'à la création, sauf en reprise où le pipeline va démarrer aussitôt.
+        projectGrid->startBackgroundPyramidGeneration();
+    }
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();

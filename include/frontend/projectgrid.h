@@ -72,6 +72,8 @@ public:
     void setUncertaintyMargin(double margin);
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
     void toggleSelectedCellEmpty();
+    // Prépare en arrière-plan les TIFF pyramidaux manquants des tuiles actives de la grille, ou annonce la réutilisation des caches déjà valides.
+    void startBackgroundPyramidGeneration();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
@@ -101,7 +103,6 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
-    void startBackgroundPyramidGeneration();
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();

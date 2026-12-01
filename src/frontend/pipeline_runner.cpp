@@ -71,6 +71,14 @@ void PipelineRunnerClass::setupProgressConnections() {
         emit stepChanged(stepIdx, title);
     });
 
+    // Avancement interne d'une étape (ex. création des TIFF pyramidaux à l'étape import).
+    connect(worker, &PipelineWorkerClass::stepProgressChanged, this,
+            [this](int stepIdx, const QString& label, int percentage) {
+                progress = percentage;
+                emit stepChanged(stepIdx, label);
+                emit progressAdvanced(percentage);
+            });
+
     // Progression globale transmise à la barre d'avancement de WorkspaceUI.
     connect(worker, &PipelineWorkerClass::progressChanged, this, [this](int percentage) {
         progress = percentage;

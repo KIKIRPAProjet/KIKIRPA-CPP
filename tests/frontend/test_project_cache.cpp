@@ -17,6 +17,7 @@
 #include <QtCore/QDeadlineTimer>
 #include <QtCore/QEventLoop>
 #include <QtCore/QFuture>
+#include <QtCore/QList>
 #include <QtCore/QObject>
 #include <QtCore/QSemaphore>
 #include <QtCore/QString>
@@ -171,6 +172,59 @@ TEST(ProjectCacheTest, ACanceledPyramidTaskIsWatchedUntilItReallyEnds) {
     EXPECT_EQ(generationChanges, 4);
 
     pool->setMaxThreadCount(previousMaximum);
+}
+
+// À l'ouverture d'un projet avec une grille sauvegardée, lancer startBackgroundPyramidGeneration() après setState()
+// prépare les pyramides manquantes et émet les progrès de 0 % à 100 %.
+TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
+    const TestDirectory work("saved_grid_progress");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tileA = writeTile(photos, "a.tif");
+    const fs::path tileB = writeTile(photos, "b.tif");
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.tileDirectory = toQString(photos);
+    state.tilePaths = {toQString(tileA), toQString(tileB)};
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    state.gridTiles = {{toQString(tileA), false}, {toQString(tileB), false}};
+
+    QStringList messages;
+    QList<int> percentages;
+    int generationChanges = 0;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::pyramidProgressChanged, &grid,
+                     [&messages, &percentages](const QString& message, int percentage) {
+                         messages.append(message);
+                         percentages.append(percentage);
+                     });
+
+    grid.setState(state);
+    grid.startBackgroundPyramidGeneration();
+
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    ASSERT_GE(messages.size(), 3);
+    EXPECT_EQ(messages.first(), QStringLiteral("Préparation des TIFF pyramidaux : 0/2"));
+    EXPECT_EQ(percentages.first(), 0);
+    EXPECT_TRUE(messages.last().startsWith(QStringLiteral("TIFF pyramidaux prêts : 2 tuile(s)")));
+    EXPECT_EQ(percentages.last(), 100);
 }
 
 int main(int argc, char** argv) {

@@ -22,7 +22,9 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -456,4 +458,21 @@ TEST(ImportStepTest, RemovesOrphanPyramidsAtTheEndOfTheRun) {
     ASSERT_TRUE(secondRun.execute()) << secondRun.getResult().dump();
     EXPECT_EQ(secondRun.getResult().value("removedCachedFiles", -1), 2);   // la pyramide et sa provenance
     EXPECT_FALSE(fs::exists(orphanPyramid));
+}
+
+// Chaque tuile préparée (ou réutilisée) remonte son avancement sur la phase "pyramids", de 0/N à N/N.
+TEST(ImportStepTest, ReportsPyramidProgressForEachTile) {
+    const TestDirectory directory;
+    StepsNs::ImportStepClass step = makeImportStep(directory.path, writeFreeNamedGrid(directory.path));
+
+    std::vector<std::tuple<int, int, std::string>> events;
+    step.setProgressCallback([&](int completedCount, int totalCount, const std::string& phase) {
+        events.emplace_back(completedCount, totalCount, phase);
+    });
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(events.size(), 5U);
+    for (int index = 0; index <= 4; ++index) {
+        EXPECT_EQ(events[static_cast<std::size_t>(index)], std::make_tuple(index, 4, std::string("pyramids")));
+    }
 }
