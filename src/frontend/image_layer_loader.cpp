@@ -21,7 +21,7 @@ namespace {
 // Mémoire gardée par les calques (comme le cache d'images du canvas) : la pyramide s'arrête au niveau 3, donc au-delà
 // chaque image lue est réduite. Le dessin la remet à la taille de son worldRect, qui ne change pas.
 constexpr double MAX_LAYER_BYTES = 256.0 * 1024 * 1024;
-constexpr double BYTES_PER_PIXEL = 3.0;   // matToQImage produit du RGB888
+constexpr double BYTES_PER_PIXEL = 4.0;   // pire cas de matToQImage (RGBA8888) ; RGB888 et gris prennent moins
 
 // Facteur de réduction (1 : aucune) pour que toutes les tuiles lues au niveau tiennent dans MAX_LAYER_BYTES.
 double layerShrinkFactor(const DataNs::TileList& tiles, int level)
