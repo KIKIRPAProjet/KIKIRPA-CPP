@@ -103,6 +103,8 @@ private slots:
     void showComparisonDialog();
     void showCancelRunButton();
     void removeCancelRunButton();
+    // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
+    void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
 
 private:
     ProjectGrid *projectGrid = nullptr;

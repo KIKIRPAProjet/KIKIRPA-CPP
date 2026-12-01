@@ -84,6 +84,7 @@
 
 namespace {
 constexpr int kModeExport = 6;   // Image finale (voir FrontendUtils::MODE_NAMES)
+constexpr int MODE_ALIGNMENT = 3; // Alignement (voir FrontendUtils::MODE_NAMES)
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
@@ -259,6 +260,8 @@ void MainWindow::setupPipelineConnections()
             this, &MainWindow::removeCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, &MainWindow::removeCancelRunButton);
+    connect(pipelineRunner, &PipelineRunnerClass::runFailed,
+            this, &MainWindow::showPipelineError);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
             this, &MainWindow::showComparisonDialog);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
@@ -1221,6 +1224,33 @@ void MainWindow::removeCancelRunButton()
     statusBar()->removeWidget(cancelRunButton);
     cancelRunButton->deleteLater();
     workspaceUI->setCancelRunButton(nullptr);
+}
+
+void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
+{
+    // Lors d'une fermeture volontaire de la fenêtre, ne pas bloquer la sortie par une boîte modale.
+    if (isClosing)
+        return;
+
+    const QString stepLabel = stepTechnicalName.isEmpty()
+        ? QString()
+        : FrontendUtils::stepDisplayName(stepTechnicalName.toStdString());
+
+    const DialogHelpers::PipelineErrorInfo info{
+        stepNumber,
+        stepLabel,
+        explanation,
+        !m_pairs.isEmpty()
+    };
+
+    const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
+    if (action == DialogHelpers::PipelineErrorAction::OpenLog && workspaceUI->logPanel()) {
+        logVisible = true;
+        workspaceUI->logPanel()->setVisible(true);
+        workspaceUI->logPanel()->setFocus();
+    } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
+        setMode(MODE_ALIGNMENT);
+    }
 }
 
 void MainWindow::updateStatus(const QString &message)

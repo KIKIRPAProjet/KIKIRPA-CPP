@@ -51,6 +51,8 @@ class PipelineRunnerClass : public QObject {
         void progressAdvanced(int percentage);
         void stepChanged(int stepNumber, const QString& stepName);
         void runFinished();
+        // Émis après le nettoyage du run lorsqu'une étape ou l'initialisation a échoué.
+        void runFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
         void runCancelled();
         void cancellationAvailable();
         void statusChanged(const QString& message);
@@ -84,5 +86,14 @@ class PipelineRunnerClass : public QObject {
         bool paused = false;
         bool comparisonVisible = false;
         int pausedStepNumber = 0;
+        
+        struct PendingFailure {
+            bool hasError = false;
+            int stepNumber = 0;
+            QString stepTechnicalName;
+            QString explanation;
+        };
+
+        PendingFailure pendingFailure;
 
 };

@@ -42,6 +42,8 @@ class PipelineWorkerClass : public QObject {
         void logMessageReceived(const QString& message, const QString& severity);
         void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
+        // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
+        void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
         void pipelineCancelled();
         void mosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
@@ -53,6 +55,8 @@ class PipelineWorkerClass : public QObject {
         void handleLogMessage(const QString& message, int totalSteps);
         // Analyse l'état de sortie de run() et émet le signal approprié.
         void processExecutionResult(bool success, const std::string& executionError);
+        // Identifie l'étape en échec et émet pipelineFailed avec une explication lisible.
+        void emitPipelineFailure(const std::string& executionError);
         // Construit l'image d'aperçu à partir des données du DataStore.
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
@@ -62,4 +66,5 @@ class PipelineWorkerClass : public QObject {
         mutable QMutex pipelineMutex;
         std::atomic<bool> pauseRequested{false};
         std::atomic<bool> cancelRequested{false};
+        QString lastErrorLog;
 };

@@ -109,6 +109,11 @@ void PipelineRunnerClass::setupStateConnections() {
         cleanUpThread();
     });
 
+    // Mémorise l'échec pour n'émettre runFailed qu'après nettoyage du thread dans handleWorkerFinished.
+    connect(worker, &PipelineWorkerClass::pipelineFailed, this, [this](int stepNumber, const QString& stepTechnicalName, const QString& explanation) {
+        pendingFailure = {true, stepNumber, stepTechnicalName, explanation};
+    });
+
     // Réception du résultat final ou de l'erreur à la fin du pipeline.
     connect(worker, &PipelineWorkerClass::pipelineFinished, this,
             &PipelineRunnerClass::handleWorkerFinished);
@@ -131,6 +136,12 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
         emit runFinished();
     }
     cleanUpThread();
+
+    if (!success && pendingFailure.hasError) {
+        const PendingFailure failure = pendingFailure;
+        pendingFailure = {};
+        emit runFailed(failure.stepNumber, failure.stepTechnicalName, failure.explanation);
+    }
 }
 
 void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
@@ -143,6 +154,8 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     progress = 0;
     running = true;
     paused = false;
+
+    pendingFailure = {};
 
     cleanUpThread();
 
