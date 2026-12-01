@@ -20,6 +20,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace IONs {
 
@@ -83,6 +84,17 @@ namespace IONs {
             return true;
         }
 
+        // Embarque le profil ICC, s'il y en a un.
+        bool embedIccProfile(TIFF* tiffFile, const std::vector<std::uint8_t>& iccProfile, std::string& errorMessage) {
+            if (iccProfile.empty()) return true;
+            if (!TIFFSetField(tiffFile, TIFFTAG_ICCPROFILE, static_cast<std::uint32_t>(iccProfile.size()),
+                              iccProfile.data())) {
+                errorMessage = "cannot configure TIFF ICC profile";
+                return false;
+            }
+            return true;
+        }
+
         bool validateImageFormat(cv::Size imageSize, int imageType, std::string& errorMessage) {
             if (imageSize.width <= 0 || imageSize.height <= 0) {
                 errorMessage = "TIFF image size must be positive";
@@ -127,7 +139,8 @@ namespace IONs {
             abandon();
             return false;
         }
-        if (!configureTiff(tiffFile.get(), imageSize, imageType, errorMessage)) {
+        if (!configureTiff(tiffFile.get(), imageSize, imageType, errorMessage) ||
+            !embedIccProfile(tiffFile.get(), iccProfile, errorMessage)) {
             abandon();
             return false;
         }
@@ -222,6 +235,8 @@ namespace IONs {
         temporaryPath.clear();
     }
 
+    // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
+    // incomplet, et writeBlock l'accepte tel quel.
     bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,
                                std::string& errorMessage) {
         errorMessage.clear();
@@ -234,10 +249,14 @@ namespace IONs {
         cv::Mat firstPixel;
         if (!reader.readRegion(0, cv::Rect(region.x, region.y, 1, 1), firstPixel, errorMessage)) return false;
 
+        std::vector<std::uint8_t> iccProfile;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
+
         TiledTiffWriterClass writer;
+        writer.setIccProfile(iccProfile);
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
-        // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
-        // incomplet, et writeBlock l'accepte tel quel.
         for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
             for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
                 const cv::Rect blockInRegion(left, top,
