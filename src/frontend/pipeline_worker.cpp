@@ -42,7 +42,8 @@ namespace {
         }
         if (message.contains(QStringLiteral("failed"), Qt::CaseInsensitive) ||
             message.startsWith(QStringLiteral("error"), Qt::CaseInsensitive) ||
-            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive)) {
+            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive) ||
+            message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
         }
         return QStringLiteral("info");
@@ -368,6 +369,12 @@ void PipelineWorkerClass::emitPipelineFailure(const std::string& executionError)
     if (!executionError.empty()) {
         const QString rawError = QString::fromStdString(executionError);
         emit pipelineFailed(0, QString(), translateFailureReason(QString(), rawError));
+        return;
+    }
+
+    // Une erreur de restauration de checkpoint survient avant la boucle des étapes : aucune étape n'a échoué.
+    if (lastErrorLog.startsWith(QLatin1String("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+        emit pipelineFailed(0, QString(), translateFailureReason(QString(), lastErrorLog));
         return;
     }
 

@@ -1337,6 +1337,7 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
 
     const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
     if (action == DialogHelpers::PipelineErrorAction::OpenLog && workspaceUI->logPanel()) {
+        workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
         setLogVisible(true);
         workspaceUI->logPanel()->setFocus();
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {

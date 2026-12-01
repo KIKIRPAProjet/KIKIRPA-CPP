@@ -4,6 +4,8 @@
 // absence de faux positifs (succès, annulation) et comportement de DialogHelpers::showPipelineErrorDialog.
 #include "dialog_helpers.h"
 #include "frontendutils.h"
+#include "logpanel.h"
+#include "mainwindow.h"
 #include "pipeline_runner.h"
 #include "pipeline_worker.h"
 
@@ -25,6 +27,7 @@
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QStackedWidget>
 
 #include <chrono>
 #include <filesystem>
@@ -46,6 +49,7 @@ namespace {
     constexpr double PIXEL_MINIMUM = 2000.0;
     constexpr double PIXEL_MAXIMUM = 60000.0;
     constexpr int ASYNC_WAIT_TIMEOUT_MS = 15000;
+    constexpr int MODAL_WATCHDOG_TIMEOUT_MS = 3000;
 
     void writeUniformTiles(const fs::path& directory) {
         fs::create_directories(directory);
@@ -104,6 +108,32 @@ namespace {
             }
         }
         return texts;
+    }
+
+    template <typename DialogCall, typename Callback>
+    auto executeModalWithWatchdog(DialogCall&& showDialog, Callback&& onDialogOpened, bool& watchdogTriggered) {
+        watchdogTriggered = false;
+        QTimer watchdog;
+        watchdog.setSingleShot(true);
+        QObject::connect(&watchdog, &QTimer::timeout, [&]() {
+            watchdogTriggered = true;
+            if (auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                modal->reject();
+            }
+        });
+        watchdog.start(MODAL_WATCHDOG_TIMEOUT_MS);
+
+        QTimer::singleShot(0, [&]() {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            EXPECT_NE(dialog, nullptr);
+            if (!dialog) return;
+            onDialogOpened(dialog);
+            if (dialog->isVisible()) {
+                dialog->reject();
+            }
+        });
+
+        return showDialog();
     }
 
     class PipelineErrorAlertTestClass : public ::testing::Test {
@@ -311,31 +341,30 @@ TEST(PipelineErrorDialogTest, DisplaysStepAndReturnsChosenAction) {
     };
 
     QStringList observedLabels;
-    QTimer::singleShot(0, [&]() {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        ASSERT_NE(dialog, nullptr);
-        observedLabels = collectLabelTexts(dialog);
-        QPushButton* logButton = findButtonByText(dialog, QStringLiteral("Afficher le journal"));
-        ASSERT_NE(logButton, nullptr);
-        logButton->click();
-    });
-
-    const DialogHelpers::PipelineErrorAction logAction =
-        DialogHelpers::showPipelineErrorDialog(nullptr, infoWithAlignment);
+    bool watchdogTriggered = false;
+    const DialogHelpers::PipelineErrorAction logAction = executeModalWithWatchdog(
+        [&]() { return DialogHelpers::showPipelineErrorDialog(nullptr, infoWithAlignment); },
+        [&](QDialog* dialog) {
+            observedLabels = collectLabelTexts(dialog);
+            QPushButton* logButton = findButtonByText(dialog, QStringLiteral("Afficher le journal"));
+            ASSERT_NE(logButton, nullptr);
+            logButton->click();
+        },
+        watchdogTriggered);
+    EXPECT_FALSE(watchdogTriggered);
     EXPECT_EQ(logAction, DialogHelpers::PipelineErrorAction::OpenLog);
     EXPECT_TRUE(observedLabels.join(QLatin1Char('\n')).contains(QStringLiteral("Appariement (SIFT)")));
     EXPECT_TRUE(observedLabels.join(QLatin1Char('\n')).contains(infoWithAlignment.explanation));
 
-    QTimer::singleShot(0, [&]() {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        ASSERT_NE(dialog, nullptr);
-        QPushButton* alignButton = findButtonByText(dialog, QStringLiteral("Voir l'alignement"));
-        ASSERT_NE(alignButton, nullptr);
-        alignButton->click();
-    });
-
-    const DialogHelpers::PipelineErrorAction alignAction =
-        DialogHelpers::showPipelineErrorDialog(nullptr, infoWithAlignment);
+    const DialogHelpers::PipelineErrorAction alignAction = executeModalWithWatchdog(
+        [&]() { return DialogHelpers::showPipelineErrorDialog(nullptr, infoWithAlignment); },
+        [&](QDialog* dialog) {
+            QPushButton* alignButton = findButtonByText(dialog, QStringLiteral("Voir l'alignement"));
+            ASSERT_NE(alignButton, nullptr);
+            alignButton->click();
+        },
+        watchdogTriggered);
+    EXPECT_FALSE(watchdogTriggered);
     EXPECT_EQ(alignAction, DialogHelpers::PipelineErrorAction::OpenAlignment);
 }
 
@@ -348,19 +377,73 @@ TEST(PipelineErrorDialogTest, HidesAlignmentButtonWhenNoPairsAndReturnsClose) {
     };
 
     bool hasAlignmentButton = true;
-    QTimer::singleShot(0, [&]() {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        ASSERT_NE(dialog, nullptr);
-        hasAlignmentButton = findButtonByText(dialog, QStringLiteral("Voir l'alignement")) != nullptr;
-        QPushButton* closeButton = findButtonByText(dialog, QStringLiteral("Fermer"));
-        ASSERT_NE(closeButton, nullptr);
-        closeButton->click();
-    });
-
-    const DialogHelpers::PipelineErrorAction closeAction =
-        DialogHelpers::showPipelineErrorDialog(nullptr, infoWithoutPairs);
+    bool watchdogTriggered = false;
+    const DialogHelpers::PipelineErrorAction closeAction = executeModalWithWatchdog(
+        [&]() { return DialogHelpers::showPipelineErrorDialog(nullptr, infoWithoutPairs); },
+        [&](QDialog* dialog) {
+            hasAlignmentButton = findButtonByText(dialog, QStringLiteral("Voir l'alignement")) != nullptr;
+            QPushButton* closeButton = findButtonByText(dialog, QStringLiteral("Fermer"));
+            ASSERT_NE(closeButton, nullptr);
+            closeButton->click();
+        },
+        watchdogTriggered);
+    EXPECT_FALSE(watchdogTriggered);
     EXPECT_FALSE(hasAlignmentButton);
     EXPECT_EQ(closeAction, DialogHelpers::PipelineErrorAction::Close);
+}
+
+TEST_F(PipelineErrorAlertTestClass, WorkerReportsStepZeroWhenCheckpointRestoreFails) {
+    writeUniformTiles(tilesDirectory);
+    const fs::path checkpointDirectory = rootDirectory / "checkpoints";
+    Json script = makeMatchingScript(tilesDirectory, cacheDirectory);
+    script["run"] = {{"checkpointDirectory", IONs::pathToUtf8(checkpointDirectory)}};
+    const QString scriptText = QString::fromStdString(script.dump());
+
+    PipelineWorkerClass firstWorker;
+    firstWorker.runPipeline(scriptText, QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "00_import" / "tiles.json"));
+
+    PipelineWorkerClass resumeWorker;
+    int failedStepNumber = -1;
+    QString failedStepName = QStringLiteral("sentinel");
+    QString explanation;
+    QObject::connect(&resumeWorker, &PipelineWorkerClass::pipelineFailed,
+                     [&](int stepNumber, const QString& stepTechnicalName, const QString& reason) {
+                         failedStepNumber = stepNumber;
+                         failedStepName = stepTechnicalName;
+                         explanation = reason;
+                     });
+    resumeWorker.runPipeline(scriptText, QString(), true, true);
+    EXPECT_EQ(failedStepNumber, 0);
+    EXPECT_TRUE(failedStepName.isEmpty());
+    EXPECT_TRUE(explanation.contains(QStringLiteral("première étape"), Qt::CaseInsensitive));
+}
+
+TEST(PipelineErrorDialogTest, MainWindowOpensWorkspaceBeforeShowingLogOnError) {
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* pages = window.findChild<QStackedWidget*>();
+    auto* journal = window.findChild<LogPanel*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(pages, nullptr);
+    ASSERT_NE(journal, nullptr);
+    ASSERT_EQ(pages->currentIndex(), 0);
+
+    bool watchdogTriggered = false;
+    executeModalWithWatchdog(
+        [&]() {
+            emit runner->runFailed(1, QStringLiteral("import"), QStringLiteral("Erreur test."));
+            return 0;
+        },
+        [&](QDialog* dialog) {
+            QPushButton* logButton = findButtonByText(dialog, QStringLiteral("Afficher le journal"));
+            ASSERT_NE(logButton, nullptr);
+            logButton->click();
+        },
+        watchdogTriggered);
+    EXPECT_FALSE(watchdogTriggered);
+    EXPECT_EQ(pages->currentIndex(), 1);
+    EXPECT_FALSE(journal->isHidden());
 }
 
 int main(int argc, char** argv) {
