@@ -62,6 +62,10 @@ public:
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
     void validateGrid();
+    // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
+    void invalidateGrid();
+    // Explique pourquoi une grille avec des cases vides ne peut pas être validée.
+    static QString emptyCellsMessage(int emptyCells);
     void swapGridTiles(int first, int second);
     void setSelectedGridCell(int cell);
     void setGridRows(int rows);

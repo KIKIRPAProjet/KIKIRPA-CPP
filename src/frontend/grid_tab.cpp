@@ -114,6 +114,11 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
+
+    m_emptyCellsLabel = new QLabel(m_gridTabPage);
+    m_emptyCellsLabel->setWordWrap(true);
+    m_emptyCellsLabel->setStyleSheet(QStringLiteral("color:#e0a850;"));
+    layout->addWidget(m_emptyCellsLabel);
     layout->addWidget(m_validateGridButton);
 }
 
@@ -398,6 +403,12 @@ void GridTab::updateSummary(const ProjectGrid::State &gridState)
     const QString validationStatus = gridState.gridValidated ? tr(" · grille validée") : QString();
     m_gridSummaryLabel->setText(tr("%1 tuile(s) active(s) · %2 lignes × %3 colonnes%4")
                 .arg(activeTiles).arg(gridState.gridRows).arg(gridState.gridColumns).arg(validationStatus));
+
+    // Le backend exige une tuile par case : validation bloquée tant qu'il reste des cases vides.
+    const int emptyCells = gridState.gridRows * gridState.gridColumns - activeTiles;
+    m_validateGridButton->setEnabled(emptyCells == 0);
+    m_emptyCellsLabel->setVisible(emptyCells > 0);
+    m_emptyCellsLabel->setText(ProjectGrid::emptyCellsMessage(emptyCells));
 
     updateSelectionLabel(gridState);
     updateReferenceLabel(gridState);

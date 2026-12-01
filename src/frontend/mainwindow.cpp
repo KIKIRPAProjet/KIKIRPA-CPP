@@ -948,6 +948,7 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         model.setSetup(std::move(setup));
         scriptPath = model.writeBackendScript();
     } catch (const std::exception &exception) {
+        projectGrid->invalidateGrid();
         QMessageBox::warning(this, tr("JSON non généré"),
             tr("La grille est valide, mais le JSON backend n'a pas pu être généré :\n%1")
                 .arg(QString::fromUtf8(exception.what())));
@@ -1141,6 +1142,12 @@ void MainWindow::requestRun(int firstStep)
     if (projectGrid->state().tilePaths.isEmpty()) {
         QMessageBox::warning(this, tr("Aucune tuile importée"),
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
+        return;
+    }
+    // La validation vérifie la grille et écrit le script backend ; toute modification de la grille l'annule.
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de lancer le calcul."));
         return;
     }
 
