@@ -19,6 +19,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -112,15 +113,30 @@ namespace {
         return names;
     }
 
+    void configureCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory, bool remove) {
+        const Json config = {{"name", "export"},
+                             {"parameters", Json::array({Json{{"valueType", "string"},
+                                                               {"name", "outputDirectory"},
+                                                               {"value", directory.u8string()}},
+                                                          Json{{"valueType", "bool"},
+                                                               {"name", "removeMosaicCache"},
+                                                               {"value", remove}}})}};
+        step.importConfig(config);
+    }
+
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
-        fs::path fusionDirectory = temporaryDirectory.path / "fusion";
+        // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
+        // ne reconnaît un cache qu’à ce marqueur : la fixture doit donc le reproduire, sinon elle testerait autre
+        // chose.
+        fs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
         fs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
         StepsNs::ExportStepClass step;
 
         explicit ExportFixture(int imageType) {
             dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+            const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
         }
@@ -266,4 +282,82 @@ TEST(ExportStepTest, FingerprintFollowsThePublishedFile) {
     const auto fingerprint = fixture.step.externalInputsFingerprint();
     ASSERT_TRUE(fingerprint.is_object());
     EXPECT_TRUE(fingerprint.at("exists").get<bool>());
+}
+
+// Avec removeMosaicCache, le cache de la mosaïque part après la copie : l'image publiée en est une copie exacte, et
+// `fusion` sait la refaire. Le dossier suit s'il ne reste rien dedans.
+TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
+    ExportFixture fixture(CV_16UC3);
+    configureCacheRemoval(fixture.step, fixture.outputDirectory, true);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    ASSERT_TRUE(fs::exists(mosaicImage));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
+    EXPECT_FALSE(fs::exists(mosaicImage));
+    EXPECT_FALSE(fs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
+    // L'export, lui, est bien là : c'est tout l'intérêt.
+    EXPECT_TRUE(fs::exists(fixture.step.getOutput().imagePath));
+    EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
+}
+
+namespace {
+
+    // Une mosaïque sans le marqueur de fusion (checkpoint d'une version où fusion écrivait dans un dossier choisi
+    // par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les effacer,
+    // ni à supprimer leur dossier — quel que soit le nom de ce dossier.
+    void expectMosaicKeptIn(const std::string& folderName) {
+        TemporaryDirectoryClass temporaryDirectory;
+        const fs::path chosenByTheUser = temporaryDirectory.path / folderName;
+        const fs::path outputDirectory = temporaryDirectory.path / "output";
+        StepNs::DataStoreClass dataStore;
+        dataStore.replace("mosaic", makeMosaic(chosenByTheUser, CV_16UC3));
+        StepsNs::ExportStepClass step;
+        step.setDataStore(dataStore);
+        configureCacheRemoval(step, outputDirectory, true);
+        const fs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+        ASSERT_TRUE(fs::exists(mosaicImage));
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+        EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
+        EXPECT_TRUE(fs::exists(mosaicImage));
+        EXPECT_TRUE(fs::exists(chosenByTheUser));
+        EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+    }
+
+}
+
+TEST(ExportStepTest, DoesNotRemoveAMosaicThatLivesOutsideTheCache) {
+    expectMosaicKeptIn("travail");
+}
+
+// Le nom du dossier ne suffit pas : un dossier de l'utilisateur nommé « mosaic » n'a pas le marqueur de fusion.
+TEST(ExportStepTest, DoesNotRemoveAMosaicFromAFolderMerelyNamedMosaic) {
+    expectMosaicKeptIn("mosaic");
+}
+
+// Par défaut, rien n'est supprimé et le résultat ne parle pas de suppression.
+TEST(ExportStepTest, KeepsTheMosaicCacheByDefault) {
+    ExportFixture fixture(CV_16UC3);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+}
+
+// Le paramètre posé à faux explicitement se comporte comme le défaut.
+TEST(ExportStepTest, KeepsTheMosaicCacheWhenTheParameterIsFalse) {
+    ExportFixture fixture(CV_16UC3);
+    configureCacheRemoval(fixture.step, fixture.outputDirectory, false);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    // Le résultat ne porte la clé que lorsqu'une suppression a été demandée.
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+    EXPECT_TRUE(fs::exists(mosaicImage));
 }

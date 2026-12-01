@@ -16,10 +16,6 @@
 #include <utility>
 #include <vector>
 
-namespace CheckpointNs {
-    class CheckpointClass;
-}
-
 namespace PipelineNs {
 
     using Json = nlohmann::json;
@@ -69,13 +65,6 @@ namespace PipelineNs {
             const std::vector<std::unique_ptr<StepNs::StepClass>>& getSteps() const { return steps; }
 
         private:
-            // Recharge les dernières sorties des steps sautés, sans réexécuter leurs algorithmes.
-            bool restoreSkippedOutputs(std::size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
-            // Exécute les steps restants, en conservant les points de pause et les écritures d'état existants.
-            bool executeRemainingSteps(std::size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
-            bool executeStep(std::size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
-            // Le checkpoint est écrit avant d'annoncer le step terminé.
-            void recordCompletedStep(std::size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
             // Réécrit le script complet dans scriptPath (écriture atomique) ; un échec est signalé sans arrêter le pipeline.
             void saveScript(const Logger& log) const;
 

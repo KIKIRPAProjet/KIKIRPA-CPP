@@ -498,7 +498,7 @@ TEST_F(Reprise, RestoreAcceptsLegacyCheckpointWithoutStepResult) {
     reopened.p.setRunState(initial.p.getRunState());
     EXPECT_EQ(reopened.p.restoreCompletedCheckpoints(), 2u);
     EXPECT_EQ(reopened.y(), VALEUR_A + VALEUR_B);
-    EXPECT_TRUE(reopened.p.getSteps()[1]->getResult().empty());
+    EXPECT_TRUE(reopened.p.getSteps()[1]->getResult().is_null());
 }
 
 }

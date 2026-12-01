@@ -67,9 +67,6 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
     for (const QString &path : projectData.gridState.tilePaths)
         if (!QFileInfo(path).isFile())
             summary.issues.append(QStringLiteral("Image absente : %1").arg(path));
-    const QFileInfo output(projectData.outputDirectory);
-    if (!output.isDir() || !output.isWritable())
-        summary.issues.append(QStringLiteral("Dossier de sortie inaccessible : %1").arg(projectData.outputDirectory));
     try {
         summary.backendScript = latestScript(projectData);
         auto pipeline = PipelineNs::buildPipeline(summary.backendScript);

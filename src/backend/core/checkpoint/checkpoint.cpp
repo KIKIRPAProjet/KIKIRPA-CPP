@@ -11,8 +11,8 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cctype>
-#include <cstdio>
 #include <cstddef>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -27,9 +27,9 @@ namespace CheckpointNs {
     using Json = nlohmann::json;
     namespace fs = std::filesystem;
 
-    namespace {
+    constexpr std::size_t STEP_DIRECTORY_PREFIX_BUFFER_SIZE = 32;
 
-        constexpr size_t STEP_PREFIX_CAPACITY = 32;
+    namespace {
 
         // (Dé)sérialisation d'un type de donnée.
         struct Serializer {
@@ -67,23 +67,6 @@ namespace CheckpointNs {
             return manifest.is_discarded() ? Json() : manifest;
         }
 
-        // Une sortie peut échouer sans empêcher les suivantes d'être sauvegardées.
-        bool saveOutput(const ConfigNs::DataSlot& slot, const StepNs::DataStoreClass& dataStore,
-                        const fs::path& directory, std::string& failureReason) {
-            const auto serializer = serializers().find(slot.dataType);
-            if (serializer == serializers().end()) {
-                failureReason = "no serializer for type '" + slot.dataType + "' (key '" + slot.key + "')";
-                return false;
-            }
-            try {
-                serializer->second.saver(dataStore, slot.key, directory);
-                return true;
-            } catch (const std::exception& exception) {
-                failureReason = "cannot save '" + slot.key + "': " + exception.what();
-                return false;
-            }
-        }
-
     }
 
     // Ajoute (ou remplace) la paire sauvegarde/chargement d'un type dans le registre.
@@ -98,7 +81,7 @@ namespace CheckpointNs {
     // Ex. index 0 et nom "import" -> <racine>/00_import. Le préfixe numérique garde l'ordre des steps et permet à
     // removeFrom de retrouver l'index d'un dossier.
     fs::path CheckpointClass::stepDir(size_t stepIndex, const std::string& stepName) const {
-        char prefix[STEP_PREFIX_CAPACITY];
+        char prefix[STEP_DIRECTORY_PREFIX_BUFFER_SIZE];
         std::snprintf(prefix, sizeof prefix, "%02zu_", stepIndex);
         return rootDirectory / (prefix + stepName);
     }
@@ -111,22 +94,28 @@ namespace CheckpointNs {
         const fs::path directory = stepDir(stepIndex, stepConfig.name);
         fs::remove_all(directory);
         fs::create_directories(directory);
-
         bool complete = true;
         Json outputs = Json::array();   // sorties effectivement sauvegardées, listées dans le manifest
         for (const ConfigNs::DataSlot& outputSlot : stepConfig.outputs) {
             if (!dataStore.has(outputSlot.key)) continue;   // sortie non produite : rien à sauver
-            if (saveOutput(outputSlot, dataStore, directory, failureReason)) {
+            const auto serializer = serializers().find(outputSlot.dataType);
+            if (serializer == serializers().end()) {
+                failureReason = "no serializer for type '" + outputSlot.dataType + "' (key '" + outputSlot.key + "')";
+                complete = false;
+                continue;
+            }
+            try {
+                serializer->second.saver(dataStore, outputSlot.key, directory);
                 outputs.push_back({{"key", outputSlot.key}, {"dataType", outputSlot.dataType}});
-            } else {
+            } catch (const std::exception& exception) {
+                failureReason = "cannot save '" + outputSlot.key + "': " + exception.what();
                 complete = false;
             }
         }
         // Le manifest enregistre de quoi décider plus tard si le checkpoint est encore bon (voir valid) : nom, paramètres,
         // empreinte des entrées externes, sorties sauvegardées et indicateur de complétude.
         const Json manifest = {{"step", stepConfig.name}, {"parameters", step.getConfigJson().value("parameters", Json::array())},
-                            {"inputs", step.externalInputsFingerprint()}, {"outputs", outputs},
-                            {"result", step.getResult()}, {"complete", complete}};
+                            {"inputs", step.externalInputsFingerprint()}, {"outputs", outputs}, {"result", step.getResult()}, {"complete", complete}};
         writeAtomic(directory / "manifest.json", manifest.dump(2));   // en dernier : sa présence marque le checkpoint complet
         return complete;
     }
@@ -143,24 +132,27 @@ namespace CheckpointNs {
     }
 
     // Retrouve la sortie dans le manifest du step, puis délègue la lecture au chargeur de son type.
-    void CheckpointClass::load(size_t stepIndex, const StepNs::StepClass& step, const ConfigNs::DataSlot& outputSlot,
+    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- keep the checkpoint API stable.
+    void CheckpointClass::load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType,
                         StepNs::DataStoreClass& dataStore) const {
         const fs::path directory = stepDir(stepIndex, step.getConfigJson().value("name", ""));
         const Json manifest = readManifest(directory);
         if (!manifest.is_object() || !manifest.contains("outputs")) throw std::runtime_error("missing or corrupted " + IONs::pathToUtf8(directory / "manifest.json"));
         // Une clé absente du manifest n'a pas été produite par le step : rien à restaurer.
         for (const Json& outputEntry : manifest.at("outputs")) {
-            if (outputEntry.value("key", "") != outputSlot.key) continue;
-            const auto serializer = serializers().find(outputSlot.dataType);
-            if (serializer == serializers().end()) throw std::runtime_error("no serializer for type '" + outputSlot.dataType + "'");
-            serializer->second.loader(dataStore, outputSlot.key, directory);
+            if (outputEntry.value("key", "") != key) continue;
+            const auto serializer = serializers().find(dataType);
+            if (serializer == serializers().end()) throw std::runtime_error("no serializer for type '" + dataType + "'");
+            serializer->second.loader(dataStore, key, directory);
             return;
         }
     }
 
     void CheckpointClass::loadResult(size_t stepIndex, StepNs::StepClass& step) const {
-        const Json manifest = readManifest(stepDir(stepIndex, step.getConfigJson().value("name", "")));
-        step.restoreResult(manifest.is_object() ? manifest.value("result", Json::object()) : Json::object());
+        const fs::path directory = stepDir(stepIndex, step.getConfigJson().value("name", ""));
+        const Json manifest = readManifest(directory);
+        if (!manifest.is_object()) throw std::runtime_error("missing or corrupted " + IONs::pathToUtf8(directory / "manifest.json"));
+        step.restoreResult(manifest.value("result", Json()));
     }
 
     void CheckpointClass::removeFrom(size_t firstStepIndex) const {

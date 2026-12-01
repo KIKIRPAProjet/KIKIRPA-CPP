@@ -1,7 +1,6 @@
 // include/backend/core/checkpoint/checkpoint.h
 #pragma once
 
-#include "core/config/pipeline_config.h"
 #include "core/step/data_store.h"
 #include "core/step/step.h"
 
@@ -43,12 +42,13 @@ namespace CheckpointNs {
             // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres et même
             // empreinte des entrées externes (externalInputsFingerprint) qu'à la sauvegarde.
             bool valid(size_t stepIndex, const StepNs::StepClass& step) const;
-            // Ancien manifest sans compte rendu : le résultat du step reste un objet vide.
-            void loadResult(size_t stepIndex, StepNs::StepClass& step) const;
 
-            // Recharge dans le dataStore la sortie décrite par outputSlot, sauvegardée par le step stepIndex.
+            // Recharge dans le dataStore la sortie `key` de type `dataType` sauvegardée par le step `stepIndex`.
             // Lève std::runtime_error si le checkpoint est illisible.
-            void load(size_t stepIndex, const StepNs::StepClass& step, const ConfigNs::DataSlot& outputSlot, StepNs::DataStoreClass& dataStore) const;
+            void load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType, StepNs::DataStoreClass& dataStore) const;
+
+            // Recharge le compte rendu JSON sauvegardé avec le step. Les anciens checkpoints sans résultat restent acceptés.
+            void loadResult(size_t stepIndex, StepNs::StepClass& step) const;
 
             // Supprime les checkpoints des steps d'index >= firstStepIndex (devenus périmés).
             void removeFrom(size_t firstStepIndex) const;

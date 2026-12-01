@@ -133,7 +133,7 @@ namespace PipelineNs {
                 StepNs::DataStoreClass restored = dataStore;
                 const auto config = step->getConfigJson().get<ConfigNs::StepConfig>();
                 for (const auto& output : config.outputs)
-                    checkpoint.load(restoredCount, *step, output, restored);
+                    checkpoint.load(restoredCount, *step, output.key, output.dataType, restored);
                 checkpoint.loadResult(restoredCount, *step);
                 dataStore = std::move(restored);
             } catch (const std::exception& exception) {
@@ -147,6 +147,7 @@ namespace PipelineNs {
 
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
+    // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
     bool PipelineClass::run(const Logger& log) {
         const size_t stepCount = steps.size();
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
@@ -164,86 +165,66 @@ namespace PipelineNs {
         runState.startFromStep.clear();
         dataStore = StepNs::DataStoreClass();
 
-        if (!restoreSkippedOutputs(startIndex, checkpoint, log)) return false;
-        return executeRemainingSteps(startIndex, checkpoint, log);
-    }
-
-    bool PipelineClass::restoreSkippedOutputs(size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log) {
-        // Pour chaque clé, seule la version du dernier step producteur est nécessaire à la reprise.
+        // 3. Restauration des sorties des steps sautés : pour chaque clé, la version du dernier step qui l'a produite.
         std::map<std::string, std::pair<size_t, std::string>> latestOutputByKey;   // clé -> (index du step producteur, type)
+        for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex)
+            for (const ConfigNs::DataSlot& outputSlot : steps[stepIndex]->getConfigJson().get<ConfigNs::StepConfig>().outputs)
+                latestOutputByKey[outputSlot.key] = {stepIndex, outputSlot.dataType};
         try {
-            for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex) {
+            for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex)
                 checkpoint.loadResult(stepIndex, *steps[stepIndex]);
-                const auto config = steps[stepIndex]->getConfigJson().get<ConfigNs::StepConfig>();
-                for (const auto& outputSlot : config.outputs)
-                    latestOutputByKey[outputSlot.key] = {stepIndex, outputSlot.dataType};
-            }
-            for (const auto& [key, producer] : latestOutputByKey)
-                checkpoint.load(producer.first, *steps[producer.first], {producer.second, key}, dataStore);
+            for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
             runState.status = RunStatus::Failed;
             saveScript(log);
             return false;
         }
-        return true;
-    }
 
-    bool PipelineClass::executeRemainingSteps(size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log) {
-        const size_t stepCount = steps.size();
+        // 4. Exécution des steps restants.
         runState.status = RunStatus::Running;
         saveScript(log);
         for (size_t stepIndex = startIndex; stepIndex < stepCount; ++stepIndex) {
+            const auto& step = steps[stepIndex];
+            const std::string messagePrefix = "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount);
+
             if (pauseRequested->exchange(false)) {   // pause demandée : arrêt propre entre deux steps
                 runState.status = RunStatus::Paused;
                 saveScript(log);
-                report(log, "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount) + " paused", false);
+                report(log, messagePrefix + " paused", false);
                 return false;
             }
 
-            if (!executeStep(stepIndex, checkpoint, log)) return false;
+            step->setDataStore(dataStore);
+            bool succeeded = false;
+            std::string errorMessage;
+            try {
+                succeeded = step->execute();
+            } catch (const std::exception& exception) {   // une exception d'un step = un step en échec, pas un crash
+                errorMessage = exception.what();
+            }
+            if (!succeeded) {
+                report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
+                runState.status = RunStatus::Failed;
+                saveScript(log);
+                return false;   // reprise possible : completedSteps et checkpoints sont à jour
+            }
+
+            // Step réussi : on sauvegarde ses sorties PUIS on le déclare fait, jamais l'inverse.
+            std::string failureReason;
+            if (checkpoint.enabled() && !checkpoint.save(stepIndex, *step, dataStore, failureReason)) {
+                std::string warning = messagePrefix;
+                warning.append(" warning: checkpoint incomplete (").append(failureReason).append("), this step will be redone on resume");
+                report(log, warning, false);
+            }
+            runState.completedSteps.push_back(stepName(*step));
+            saveScript(log);
+            report(log, messagePrefix + " OK " + step->getResult().dump(), false);
         }
         if (startIndex == stepCount && stepCount > 0) report(log, "nothing to do: all steps are already done", false);
         runState.status = RunStatus::Completed;
         saveScript(log);
         return true;
-    }
-
-    bool PipelineClass::executeStep(size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log) {
-        const auto& step = steps[stepIndex];
-        const std::string messagePrefix = "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(steps.size());
-        step->setDataStore(dataStore);
-        bool succeeded = false;
-        std::string errorMessage;
-        try {
-            succeeded = step->execute();
-        } catch (const std::exception& exception) {   // Une exception d'un step reste un échec reprenable.
-            errorMessage = exception.what();
-        }
-        if (!succeeded) {
-            report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
-            runState.status = RunStatus::Failed;
-            saveScript(log);
-            return false;
-        }
-        recordCompletedStep(stepIndex, checkpoint, log);
-        return true;
-    }
-
-    void PipelineClass::recordCompletedStep(size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log) {
-        const auto& step = steps[stepIndex];
-        const std::string messagePrefix = "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(steps.size());
-        std::string failureReason;
-        if (checkpoint.enabled() && !checkpoint.save(stepIndex, *step, dataStore, failureReason)) {
-            std::string warning = messagePrefix;
-            warning += " warning: checkpoint incomplete (";
-            warning += failureReason;
-            warning += "), this step will be redone on resume";
-            report(log, warning, false);
-        }
-        runState.completedSteps.push_back(stepName(*step));
-        saveScript(log);
-        report(log, messagePrefix + " OK " + step->getResult().dump(), false);
     }
 
 }

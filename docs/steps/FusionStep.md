@@ -32,9 +32,9 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
-| `outputDirectory` | string | vide | dossier des trois TIFF, créé si besoin. Vide : `<dossier des images>/.cache/mosaic/`, à côté du cache d'import (`.cache/pyramids/`). Il faut de la place sur ce disque : l'image seule fait environ 6 octets par pixel avant compression |
+| `cacheDirectory` | string | vide | dossier de cache du projet (`core/io/work_directory.h`) : les trois TIFF vont dans `<cacheDirectory>/mosaic/`, à côté des pyramides d'`import` (`<cacheDirectory>/pyramids/`), créé si besoin. Vide : `<travail>/.cache/_default/mosaic/`. Jamais dans le dossier des images (issue #204). Il faut de la place sur ce disque : l'image seule fait environ 6 octets par pixel avant compression |
 
-**Dossier par défaut.** Le « dossier des images » est celui du fichier source de la première tuile (`getSource()`), c'est-à-dire le `path` donné à `import`. La mosaïque d'une œuvre reste ainsi avec ses données, sur le même disque, et deux œuvres ne partagent jamais le même dossier. `import` ne lit que les fichiers placés directement dans le dossier des images : il ne voit pas `.cache/`. Le dossier n'est jamais vidé par le pipeline ; un nouvel assemblage remplace les trois fichiers.
+**Dossier.** Il ne dépend que de `cacheDirectory`, et non plus des tuiles : l'empreinte des trois fichiers est donc connue avant le premier `execute()`, et une reprise dans un nouveau processus saute `fusion` tant qu'ils n'ont pas changé. L'interface donne le cache du projet ; la ligne de commande, celui du script quand le script n'en donne pas.
 
 ## Fonctionnement
 
@@ -42,7 +42,7 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 2. **Grille** : des blocs de `DataNs::BLOCK_SIZE` (512) depuis (0, 0), ligne par ligne ; ceux des bords droit et bas sont plus petits.
 3. **Un bloc** (`renderBlock`, fonction pure) : pour chaque tuile qui chevauche le bloc,
    - le territoire est dessiné sur l'intersection, polygone par polygone (`cv::drawContours`, avec la règle de `GraphCutSeamFinderClass::verifyTiling` : un trou est vidé mais son contour appartient au territoire) ;
-   - s'il touche l'intersection, la région est lue dans le TIFF, divisée par `tileGains[i] · exp(fieldStrength · r²)` avec `OutputClass::correctRegion` (r² calculé dans le repère de la tuile entière ; tuile isolée : non corrigée), convertie de BGR en RGB, puis copiée sous le masque ;
+   - s'il touche l'intersection, la région est lue par `IONs::TilePixelReaderClass` — dans l'image de l'œuvre si elle sait servir une région de sa pleine résolution, sinon dans le TIFF du cache ([TilePixelReader.md](../core/TilePixelReader.md)) —, divisée par `tileGains[i] · exp(fieldStrength · r²)` avec `OutputClass::correctRegion` (r² calculé dans le repère de la tuile entière ; tuile isolée : non corrigée), puis copiée sous le masque. Depuis le 24/11/2026 il n'y a plus d'échange de canaux ici : le TIFF pyramidal contient déjà du RGB (un niveau de gris est étalé sur trois canaux, un canal alpha est laissé de côté) ;
    - provenance et masque sont remplis au même endroit.
 4. **Écriture** : le bloc est écrit aussitôt dans les trois fichiers, puis oublié. Les fichiers sont sous un nom temporaire jusqu'à la fin ; en cas d'échec, les temporaires sont supprimés.
 
@@ -68,15 +68,15 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 `Mosaic` est sérialisé dans `pipelineTypes()` ; les pixels restent dans les TIFF.
 
 ```json
-{ "imagePath": "D:/oeuvre/.cache/mosaic/mosaic_image.tif",
-  "provenancePath": "D:/oeuvre/.cache/mosaic/mosaic_provenance.tif",
-  "maskPath": "D:/oeuvre/.cache/mosaic/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 
 `externalInputsFingerprint()` suit l'existence, la taille et la date des trois fichiers : si l'un disparaît ou change, le checkpoint est périmé et l'assemblage est refait à la reprise.
 
-**Reprise avec le dossier par défaut.** Sans `outputDirectory`, le dossier dépend des tuiles, que le step ne connaît que pendant `execute()`. Or le moteur demande l'empreinte **avant** de restaurer les données (`resolveStart`). Dans le processus qui a exécuté `fusion`, l'empreinte suit les fichiers écrits. Dans un **nouveau processus**, elle est inconnue (JSON nul) : le checkpoint de `fusion` est tenu pour périmé et l'assemblage est **refait**, ainsi que les steps suivants. Le résultat est correct, mais le temps d'assemblage est payé une seconde fois. Pour qu'une reprise saute `fusion`, donner `outputDirectory` dans le script.
+**Reprise dans un nouveau processus.** Le dossier ne dépend que de `cacheDirectory`, jamais des tuiles : l'empreinte des trois fichiers est donc connue **avant** que le moteur restaure les données (`resolveStart`). Tant que les trois fichiers du cache n'ont pas changé, une reprise saute `fusion` et garde la mosaïque déjà écrite ; s'ils ont été supprimés (« Libérer l'espace ») ou modifiés, l'assemblage est refait.
 
 ## Mémoire
 
@@ -88,7 +88,7 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
 - Deux pipelines lancés en même temps **sur le même dossier d'images** avec le dossier par défaut écriraient au même endroit.
-- Avec le dossier par défaut, une reprise dans un nouveau processus refait `fusion` (voir « Checkpoint »).
+- `fusion` dépose un fichier vide `.fusion-cache` (`DataNs::MOSAIC_CACHE_MARKER`) dans le dossier des trois TIFF : c'est à lui, et non au nom du dossier, qu'`export` reconnaît un cache qu'il peut supprimer (`removeMosaicCache`).
 
 ## Tests
 
@@ -102,6 +102,6 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 - échecs : position manquante (aucune mosaïque publiée, aucun fichier) ; un nom de fichier libre est accepté ;
 - `graphcut` utilise les mêmes coins (`processImages`), et une origine fractionnaire et négative (-12,005) ne laisse ni colonne 0 vide ni pixel de trop ;
 - bout en bout `fusion` → `export` ; empreinte qui suit les fichiers produits ; chaînage accepté après `graphcut`, refusé sans ;
-- sans `outputDirectory` : les trois fichiers vont dans `<dossier des images>/.cache/mosaic/`, et l'empreinte, nulle avant `execute()`, suit ensuite les fichiers.
+- le dossier ne dépend que de `cacheDirectory` : l'empreinte est connue avant `execute()`, y compris dans un nouveau processus.
 
 `tests/brightness_equalization/test_region_correction.cpp` vérifie que corriger une tuile région par région redonne `correctTile`.

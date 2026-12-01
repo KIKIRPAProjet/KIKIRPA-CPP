@@ -226,7 +226,7 @@ namespace {
         ASSERT_TRUE(checkpoint.valid(0, step));
 
         StepNs::DataStoreClass restored;
-        checkpoint.load(0, step, {"PairMatches", "matches"}, restored);
+        checkpoint.load(0, step, "matches", "PairMatches", restored);
         const auto& pairs = restored.get<std::vector<DataNs::PairMatches>>("matches");
         ASSERT_EQ(pairs.size(), 1U);
         EXPECT_EQ(pairs[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(INLIER_COUNT));
