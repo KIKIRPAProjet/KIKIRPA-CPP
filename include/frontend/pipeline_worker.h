@@ -46,6 +46,7 @@ class PipelineWorkerClass : public QObject {
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
         // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
         void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
+        void intermediatePreviewReady(const QImage& previewImage);
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void pipelineCancelled();
         void mosaicFileReady(const QString& imagePath);
