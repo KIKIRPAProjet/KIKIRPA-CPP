@@ -38,7 +38,7 @@ struct ManualCorrection {
 
 // Méthode choisie pour chaque étape du pipeline (onglet Chaîne). Les noms sont ceux du registre des steps.
 struct PipelineChoices {
-  bool estimateOverlap = false;                    // ajoute overlap-estimation avant l'appariement
+  bool estimateOverlap = true;                     // ajoute overlap-estimation avant l'appariement
   std::string matchingStep = "phase-correlation";  // "phase-correlation", "sift" ou "lightglue"
   std::string intensityMethod = "gain-and-field";  // paramètre method de intensity-correction ("gain" ou "gain-and-field")
   std::string seamStep = "graphcut";               // "graphcut" ou "dynamic-programming-dijkstra" (territoires pour la fusion)
