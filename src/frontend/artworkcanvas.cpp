@@ -1,11 +1,12 @@
 // src/frontend/artworkcanvas.cpp
 #include "artworkcanvas.h"
+#include "left_toolbar.h"
 
+#include <QApplication>
 #include <QEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QWheelEvent>
 
 #include <utility>
@@ -25,14 +26,12 @@ constexpr qsizetype kImageCacheMaxBytes = 256 * 1024 * 1024; // 256 Mo max pour 
 
 // Modes de l'espace de travail (voir FrontendUtils::MODE_NAMES).
 constexpr int kModeGrid = 1;
-constexpr int kModeMasks = 2;
-constexpr int kModePair = 3;
-constexpr int MODE_SEAM = 4;
-constexpr int kModeAssembly = 5;
-constexpr int kModeExport = 6;   // Image finale
+constexpr int kModePair = 2;
+constexpr int MODE_SEAM = 3;
+constexpr int kModeExport = 4;   // Image finale
 
 // Index de l'outil de recadrage dans la barre latérale gauche.
-constexpr int kCropTool = 9;
+constexpr int kCropTool = LeftToolbar::kCropToolIndex;
 }
 
 ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
@@ -47,14 +46,19 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 void ArtworkCanvas::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 {
     currentPair = pair;
+    if (pair.pairIndex >= 0 && pair.pairIndex < m_allPairs.size()
+        && m_allPairs.at(pair.pairIndex).pairIndex == pair.pairIndex) {
+        m_allPairs[pair.pairIndex] = pair;
+    }
     update();
 }
 
-void ArtworkCanvas::setPyramidLoading(bool loading)
+// Vue d'ensemble de l'alignement (toutes les tuiles et leurs paires), ni paire isolée ni superposée.
+bool ArtworkCanvas::isPairOverviewShown() const
 {
-    m_pyramidLoading = loading;
-    update();
+    return modeValue == kModePair && !pairOverlayMode && !m_pairIsolated && !m_resultTiles.isEmpty();
 }
+
 QTransform ArtworkCanvas::viewTransform() const
 {
     const qreal scale = zoomPercent / 100.0;
@@ -71,6 +75,7 @@ void ArtworkCanvas::resetView()
 {
     zoomPercent = 100;
     m_panOffset = QPointF(0.0, 0.0);
+    emit zoomChanged(100);
     update();
 }
 
@@ -189,9 +194,16 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
 
+    if (modeValue == kModePair && m_pickingPoints && event->button() == Qt::RightButton) {
+        undoLastPickedPoint();
+        event->accept();
+        return;
+    }
+
     if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
         m_panning = true;
         m_lastPanPos = event->pos();
+        m_pressPos = event->pos();
         setCursor(Qt::ClosedHandCursor);
         event->accept();
         return;
@@ -240,6 +252,23 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
         m_panOffset += event->pos() - m_lastPanPos;
         m_lastPanPos = event->pos();
         update();
+        event->accept();
+        return;
+    }
+    if (modeValue == kModePair && m_pickingPoints) {
+        m_hoverScenePos = viewTransform().inverted().map(QPointF(event->pos()));
+        setCursor(Qt::CrossCursor);
+        if (m_pendingPointInA.has_value())
+            update();
+        event->accept();
+        return;
+    }
+    if (isPairOverviewShown()) {   // main au survol d'une paire : on peut la choisir d'un clic
+        const bool overPair = pairAt(viewTransform().inverted().map(QPointF(event->pos()))) >= 0;
+        if (overPair)
+            setCursor(Qt::PointingHandCursor);
+        else
+            unsetCursor();
         event->accept();
         return;
     }
@@ -367,6 +396,20 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
     if (m_panning) {
         m_panning = false;
         unsetCursor();
+        // Clic sans glisser dans la vue Alignement : place un point manuel ou isole la paire cliquée.
+        const bool isClick = (event->pos() - m_pressPos).manhattanLength() < QApplication::startDragDistance();
+        if (isClick && event->button() == Qt::LeftButton) {
+            const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
+            if (modeValue == kModePair && m_pickingPoints) {
+                handlePointPickingClick(scenePos);
+            } else if (isPairOverviewShown()) {
+                const int pairIndex = pairAt(scenePos);
+                if (pairIndex >= 0) {
+                    setPairIsolated(true);
+                    emit pairClicked(pairIndex);
+                }
+            }
+        }
         event->accept();
         return;
     }
@@ -410,6 +453,20 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 
 void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
 {
+    if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
+        if (m_pickingPoints) {
+            stopPointPicking();
+            emit pointPickingCancelled();
+            event->accept();
+            return;
+        }
+        if (pairOverlayMode || m_pairIsolated) {
+            setPairOverlayMode(false);
+            setPairIsolated(false);
+            event->accept();
+            return;
+        }
+    }
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
         if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
             applyCrop();
@@ -452,10 +509,28 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     };
 
     if (modeValue == kModeExport) {
+        // Calques superposés (onglet Calques), sauf si la mosaïque fusionnée est demandée ou pendant un recadrage,
+        // qui s'applique toujours à la mosaïque fusionnée.
+        const bool cropping = m_activeTool == kCropTool || m_isCropped;
+        if (!fusedMosaicVisible && !cropping) {
+            beginViewTransform();
+            const bool layersDrawn = drawAssemblyLayers(p);
+            p.restore();
+            if (layersDrawn) {
+                p.setPen(QColor("#dddddd"));
+                p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
+                           QString::number(zoomPercent) + QStringLiteral(" %"));
+                return;
+            }
+        }
         if (!m_mosaicPreview.isNull()) {
             const QRect displayedRect = mosaicDisplayedRect();
             beginViewTransform();
             p.drawImage(QRectF(displayedRect), m_mosaicPreview);
+            // Mosaïque fusionnée (demandée dans l'onglet Calques, ou faute de calques) : la case « Lignes de couture »
+            // s'y applique aussi. Pas sur une image recadrée : les coutures sont dans le repère de la mosaïque entière.
+            if (seamVisible && !cropping)
+                drawSeamOverlay(p, QRectF(displayedRect));
 
             // Surcouche interactive de recadrage si l'outil est sélectionné
             if (m_activeTool == kCropTool) {
@@ -484,10 +559,10 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
-    // Assemblage et Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
-    if (modeValue == kModeAssembly || modeValue == MODE_SEAM) {
+    // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
+    if (modeValue == MODE_SEAM) {
         beginViewTransform();
-        const bool drawn = drawMosaicPreview(p, modeValue == MODE_SEAM || seamVisible);
+        const bool drawn = drawMosaicPreview(p, true);
         p.restore();
         if (drawn) {
             p.setPen(QColor("#dddddd"));
@@ -536,34 +611,6 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     else
         drawPainting(p, firstImageRect);
 
-    if (modeValue == kModeMasks && maskVisible) {
-        QPainterPath maskPath;
-        maskPath.moveTo(x0 + imageW * 0.10, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0 + imageH * 0.06);
-        maskPath.lineTo(x0 + imageW * 0.12, y0 + imageH * 0.10);
-        maskPath.closeSubpath();
-        p.fillPath(maskPath, QColor(185, 39, 36, 150));
-        p.setPen(QPen(QColor("#ef5149"), 2));
-        p.drawPath(maskPath);
-        p.setPen(QColor("#eeeeee"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("Masque d'exclusion : proposition"));
-    } else if (modeValue == kModeAssembly) {
-        // Pas encore de mosaïque calculée : la première tuile, sans couture ni erreur simulées.
-        if (comparison) {
-            p.setPen(QPen(QColor("#f0cf36"), 2));
-            p.drawLine(x0 + imageW / 2, y0, x0 + imageW / 2, y0 + imageH);
-            p.fillRect(QRect(x0, y0, imageW / 2, imageH), QColor(225, 188, 40, 30));
-        }
-        p.setPen(QPen(QColor("#e4ca37"), 1));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(QRect(x0, y0, imageW, imageH));
-        p.setPen(QColor("#dddddd"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("La mosaïque s'affichera ici après l'assemblage."));
-    }
-
     p.restore();
     p.setPen(QColor("#dddddd"));
     p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
@@ -590,8 +637,64 @@ void ArtworkCanvas::setPairOverlayMode(bool enabled)
 {
     if (pairOverlayMode != enabled) {
         pairOverlayMode = enabled;
+        zoomPercent = 100;
+        m_panOffset = QPointF(0.0, 0.0);
+        emit zoomChanged(100);
+        emit pairViewModeChanged();
         update();
     }
+}
+
+void ArtworkCanvas::setPairIsolated(bool isolated)
+{
+    if (m_pairIsolated != isolated) {
+        m_pairIsolated = isolated;
+        zoomPercent = 100;
+        m_panOffset = QPointF(0.0, 0.0);
+        emit zoomChanged(100);
+        emit pairViewModeChanged();
+        update();
+    }
+}
+
+void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
+                                      const QVector<QPointF> &initialPointsB)
+{
+    m_pickingPoints = true;
+    m_pendingPointInA.reset();
+    const int count = static_cast<int>(qMin(initialPointsA.size(), initialPointsB.size()));
+    m_manualPointsA = initialPointsA.mid(0, count);
+    m_manualPointsB = initialPointsB.mid(0, count);
+    setPairOverlayMode(false);
+    setPairIsolated(true);
+    emit manualPointsChanged();
+    update();
+}
+
+void ArtworkCanvas::undoLastPickedPoint()
+{
+    if (m_pendingPointInA.has_value()) {
+        m_pendingPointInA.reset();
+    } else if (!m_manualPointsA.isEmpty() && !m_manualPointsB.isEmpty()) {
+        m_manualPointsA.removeLast();
+        m_manualPointsB.removeLast();
+    }
+    emit manualPointsChanged();
+    update();
+}
+
+void ArtworkCanvas::stopPointPicking()
+{
+    if (!m_pickingPoints && !m_pendingPointInA.has_value()
+        && m_manualPointsA.isEmpty() && m_manualPointsB.isEmpty()) {
+        return;
+    }
+    m_pickingPoints = false;
+    m_pendingPointInA.reset();
+    m_manualPointsA.clear();
+    m_manualPointsB.clear();
+    unsetCursor();
+    update();
 }
 
 void ArtworkCanvas::setMosaicPreview(const QImage &image) {

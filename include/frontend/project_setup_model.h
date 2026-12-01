@@ -38,7 +38,7 @@ struct ManualCorrection {
 
 // Méthode choisie pour chaque étape du pipeline (onglet Chaîne). Les noms sont ceux du registre des steps.
 struct PipelineChoices {
-  bool estimateOverlap = false;                    // ajoute overlap-estimation avant l'appariement
+  bool estimateOverlap = true;                     // ajoute overlap-estimation avant l'appariement
   std::string matchingStep = "phase-correlation";  // "phase-correlation", "sift" ou "lightglue"
   std::string intensityMethod = "gain-and-field";  // paramètre method de intensity-correction ("gain" ou "gain-and-field")
   std::string seamStep = "graphcut";               // "graphcut" ou "dynamic-programming-dijkstra" (territoires pour la fusion)
@@ -72,7 +72,9 @@ PipelineChoices validatedChoices(const PipelineChoices &choices);
 struct ProjectSetup {
   std::string projectName;
   std::filesystem::path inputDirectory;
-  std::filesystem::path outputDirectory;
+  // Dossier de cache du projet, <travail>/.cache/<clé> (core/io/work_directory.h) : pyramides, mosaïque
+  // intermédiaire, mosaic.tif produit par le step export, checkpoints et script. Jamais le dossier des photos.
+  std::filesystem::path cacheDirectory;
   int gridRows = 3;
   int gridColumns = 2;
   // Sert seulement à proposer une case à chaque tuile à l'import (importTiles) si
