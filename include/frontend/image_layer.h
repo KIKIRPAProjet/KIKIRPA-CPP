@@ -1,4 +1,3 @@
-
 #ifndef IMAGE_LAYER_H
 #define IMAGE_LAYER_H
 
@@ -8,12 +7,12 @@
 
 struct ImageLayer
 {
-    QString id;                // Identifiant unique
-    QString name;              // Nom affiché dans le panneau
-    QImage image;              // Aperçu basse résolution
-    QRectF worldRect;          // Position dans le repère commun
-    qreal opacity = 1.0;       // Entre 0.0 et 1.0
-    bool visible = true;       // Afficher ou masquer
+    QString id;
+    QString name;
+    QImage image;
+    QRectF worldRect;
+    qreal opacity = 1.0;
+    bool visible = true;
 };
 
 #endif // IMAGE_LAYER_H

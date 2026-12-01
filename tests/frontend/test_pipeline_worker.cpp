@@ -4,13 +4,18 @@
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
 #include "artworkcanvas.h"
 #include "image_layer.h"
+#include "image_layer_loader.h"
+#include "left_toolbar.h"
 #include "mainwindow.h"
 #include "pipeline_results.h"
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
+#include "logpanel.h"
 #include "projectgrid.h"
 
+#include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
 
@@ -26,12 +31,11 @@
 
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
+#include <QtCore/QRectF>
 #include <QtCore/QString>
-#include <QtCore/QStringList>
-#include <QtCore/QPoint>
-#include <QtCore/QVector>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
+#include <QtGui/QAction>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
 #include <QtGui/QMouseEvent>
@@ -40,14 +44,17 @@
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
+#include <QtWidgets/QTextBrowser>
+#include <QtWidgets/QToolButton>
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -122,16 +129,24 @@ namespace {
         return {{"valueType", "string"}, {"name", name}, {"value", value}};
     }
 
+    // Cache d'un jeu de tuiles, propre au test : <dossier des tuiles>_cache, à côté (et non dans) le dossier des
+    // tuiles. Le cache par défaut du dossier de travail est partagé par les tests qui tournent en parallèle.
+    fs::path cacheFor(const fs::path& tilesDirectory) {
+        return tilesDirectory.parent_path() / (tilesDirectory.filename().string() + "_cache");
+    }
+
     // Chaîne complète : import, phase-correlation, absolute-pos, graphcut, fusion, export.
     Json makeScript(const fs::path& tilesDirectory, const fs::path& outputDirectory, const fs::path& checkpointDirectory) {
+        const std::string cacheDirectory = IONs::pathToUtf8(cacheFor(tilesDirectory));
         const Json steps = Json::array({
             {{"name", "import"},
              {"parameters", Json::array({parameter("path", IONs::pathToUtf8(tilesDirectory)),
-                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif")})}},
+                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif"),
+                                         parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "phase-correlation"}},
             {{"name", "absolute-pos"}},
             {{"name", "graphcut"}},
-            {{"name", "fusion"}},
+            {{"name", "fusion"}, {"parameters", Json::array({parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "export"},
              {"parameters", Json::array({parameter("outputDirectory", IONs::pathToUtf8(outputDirectory))})}}
         });
@@ -146,9 +161,8 @@ namespace {
     constexpr int CANVAS_GRAY = 0x48;
     constexpr int HALF_OPACITY = 50;
     constexpr int DOUBLE_ZOOM = 200;
-    constexpr int CROP_TOOL = 9;
+    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
 
-    // Les plages unies sont en dehors du recouvrement texturé utilisé pour calculer la translation.
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;
         constexpr int patchHeight = 112;
@@ -321,9 +335,8 @@ TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const QString projectPath = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "resume.kikproj"));
     ProjectGrid::State grid;
     grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
-    const QString savedOutput = QString::fromStdString(IONs::pathToUtf8(outputDirectory));
-    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"),
-                                            savedOutput, 3, grid, nullptr, script));
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"), QStringLiteral("Reprise_0000"),
+                                            QString(), 3, grid, nullptr, script));
     ProjectData reopened;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath, &reopened));
     const auto summary = ProjectSerializer::summarize(reopened);
@@ -431,6 +444,74 @@ TEST_F(PipelineWorkerTestClass, ReportsErrorWhenScriptIsInvalid) {
     EXPECT_FALSE(errorMessage.isEmpty());
 }
 
+TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
+    MainWindow window;
+    auto *mode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(mode, nullptr);
+    mode->click();
+    auto *journal = window.findChild<LogPanel *>();
+    auto *action = window.findChild<QAction *>(QStringLiteral("toggleLogAction"));
+    auto *button = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(action, nullptr);
+    ASSERT_NE(button, nullptr);
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    journal->appendLog(QStringLiteral("avant réduction"), QStringLiteral("info"));
+    button->click();
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(action->isChecked());
+    journal->appendLog(QStringLiteral("pendant réduction"), QStringLiteral("info"));
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(action->isChecked());
+    auto *text = journal->findChild<QTextBrowser *>();
+    ASSERT_NE(text, nullptr);
+    EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("avant réduction")));
+    EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
+}
+
+TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *journal = window.findChild<LogPanel *>();
+    auto *button = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    auto *action = window.findChild<QAction *>(QStringLiteral("toggleLogAction"));
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(action, nullptr);
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+    bool finished = false;
+    QEventLoop loop;
+    QObject::connect(runner, &PipelineRunnerClass::runStarted, &window, [&]() {
+        EXPECT_FALSE(journal->isHidden());
+        EXPECT_TRUE(action->isChecked());
+        button->click();
+        EXPECT_TRUE(journal->isHidden());
+        EXPECT_FALSE(action->isChecked());
+    });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, [&]() {
+        finished = true;
+        loop.quit();
+    });
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    EXPECT_TRUE(finished);
+    EXPECT_FALSE(runner->isPaused());
+    EXPECT_TRUE(fs::is_regular_file(outputDirectory / "mosaic.tif"));
+    EXPECT_TRUE(journal->isHidden());
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    auto *text = journal->findChild<QTextBrowser *>();
+    ASSERT_NE(text, nullptr);
+    EXPECT_FALSE(text->toPlainText().isEmpty());
+}
+
 // 5. Test asynchrone multi-thread via PipelineRunnerClass
 TEST_F(PipelineWorkerTestClass, AsyncRunnerExecutesInDedicatedThread) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
@@ -495,7 +576,7 @@ TEST_F(PipelineWorkerTestClass, ImportAndImmediatePipelineRunConcurrentExecution
     for (const auto& entry : fs::directory_iterator(tilesDirectory))
         if (entry.is_regular_file() && entry.path().extension() == ".tif") sources.push_back(entry.path());
     ASSERT_FALSE(sources.empty());
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tilesDirectory);
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(cacheFor(tilesDirectory));
 
     std::atomic<bool> stopBackgroundThread{false};
     std::thread backgroundPyramidGenerator([&]() {
@@ -582,8 +663,9 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_TRUE(finishedSuccess) << finishedError.toStdString();
     EXPECT_FALSE(generatedPreview.isNull());
 
-    // Vérifie que les 4 tuiles ont bien leurs pyramides dans .cache/pyramids
-    const fs::path pyramidDir = dir2x2 / ".cache" / "pyramids";
+    // Vérifie que les 4 tuiles ont bien leurs pyramides dans le cache, et rien dans le dossier des tuiles
+    const fs::path pyramidDir = IONs::pyramidCacheDirectory(cacheFor(dir2x2));
+    EXPECT_FALSE(fs::exists(dir2x2 / ".cache"));
     EXPECT_TRUE(fs::is_directory(pyramidDir));
     int pyramidCount = 0;
     for (const auto& entry : fs::directory_iterator(pyramidDir)) {
@@ -605,7 +687,7 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_GT(mosaic.rows, TILE_HEIGHT);
 }
 
-TEST_F(PipelineWorkerTestClass, AssemblyControlsChangeRenderedPixelsAfterFullPipeline) {
+TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     constexpr int firstPatchLeft = 124;
     constexpr int secondPatchLeft = 164;
     const auto firstPath = tilesDirectory / "img_C00_R00.tif";
@@ -649,7 +731,7 @@ TEST_F(PipelineWorkerTestClass, AssemblyControlsChangeRenderedPixelsAfterFullPip
     EXPECT_NEAR((layers[1].worldRect.left() - layers[0].worldRect.left()) * pyramidScale, TILE_SHIFT, 2.0);
     EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
 
-    auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode5"));
+    auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
     auto *global = window.findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
     auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
     auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
@@ -694,9 +776,22 @@ TEST_F(PipelineWorkerTestClass, AssemblyControlsChangeRenderedPixelsAfterFullPip
     const QPoint zoomedProbe(canvas->width() / 8, firstPixel.y());
     EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
     EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
+
+    canvas->resetView();
+    const QImage beforeGridChange = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
+    auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(alignment, nullptr);
+    alignment->click();
+    grid->swapGridTiles(0, 1);
+    assembly->click();
+    QApplication::processEvents();
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+    EXPECT_NE(beforeGridChange.pixelColor(firstPixel),
+              canvas->grab().toImage().pixelColor(firstPixel));
 }
 
-TEST_F(PipelineWorkerTestClass, AssemblyKeepsSeamPairAndZoomedExportCrop) {
+TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     MainWindow window;
     auto *runner = window.findChild<PipelineRunnerClass *>();
     auto *canvas = window.findChild<ArtworkCanvas *>();
@@ -730,7 +825,7 @@ TEST_F(PipelineWorkerTestClass, AssemblyKeepsSeamPairAndZoomedExportCrop) {
         ASSERT_TRUE(button->isEnabled());
         button->click();
     };
-    selectMode("mode5");
+    selectMode("mode4");   // Image finale, calques superposés
     const QImage withSeams = canvas->grab().toImage();
     canvas->setSeamVisible(false);
     const QImage withoutSeams = canvas->grab().toImage();
@@ -740,11 +835,15 @@ TEST_F(PipelineWorkerTestClass, AssemblyKeepsSeamPairAndZoomedExportCrop) {
     ASSERT_NE(fused, nullptr);
     fused->click();
     const QImage fusedWithoutSeams = canvas->grab().toImage();
-    selectMode("mode4");
+    canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
-    selectMode("mode3");
+    canvas->setSeamVisible(false);
+    selectMode("mode3");   // Ligne de couture
+    const QImage seamViewBeforeCrop = canvas->grab().toImage();
+    EXPECT_NE(seamViewBeforeCrop, fusedWithoutSeams);
+    selectMode("mode2");   // Alignement
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
-    selectMode("mode6");
+    selectMode("mode4");   // Image finale
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 
     canvas->setActiveTool(CROP_TOOL);
@@ -763,8 +862,53 @@ TEST_F(PipelineWorkerTestClass, AssemblyKeepsSeamPairAndZoomedExportCrop) {
     EXPECT_NEAR(normalizedCrop.center().x(), 0.5, 0.01);
     EXPECT_NEAR(normalizedCrop.center().y(), 0.5, 0.01);
     EXPECT_NEAR(normalizedCrop.width(), (delta.x() + 1.0) / (canvas->width() - 48), 0.01);
+
+    // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
+    // concerne que l'export.
+    selectMode("mode3");
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (resetView)
+    EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
+    selectMode("mode4");
+    ASSERT_TRUE(canvas->isCropped());
     canvas->resetCrop();
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+}
+
+// Chargeur des calques d'Image finale : il s'arrête entre deux tuiles dès que l'annulation est demandée, et réduit les
+// pixels lus avant de les convertir, sans changer la place de la tuile dans la mosaïque.
+TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConversion) {
+    const fs::path cacheDirectory = rootDirectory / "layer_cache";
+    DataNs::TileList tiles;
+    std::vector<DataNs::TilePositionData> positions;
+    for (const char *name : {"img_C00_R00.tif", "img_C01_R00.tif"}) {
+        const fs::path source = tilesDirectory / name;
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+        ASSERT_TRUE(IONs::preparePyramidCache(source, cacheDirectory, entry, errorMessage)) << errorMessage;
+        const int tileId = static_cast<int>(tiles.size());
+        tiles.push_back(std::make_shared<DataNs::TileClass>(tileId, source, entry.pyramidPath, entry.width,
+                                                            entry.height, entry.type));
+        positions.push_back({tileId, cv::Point2d(tileId * TILE_SHIFT, 0.0), 0.0});
+    }
+
+    QRectF bounds;
+    ASSERT_EQ(buildImageLayers(tiles, positions, 3, &bounds).size(), 2);
+    EXPECT_FALSE(bounds.isEmpty());
+
+    // Arrêt demandé après la première tuile : la seconde n'est pas lue, et rien n'est rendu.
+    int checks = 0;
+    const auto stopAfterFirstTile = [&checks]() { return ++checks > 1; };
+    EXPECT_TRUE(buildImageLayers(tiles, positions, 3, &bounds, stopAfterFirstTile).isEmpty());
+    EXPECT_EQ(checks, 2);
+    EXPECT_TRUE(bounds.isEmpty());
+
+    const ImageLayer full = loadLowResolutionLayer(*tiles[0], positions[0], 3);
+    const ImageLayer half = loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.5);
+    ASSERT_FALSE(full.image.isNull());
+    EXPECT_EQ(half.image.width(), qRound(full.image.width() * 0.5));
+    EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
+    EXPECT_EQ(half.worldRect, full.worldRect);
+    EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
 }
 
 int main(int argc, char** argv) {

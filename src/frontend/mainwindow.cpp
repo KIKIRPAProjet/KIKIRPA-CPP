@@ -32,6 +32,7 @@
 #include "pipeline_runner.h"
 #include "workspace_ui.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "alignment_tab.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
@@ -56,6 +57,7 @@
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QInputDialog>
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -81,8 +83,8 @@
 #endif
 
 namespace {
-constexpr int ASSEMBLY_MODE = 5;
-constexpr int kModeExport = 6;   // Image finale (voir FrontendUtils::MODE_NAMES)
+constexpr int kModeAlignment = 2;   // Alignement (voir FrontendUtils::MODE_NAMES)
+constexpr int kModeExport = 4;   // Image finale
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
@@ -156,6 +158,7 @@ void MainWindow::applyStyleSheet()
         "QTabWidget::pane { border:1px solid #424242; }"
         "QTabBar::tab { background:#303030; color:#aaa; padding:7px 12px; }"
         "QTabBar::tab:selected { background:#3b3b3b; color:white; border-bottom:2px solid #438bca; }"
+        "QTabBar::tab:disabled { background:#262626; color:#666; border-bottom:2px solid #262626; }"
         // Flèches de défilement des onglets (panneau étroit) : sans ces règles, le padding des QToolButton ne laisse
         // plus de place pour dessiner la flèche.
         "QTabBar::scroller { width:40px; }"
@@ -204,6 +207,14 @@ void MainWindow::setupProjectGridConnections()
             this, &MainWindow::showGridMessage);
     connect(projectGrid, &ProjectGrid::statusRequested,
             this, &MainWindow::updateStatus);
+    connect(projectGrid, &ProjectGrid::pyramidProgressChanged,
+        this, [this](const QString& message, int percentage) {
+            // Le pipeline garde la priorité sur la barre commune.
+            if (pipelineRunner->isRunning())
+                return;
+
+            updateProgress(message, percentage);
+        });
     connect(projectGrid, &ProjectGrid::logRequested,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(projectGrid, &ProjectGrid::tilesImported,
@@ -231,16 +242,12 @@ void MainWindow::setupPipelineConnections()
 
     // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
     // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
-    connect(pipelineRunner, &PipelineRunnerClass::runStarted,
-            this, [this]() {
-                mosaicFilePath.clear();
-                workspaceUI->setImageLayers({});
-                projectGrid->cancelBackgroundPyramidGeneration();
-            });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-        workspaceUI->progressBar()->setValue(0);
-        if (workspaceUI->logPanel())
-            workspaceUI->logPanel()->setVisible(true);
+        mosaicFilePath.clear();
+        workspaceUI->setImageLayers({});
+        projectGrid->cancelBackgroundPyramidGeneration();
+        updateProgress(tr("Démarrage du calcul…"), 0);
+        setLogVisible(true);
         sideBarVisible = true;
     });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
@@ -310,7 +317,7 @@ void MainWindow::setupMenuConnections()
             qApp, &QApplication::quit);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
         sideBarVisible = !sideBarVisible;
-        workspaceUI->rightTabs()->setVisible(sideBarVisible);
+        refreshRightPanelVisibility();
     });
     connect(menuBarManager, &MenuBarManager::zoomInRequested, this, [this]() {
         zoomPercent = qMin(1600, zoomPercent + 10);
@@ -332,10 +339,9 @@ void MainWindow::setupMenuConnections()
             this, &MainWindow::requestRun);
     connect(menuBarManager, &MenuBarManager::comparisonRequested,
             pipelineRunner, &PipelineRunnerClass::showComparison);
-    connect(menuBarManager, &MenuBarManager::toggleLog, this, [this]() {
-        logVisible = !logVisible;
-        workspaceUI->logPanel()->setVisible(logVisible);
-    });
+    connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
+    connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
+            [this]() { setLogVisible(false); });
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
             tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
@@ -396,7 +402,7 @@ void MainWindow::selectPair(int pairIndex)
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
     refreshPairViews();
 
-    if (currentMode == 3 && workspaceUI->rightPanel()) {
+    if (currentMode == kModeAlignment && workspaceUI->rightPanel()) {
         workspaceUI->rightPanel()->showPairTab();
     }
 
@@ -409,7 +415,7 @@ void MainWindow::selectNextDubiousPair()
 {
     if (m_pairs.isEmpty())
         return;
-    setMode(3);
+    setMode(kModeAlignment);
     for (int offset = 1; offset <= m_pairs.size(); ++offset) {
         const int idx = (m_currentPairIndex + offset) % m_pairs.size();
         // Paires à vérifier et paires en échec, comme le filtre « À vérifier seulement » de l'onglet Paire.
@@ -550,7 +556,7 @@ void MainWindow::refreshPairViews()
         status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
     }
 
-    if (currentMode == 3 && !m_pairs.isEmpty()) {
+    if (currentMode == kModeAlignment && !m_pairs.isEmpty()) {
         if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
             label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
                                .arg(currentPair.tileA, currentPair.tileB));
@@ -574,6 +580,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 void MainWindow::invalidatePipelineResults()
 {
     pipelineResultsStale = true;
+    pipelineRunner->invalidateImageLayers();
     m_pairs.clear();
     m_currentPairIndex = 0;
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -603,7 +610,9 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         top->setExportVisible(false);
     }
     projectName = name;
-    outputDirectory.clear();
+    // Avant createNewProject, qui lance la préparation des pyramides : elles doivent aller dans ce cache-là.
+    useProjectCache(QString::fromStdString(IONs::newProjectCacheKey(name.toStdString())));
+    lastExportDirectory.clear();
     projectPath.clear();
     projectCreated = true;
     projectGrid->createNewProject(selectedTileDirectory, newTilePaths);
@@ -614,7 +623,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     const int tileCount = projectGrid->state().tilePaths.size();
     workspaceUI->homePage()->setCurrentProjectInfo(
         projectCreated, projectPath, projectName, tileCount);
-    updateStatus(tr("Projet créé."));
+    updateStatus(tr("Projet créé. Importez les tuiles dans le mode Tuiles."));
     switchingProject = false;
     projectModified = false;
     refreshWindowTitle();
@@ -634,7 +643,10 @@ void MainWindow::applyLoadedProject(const QString &path)
         QMessageBox::warning(this, tr("Ouverture impossible"), errorMessage);
         return;
     }
-    
+    // Avant le résumé : un projet sans cache valide, ou dont le script vise d'autres dossiers, ne peut pas être
+    // repris, seulement recalculé dans son cache.
+    const bool newCacheKey = ProjectSerializer::bindToProjectCache(projectData);
+
     const ProjectResumeSummary summary = ProjectSerializer::summarize(projectData);
 
     QDialog dialog(this);
@@ -720,7 +732,12 @@ void MainWindow::applyLoadedProject(const QString &path)
         top->setExportVisible(false);
     }
     projectName = projectData.projectName;
-    outputDirectory = projectData.outputDirectory;
+    // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
+    useProjectCache(projectData.cacheKey);
+    if (newCacheKey)
+        workspaceUI->appendLog(tr("Projet sans cache valide : un nouveau cache est créé, le calcul précédent "
+                                  "n'est pas repris."));
+    lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
     if (!hasSavedGrid)
@@ -740,7 +757,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         pipelineRunner->startRun(1, true);
     }
     switchingProject = false;
-    projectModified = false;
+    projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     refreshWindowTitle();
 }
 
@@ -758,42 +775,38 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
-        const bool isGridMode = (currentMode == 1);
-        const bool isPairMode = (currentMode == 3);
-        const bool isLayersMode = (currentMode != 1);
-
-        if (tabs->count() >= 4) {
-            tabs->setTabEnabled(0, isGridMode);
-            tabs->setTabToolTip(0, isGridMode ? QString() : tr("Disponible uniquement en mode Tuiles"));
-
-            tabs->setTabEnabled(1, true); // Chaîne toujours accessible
-
-            tabs->setTabEnabled(2, isPairMode);
-            tabs->setTabToolTip(2, isPairMode ? QString() : tr("Disponible uniquement en mode Alignement"));
-
-            tabs->setTabEnabled(3, isLayersMode);
-            tabs->setTabToolTip(3, isLayersMode ? QString() : tr("Indisponible en mode Tuiles"));
+        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Tuiles -> Grille et Chaîne,
+        // Alignement -> Paire, Image finale -> Calques. Projet et Ligne de couture n'ont pas de panneau de droite.
+        const auto isShown = [this](int index) {
+            if (currentMode == 1)
+                return index == 0 || index == 1;
+            if (currentMode == kModeAlignment)
+                return index == 2;
+            if (currentMode == kModeExport)
+                return index == 3;
+            return false;
+        };
+        for (int index = 0; index < tabs->count(); ++index) {
+            tabs->setTabVisible(index, isShown(index));
+            tabs->setTabEnabled(index, isShown(index));
         }
-
-        if (isGridMode) {
-            tabs->setCurrentIndex(0);
-        } else if (currentMode == 2 || currentMode == ASSEMBLY_MODE) {
-            tabs->setCurrentIndex(3);
-        } else if (isPairMode) {
-            tabs->setCurrentIndex(2);
-        } else if (tabs->currentIndex() >= 0 && !tabs->isTabEnabled(tabs->currentIndex())) {
-            tabs->setCurrentIndex(1); // Chaîne par défaut
+        if (tabs->currentIndex() < 0 || !isShown(tabs->currentIndex())) {
+            for (int index = 0; index < tabs->count(); ++index) {
+                if (isShown(index)) {
+                    tabs->setCurrentIndex(index);
+                    break;
+                }
+            }
         }
     }
+    refreshRightPanelVisibility();
     if (auto *button = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("mode%1").arg(currentMode)))
         button->setChecked(true);
 
     const QStringList descriptions = {
         tr("Projet : aperçu général"), tr("Vue Grille de tuiles : organiser et vérifier l'import"),
-        tr("Tuile r00_c00 : rouge : bords sombres proposés · bleu : lasso en cours"),
         tr("Vue Paire : points de contrôle et correction"),
         tr("Ligne de couture : frontières entre les tuiles, calculées par l'assemblage"),
-        tr("Calques : mosaïque, tuiles, coutures, erreur d'alignement"),
         tr("Image finale : TIFF 16 bits, profil ICC conservé")
     };
     if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription")))
@@ -805,12 +818,12 @@ void MainWindow::setMode(int mode)
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
     if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == 2 || currentMode == 3 || currentMode == kModeExport);
+        workspaceUI->leftToolbar()->setVisible(currentMode == kModeAlignment || currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
     }
-    const bool isPairMode = (currentMode == 3);
+    const bool isPairMode = (currentMode == kModeAlignment);
     if (auto *overviewBtn = workspaceUI->workspace()->findChild<QWidget *>(
             QStringLiteral("pairOverviewButton"))) {
         overviewBtn->setVisible(isPairMode);
@@ -847,12 +860,23 @@ void MainWindow::setMode(int mode)
             }
         }
     }
-    if (currentMode == 3) {
+    if (currentMode == kModeAlignment) {
         if (workspaceUI->rightPanel())
             workspaceUI->rightPanel()->showPairTab();
         refreshPairViews();
     }
     updateStatus(tr("Mode : %1").arg(FrontendUtils::MODE_NAMES.at(currentMode)));
+}
+
+void MainWindow::refreshRightPanelVisibility()
+{
+    QTabWidget *tabs = workspaceUI->rightTabs();
+    if (!tabs)
+        return;
+    bool hasShownTab = false;
+    for (int index = 0; index < tabs->count(); ++index)
+        hasShownTab = hasShownTab || tabs->isTabVisible(index);
+    tabs->setVisible(sideBarVisible && hasShownTab);
 }
 
 void MainWindow::refreshProjectInfo()
@@ -862,7 +886,7 @@ void MainWindow::refreshProjectInfo()
 
     const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
     const QString lockedTip = hasTiles ? QString() : tr("Importez d'abord un dossier de tuiles");
-    for (int m = 2; m <= 5; ++m) {
+    for (int m = kModeAlignment; m < kModeExport; ++m) {
         if (auto *btn = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("mode%1").arg(m))) {
             btn->setEnabled(hasTiles);
             btn->setToolTip(lockedTip);
@@ -930,10 +954,6 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         return;
     }
 
-    if (outputDirectory.isEmpty()) {
-        outputDirectory = QDir(gridState.tileDirectory).filePath(QStringLiteral("output"));
-    }
-
     FrontendNs::ProjectSetup setup = buildCurrentProjectSetup();
 
     std::filesystem::path scriptPath;
@@ -977,9 +997,15 @@ bool MainWindow::saveProjectToFile()
 {
     const ProjectGrid::State &gridState = projectGrid->state();
     QString path = projectPath;
-    if (path.isEmpty())
+    if (path.isEmpty()) {
+        // Proposé dans <travail>/<projet>/, que l'utilisateur peut quitter : le cache suit la clé, pas le fichier.
+        const QString proposedDirectory =
+            QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+        QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            projectName + QStringLiteral(".kikproj"), tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
+            tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+    }
     if (path.isEmpty())
         return false;
     QString errorMessage;
@@ -992,7 +1018,8 @@ bool MainWindow::saveProjectToFile()
                                    .arg(QString::fromUtf8(exception.what())));
     }
     if (!ProjectSerializer::saveToFile(
-            path, projectName, outputDirectory, currentMode, gridState, &errorMessage, backendScript)) {
+            path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
+            backendScript)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
@@ -1049,6 +1076,27 @@ void MainWindow::refreshWindowTitle()
     setWindowModified(projectModified);
 }
 
+std::filesystem::path MainWindow::projectCacheDirectory() const
+{
+    // Sans projet (fenêtre tout juste ouverte), pas de clé : le cache par défaut, jamais le dossier des photos.
+    if (cacheKey.isEmpty())
+        return IONs::defaultCacheDirectory();
+    return IONs::cacheDirectoryForKey(cacheKey.toStdString());
+}
+
+void MainWindow::useProjectCache(const QString &key)
+{
+    cacheKey = key;
+    FrontendUtils::setProjectCacheDirectory(projectCacheDirectory());
+}
+
+QString MainWindow::defaultExportDirectory() const
+{
+    if (!lastExportDirectory.isEmpty())
+        return lastExportDirectory;
+    return QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+}
+
 FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
 {
     const auto& gridState = projectGrid->state();
@@ -1057,9 +1105,7 @@ FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
     setup.inputDirectory = gridState.tileDirectory.isEmpty()
         ? std::filesystem::current_path()
         : IONs::pathFromUtf8(gridState.tileDirectory.toStdString());
-    setup.outputDirectory = outputDirectory.isEmpty()
-        ? (setup.inputDirectory / "output")
-        : IONs::pathFromUtf8(outputDirectory.toStdString());
+    setup.cacheDirectory = projectCacheDirectory();
     setup.gridRows = gridState.gridRows;
     setup.gridColumns = gridState.gridColumns;
     setup.overlap = qBound(0.01, static_cast<double>(gridState.horizontalOverlap) / 100.0, 0.99);
@@ -1112,8 +1158,35 @@ void MainWindow::requestRun(int firstStep)
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
         return;
     }
+
+    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    if (firstStep == 0) {
+        QStringList stepNames;
+        stepNames.reserve(static_cast<int>(steps.size()));
+        for (const auto &step : steps)
+            stepNames.append(step.displayName);
+        if (stepNames.isEmpty())
+            return;
+
+        bool selected = false;
+        const QString chosen = QInputDialog::getItem(
+            this, tr("Relancer à partir de…"),
+            tr("Étape de départ :"), stepNames, 0, false, &selected);
+        if (!selected)
+            return;
+
+        const int stepIndex = stepNames.indexOf(chosen);
+        if (stepIndex < 0)
+            return;
+        firstStep = stepIndex + 1;
+    }
+
+    if (firstStep < 1 || firstStep > static_cast<int>(steps.size())) {
+        updateStatus(tr("Étape de relance invalide."));
+        return;
+    }
     // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure.
-    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep)) {
+    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, static_cast<int>(steps.size()))) {
         return;
     }
 
@@ -1127,7 +1200,6 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
         ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
         : QString();
@@ -1165,6 +1237,14 @@ void MainWindow::removeCancelRunButton()
     workspaceUI->setCancelRunButton(nullptr);
 }
 
+void MainWindow::setLogVisible(bool visible)
+{
+    // Un changement explicite (menu, « − », lancement d'un calcul) annule la restauration attendue par Tab.
+    logHiddenByTab = false;
+    workspaceUI->logPanel()->setVisible(visible);
+    menuBarManager->setLogVisible(visible);
+}
+
 void MainWindow::updateStatus(const QString &message)
 {
     if (workspaceUI->statusLabel())
@@ -1183,8 +1263,15 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Tab) {
         sideBarVisible = !sideBarVisible;
-        workspaceUI->rightTabs()->setVisible(sideBarVisible);
-        workspaceUI->logPanel()->setVisible(sideBarVisible);
+        refreshRightPanelVisibility();
+        // Un journal réduit par « − » reste réduit quand Tab réaffiche les panneaux.
+        if (!sideBarVisible) {
+            const bool logWasOpen = !workspaceUI->logPanel()->isHidden();
+            setLogVisible(false);
+            logHiddenByTab = logWasOpen;
+        } else if (logHiddenByTab) {
+            setLogVisible(true);
+        }
         event->accept();
         return;
     }

@@ -1,14 +1,12 @@
 // src/frontend/artworkcanvas.cpp
 #include "artworkcanvas.h"
+#include "left_toolbar.h"
 
 #include <QApplication>
 #include <QEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
-#include <QResizeEvent>
 #include <QPainter>
-#include <QPainterPath>
-#include <QPushButton>
 #include <QWheelEvent>
 
 #include <utility>
@@ -28,14 +26,12 @@ constexpr qsizetype kImageCacheMaxBytes = 256 * 1024 * 1024; // 256 Mo max pour 
 
 // Modes de l'espace de travail (voir FrontendUtils::MODE_NAMES).
 constexpr int kModeGrid = 1;
-constexpr int kModeMasks = 2;
-constexpr int kModePair = 3;
-constexpr int kModeSeam = 4;
-constexpr int kModeAssembly = 5;
-constexpr int kModeExport = 6;   // Image finale
+constexpr int kModePair = 2;
+constexpr int MODE_SEAM = 3;
+constexpr int kModeExport = 4;   // Image finale
 
 // Index de l'outil de recadrage dans la barre latérale gauche.
-constexpr int kCropTool = 9;
+constexpr int kCropTool = LeftToolbar::kCropToolIndex;
 }
 
 ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
@@ -43,48 +39,10 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
     setMinimumSize(kMinimumWidth, kMinimumHeight);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
-
-    m_importFolderButton = FrontendUtils::makeButton(tr("Importer un dossier de tuiles…"), this);
-    m_importFolderButton->setToolTip(tr("Importer toutes les tuiles d'un dossier dans la grille (Ctrl+I)"));
-    m_importFolderButton->setVisible(false);
-    connect(m_importFolderButton, &QPushButton::clicked, this, [this]() {
-        if (importFolderCallback)
-            importFolderCallback();
-    });
     m_imageCache.setMaxCost(kImageCacheMaxBytes);
 }
 
-void ArtworkCanvas::setMode(int mode)
-{
-    modeValue = mode;
-    updateImportButtonPosition();
-    update();
-}
-
-void ArtworkCanvas::resizeEvent(QResizeEvent *event)
-{
-    QWidget::resizeEvent(event);
-    updateImportButtonPosition();
-}
-
-void ArtworkCanvas::updateImportButtonPosition()
-{
-    if (!m_importFolderButton)
-        return;
-    if (modeValue != kModeGrid) {
-        m_importFolderButton->setVisible(false);
-        return;
-    }
-    m_importFolderButton->setVisible(true);
-    m_importFolderButton->adjustSize();
-
-    // Emplacement fixe dans le coin supérieur droit du canevas
-    const int x = qMax(18, width() - m_importFolderButton->width() - 18);
-    const int y = 8;
-    m_importFolderButton->move(x, y);
-}
-
-// Enregistrement de la nouvelle paire choisie + mise à jour de l'affichage
+//enregistrement de la nouvelle paire choisie + envoie l'update pour afficher les bonnes paires à l'écran
 void ArtworkCanvas::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 {
     currentPair = pair;
@@ -128,7 +86,6 @@ void ArtworkCanvas::setGridState(int rows, int columns,
     gridColumns = columns;
     gridTiles = tiles;
     selectedGridCell = selectedCell;
-    updateImportButtonPosition();
     update();
 }
 
@@ -141,32 +98,6 @@ void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
     cellsSwappedCallback = std::move(cellsSwapped);
     cellDoubleClickedCallback = std::move(cellDoubleClicked);
     cellDeleteRequestedCallback = std::move(cellDeleteRequested);
-}
-
-void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
-{
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton) {
-        const int cell = gridCellAt(event->pos());
-        if (cell >= 0) {
-            selectedGridCell = cell;
-            if (selectionChangedCallback)
-                selectionChangedCallback(selectedGridCell);
-            if (cellDoubleClickedCallback)
-                cellDoubleClickedCallback(cell);
-            update();
-            event->accept();
-            return;
-        }
-    }
-    if (modeValue == kModeExport && m_activeTool == kCropTool) {
-        const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
-        if (m_cropSelectionRect.isValid() && m_cropSelectionRect.contains(scenePos)) {
-            applyCrop();
-            event->accept();
-            return;
-        }
-    }
-    QWidget::mouseDoubleClickEvent(event);
 }
 
 bool ArtworkCanvas::hasActiveImages() const
@@ -225,8 +156,7 @@ ArtworkCanvas::CropHandle ArtworkCanvas::hitTestCropHandle(const QPoint &pos) co
 
 void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
 {
-    // En mode Image finale, la mosaïque peut exister sans tuiles actives : pas de carte d'import.
-    if (!hasActiveImages() && modeValue != kModeExport) {
+    if (!hasActiveImages()) {
         if (event->button() == Qt::LeftButton && emptyImportCardRect().contains(event->pos())) {
             emit importTilesRequested();
             event->accept();
@@ -285,55 +215,34 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
     QWidget::mousePressEvent(event);
 }
 
-// Gestion clavier unique (fusion des deux anciennes définitions)
-void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
+void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
-    // Grille : suppression de la tuile sélectionnée
-    if (modeValue == kModeGrid
-        && (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete)) {
-        if (cellDeleteRequestedCallback) {
-            cellDeleteRequestedCallback();
+    // Grille : double-clic sur une case pour y mettre (ou remplacer) une tuile.
+    if (modeValue == kModeGrid && event->button() == Qt::LeftButton && cellDoubleClickedCallback) {
+        const int cell = gridCellAt(event->pos());
+        if (cell >= 0) {
+            selectedGridCell = cell;
+            if (selectionChangedCallback)
+                selectionChangedCallback(cell);
+            cellDoubleClickedCallback(cell);
             event->accept();
             return;
         }
     }
-
-    // Alignement : Échap annule la saisie de points / quitte la vue isolée ou superposée
-    if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
-        if (m_pickingPoints) {
-            stopPointPicking();
-            emit pointPickingCancelled();
-            event->accept();
-            return;
-        }
-        if (pairOverlayMode || m_pairIsolated) {
-            setPairOverlayMode(false);
-            setPairIsolated(false);
-            event->accept();
-            return;
-        }
-    }
-
-    // Image finale : validation / annulation du recadrage
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
-        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
+        if (m_cropSelectionRect.isValid() && m_cropSelectionRect.contains(scenePos)) {
             applyCrop();
             event->accept();
             return;
         }
-        if (event->key() == Qt::Key_Escape) {
-            cancelCropSelection();
-            event->accept();
-            return;
-        }
     }
-
-    QWidget::keyPressEvent(event);
+    QWidget::mouseDoubleClickEvent(event);
 }
 
 void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
 {
-    if (!hasActiveImages() && modeValue != kModeExport) {
+    if (!hasActiveImages()) {
         const bool hovered = emptyImportCardRect().contains(event->pos());
         if (hovered != m_emptyCardHovered) {
             m_emptyCardHovered = hovered;
@@ -475,6 +384,7 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
     QWidget::mouseMoveEvent(event);
 }
 
+
 void ArtworkCanvas::leaveEvent(QEvent *event)
 {
     if (m_emptyCardHovered) {
@@ -557,6 +467,44 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
     event->accept();
 }
 
+void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
+{
+    // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
+    if (modeValue == kModeGrid && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
+            && cellDeleteRequestedCallback) {
+        cellDeleteRequestedCallback();
+        event->accept();
+        return;
+    }
+    if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
+        if (m_pickingPoints) {
+            stopPointPicking();
+            emit pointPickingCancelled();
+            event->accept();
+            return;
+        }
+        if (pairOverlayMode || m_pairIsolated) {
+            setPairOverlayMode(false);
+            setPairIsolated(false);
+            event->accept();
+            return;
+        }
+    }
+    if (modeValue == kModeExport && m_activeTool == kCropTool) {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            applyCrop();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Escape) {
+            cancelCropSelection();
+            event->accept();
+            return;
+        }
+    }
+    QWidget::keyPressEvent(event);
+}
+
 int ArtworkCanvas::gridCellAt(const QPoint &point) const
 {
     for (int index = 0; index < gridCellRects.size(); ++index)
@@ -584,10 +532,28 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     };
 
     if (modeValue == kModeExport) {
+        // Calques superposés (onglet Calques), sauf si la mosaïque fusionnée est demandée ou pendant un recadrage,
+        // qui s'applique toujours à la mosaïque fusionnée.
+        const bool cropping = m_activeTool == kCropTool || m_isCropped;
+        if (!fusedMosaicVisible && !cropping) {
+            beginViewTransform();
+            const bool layersDrawn = drawAssemblyLayers(p);
+            p.restore();
+            if (layersDrawn) {
+                p.setPen(QColor("#dddddd"));
+                p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
+                           QString::number(zoomPercent) + QStringLiteral(" %"));
+                return;
+            }
+        }
         if (!m_mosaicPreview.isNull()) {
             const QRect displayedRect = mosaicDisplayedRect();
             beginViewTransform();
             p.drawImage(QRectF(displayedRect), m_mosaicPreview);
+            // Mosaïque fusionnée (demandée dans l'onglet Calques, ou faute de calques) : la case « Lignes de couture »
+            // s'y applique aussi. Pas sur une image recadrée : les coutures sont dans le repère de la mosaïque entière.
+            if (seamVisible && !cropping)
+                drawSeamOverlay(p, QRectF(displayedRect));
 
             // Surcouche interactive de recadrage si l'outil est sélectionné
             if (m_activeTool == kCropTool) {
@@ -611,11 +577,15 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
-    // Assemblage et Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
-    if (modeValue == kModeAssembly || modeValue == kModeSeam) {
+    if (!hasActiveImages()) {
+        drawEmptyState(p);
+        return;
+    }
+
+    // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
+    if (modeValue == MODE_SEAM) {
         beginViewTransform();
-        const bool layersDrawn = modeValue == kModeAssembly && !fusedMosaicVisible && drawAssemblyLayers(p);
-        const bool drawn = layersDrawn || drawMosaicPreview(p, modeValue == kModeSeam || seamVisible);
+        const bool drawn = drawMosaicPreview(p, true);
         p.restore();
         if (drawn) {
             p.setPen(QColor("#dddddd"));
@@ -624,12 +594,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
             return;
         }
     }
-    if (!hasActiveImages()) {
-        drawEmptyState(p);
-        return;
-    }
-
-    if (modeValue == kModeSeam) {
+    if (modeValue == MODE_SEAM) {
         drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
     }
@@ -668,34 +633,6 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         drawPhoto(p, firstImageRect, imagePaths.first());
     else
         drawPainting(p, firstImageRect);
-
-    if (modeValue == kModeMasks && maskVisible) {
-        QPainterPath maskPath;
-        maskPath.moveTo(x0 + imageW * 0.10, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0 + imageH * 0.06);
-        maskPath.lineTo(x0 + imageW * 0.12, y0 + imageH * 0.10);
-        maskPath.closeSubpath();
-        p.fillPath(maskPath, QColor(185, 39, 36, 150));
-        p.setPen(QPen(QColor("#ef5149"), 2));
-        p.drawPath(maskPath);
-        p.setPen(QColor("#eeeeee"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("Masque d'exclusion : proposition"));
-    } else if (modeValue == kModeAssembly) {
-        // Pas encore de mosaïque calculée : la première tuile, sans couture ni erreur simulées.
-        if (comparison) {
-            p.setPen(QPen(QColor("#f0cf36"), 2));
-            p.drawLine(x0 + imageW / 2, y0, x0 + imageW / 2, y0 + imageH);
-            p.fillRect(QRect(x0, y0, imageW / 2, imageH), QColor(225, 188, 40, 30));
-        }
-        p.setPen(QPen(QColor("#e4ca37"), 1));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(QRect(x0, y0, imageW, imageH));
-        p.setPen(QColor("#dddddd"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("La mosaïque s'affichera ici après l'assemblage."));
-    }
 
     p.restore();
     p.setPen(QColor("#dddddd"));
@@ -783,8 +720,7 @@ void ArtworkCanvas::stopPointPicking()
     update();
 }
 
-void ArtworkCanvas::setMosaicPreview(const QImage &image)
-{
+void ArtworkCanvas::setMosaicPreview(const QImage &image) {
     m_mosaicPreview = image;
     m_originalMosaicPreview = image;
     m_isCropped = false;

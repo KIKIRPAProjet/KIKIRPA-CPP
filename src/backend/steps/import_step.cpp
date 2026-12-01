@@ -5,6 +5,7 @@
 #include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <nlohmann/json.hpp>
 
@@ -57,10 +58,30 @@ namespace StepsNs {
         // Paramètres du step, relus dans la configuration.
         struct ImportParameters {
             fs::path directory;
+            fs::path cacheDirectory;
             std::string format;
             int columns = 0;
             Json tiles;
         };
+
+        // Paramètres relus dans la configuration : un JSON chargé après la construction remplace les valeurs par
+        // défaut. importConfig garantit que chaque paramètre déclaré existe et a le bon type. `parameter` est
+        // StepClass::getParameter, protégé : le step le passe sous forme de lambda.
+        template <typename ParameterReader>
+        ImportParameters readImportParameters(const ParameterReader& parameter) {
+            return {IONs::pathFromUtf8(parameter("path").template get<std::string>()),
+                    IONs::pathFromUtf8(parameter("cacheDirectory").template get<std::string>()),
+                    parameter("format").template get<std::string>(), parameter("columns").template get<int>(),
+                    parameter("tiles")};
+        }
+
+        // Dossier des pyramides : <cacheDirectory>/pyramids, ou celui du cache par défaut du dossier de travail si
+        // cacheDirectory est vide (jamais à côté des images). Le même pour l'écriture (execute) et pour l'empreinte
+        // (présence de la pyramide).
+        fs::path pyramidDirectory(const ImportParameters& parameters) {
+            return IONs::pyramidCacheDirectory(parameters.cacheDirectory.empty() ? IONs::defaultCacheDirectory()
+                                                                                 : parameters.cacheDirectory);
+        }
 
         bool isTiff(const fs::path& path) {
             std::string extension = IONs::pathToUtf8(path.extension());
@@ -167,9 +188,7 @@ namespace StepsNs {
 
         // Dossier des TIFF pyramidaux : créé s'il n'existe pas, puis vérifié (le deuxième appel renvoie false sans
         // erreur si le dossier existe déjà ; une erreur est signalée par errorCode).
-        fs::path prepareOutputDirectory(const fs::path& directory) {
-            const fs::path outputDirectory = IONs::pyramidCacheDirectory(directory);
-            fs::create_directories(outputDirectory);
+        fs::path prepareOutputDirectory(const fs::path& outputDirectory) {
             std::error_code errorCode;
             if (!fs::create_directories(outputDirectory, errorCode) && errorCode)
                 throw std::runtime_error("cannot create output directory " + IONs::pathToUtf8(outputDirectory) + ": " + errorCode.message());
@@ -218,28 +237,40 @@ namespace StepsNs {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "import";
         stepConfig.parameters = {{"string", "path", initialInput.path}, {"string", "format", initialInput.format},
-                                 {"int", "columns", initialInput.columns}, {"json", "tiles", initialInput.tiles}};
+                                 {"int", "columns", initialInput.columns}, {"json", "tiles", initialInput.tiles},
+                                 {"int", "cacheMaxAgeDays", initialInput.cacheMaxAgeDays},
+                                 {"string", "cacheDirectory", initialInput.cacheDirectory}};
         stepConfig.outputs = {{"Tiles", "tiles"}};
         configJson = stepConfig;
     }
 
     // Les images lues sont des données extérieures au pipeline : si l'une change, le checkpoint de ce step n'est plus
-    // valable. L'empreinte liste, pour chaque fichier retenu, son nom (son chemin complet en mode liste), sa taille et sa
-    // date de modification. Elle est triée par nom, car l'ordre de parcours d'un dossier n'est pas garanti. Paramètres
-    // invalides ou aucune image : JSON nul (execute() échouera de toute façon).
+    // valable. L'empreinte liste, pour chaque fichier retenu, son nom (son chemin complet en mode liste), sa taille, sa
+    // date de modification et la présence de sa pyramide. Elle est triée par nom, car l'ordre de parcours d'un dossier
+    // n'est pas garanti. Paramètres invalides ou aucune image : JSON nul (execute() échouera de toute façon).
+    //
+    // Seule la PRÉSENCE de la pyramide entre dans l'empreinte, jamais sa taille ni sa date : la tâche de fond de
+    // l'interface réécrit les pyramides à l'identique avec une date neuve, et le checkpoint serait périmé à chaque
+    // passage. Avec la présence seule, un cache supprimé fait rejouer l'import — qui le reconstruit — et un cache
+    // réécrit ne change rien.
     Json ImportStepClass::externalInputsFingerprint() const {
         try {
-            const ImportParameters parameters{IONs::pathFromUtf8(getParameter("path").get<std::string>()), getParameter("format").get<std::string>(),
-                                              getParameter("columns").get<int>(), getParameter("tiles")};
+            const ImportParameters parameters = readImportParameters([this](const std::string& name) { return getParameter(name); });
+            const fs::path cacheDirectory = pyramidDirectory(parameters);
             std::map<std::string, Json> filesByName;
             for (const ImageFile& imageFile : listImageFiles(parameters)) {
                 const bool listed = imageFile.cellSource == CellSource::List;
                 const std::string fileName = IONs::pathToUtf8(listed ? imageFile.filePath : imageFile.filePath.filename());
+                std::error_code errorCode;
+                const bool hasPyramid =
+                    fs::exists(IONs::pyramidCachePath(cacheDirectory, imageFile.filePath), errorCode);
                 filesByName[fileName] = {static_cast<long long>(fs::file_size(imageFile.filePath)),
-                                         static_cast<long long>(fs::last_write_time(imageFile.filePath).time_since_epoch().count())};
+                                         static_cast<long long>(fs::last_write_time(imageFile.filePath).time_since_epoch().count()),
+                                         hasPyramid};
             }
             Json fingerprint = Json::array();
-            for (const auto& [fileName, sizeAndDate] : filesByName) fingerprint.push_back({fileName, sizeAndDate[0], sizeAndDate[1]});
+            for (const auto& [fileName, fileState] : filesByName)
+                fingerprint.push_back({fileName, fileState[0], fileState[1], fileState[2]});
             return fingerprint;
         } catch (const std::exception&) {
             return Json();
@@ -250,21 +281,25 @@ namespace StepsNs {
     // chaque image, créer son TIFF pyramidal et sa fiche ; 5. relier les voisines ; 6. publier les tuiles.
     bool ImportStepClass::execute() {
         try {
-            // Paramètres relus dans la configuration : un JSON chargé après la construction remplace les valeurs par défaut.
-            const ImportParameters parameters{IONs::pathFromUtf8(getParameter("path").get<std::string>()), getParameter("format").get<std::string>(),
-                                              getParameter("columns").get<int>(), getParameter("tiles")};
+            const ImportParameters parameters = readImportParameters([this](const std::string& name) { return getParameter(name); });
             if (!fs::is_directory(parameters.directory))
                 throw std::invalid_argument("not a directory: " + IONs::pathToUtf8(parameters.directory));
             std::vector<ImageFile> imageFiles = listImageFiles(parameters);
             sortAndCheckGrid(imageFiles);
             // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
-            const fs::path outputDirectory = prepareOutputDirectory(parameters.directory);
+            const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
             DataNs::TileList tiles;
-            for (const ImageFile& imageFile : imageFiles)
-                tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
+            for (const ImageFile& imageFile : imageFiles) tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
             linkNeighbours(tiles);
             output.tiles = std::move(tiles);
+            // Ménage à la fin, et pas au début : les pyramides de ce run viennent d'avoir un dernier emploi neuf,
+            // donc aucune n'est périmée et il n'y a aucune liste d'exclusion à passer. Au début, une pyramide de
+            // plus de cacheMaxAgeDays jours aurait été supprimée puis reconstruite aussitôt. Les deux fonctions ne
+            // lèvent pas : un cache qu'on n'arrive pas à nettoyer ne doit pas faire échouer un import.
+            result["removedCachedFiles"] =
+                IONs::removeOrphanPyramids(outputDirectory) +
+                IONs::removeStalePyramids(outputDirectory, getParameter("cacheMaxAgeDays").get<int>());
         } catch (const std::exception& exception) {
             result["error"] = exception.what();
             return false;

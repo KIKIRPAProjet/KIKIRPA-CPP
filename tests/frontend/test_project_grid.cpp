@@ -5,12 +5,12 @@
 
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
-#include <opencv2/imgcodecs.hpp>
 
 #include <QFileInfo>
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <filesystem>
 #include <string>
 
 namespace {
@@ -21,10 +21,9 @@ protected:
     void createCachedTiff(QString &path)
     {
         path = directory.filePath(QStringLiteral("tile.tif"));
-        ASSERT_TRUE(cv::imwrite(path.toStdString(),
-            cv::Mat(64, 64, CV_8UC3, cv::Scalar(10, 20, 30))));
-
+        // Chemin UTF-8 converti par IONs : cv::imwrite avec un std::string échoue sur un chemin non ASCII sous Windows.
         const std::filesystem::path source = IONs::pathFromUtf8(path.toStdString());
+        ASSERT_TRUE(IONs::writeImage(source, cv::Mat(64, 64, CV_8UC3, cv::Scalar(10, 20, 30))));
         IONs::PyramidCacheEntry entry;
         std::string errorMessage;
         ASSERT_TRUE(IONs::preparePyramidCache(

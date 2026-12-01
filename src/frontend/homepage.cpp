@@ -249,6 +249,7 @@ void HomePage::createProject()
     if (!ok || name.isEmpty())
         return;
 
+    // Le projet est créé vide : les tuiles s'importent ensuite dans le mode Tuiles (#182).
     emit projectCreationRequested(name, QString(), QStringList());
 }
 
