@@ -27,8 +27,10 @@
 #include <QCheckBox>
 #include <QGroupBox>
 #include <QPushButton>
+#include <QProgressBar>
 #include <QFileInfo>
 #include <QSignalBlocker>
+#include <QTimer>
 
 namespace {
 constexpr int kMaxGridSize = 20;
@@ -60,6 +62,8 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     auto *gridLayout = new QVBoxLayout(m_gridTabPage);
     gridLayout->setContentsMargins(7, 8, 7, 8);
 
+    gridLayout->addWidget(createPyramidProgressPanel(m_gridTabPage));
+
     m_gridSummaryLabel = new QLabel;
     gridLayout->addWidget(m_gridSummaryLabel);
 
@@ -83,6 +87,49 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     setupConnections();
 }
 
+QWidget *GridTab::createPyramidProgressPanel(QWidget *parent)
+{
+    m_pyramidProgressPanel = new QGroupBox(tr("Préparation des vignettes"), parent);
+    auto *layout = new QVBoxLayout(m_pyramidProgressPanel);
+
+    m_pyramidProgressLabel = new QLabel(m_pyramidProgressPanel);
+    m_pyramidProgressLabel->setWordWrap(true);
+    layout->addWidget(m_pyramidProgressLabel);
+
+    m_pyramidProgressBar = new QProgressBar(m_pyramidProgressPanel);
+    m_pyramidProgressBar->setRange(0, 100);
+    m_pyramidProgressBar->setTextVisible(false);
+    m_pyramidProgressBar->setAccessibleName(tr("Progression de la préparation des vignettes"));
+    layout->addWidget(m_pyramidProgressBar);
+
+    auto *description = FrontendUtils::mutedLabel(
+        tr("Les pyramides accélèrent l'affichage des TIFF haute résolution. "
+           "Pendant cette tâche, découvrez les réglages de la grille."),
+        m_pyramidProgressPanel);
+    description->setWordWrap(true);
+    layout->addWidget(description);
+
+    m_pyramidTipLabel = FrontendUtils::mutedLabel(QString(), m_pyramidProgressPanel);
+    m_pyramidTipLabel->setWordWrap(true);
+    layout->addWidget(m_pyramidTipLabel);
+
+    m_pyramidTips = QStringList{
+        tr("Disposition : choisissez le nombre de lignes et de colonnes qui correspond à vos tuiles."),
+        tr("Recouvrement : indique la part commune entre deux tuiles voisines."),
+        tr("Orientation : sélectionnez une tuile pour la pivoter ou la retourner."),
+        tr("Référence : importez une image assemblée pour comparer le placement d'une tuile."),
+        tr("Validation : vérifiez la grille avant de lancer le calcul."),
+        tr("Cache : les pyramides préparées pourront être réutilisées au prochain chargement.")
+    };
+
+    m_pyramidTipTimer = new QTimer(this);
+    m_pyramidTipTimer->setInterval(5000);
+    connect(m_pyramidTipTimer, &QTimer::timeout, this, &GridTab::showNextPyramidTip);
+
+    m_pyramidProgressPanel->hide();
+    return m_pyramidProgressPanel;
+}
+
 /**
  * Construit les boutons d'action sur la tuile sélectionnée (pivoter, retourner, case vide).
  */
@@ -91,11 +138,14 @@ void GridTab::createTileActions(QVBoxLayout *layout)
     auto *tileActions = new QHBoxLayout;
     m_rotateTileButton = FrontendUtils::makeButton(tr("Pivoter 90°"), m_gridTabPage);
     m_flipTileButton = FrontendUtils::makeButton(tr("Retourner"), m_gridTabPage);
+    m_rotateTileButton->setToolTip(tr("Pivote la tuile sélectionnée de 90° dans le sens horaire."));
+    m_flipTileButton->setToolTip(tr("Retourne la tuile sélectionnée horizontalement."));
     tileActions->addWidget(m_rotateTileButton);
     tileActions->addWidget(m_flipTileButton);
     layout->addLayout(tileActions);
 
     m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
+    m_emptyCellButton->setToolTip(tr("Indique que la case sélectionnée ne contient pas de tuile."));
     layout->addWidget(m_emptyCellButton);
 }
 
@@ -111,6 +161,11 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
     m_importReferenceButton = FrontendUtils::makeButton(tr("Importer une image de référence…"), m_gridTabPage);
     m_compareReferenceButton = FrontendUtils::makeButton(tr("Comparer à l'image de référence"), m_gridTabPage);
     m_validateGridButton = FrontendUtils::makeButton(tr("Valider la grille"), m_gridTabPage, true);
+    m_importReferenceButton->setToolTip(tr("Charge une image assemblée pour vérifier le placement des tuiles."));
+    m_compareReferenceButton->setToolTip(
+        tr("Affiche côte à côte l'image de référence et la tuile sélectionnée."));
+    m_validateGridButton->setToolTip(
+        tr("Vérifie les tuiles et les paramètres, puis prépare la configuration du calcul."));
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
@@ -123,6 +178,8 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 void GridTab::createCacheActions(QVBoxLayout *layout)
 {
     m_freeCacheButton = FrontendUtils::makeButton(tr("Libérer l'espace du cache"), m_gridTabPage);
+    m_freeCacheButton->setToolTip(
+        tr("Supprime les données calculées de ce projet. Les TIFF sources ne sont pas supprimés."));
     layout->addWidget(m_freeCacheButton);
 }
 
@@ -234,10 +291,12 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     m_gridRowsSpin = new QSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
+    m_gridRowsSpin->setToolTip(tr("Nombre de rangées dans la grille des tuiles."));
 
     m_gridColumnsSpin = new QSpinBox(container);
     m_gridColumnsSpin->setRange(1, kMaxGridSize);
     m_gridColumnsSpin->setValue(m_projectGrid->state().gridColumns);
+    m_gridColumnsSpin->setToolTip(tr("Nombre de colonnes dans la grille des tuiles."));
 
     dimensions->addRow(tr("Lignes"), m_gridRowsSpin);
     dimensions->addRow(tr("Colonnes"), m_gridColumnsSpin);
@@ -259,14 +318,17 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_horizontalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_horizontalOverlapSpin->setValue(m_projectGrid->state().horizontalOverlap);
+    m_horizontalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles côte à côte."));
 
     m_verticalOverlapSpin = new QSpinBox(captureGroup);
     m_verticalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_verticalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_verticalOverlapSpin->setValue(m_projectGrid->state().verticalOverlap);
+    m_verticalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles superposées verticalement."));
 
     m_linkedOverlapCheck = new QCheckBox(tr("Lier les deux valeurs"), captureGroup);
     m_linkedOverlapCheck->setChecked(m_projectGrid->state().overlapsLinked);
+    m_linkedOverlapCheck->setToolTip(tr("Garde le même pourcentage de recouvrement horizontal et vertical."));
 
     captureForm->addRow(tr("Recouvrement horizontal"), m_horizontalOverlapSpin);
     captureForm->addRow(tr("Recouvrement vertical"), m_verticalOverlapSpin);
@@ -276,6 +338,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *advancedToggle = new QPushButton(tr("Afficher les paramètres avancés"), captureGroup);
     advancedToggle->setCheckable(true);
     advancedToggle->setFlat(true);
+    advancedToggle->setToolTip(tr("Affiche la marge autorisée autour du recouvrement prévu."));
     advancedToggle->setStyleSheet(QStringLiteral("text-align:left; border:0; background:transparent; color:#9bb6d0; padding:2px 0;"));
     groupLayout->addWidget(advancedToggle);
 
@@ -286,12 +349,14 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
+    m_automaticUncertaintyCheck->setToolTip(tr("Laisse chaque étape calculer automatiquement sa marge d'incertitude."));
 
     m_uncertaintySpin = new QDoubleSpinBox(advancedWidget);
     m_uncertaintySpin->setRange(0.0, kMaxUncertainty);
     m_uncertaintySpin->setDecimals(kUncertaintyDecimals);
     m_uncertaintySpin->setSuffix(tr(" px"));
     m_uncertaintySpin->setEnabled(!m_projectGrid->state().automaticUncertainty);
+    m_uncertaintySpin->setToolTip(tr("Écart maximal autorisé autour de la position attendue, en pixels."));
 
     advancedForm->addRow(tr("Marge d'incertitude"), m_uncertaintySpin);
     advancedForm->addRow(QString(), m_automaticUncertaintyCheck);
@@ -351,15 +416,59 @@ void GridTab::setupConnections()
              {&PipelineRunnerClass::runStarted, &PipelineRunnerClass::runFinished,
               &PipelineRunnerClass::runCancelled})
             connect(m_mainWindow->pipelineRunner, signal, this, &GridTab::updateCacheButtonState);
+        connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
+            m_pyramidTipTimer->stop();
+            m_pyramidProgressPanel->hide();
+        });
         connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
                 [this](bool) { updateCacheButtonState(); });
     }
     // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
     connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
+    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updatePyramidGenerationState);
+    connect(m_projectGrid, &ProjectGrid::pyramidProgressChanged,
+            this, &GridTab::updatePyramidProgress);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
         [this](int first, int second) { m_projectGrid->swapGridTiles(first, second); });
+}
+
+void GridTab::updatePyramidProgress(const QString &message, int percentage)
+{
+    m_pyramidProgressLabel->setText(message);
+    m_pyramidProgressBar->setValue(percentage);
+    if (percentage >= 100) {
+        m_pyramidTipTimer->stop();
+        m_pyramidTipIndex = -1;
+        m_pyramidProgressPanel->hide();
+        return;
+    }
+
+    m_pyramidProgressPanel->show();
+    if (!m_pyramidTipTimer->isActive()) {
+        m_pyramidTipIndex = -1;
+        showNextPyramidTip();
+        m_pyramidTipTimer->start();
+    }
+}
+
+void GridTab::updatePyramidGenerationState()
+{
+    if (m_projectGrid->isGeneratingPyramids())
+        return;
+    m_pyramidTipTimer->stop();
+    m_pyramidTipIndex = -1;
+    m_pyramidProgressPanel->hide();
+}
+
+void GridTab::showNextPyramidTip()
+{
+    if (m_pyramidTips.isEmpty())
+        return;
+    const int tipCount = static_cast<int>(m_pyramidTips.size());
+    m_pyramidTipIndex = (m_pyramidTipIndex + 1) % tipCount;
+    m_pyramidTipLabel->setText(m_pyramidTips.at(m_pyramidTipIndex));
 }
 
 /**
