@@ -89,6 +89,9 @@ signals:
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.
     void pyramidGenerationChanged();
+    // Progression des tuiles traitées, caches réutilisés et échecs compris.
+    // Le message distingue une préparation en cours de son bilan final.
+    void pyramidProgressChanged(const QString& message, int percentage);
     void gridChanged();
     void gridValidated(bool valid);
     void gridValidationCompleted(bool valid, int activeTileCount, const QStringList &errors);
@@ -106,6 +109,8 @@ private:
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();
+    // Publie la progression globale du lot, y compris les caches réutilisés.
+    void reportPyramidProgress(const QString& message);
 
     State gridState;
     QFutureWatcher<PyramidGenerationResult> pyramidWatcher;   // tâche en cours ; ses signaux arrivent dans ce thread
@@ -115,6 +120,7 @@ private:
     int pyramidTotal = 0;      // pyramides à préparer dans la tâche en cours
     int pyramidSuccesses = 0;
     int pyramidFailures = 0;
+    int pyramidReusedCount = 0;
     bool pyramidCancelRequested = false;   // annulée par cancelBackgroundPyramidGeneration (lancement du calcul)
     bool pyramidTaskStarted = false;       // une tâche a déjà été confiée à pyramidWatcher (sinon sa QFuture est nulle)
 };
