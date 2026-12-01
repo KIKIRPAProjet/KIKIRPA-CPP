@@ -16,6 +16,8 @@ public:
     void setupMenus(QMenuBar *menuBar);
     // Reflète les ouvertures automatiques et la réduction du journal dans le menu.
     void setLogVisible(bool visible);
+    // Synchronise la case du menu avec la visibilité des paramètres.
+    void setParametersVisible(bool visible);
 
 signals:
     void newProjectRequested();
@@ -37,4 +39,5 @@ signals:
 
 private:
     QAction *logAction = nullptr;
+    QAction* parametersAction = nullptr;
 };

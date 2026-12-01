@@ -35,6 +35,15 @@ void MenuBarManager::setLogVisible(bool visible)
     logAction->setChecked(visible);
 }
 
+void MenuBarManager::setParametersVisible(bool visible)
+{
+    if (!parametersAction)
+        return;
+
+    const QSignalBlocker blocker(parametersAction);
+    parametersAction->setChecked(visible);
+}
+
 void MenuBarManager::setupMenus(QMenuBar *menuBar)
 {
     auto *fileMenu = menuBar->addMenu(tr("Fichier"));
@@ -63,10 +72,11 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
 	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
-	toggleSideBar->setCheckable(true);
-	toggleSideBar->setChecked(true);
-    connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
+    parametersAction = pannelMenu->addAction(tr("Paramètres"));
+    parametersAction->setCheckable(true);
+    parametersAction->setChecked(true);
+    connect(parametersAction, &QAction::toggled,
+        this, &MenuBarManager::toggleSideBar);
     logAction = pannelMenu->addAction(tr("Journal"));
     logAction->setObjectName(QStringLiteral("toggleLogAction"));
     logAction->setCheckable(true);

@@ -242,8 +242,7 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         workspaceUI->progressBar()->setValue(0);
         setLogVisible(true);
-        sideBarVisible = true;
-    });
+        });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
             workspaceUI->progressBar(), &QProgressBar::setValue);
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
@@ -329,6 +328,7 @@ void MainWindow::setParametersVisible(bool visible)
 
     sideBarVisible = visible;
     workspaceUI->topToolbars()->setParametersVisible(visible);
+    menuBarManager->setParametersVisible(visible);
 }
 
 void MainWindow::setupMenuConnections()
