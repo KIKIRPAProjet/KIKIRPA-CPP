@@ -133,6 +133,14 @@ TEST(PipelineResultsTest, NewCorrectionReplacesTheSamePair) {
     EXPECT_EQ(corrections.at(1), reversed);
 }
 
+TEST(PipelineResultsTest, WithoutCorrectionRemovesBothDirections) {
+    const FrontendNs::ManualCorrection first{0, 1, {{1.0, 1.0}}, {{0.0, 0.0}}};
+    const FrontendNs::ManualCorrection other{1, 2, {{2.0, 2.0}}, {{0.0, 0.0}}};
+    const auto remaining = FrontendNs::withoutCorrection({first, other}, 1, 0);
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining.at(0), other);
+}
+
 // Une paire citée dans `failures` mais absente de `matches` apparaît en échec, avec la raison du backend.
 TEST(PipelineResultsTest, FailedPairIsListedWithItsReason) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},

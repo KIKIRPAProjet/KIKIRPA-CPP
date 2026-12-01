@@ -79,6 +79,9 @@ namespace FrontendNs {
     // `corrections` avec `correction` à la place de celle de la même paire (dans un sens ou l'autre), ou ajoutée.
     std::vector<ManualCorrection> withCorrection(std::vector<ManualCorrection> corrections, const ManualCorrection &correction);
 
+    // `corrections` sans la correction de la paire (tileIdA, tileIdB), dans un sens ou l'autre.
+    std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB);
+
     // Texte de la paire pour l'opérateur : la raison des steps (phase-correlation, contrôle de confiance, interface) est
     // reconnue par mots-clés et reformulée ; une raison inconnue est reprise telle quelle.
     PairOperatorText describePairForOperator(const FrontendUtils::PairAlignmentInfo &pair);

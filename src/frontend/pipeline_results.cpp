@@ -354,12 +354,26 @@ namespace FrontendNs {
         return {pair.tileIndexA, pair.tileIndexB, {{pointInA.x(), pointInA.y()}}, {{pointInB.x(), pointInB.y()}}};
     }
 
+    namespace {
+
+        bool isSamePair(const ManualCorrection &existing, int tileIdA, int tileIdB) {
+            return (existing.tileIdA == tileIdA && existing.tileIdB == tileIdB) ||
+                   (existing.tileIdA == tileIdB && existing.tileIdB == tileIdA);
+        }
+
+    }
+
+    std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB) {
+        corrections.erase(
+            std::remove_if(corrections.begin(), corrections.end(), [tileIdA, tileIdB](const ManualCorrection &existing) {
+                return isSamePair(existing, tileIdA, tileIdB);
+            }),
+            corrections.end());
+        return corrections;
+    }
+
     std::vector<ManualCorrection> withCorrection(std::vector<ManualCorrection> corrections, const ManualCorrection &correction) {
-        const auto samePair = [&correction](const ManualCorrection &existing) {
-            return (existing.tileIdA == correction.tileIdA && existing.tileIdB == correction.tileIdB) ||
-                   (existing.tileIdA == correction.tileIdB && existing.tileIdB == correction.tileIdA);
-        };
-        corrections.erase(std::remove_if(corrections.begin(), corrections.end(), samePair), corrections.end());
+        corrections = withoutCorrection(std::move(corrections), correction.tileIdA, correction.tileIdB);
         corrections.push_back(correction);
         return corrections;
     }

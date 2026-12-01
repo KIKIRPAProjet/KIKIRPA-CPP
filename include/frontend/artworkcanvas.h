@@ -105,7 +105,12 @@ public:
     void resetCrop();
 
     void resetView();
-    void setImagePaths(const QStringList &paths) { imagePaths = paths; m_imageCache.clear(); update(); }
+    void setImagePaths(const QStringList &paths) {
+        if (imagePaths == paths) return;
+        imagePaths = paths;
+        m_imageCache.clear();
+        update();
+    }
 
     signals:
         void zoomChanged(int zoomPercent);

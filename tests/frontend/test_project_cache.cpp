@@ -173,6 +173,23 @@ TEST(ProjectCacheTest, ACanceledPyramidTaskIsWatchedUntilItReallyEnds) {
     pool->setMaxThreadCount(previousMaximum);
 }
 
+// Changer les méthodes ou les corrections manuelles ne modifie pas la grille : les paires affichées doivent rester en place.
+TEST(ProjectGridTest, SetPipelineChoicesDoesNotEmitGridChanged) {
+    ProjectGrid grid;
+    int updatedCount = 0;
+    int changedCount = 0;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, &grid, [&updatedCount] { ++updatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, &grid, [&changedCount] { ++changedCount; });
+
+    FrontendNs::PipelineChoices choices = grid.state().pipelineChoices;
+    choices.manualCorrections.push_back({0, 1, {{10.0, 20.0}}, {{1.0, 2.0}}});
+    grid.setPipelineChoices(choices);
+
+    EXPECT_EQ(updatedCount, 1);
+    EXPECT_EQ(changedCount, 0);
+    ASSERT_EQ(grid.state().pipelineChoices.manualCorrections.size(), 1U);
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);   // NOLINT(misc-include-cleaner) : QtConcurrent et les signaux en ont besoin
     ::testing::InitGoogleTest(&argc, argv);
