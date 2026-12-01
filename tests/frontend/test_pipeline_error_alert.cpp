@@ -419,6 +419,41 @@ TEST_F(PipelineErrorAlertTestClass, WorkerReportsStepZeroWhenCheckpointRestoreFa
     EXPECT_TRUE(explanation.contains(QStringLiteral("première étape"), Qt::CaseInsensitive));
 }
 
+TEST_F(PipelineErrorAlertTestClass, WorkerReportsStepZeroWhenCheckpointPathContainsWarning) {
+    writeUniformTiles(tilesDirectory);
+    const fs::path checkpointDirectory = rootDirectory / "warning-checkpoints";
+    Json script = makeMatchingScript(tilesDirectory, cacheDirectory);
+    script["run"] = {{"checkpointDirectory", IONs::pathToUtf8(checkpointDirectory)}};
+    const QString scriptText = QString::fromStdString(script.dump());
+
+    PipelineWorkerClass firstWorker;
+    firstWorker.runPipeline(scriptText, QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "00_import" / "tiles.json"));
+
+    PipelineWorkerClass resumeWorker;
+    int failedStepNumber = -1;
+    QString failedStepName = QStringLiteral("sentinel");
+    QString explanation;
+    QString restoreLogSeverity;
+    QObject::connect(&resumeWorker, &PipelineWorkerClass::logMessageReceived,
+                     [&](const QString& message, const QString& severity) {
+                         if (message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+                             restoreLogSeverity = severity;
+                         }
+                     });
+    QObject::connect(&resumeWorker, &PipelineWorkerClass::pipelineFailed,
+                     [&](int stepNumber, const QString& stepTechnicalName, const QString& reason) {
+                         failedStepNumber = stepNumber;
+                         failedStepName = stepTechnicalName;
+                         explanation = reason;
+                     });
+    resumeWorker.runPipeline(scriptText, QString(), true, true);
+    EXPECT_EQ(restoreLogSeverity, QStringLiteral("error"));
+    EXPECT_EQ(failedStepNumber, 0);
+    EXPECT_TRUE(failedStepName.isEmpty());
+    EXPECT_TRUE(explanation.contains(QStringLiteral("première étape"), Qt::CaseInsensitive));
+}
+
 TEST(PipelineErrorDialogTest, MainWindowOpensWorkspaceBeforeShowingLogOnError) {
     MainWindow window;
     auto* runner = window.findChild<PipelineRunnerClass*>();

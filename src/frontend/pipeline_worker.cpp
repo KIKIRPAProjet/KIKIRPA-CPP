@@ -37,13 +37,15 @@ namespace {
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
     QString extractSeverity(const QString& message) {
+        if (message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+            return QStringLiteral("error");
+        }
         if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive)) {
             return QStringLiteral("warning");
         }
         if (message.contains(QStringLiteral("failed"), Qt::CaseInsensitive) ||
             message.startsWith(QStringLiteral("error"), Qt::CaseInsensitive) ||
-            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive) ||
-            message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
         }
         return QStringLiteral("info");
