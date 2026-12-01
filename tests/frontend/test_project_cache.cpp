@@ -1,7 +1,6 @@
 // tests/frontend/test_project_cache.cpp
-// Le cache des pyramides vu depuis l'interface : où un projet le range (une pyramide vit à côté de son image, donc
-// un projet qui importe plusieurs dossiers a plusieurs caches), et quand ce cache est encore en train d'être écrit
-// — y compris par une tâche annulée, qui finit toujours l'image commencée.
+// Le cache d'un projet vu depuis l'interface : sa taille et son vidage (« Libérer l'espace »), et quand il est encore
+// en train d'être écrit — y compris par une tâche annulée, qui finit toujours l'image commencée.
 #include "frontendutils.h"
 #include "projectgrid.h"
 
@@ -27,7 +26,10 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <system_error>
 
@@ -55,6 +57,14 @@ namespace {
 
     QString toQString(const fs::path& path) { return QString::fromStdString(IONs::pathToUtf8(path)); }
 
+    // Fichier quelconque de `size` octets, dossiers créés au besoin.
+    fs::path writeFile(const fs::path& directory, const std::string& fileName, std::size_t size) {
+        fs::create_directories(directory);
+        const fs::path path = directory / fileName;
+        std::ofstream(path, std::ios::binary) << std::string(size, 'x');
+        return path;
+    }
+
     fs::path writeTile(const fs::path& directory, const std::string& fileName) {
         const fs::path path = directory / fileName;
         const cv::Mat image(TILE_SIZE, TILE_SIZE, CV_8UC3, cv::Scalar::all(GREY_LEVEL));
@@ -64,26 +74,50 @@ namespace {
 
 }
 
-// Les tuiles d'un projet peuvent venir de plusieurs dossiers : `importTiles` ajoute aux tuiles déjà présentes et ne
-// retient que le dernier dossier. Chaque pyramide étant écrite à côté de son image, il y a un cache par dossier, et
-// n'en lister qu'un en laisserait les autres pleins — en annonçant à l'utilisateur une place qui n'est pas la bonne.
-TEST(ProjectCacheTest, EveryImportedDirectoryHasItsCacheListed) {
-    const QStringList tilePaths = {QStringLiteral("/premier/t1.tif"), QStringLiteral("/premier/t2.tif"),
-                                   QStringLiteral("/second/t3.tif")};
-    const std::vector<fs::path> directories =
-        FrontendUtils::projectCacheDirectories(QStringLiteral("/second"), tilePaths);
+// « Libérer l'espace » annonce la place du cache du projet, sous-dossiers compris : pyramides, mosaïque intermédiaire
+// et checkpoints sont tous dans <travail>/.cache/<clé>.
+TEST(ProjectCacheTest, SizeCountsEverySubfolderOfTheProjectCache) {
+    const TestDirectory cache("taille");
+    writeFile(cache.path / "pyramids", "a_pyramid.tif", 100);
+    writeFile(cache.path / "mosaic", "mosaic_image.tif", 20);
+    constexpr std::uintmax_t expected = 120;
 
-    ASSERT_EQ(directories.size(), 2U);
-    // Le dossier du projet d'abord, puis les autres dans l'ordre des tuiles ; un dossier ne compte qu'une fois.
-    EXPECT_EQ(directories.at(0), IONs::pyramidCacheDirectory("/second").lexically_normal());
-    EXPECT_EQ(directories.at(1), IONs::pyramidCacheDirectory("/premier").lexically_normal());
+    std::error_code errorCode;
+    EXPECT_EQ(FrontendUtils::cacheDirectorySize(cache.path, errorCode), expected);
+    EXPECT_FALSE(errorCode);
+    EXPECT_EQ(FrontendUtils::cacheDirectorySize(cache.path / "absent", errorCode), 0U);
+    EXPECT_FALSE(errorCode);   // un cache absent est vide, pas en erreur
 }
 
-TEST(ProjectCacheTest, OneDirectoryStaysOneTarget) {
-    const std::vector<fs::path> directories = FrontendUtils::projectCacheDirectories(
-        QStringLiteral("/unique"), {QStringLiteral("/unique/t1.tif"), QStringLiteral("/unique/t2.tif")});
-    ASSERT_EQ(directories.size(), 1U);
-    EXPECT_EQ(directories.at(0), IONs::pyramidCacheDirectory("/unique").lexically_normal());
+// Vider le cache du projet emporte tout ce que le calcul a écrit (la reprise est perdue), mais laisse le dossier du
+// cache lui-même, et ne touche pas au cache d'un autre projet.
+TEST(ProjectCacheTest, ClearingRemovesEverythingTheRunWroteAndOnlyForThisProject) {
+    const TestDirectory work("vidage");
+    const fs::path project = work.path / "Projet_00000001";
+    const fs::path other = work.path / "Autre_00000002";
+    const fs::path photos = work.path / "photos";
+    fs::create_directories(photos);
+    const fs::path photo = writeTile(photos, "tuile.tif");
+    IONs::PyramidCacheEntry entry;
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::preparePyramidCache(photo, IONs::pyramidCacheDirectory(project), entry, errorMessage))
+        << errorMessage;
+    ASSERT_TRUE(IONs::preparePyramidCache(photo, IONs::pyramidCacheDirectory(other), entry, errorMessage))
+        << errorMessage;
+    writeFile(project / "mosaic", "mosaic_image.tif", 10);
+    writeFile(project / "checkpoints", "import.json", 10);
+    writeFile(project, "mosaic.tif", 10);
+    // Un temporaire abandonné dans pyramids/ : removeAllPyramids ne le reconnaît pas, le vidage doit l'emporter.
+    writeFile(IONs::pyramidCacheDirectory(project), "tuile_pyramid.tif.123.0.tmp", 10);
+
+    bool failed = true;
+    EXPECT_GT(FrontendUtils::clearProjectCache(project, &failed), 0U);
+
+    EXPECT_FALSE(failed);
+    EXPECT_TRUE(fs::is_directory(project));
+    EXPECT_TRUE(fs::is_empty(project));
+    EXPECT_TRUE(fs::exists(photo));                                          // la photo n'est jamais touchée
+    EXPECT_FALSE(fs::is_empty(IONs::pyramidCacheDirectory(other)));          // ni le cache d'un autre projet
 }
 
 // Changer de grille annule la préparation en cours, mais `cancel()` ne fait que la demander : la tâche annulée finit

@@ -114,8 +114,9 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
     fs::remove_all(tempDir, ec);
 }
 
-// L'aperçu retrouve la pyramide d'une image par le cache partagé avec l'import (core/io/pyramid_cache.h) :
-// photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus l'ancienne.
+// L'aperçu retrouve la pyramide d'une image par le cache du projet ouvert, partagé avec l'import
+// (core/io/pyramid_cache.h) : photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus
+// l'ancienne.
 TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     const fs::path tempDir = fs::temp_directory_path() / "kikirpa_find_pyramid_test";
     std::error_code ec;
@@ -123,7 +124,8 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::create_directories(tempDir);
     const fs::path sourceTif = tempDir / "photo.tif";
     const fs::path sourceTiff = tempDir / "photo.tiff";
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir);
+    FrontendUtils::setProjectCacheDirectory(tempDir / "cache");
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir / "cache");
 
     const cv::Mat dummy(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
     ASSERT_TRUE(IONs::writeImage(sourceTif, dummy));
@@ -148,6 +150,7 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::last_write_time(sourceTif, fs::last_write_time(tifEntry.pyramidPath) - std::chrono::hours(24));
     EXPECT_TRUE(FrontendUtils::findPyramidPathForSource(toQt(sourceTif)).isEmpty());
 
+    FrontendUtils::setProjectCacheDirectory({});
     fs::remove_all(tempDir, ec);
 }
 
