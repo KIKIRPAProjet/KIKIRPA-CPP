@@ -6,6 +6,7 @@
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
+#include "core/step/step.h"
 
 #include <nlohmann/json.hpp>
 
@@ -216,6 +217,22 @@ namespace StepsNs {
             return tile;
         }
 
+        // Construit les fiches de toutes les tuiles et remonte l'avancement après chacune.
+        template <typename ProgressReporter>
+        DataNs::TileList createTiles(const std::vector<ImageFile>& imageFiles, const fs::path& outputDirectory,
+                                     const ProgressReporter& report) {
+            const int totalTiles = static_cast<int>(imageFiles.size());
+            // Annonce 0/N dès le début de la boucle : l'interface affiche tout de suite la préparation en cours.
+            report({0, totalTiles, PYRAMID_PROGRESS_PHASE});
+            DataNs::TileList tiles;
+            tiles.reserve(imageFiles.size());
+            for (const ImageFile& imageFile : imageFiles) {
+                tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
+                report({static_cast<int>(tiles.size()), totalTiles, PYRAMID_PROGRESS_PHASE});
+            }
+            return tiles;
+        }
+
         // Voisines : la tuile voisine existe si la grille contient la colonne ou la ligne adjacente, sinon nullptr
         // (grille incomplète ou bord de la mosaïque).
         void linkNeighbours(const DataNs::TileList& tiles) {
@@ -292,15 +309,9 @@ namespace StepsNs {
             // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
             const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
-            const int totalTiles = static_cast<int>(imageFiles.size());
-            // Annonce 0/N dès le début de la boucle : l'interface affiche tout de suite la préparation en cours.
-            reportProgress(0, totalTiles, PYRAMID_PROGRESS_PHASE);
-            DataNs::TileList tiles;
-            tiles.reserve(imageFiles.size());
-            for (const ImageFile& imageFile : imageFiles) {
-                tiles.push_back(createTile(imageFile, static_cast<int>(tiles.size()), outputDirectory));
-                reportProgress(static_cast<int>(tiles.size()), totalTiles, PYRAMID_PROGRESS_PHASE);
-            }
+            DataNs::TileList tiles = createTiles(
+                imageFiles, outputDirectory,
+                [this](const StepNs::Progress& progress) { reportProgress(progress); });
             linkNeighbours(tiles);
             output.tiles = std::move(tiles);
             // Ménage à la fin, et pas au début : les pyramides de ce run viennent d'avoir un dernier emploi neuf,

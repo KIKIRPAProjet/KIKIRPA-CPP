@@ -172,9 +172,9 @@ namespace PipelineNs {
             if (progressCallback) {
                 // On passe le rang 1-based du step et le total pour que l'interface situe l'étape dans le pipeline.
                 step->setProgressCallback(
-                    [&progressCallback, stepIndex, stepCount](int completedCount, int totalCount, const std::string& phase) {
+                    [&progressCallback, stepIndex, stepCount](const StepNs::Progress& progress) {
                         progressCallback({static_cast<int>(stepIndex + 1), static_cast<int>(stepCount),
-                                          completedCount, totalCount, phase});
+                                          progress.completedCount, progress.totalCount, progress.phase});
                     });
             }
             bool succeeded = false;

@@ -7,6 +7,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
+#include "core/step/step.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -466,8 +467,8 @@ TEST(ImportStepTest, ReportsPyramidProgressForEachTile) {
     StepsNs::ImportStepClass step = makeImportStep(directory.path, writeFreeNamedGrid(directory.path));
 
     std::vector<std::tuple<int, int, std::string>> events;
-    step.setProgressCallback([&](int completedCount, int totalCount, const std::string& phase) {
-        events.emplace_back(completedCount, totalCount, phase);
+    step.setProgressCallback([&](const StepNs::Progress& progress) {
+        events.emplace_back(progress.completedCount, progress.totalCount, progress.phase);
     });
 
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
