@@ -1,12 +1,14 @@
 // include/frontend/pipeline_worker.h
 #pragma once
 
+#include "image_layer.h"
 #include "pipeline_results.h"
 
 #include <QImage>
 #include <QObject>
 #include <QString>
 #include <QMutex>
+#include <QVector>
 
 #include <atomic>
 #include <memory>
@@ -44,6 +46,7 @@ class PipelineWorkerClass : public QObject {
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
         // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
         void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
+        void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void pipelineCancelled();
         void mosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
@@ -57,6 +60,7 @@ class PipelineWorkerClass : public QObject {
         void processExecutionResult(bool success, const std::string& executionError);
         // Identifie l'étape en échec et émet pipelineFailed avec une explication lisible.
         void emitPipelineFailure(const std::string& executionError);
+        QVector<ImageLayer> collectImageLayers(QRectF& bounds);
         // Construit l'image d'aperçu à partir des données du DataStore.
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
