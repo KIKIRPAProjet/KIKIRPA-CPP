@@ -2,6 +2,7 @@
 // Lance l'exécutable `stitching` comme un utilisateur (std::system) et vérifie codes de sortie, messages et reprise.
 // Les tuiles sont générées par le test : aucun fichier externe.
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -266,12 +267,22 @@ TEST_F(CommandLineTestClass, RunsTheWholeChainInANonAsciiDirectory) {
     ASSERT_EQ(result.exitCode, EXIT_SUCCESS) << result.output << result.errors;
     EXPECT_NE(result.output.find("Step 6/6 OK"), std::string::npos);
     EXPECT_TRUE(fs::exists(artworkDirectory / IONs::pathFromUtf8("résultat_成果") / "mosaic.tif"));
-    EXPECT_TRUE(fs::exists(artworkDirectory / IONs::pathFromUtf8("tuiles_作品") / ".cache" / "mosaic" / "mosaic_image.tif"));
+    // Le script ne donne pas de dossier de cache : import et fusion écrivent dans celui du script, sous le dossier de
+    // travail, et jamais à côté des photos (issue #204).
+    const fs::path scriptCache = IONs::cacheDirectoryForKey(IONs::scriptCacheKey(artworkDirectory / "script.json"));
+    EXPECT_TRUE(fs::exists(scriptCache / "mosaic" / "mosaic_image.tif"));
+    EXPECT_TRUE(fs::is_directory(scriptCache / "pyramids"));
+    EXPECT_FALSE(fs::exists(artworkDirectory / IONs::pathFromUtf8("tuiles_作品") / ".cache"));
     EXPECT_NE(result.output.find("résultat_成果"), std::string::npos);   // chemins des messages en UTF-8
 
+    // Le dossier de fusion ne dépend plus des tuiles : son empreinte est connue dans un nouveau processus, et une
+    // reprise sans rien de changé ne refait plus l'assemblage (avant, fusion était refait à chaque reprise).
     const CommandResult resumed = runStitching(runScript + " --resume", directory);
     EXPECT_EQ(resumed.exitCode, EXIT_SUCCESS) << resumed.output << resumed.errors;
-    EXPECT_NE(resumed.output.find("resuming at step"), std::string::npos) << resumed.output;
+    EXPECT_NE(resumed.output.find("nothing to do: all steps are already done"), std::string::npos) << resumed.output;
+
+    std::error_code errorCode;
+    fs::remove_all(scriptCache, errorCode);   // le dossier de travail des tests est partagé
 }
 
 TEST_F(CommandLineTestClass, EmptyPipelineSucceeds) {

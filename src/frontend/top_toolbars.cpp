@@ -220,5 +220,6 @@ void TopToolbars::resetModesAvailability()
     for (QAbstractButton *button : m_modeGroup->buttons()) {
         const int modeIndex = m_modeGroup->id(button);
         button->setEnabled(modeIndex == 0);
+        button->setToolTip(QString());
     }
 }

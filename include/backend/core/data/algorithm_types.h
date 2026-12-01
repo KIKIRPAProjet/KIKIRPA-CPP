@@ -123,13 +123,18 @@ namespace DataNs {
     };
 
     // Mosaïque assemblée (type "Mosaic", clé "mosaic"). Les pixels sont sur disque, dans trois TIFF tuilés pleine
-    // résolution (blocs de BLOCK_SIZE, LZW) de canvasSize pixels, écrits bloc par bloc : le DataStore ne garde que les
-    // chemins, jamais l'image (6 octets par pixel).
+    // résolution (blocs de BLOCK_SIZE, Deflate avec prédicteur horizontal) de canvasSize pixels, écrits bloc par
+    // bloc : le DataStore ne garde que les chemins, jamais l'image (6 octets par pixel).
     struct Mosaic {
         std::filesystem::path imagePath;        // CV_16UC3, canaux RGB
         std::filesystem::path provenancePath;   // CV_16UC1, comme CompositeBlock::provenance
         std::filesystem::path maskPath;         // CV_8UC1, 255 = pixel valide
         cv::Size canvasSize;                    // dimensions de la mosaïque, en pixels pleine résolution
     };
+
+    // Fichier vide que `fusion` dépose dans le dossier où il écrit ses trois TIFF : il dit que ce dossier est un
+    // cache qui lui appartient. `export` (removeMosaicCache) ne supprime une mosaïque qu'à côté de ce marqueur,
+    // jamais d'après le seul nom du dossier : une mosaïque venue d'ailleurs reste intacte.
+    inline constexpr const char* MOSAIC_CACHE_MARKER = ".fusion-cache";
 
 }

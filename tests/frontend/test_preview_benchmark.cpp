@@ -2,6 +2,7 @@
 #include "frontendutils.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include <opencv2/imgproc.hpp>
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -47,7 +48,14 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
         }
     }
 
-    ASSERT_TRUE(IONs::writeImage(rawTiffPath, testImage));
+    // Les deux écritures n'ont pas la même convention : writeImage passe par cv::imwrite, qui échange les
+    // canaux (il attend du BGR et écrit du RGB), tandis que createPyramidalTiledTiff écrit la matrice telle
+    // quelle et la déclare RGB. Sans cette conversion, les deux fichiers portaient des pixels différents et
+    // les deux aperçus n'étaient pas comparables — ce qui ôte son sens à un banc d'essai « même image, deux
+    // méthodes ».
+    cv::Mat bgrForImwrite;
+    cv::cvtColor(testImage, bgrForImwrite, cv::COLOR_RGB2BGR);
+    ASSERT_TRUE(IONs::writeImage(rawTiffPath, bgrForImwrite));
 
     std::string errorMessage;
     ASSERT_TRUE(IONs::createPyramidalTiledTiff(testImage, pyramidTiffPath, errorMessage)) << errorMessage;
@@ -78,7 +86,9 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
     for (int i = 0; i < ITERATIONS; ++i) {
         QElapsedTimer timer;
         timer.start();
-        pyramidPreview = FrontendUtils::readPyramidalPreview(pyramidPathQt, PREVIEW_SIZE);
+        // Le chemin de la source est passé aussi : le lecteur de tuile y cherche le niveau 0 quand le cache ne
+        // le contient pas. Ici la pyramide est écrite en entier, donc tout vient d'elle.
+        pyramidPreview = FrontendUtils::readPyramidalPreview(rawPathQt, pyramidPathQt, PREVIEW_SIZE);
         totalPyramidTimeMs += timer.elapsed();
     }
     const double avgPyramidMs = static_cast<double>(totalPyramidTimeMs) / ITERATIONS;
@@ -104,8 +114,9 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
     fs::remove_all(tempDir, ec);
 }
 
-// L'aperçu retrouve la pyramide d'une image par le cache partagé avec l'import (core/io/pyramid_cache.h) :
-// photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus l'ancienne.
+// L'aperçu retrouve la pyramide d'une image par le cache du projet ouvert, partagé avec l'import
+// (core/io/pyramid_cache.h) : photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus
+// l'ancienne.
 TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     const fs::path tempDir = fs::temp_directory_path() / "kikirpa_find_pyramid_test";
     std::error_code ec;
@@ -113,7 +124,8 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::create_directories(tempDir);
     const fs::path sourceTif = tempDir / "photo.tif";
     const fs::path sourceTiff = tempDir / "photo.tiff";
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir);
+    FrontendUtils::setProjectCacheDirectory(tempDir / "cache");
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir / "cache");
 
     const cv::Mat dummy(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
     ASSERT_TRUE(IONs::writeImage(sourceTif, dummy));
@@ -138,6 +150,7 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::last_write_time(sourceTif, fs::last_write_time(tifEntry.pyramidPath) - std::chrono::hours(24));
     EXPECT_TRUE(FrontendUtils::findPyramidPathForSource(toQt(sourceTif)).isEmpty());
 
+    FrontendUtils::setProjectCacheDirectory({});
     fs::remove_all(tempDir, ec);
 }
 
