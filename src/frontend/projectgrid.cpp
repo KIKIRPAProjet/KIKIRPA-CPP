@@ -25,7 +25,6 @@
 #include <QImage>
 #include <QPromise>
 #include <QSet>
-#include <QTransform>
 #include <QtConcurrentRun>
 
 #include <filesystem>
