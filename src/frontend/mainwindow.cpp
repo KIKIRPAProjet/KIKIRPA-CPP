@@ -242,15 +242,12 @@ void MainWindow::setupPipelineConnections()
     // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
     // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
+        mosaicFilePath.clear();
+        projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
         setLogVisible(true);
         sideBarVisible = true;
     });
-    connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-    updateProgress(tr("Démarrage du calcul…"), 0);
-    setLogVisible(true);
-        sideBarVisible = true;
-        });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
             workspaceUI->progressBar(), &QProgressBar::setValue);
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
