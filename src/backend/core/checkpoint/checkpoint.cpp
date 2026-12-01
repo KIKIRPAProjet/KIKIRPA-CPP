@@ -12,6 +12,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -27,6 +28,8 @@ namespace CheckpointNs {
     namespace fs = std::filesystem;
 
     namespace {
+
+        constexpr size_t STEP_PREFIX_CAPACITY = 32;
 
         // (Dé)sérialisation d'un type de donnée.
         struct Serializer {
@@ -64,6 +67,23 @@ namespace CheckpointNs {
             return manifest.is_discarded() ? Json() : manifest;
         }
 
+        // Une sortie peut échouer sans empêcher les suivantes d'être sauvegardées.
+        bool saveOutput(const ConfigNs::DataSlot& slot, const StepNs::DataStoreClass& dataStore,
+                        const fs::path& directory, std::string& failureReason) {
+            const auto serializer = serializers().find(slot.dataType);
+            if (serializer == serializers().end()) {
+                failureReason = "no serializer for type '" + slot.dataType + "' (key '" + slot.key + "')";
+                return false;
+            }
+            try {
+                serializer->second.saver(dataStore, slot.key, directory);
+                return true;
+            } catch (const std::exception& exception) {
+                failureReason = "cannot save '" + slot.key + "': " + exception.what();
+                return false;
+            }
+        }
+
     }
 
     // Ajoute (ou remplace) la paire sauvegarde/chargement d'un type dans le registre.
@@ -78,7 +98,7 @@ namespace CheckpointNs {
     // Ex. index 0 et nom "import" -> <racine>/00_import. Le préfixe numérique garde l'ordre des steps et permet à
     // removeFrom de retrouver l'index d'un dossier.
     fs::path CheckpointClass::stepDir(size_t stepIndex, const std::string& stepName) const {
-        char prefix[32];
+        char prefix[STEP_PREFIX_CAPACITY];
         std::snprintf(prefix, sizeof prefix, "%02zu_", stepIndex);
         return rootDirectory / (prefix + stepName);
     }
@@ -96,17 +116,9 @@ namespace CheckpointNs {
         Json outputs = Json::array();   // sorties effectivement sauvegardées, listées dans le manifest
         for (const ConfigNs::DataSlot& outputSlot : stepConfig.outputs) {
             if (!dataStore.has(outputSlot.key)) continue;   // sortie non produite : rien à sauver
-            const auto serializer = serializers().find(outputSlot.dataType);
-            if (serializer == serializers().end()) {
-                failureReason = "no serializer for type '" + outputSlot.dataType + "' (key '" + outputSlot.key + "')";
-                complete = false;
-                continue;
-            }
-            try {
-                serializer->second.saver(dataStore, outputSlot.key, directory);
+            if (saveOutput(outputSlot, dataStore, directory, failureReason)) {
                 outputs.push_back({{"key", outputSlot.key}, {"dataType", outputSlot.dataType}});
-            } catch (const std::exception& exception) {
-                failureReason = "cannot save '" + outputSlot.key + "': " + exception.what();
+            } else {
                 complete = false;
             }
         }
@@ -131,17 +143,17 @@ namespace CheckpointNs {
     }
 
     // Retrouve la sortie dans le manifest du step, puis délègue la lecture au chargeur de son type.
-    void CheckpointClass::load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType,
+    void CheckpointClass::load(size_t stepIndex, const StepNs::StepClass& step, const ConfigNs::DataSlot& outputSlot,
                         StepNs::DataStoreClass& dataStore) const {
         const fs::path directory = stepDir(stepIndex, step.getConfigJson().value("name", ""));
         const Json manifest = readManifest(directory);
         if (!manifest.is_object() || !manifest.contains("outputs")) throw std::runtime_error("missing or corrupted " + IONs::pathToUtf8(directory / "manifest.json"));
         // Une clé absente du manifest n'a pas été produite par le step : rien à restaurer.
         for (const Json& outputEntry : manifest.at("outputs")) {
-            if (outputEntry.value("key", "") != key) continue;
-            const auto serializer = serializers().find(dataType);
-            if (serializer == serializers().end()) throw std::runtime_error("no serializer for type '" + dataType + "'");
-            serializer->second.loader(dataStore, key, directory);
+            if (outputEntry.value("key", "") != outputSlot.key) continue;
+            const auto serializer = serializers().find(outputSlot.dataType);
+            if (serializer == serializers().end()) throw std::runtime_error("no serializer for type '" + outputSlot.dataType + "'");
+            serializer->second.loader(dataStore, outputSlot.key, directory);
             return;
         }
     }

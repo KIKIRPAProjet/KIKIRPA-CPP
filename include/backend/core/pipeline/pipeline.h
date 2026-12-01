@@ -5,15 +5,20 @@
 #include "core/step/data_store.h"
 #include "core/step/step.h"
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace CheckpointNs {
+    class CheckpointClass;
+}
 
 namespace PipelineNs {
 
@@ -47,7 +52,7 @@ namespace PipelineNs {
             bool run(const Logger& log = {});
             // Recharge le préfixe terminé et lisible sans exécuter de step ni modifier les fichiers du run.
             // Une sortie illisible arrête la lecture ; les résultats des steps précédents restent consultables.
-            size_t restoreCompletedCheckpoints(const Logger& log = {});
+            std::size_t restoreCompletedCheckpoints(const Logger& log = {});
 
             // Demande une pause, prise en compte entre deux steps (le step en cours va jusqu'au bout). Thread-safe.
             void requestPause() { pauseRequested->store(true); }
@@ -64,6 +69,13 @@ namespace PipelineNs {
             const std::vector<std::unique_ptr<StepNs::StepClass>>& getSteps() const { return steps; }
 
         private:
+            // Recharge les dernières sorties des steps sautés, sans réexécuter leurs algorithmes.
+            bool restoreSkippedOutputs(std::size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
+            // Exécute les steps restants, en conservant les points de pause et les écritures d'état existants.
+            bool executeRemainingSteps(std::size_t startIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
+            bool executeStep(std::size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
+            // Le checkpoint est écrit avant d'annoncer le step terminé.
+            void recordCompletedStep(std::size_t stepIndex, const CheckpointNs::CheckpointClass& checkpoint, const Logger& log);
             // Réécrit le script complet dans scriptPath (écriture atomique) ; un échec est signalé sans arrêter le pipeline.
             void saveScript(const Logger& log) const;
 

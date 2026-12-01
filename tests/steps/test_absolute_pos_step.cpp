@@ -212,7 +212,7 @@ namespace {
         ASSERT_TRUE(checkpoint.save(0, step, store, failureReason)) << failureReason;
         ASSERT_TRUE(checkpoint.valid(0, step));
         StepNs::DataStoreClass restored;
-        checkpoint.load(0, step, "positions", "Positions", restored);
+        checkpoint.load(0, step, {"Positions", "positions"}, restored);
         auto positions = restored.get<std::vector<DataNs::TilePositionData>>("positions");
         ASSERT_EQ(positions.size(), 3U);
         EXPECT_EQ(positions[2].tileId, 2);
@@ -296,7 +296,7 @@ namespace {
         std::string failureReason;
         ASSERT_TRUE(checkpoint.save(0, step, store, failureReason)) << failureReason;
         StepNs::DataStoreClass restored;
-        checkpoint.load(0, step, "pairResiduals", "PairResiduals", restored);
+        checkpoint.load(0, step, {"PairResiduals", "pairResiduals"}, restored);
         const auto residuals = restored.get<std::vector<DataNs::PairResidual>>("pairResiduals");
         ASSERT_EQ(residuals.size(), 2U);
         EXPECT_EQ(residuals[1].tileIdB, 2);

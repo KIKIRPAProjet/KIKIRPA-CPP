@@ -1,6 +1,7 @@
 // include/backend/core/checkpoint/checkpoint.h
 #pragma once
 
+#include "core/config/pipeline_config.h"
 #include "core/step/data_store.h"
 #include "core/step/step.h"
 
@@ -45,9 +46,9 @@ namespace CheckpointNs {
             // Ancien manifest sans compte rendu : le résultat du step reste un objet vide.
             void loadResult(size_t stepIndex, StepNs::StepClass& step) const;
 
-            // Recharge dans le dataStore la sortie `key` de type `dataType` sauvegardée par le step `stepIndex`.
+            // Recharge dans le dataStore la sortie décrite par outputSlot, sauvegardée par le step stepIndex.
             // Lève std::runtime_error si le checkpoint est illisible.
-            void load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType, StepNs::DataStoreClass& dataStore) const;
+            void load(size_t stepIndex, const StepNs::StepClass& step, const ConfigNs::DataSlot& outputSlot, StepNs::DataStoreClass& dataStore) const;
 
             // Supprime les checkpoints des steps d'index >= firstStepIndex (devenus périmés).
             void removeFrom(size_t firstStepIndex) const;

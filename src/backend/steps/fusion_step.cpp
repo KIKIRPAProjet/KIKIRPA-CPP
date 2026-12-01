@@ -303,7 +303,11 @@ namespace StepsNs {
         fs::path configuredDirectory = configuredOutputDirectory(configJson);
         if (configuredDirectory.empty() && dataStore && dataStore->has("tiles")) {
             const auto& tiles = dataStore->get<DataNs::TileList>("tiles");
-            if (!tiles.empty()) configuredDirectory = resolveOutputDirectory(configJson, tiles);
+            if (!tiles.empty()) {
+                configuredDirectory = resolveOutputDirectory(configJson, tiles);
+                // Avant le premier calcul, connaître le dossier ne signifie pas que la mosaïque existe déjà.
+                if (output.value.imagePath.empty() && !fs::exists(configuredDirectory / "mosaic_image.tif")) return Json();
+            }
         }
         const DataNs::Mosaic mosaic = configuredDirectory.empty() ? output.value
                                                                   : makeMosaicPaths(configuredDirectory, {});

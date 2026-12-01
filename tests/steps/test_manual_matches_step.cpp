@@ -292,7 +292,7 @@ TEST(ManualMatchesStep, ChangedCorrectionInvalidatesItsCheckpoint) {
     EXPECT_FALSE(checkpoint.valid(0, changedStep));
 
     StepNs::DataStoreClass restored;
-    checkpoint.load(0, step, "matches", "PairMatches", restored);
+    checkpoint.load(0, step, {"PairMatches", "matches"}, restored);
     EXPECT_NEAR(restored.get<std::vector<DataNs::PairMatches>>("matches").at(0).featureMatches.translationX,
                 TRUE_SHIFT_X, TOLERANCE);
 }

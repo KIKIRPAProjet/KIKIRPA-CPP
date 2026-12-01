@@ -160,8 +160,8 @@ namespace {
     }
 
     // Ajoute un entier au payload EXIF dans l'ordre des octets annoncé par son en-tête TIFF.
-    void appendExifInteger(std::vector<std::uint8_t>& payload, std::size_t byteCount, std::uint32_t value,
-                           bool littleEndian) {
+    void appendExifInteger(std::vector<std::uint8_t>& payload, std::size_t byteCount, bool littleEndian,
+                           std::uint32_t value) {
         for (std::size_t index = 0; index < byteCount; ++index) {
             const std::size_t shiftIndex = littleEndian ? index : byteCount - index - 1;
             payload.push_back(static_cast<std::uint8_t>(value >> (shiftIndex * BYTE_SHIFT)));
@@ -173,22 +173,22 @@ namespace {
         std::vector<std::uint8_t> payload{'E', 'x', 'i', 'f', 0, 0};
         payload.push_back(littleEndian ? 'I' : 'M');
         payload.push_back(littleEndian ? 'I' : 'M');
-        appendExifInteger(payload, 2, TEST_EXIF_TIFF_MAGIC, littleEndian);
-        appendExifInteger(payload, 4, TEST_EXIF_FIRST_IFD_OFFSET, littleEndian);
-        appendExifInteger(payload, 2, truncated ? 1 : 2, littleEndian);
+        appendExifInteger(payload, 2, littleEndian, TEST_EXIF_TIFF_MAGIC);
+        appendExifInteger(payload, 4, littleEndian, TEST_EXIF_FIRST_IFD_OFFSET);
+        appendExifInteger(payload, 2, littleEndian, truncated ? 1 : 2);
         if (truncated) return payload;
 
-        appendExifInteger(payload, 2, TEST_EXIF_ORIENTATION_TAG, littleEndian);
-        appendExifInteger(payload, 2, 3, littleEndian);
-        appendExifInteger(payload, 4, 1, littleEndian);
-        appendExifInteger(payload, 2, TEST_EXIF_ORIENTATION, littleEndian);
-        appendExifInteger(payload, 2, 0, littleEndian);
+        appendExifInteger(payload, 2, littleEndian, TEST_EXIF_ORIENTATION_TAG);
+        appendExifInteger(payload, 2, littleEndian, 3);
+        appendExifInteger(payload, 4, littleEndian, 1);
+        appendExifInteger(payload, 2, littleEndian, TEST_EXIF_ORIENTATION);
+        appendExifInteger(payload, 2, littleEndian, 0);
 
-        appendExifInteger(payload, 2, TEST_EXIF_MAKE_TAG, littleEndian);
-        appendExifInteger(payload, 2, 2, littleEndian);
-        appendExifInteger(payload, 4, 4, littleEndian);
+        appendExifInteger(payload, 2, littleEndian, TEST_EXIF_MAKE_TAG);
+        appendExifInteger(payload, 2, littleEndian, 2);
+        appendExifInteger(payload, 4, littleEndian, 4);
         payload.insert(payload.end(), {'K', 'I', 'K', 0});
-        appendExifInteger(payload, 4, 0, littleEndian);
+        appendExifInteger(payload, 4, littleEndian, 0);
         return payload;
     }
 
@@ -439,7 +439,7 @@ namespace {
         ASSERT_TRUE(checkpoint.valid(0, step));
 
         StepNs::DataStoreClass restoredStore;
-        checkpoint.load(0, step, "verificationReport", "VerificationReport", restoredStore);
+        checkpoint.load(0, step, {"VerificationReport", "verificationReport"}, restoredStore);
         EXPECT_EQ(
             restoredStore.get<DataNs::VerificationReport>("verificationReport").details,
             store.get<DataNs::VerificationReport>("verificationReport").details
