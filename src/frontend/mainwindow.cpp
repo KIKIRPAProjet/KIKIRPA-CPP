@@ -237,7 +237,8 @@ void MainWindow::setupPipelineConnections()
             });
     connect(pipelineRunner, &PipelineRunnerClass::mosaicFileReady,
         this, [this](const QString& imagePath) {
-            mosaicFilePath = imagePath;
+            if (!pipelineResultsStale)   // grille modifiée pendant le calcul : mosaïque périmée
+                mosaicFilePath = imagePath;
         });
 
     // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
@@ -279,6 +280,8 @@ void MainWindow::setupPipelineConnections()
             this, &MainWindow::applyPipelineResults);
     connect(pipelineRunner, &PipelineRunnerClass::mosaicReady,
             this, [this](const QImage &image) {
+                if (pipelineResultsStale)   // comme applyPipelineResults : pas de résultat d'une grille modifiée
+                    return;
                 if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
                     canvas->setMosaicPreview(image);
                     setMode(kModeExport); // Image finale : forcera l'affichage de l'image

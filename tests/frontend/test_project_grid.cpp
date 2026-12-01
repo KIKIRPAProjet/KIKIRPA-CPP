@@ -1,4 +1,5 @@
 #include "projectgrid.h"
+#include "frontendutils.h"
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
@@ -18,6 +19,15 @@ namespace {
 class ProjectGridTest : public ::testing::Test
 {
 protected:
+    // Cache du projet dans le dossier du test : la grille y cherche (et y préparerait) les pyramides.
+    void SetUp() override
+    {
+        ASSERT_TRUE(directory.isValid());
+        FrontendUtils::setProjectCacheDirectory(IONs::pathFromUtf8(directory.path().toStdString()) / "cache");
+    }
+
+    void TearDown() override { FrontendUtils::setProjectCacheDirectory({}); }
+
     void createCachedTiff(QString &path)
     {
         path = directory.filePath(QStringLiteral("tile.tif"));
@@ -27,7 +37,7 @@ protected:
         IONs::PyramidCacheEntry entry;
         std::string errorMessage;
         ASSERT_TRUE(IONs::preparePyramidCache(
-            source, IONs::pyramidCacheDirectory(source.parent_path()), entry, errorMessage))
+            source, IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory()), entry, errorMessage))
             << errorMessage;
     }
 
