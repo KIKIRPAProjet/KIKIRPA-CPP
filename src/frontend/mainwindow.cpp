@@ -158,6 +158,7 @@ void MainWindow::applyStyleSheet()
         "QTabWidget::pane { border:1px solid #424242; }"
         "QTabBar::tab { background:#303030; color:#aaa; padding:7px 12px; }"
         "QTabBar::tab:selected { background:#3b3b3b; color:white; border-bottom:2px solid #438bca; }"
+        "QTabBar::tab:disabled { background:#262626; color:#666; border-bottom:2px solid #262626; }"
         // Flèches de défilement des onglets (panneau étroit) : sans ces règles, le padding des QToolButton ne laisse
         // plus de place pour dessiner la flèche.
         "QTabBar::scroller { width:40px; }"
@@ -240,8 +241,7 @@ void MainWindow::setupPipelineConnections()
             });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         workspaceUI->progressBar()->setValue(0);
-        if (workspaceUI->logPanel())
-            workspaceUI->logPanel()->setVisible(true);
+        setLogVisible(true);
         sideBarVisible = true;
     });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
@@ -371,10 +371,9 @@ void MainWindow::setupMenuConnections()
             this, &MainWindow::requestRun);
     connect(menuBarManager, &MenuBarManager::comparisonRequested,
             pipelineRunner, &PipelineRunnerClass::showComparison);
-    connect(menuBarManager, &MenuBarManager::toggleLog, this, [this]() {
-        logVisible = !logVisible;
-        workspaceUI->logPanel()->setVisible(logVisible);
-    });
+    connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
+    connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
+            [this]() { setLogVisible(false); });
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
             tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
@@ -1263,6 +1262,14 @@ void MainWindow::removeCancelRunButton()
     workspaceUI->setCancelRunButton(nullptr);
 }
 
+void MainWindow::setLogVisible(bool visible)
+{
+    // Un changement explicite (menu, « − », lancement d'un calcul) annule la restauration attendue par Tab.
+    logHiddenByTab = false;
+    workspaceUI->logPanel()->setVisible(visible);
+    menuBarManager->setLogVisible(visible);
+}
+
 void MainWindow::updateStatus(const QString &message)
 {
     if (workspaceUI->statusLabel())
@@ -1281,7 +1288,16 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Tab) {
         setParametersVisible(!sideBarVisible);
-        workspaceUI->logPanel()->setVisible(sideBarVisible);
+
+        // Tab restaure uniquement un journal qu'il avait lui-même masqué.
+        if (!sideBarVisible) {
+            const bool logWasOpen = !workspaceUI->logPanel()->isHidden();
+            setLogVisible(false);
+            logHiddenByTab = logWasOpen;
+        }
+        else if (logHiddenByTab) {
+            setLogVisible(true);
+        }
         event->accept();
         return;
     }

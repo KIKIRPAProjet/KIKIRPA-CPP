@@ -92,6 +92,8 @@ private:
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
+    // Masque ou affiche le journal et garde son action de menu cohérente.
+    void setLogVisible(bool visible);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
@@ -120,8 +122,11 @@ private:
     int currentMode = 4;
     int zoomPercent = 100;
     bool sideBarVisible = true;
-    int m_parametersPanelWidth = 0;// Largeur conservée lors du masquage, pour cette session.
-    bool logVisible = false;
+    // Largeur conservée lors du masquage, pour cette session.
+    int m_parametersPanelWidth = 0;
+
+    // Vrai si Tab a masqué un journal ouvert.
+    bool logHiddenByTab = false;
     bool maskVisible = true;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;
