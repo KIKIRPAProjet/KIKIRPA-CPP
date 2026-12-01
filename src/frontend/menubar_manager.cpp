@@ -62,8 +62,8 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
+	auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+	auto *toggleSideBar = pannelMenu->addAction(tr("Panneau latéral"));
 	toggleSideBar->setCheckable(true);
 	toggleSideBar->setChecked(true);
     connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
