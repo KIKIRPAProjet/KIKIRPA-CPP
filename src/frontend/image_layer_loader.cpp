@@ -9,6 +9,7 @@
 #include <QDebug>
 #include <opencv2/core/mat.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
@@ -17,6 +18,22 @@
 #include <utility>
 
 namespace {
+// Mémoire gardée par les calques (comme le cache d'images du canvas) : la pyramide s'arrête au niveau 3, donc au-delà
+// chaque image lue est réduite. Le dessin la remet à la taille de son worldRect, qui ne change pas.
+constexpr double MAX_LAYER_BYTES = 256.0 * 1024 * 1024;
+constexpr double BYTES_PER_PIXEL = 3.0;   // matToQImage produit du RGB888
+
+// Facteur de réduction (1 : aucune) pour que toutes les tuiles lues au niveau tiennent dans MAX_LAYER_BYTES.
+double layerShrinkFactor(const DataNs::TileList& tiles, int level)
+{
+    double pixels = 0.0;
+    for (const auto& tile : tiles)
+        pixels += static_cast<double>(tile->getLevel(level).width) * tile->getLevel(level).height;
+    if (pixels <= 0.0)
+        return 1.0;
+    return std::min(1.0, std::sqrt(MAX_LAYER_BYTES / (pixels * BYTES_PER_PIXEL)));
+}
+
 QRectF layerWorldRect(const DataNs::TileClass& tile, const DataNs::TilePositionData& position, int level)
 {
     const double scale = std::ldexp(1.0, level);
@@ -92,6 +109,8 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
                                         std::to_string(position.tileId));
     }
 
+    // Niveau invalide : loadLowResolutionLayer le signale avec le contexte de la tuile.
+    const double shrink = (level >= 0 && level < DataNs::LEVEL_COUNT) ? layerShrinkFactor(tiles, level) : 1.0;
     QVector<ImageLayer> layers;
     QRectF worldBounds;
     for (const auto& tile : tiles) {
@@ -99,6 +118,8 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
         ImageLayer layer = loadLowResolutionLayer(*tile, position, level);
         if (bounds)
             worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
+        if (shrink < 1.0 && !layer.image.isNull())
+            layer.image = layer.image.scaled(layer.image.size() * shrink, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         if (!layer.image.isNull())
             layers.push_back(std::move(layer));
     }

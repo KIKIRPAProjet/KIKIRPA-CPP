@@ -16,7 +16,7 @@ target_compile_features(test_frontend_pipeline_worker PRIVATE cxx_std_17)
 # Une seule variable par ENVIRONMENT : dans les PROPERTIES de gtest_discover_tests, une liste « a;b » n'est pas
 # transmise de la même façon selon la version de CMake. QT_QPA_PLATFORM=offscreen est posé par le main du test
 # (qputenv), avant la création de la QApplication.
-gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES LABELS "integration" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_preview_benchmark test_preview_benchmark.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_preview_benchmark)

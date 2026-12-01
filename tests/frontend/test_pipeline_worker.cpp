@@ -4,6 +4,7 @@
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
 #include "artworkcanvas.h"
 #include "image_layer.h"
+#include "left_toolbar.h"
 #include "mainwindow.h"
 #include "pipeline_results.h"
 #include "pipeline_worker.h"
@@ -154,7 +155,7 @@ namespace {
     constexpr int CANVAS_GRAY = 0x48;
     constexpr int HALF_OPACITY = 50;
     constexpr int DOUBLE_ZOOM = 200;
-    constexpr int CROP_TOOL = 9;
+    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
 
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;

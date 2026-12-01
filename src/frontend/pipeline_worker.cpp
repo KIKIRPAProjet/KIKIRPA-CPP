@@ -379,9 +379,14 @@ QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
         if (positions.empty())
             return {};
         auto layers = buildImageLayers(tiles, positions, 3, &bounds);
+        // Une superposition incomplète montrerait une œuvre trouée sans le dire : Image finale affiche alors la
+        // mosaïque fusionnée, qui contient toutes les tuiles.
         if (layers.size() != static_cast<qsizetype>(tiles.size())) {
-            emit logMessageReceived(tr("Les tuiles en rotation sont omises de la superposition TIFF."),
+            emit logMessageReceived(tr("Superposition des tuiles indisponible (tuile en rotation) : "
+                                       "la mosaïque fusionnée est affichée."),
                                     QStringLiteral("warning"));
+            bounds = QRectF();
+            return {};
         }
         return layers;
     } catch (const std::exception& exception) {

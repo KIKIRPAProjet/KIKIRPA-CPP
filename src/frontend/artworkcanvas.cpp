@@ -1,5 +1,6 @@
 // src/frontend/artworkcanvas.cpp
 #include "artworkcanvas.h"
+#include "left_toolbar.h"
 
 #include <QApplication>
 #include <QEvent>
@@ -30,7 +31,7 @@ constexpr int MODE_SEAM = 3;
 constexpr int kModeExport = 4;   // Image finale
 
 // Index de l'outil de recadrage dans la barre latérale gauche.
-constexpr int kCropTool = 9;
+constexpr int kCropTool = LeftToolbar::kCropToolIndex;
 }
 
 ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
@@ -526,9 +527,9 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
             const QRect displayedRect = mosaicDisplayedRect();
             beginViewTransform();
             p.drawImage(QRectF(displayedRect), m_mosaicPreview);
-            // Mosaïque fusionnée demandée dans l'onglet Calques : la case « Lignes de couture » s'y applique aussi.
-            // Pas sur une image recadrée : les coutures sont dans le repère de la mosaïque entière.
-            if (fusedMosaicVisible && seamVisible && !cropping)
+            // Mosaïque fusionnée (demandée dans l'onglet Calques, ou faute de calques) : la case « Lignes de couture »
+            // s'y applique aussi. Pas sur une image recadrée : les coutures sont dans le repère de la mosaïque entière.
+            if (seamVisible && !cropping)
                 drawSeamOverlay(p, QRectF(displayedRect));
 
             // Surcouche interactive de recadrage si l'outil est sélectionné

@@ -11,7 +11,7 @@ class LeftToolbar : public QWidget
     Q_OBJECT
 public:
     // Index standard de l'outil de recadrage dans la barre d'outils.
-    static constexpr int kCropToolIndex = 9;
+    static constexpr int kCropToolIndex = 5;
 
     explicit LeftToolbar(QWidget *parent = nullptr);
 
