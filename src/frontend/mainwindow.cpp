@@ -51,8 +51,6 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QLineEdit>
-#include <QAbstractSpinBox>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
@@ -590,7 +588,6 @@ void MainWindow::invalidatePipelineResults()
 }
 
 void MainWindow::initializeNewProject(const QString &name, const QString &selectedTileDirectory,
-                                      const QString &selectedOutputDirectory,
                                       const QStringList &newTilePaths)
 {
     if (!confirmDiscardUnsavedChanges())
@@ -606,7 +603,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         top->setExportVisible(false);
     }
     projectName = name;
-    outputDirectory = selectedOutputDirectory;
+    outputDirectory.clear();
     projectPath.clear();
     projectCreated = true;
     projectGrid->createNewProject(selectedTileDirectory, newTilePaths);

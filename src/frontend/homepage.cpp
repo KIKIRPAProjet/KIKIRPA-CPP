@@ -21,7 +21,6 @@
 #include "frontendutils.h"
 
 #include <QDateTime>
-#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -250,12 +249,7 @@ void HomePage::createProject()
     if (!ok || name.isEmpty())
         return;
 
-    const QString selectedTileDirectory = QFileDialog::getExistingDirectory(
-        this, tr("Choisir le dossier de travail"));
-    if (selectedTileDirectory.isEmpty())
-        return;
-
-    emit projectCreationRequested(name, QString(), selectedTileDirectory, QStringList());
+    emit projectCreationRequested(name, QString(), QStringList());
 }
 
 void HomePage::openProject()

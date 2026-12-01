@@ -94,7 +94,6 @@ private:
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
-                              const QString &selectedOutputDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
     void openCurrentProjectFromHome();

@@ -226,7 +226,7 @@ void GridTab::setupConnections()
     connect(m_addTileButton, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Choisir une tuile pour la case"), QString(),
-            tr("Images TIFF (*.tif *.tiff);;Tous les fichiers (*)"));
+            tr("Images TIFF (*.tif *.tiff)"));
         if (!path.isEmpty())
             m_projectGrid->addTileToSelectedCell(path);
     });
