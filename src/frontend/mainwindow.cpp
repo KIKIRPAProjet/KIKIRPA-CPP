@@ -1291,9 +1291,12 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
 
         // Tab restaure uniquement un journal qu'il avait lui-même masqué.
         if (!sideBarVisible) {
-            const bool logWasOpen = !workspaceUI->logPanel()->isHidden();
-            setLogVisible(false);
-            logHiddenByTab = logWasOpen;
+            // Conserver une restauration en attente si le journal
+            // est déjà masqué par un précédent appui sur Tab.
+            if (!workspaceUI->logPanel()->isHidden()) {
+                setLogVisible(false);
+                logHiddenByTab = true;
+            }
         }
         else if (logHiddenByTab) {
             setLogVisible(true);
