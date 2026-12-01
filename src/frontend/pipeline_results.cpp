@@ -1,6 +1,7 @@
 // src/frontend/pipeline_results.cpp
 #include "pipeline_results.h"
 
+#include "core/data/mosaic_corners.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -19,7 +20,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -269,6 +269,14 @@ namespace FrontendNs {
             lines.append(line);
         }
 
+        void addScaledPolygon(QPainterPath &path, const std::vector<cv::Point> &contour, double scale) {
+            if (contour.size() < 2) return;
+            QPolygonF polygon;
+            for (const cv::Point &point : contour) polygon << QPointF(point.x * scale, point.y * scale);
+            if (polygon.front() != polygon.back()) polygon << polygon.front();
+            path.addPolygon(polygon);
+        }
+
     }
 
     QVector<ResultTile> buildResultTiles(const DataNs::TileList &tiles) {
@@ -432,6 +440,46 @@ namespace FrontendNs {
             if (!graph.edges[edgeIndex].used)
                 appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), seams.lines);
         return seams;
+    }
+
+    void attachMosaicPositions(QVector<ResultTile> &tiles, const std::vector<DataNs::TilePositionData> &positions,
+                               double previewScale) {
+        if (tiles.isEmpty() || positions.empty() || !(previewScale > 0.0)) return;
+        std::map<int, cv::Point2d> positionById;
+        for (const DataNs::TilePositionData &entry : positions) positionById[entry.tileId] = entry.position;
+        std::vector<cv::Point2d> rawPositions;
+        std::vector<int> tileIndices;
+        for (int i = 0; i < tiles.size(); ++i) {
+            const auto found = positionById.find(tiles[i].id);
+            if (found == positionById.end()) continue;
+            rawPositions.push_back(found->second);
+            tileIndices.push_back(i);
+        }
+        if (rawPositions.empty()) return;
+        const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(rawPositions);
+        for (std::size_t k = 0; k < tileIndices.size(); ++k) {
+            ResultTile &tile = tiles[tileIndices[k]];
+            tile.mosaicRect = QRectF(corners[k].x * previewScale, corners[k].y * previewScale,
+                                     tile.size.width() * previewScale, tile.size.height() * previewScale);
+        }
+    }
+
+    void attachTileTerritories(QVector<ResultTile> &tiles, const std::vector<DataNs::TileTerritory> &territories,
+                               double previewScale) {
+        if (tiles.isEmpty() || territories.empty() || !(previewScale > 0.0)) return;
+        for (ResultTile &tile : tiles) {
+            tile.hasTerritory = true;
+            tile.territoryClip = QPainterPath();
+        }
+        for (const DataNs::TileTerritory &territory : territories) {
+            if (territory.tileIndex < 0 || territory.tileIndex >= tiles.size()) continue;
+            QPainterPath clip;
+            clip.setFillRule(Qt::OddEvenFill);
+            for (const auto &polygon : territory.polygons) addScaledPolygon(clip, polygon, previewScale);
+            for (const auto &polygonHoles : territory.holes)
+                for (const auto &hole : polygonHoles) addScaledPolygon(clip, hole, previewScale);
+            tiles[territory.tileIndex].territoryClip = std::move(clip);
+        }
     }
 
 }

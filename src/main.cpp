@@ -8,6 +8,7 @@
 #include <QtCore/QString>
 #include <QtCore/qtimer.h>
 #include <QtGui/QIcon>
+#include <QtGui/QImageReader>
 #include <QtWidgets/QApplication>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -273,6 +274,8 @@ namespace {
         QApplication::setOrganizationName(QStringLiteral("KIK-IRPA")); // NOLINT(misc-include-cleaner)
         // Icône de toutes les fenêtres (barre de titre, barre des tâches, Alt+Tab) ; resources/resources.qrc.
         QApplication::setWindowIcon(QIcon(QStringLiteral(":/logo/logo.png"))); // NOLINT(misc-include-cleaner)
+        // Les tuiles haute résolution du KIK-IRPA (ex. 100 Mpx 16 bits, ~770 Mio en RGBX64) dépassent le plafond Qt de 256 Mio.
+        QImageReader::setAllocationLimit(0); // NOLINT(misc-include-cleaner)
 
         MainWindow window;
         window.show();

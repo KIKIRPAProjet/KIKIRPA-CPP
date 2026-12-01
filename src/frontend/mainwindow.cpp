@@ -818,6 +818,11 @@ void MainWindow::setMode(int mode)
         QStringLiteral("pairOverlayButton"))) {
         overlayBtn->setVisible(isPairMode);
     }
+    const bool isSeamOrAssembly = (currentMode == 4 || currentMode == 5);
+    if (auto *provenanceBtn = workspaceUI->workspace()->findChild<QWidget *>(
+            QStringLiteral("tileProvenanceButton"))) {
+        provenanceBtn->setVisible(isSeamOrAssembly);
+    }
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
     // Boutons d'export et de recadrage uniquement en mode Image finale (kModeExport)

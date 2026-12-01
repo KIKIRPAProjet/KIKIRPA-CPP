@@ -55,6 +55,25 @@ const QColor OVERLAP_FILL(251, 191, 36, 22);
 const QColor POINT_RING(0, 0, 0, 110);               // fin cerne sombre : le point reste visible sur fond clair
 const QColor LABEL_COLOR(168, 168, 168);
 const QColor SELECTED_LABEL_COLOR(255, 255, 255);
+constexpr int PROVENANCE_HUE_START = 25;
+constexpr int PROVENANCE_HUE_STEP = 115;
+constexpr int PROVENANCE_HUE_RANGE = 295;   // évite le rouge/rose (320°-20°) réservé à la seamline
+constexpr int PROVENANCE_SATURATION = 205;
+constexpr int PROVENANCE_VALUE = 235;
+constexpr int PROVENANCE_ALPHA = 90;
+
+QColor tileProvenanceColor(int index)
+{
+    const int hue = PROVENANCE_HUE_START + ((index * PROVENANCE_HUE_STEP) % PROVENANCE_HUE_RANGE);
+    return QColor::fromHsv(hue, PROVENANCE_SATURATION, PROVENANCE_VALUE, PROVENANCE_ALPHA);
+}
+
+void fillTileProvenance(QPainter &p, const QPainterPath &clip, const QRectF &tileRect, int index)
+{
+    const QColor tint = tileProvenanceColor(index);
+    if (!clip.isEmpty()) p.fillPath(clip, tint);
+    else p.fillRect(tileRect, tint);
+}
 
 void strokePath(QPainter &p, const QPainterPath &path, const QColor &color, qreal width,
                 Qt::PenStyle style = Qt::SolidLine)
@@ -67,7 +86,7 @@ void strokePath(QPainter &p, const QPainterPath &path, const QColor &color, qrea
 }
 
 // Côté d'aperçu à lire pour le rectangle r dessiné avec ce facteur d'écran (zoom de la vue × densité de l'écran).
-int previewBucket(const QRect &r, qreal screenScale)
+int previewBucket(const QRectF &r, qreal screenScale)
 {
     const int needed = qCeil(qMax(r.width(), r.height()) * screenScale);
     int bucket = kPreviewMinDimension;
@@ -296,18 +315,38 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
+{
+    if (!tileProvenanceVisible || m_resultTiles.isEmpty() || imageRect.isEmpty()) return;
+    const QTransform world = p.worldTransform();
+    const QRectF viewport(rect());
+    for (int index = 0; index < m_resultTiles.size(); ++index) {
+        const ResultTile &tile = m_resultTiles.at(index);
+        if (tile.mosaicRect.isEmpty()) continue;
+        if (tile.hasTerritory && tile.territoryClip.isEmpty()) continue;
+        const QRectF tileRect = toScreen.mapRect(tile.mosaicRect);
+        if (!world.mapRect(tileRect).intersects(viewport)) continue;
+        const QPainterPath clip = tile.territoryClip.isEmpty() ? QPainterPath() : toScreen.map(tile.territoryClip);
+        fillTileProvenance(p, clip, tileRect, index);
+    }
+}
+
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
-    if (m_mosaicPreview.isNull())
+    const QImage &preview = m_originalMosaicPreview.isNull() ? m_mosaicPreview : m_originalMosaicPreview;
+    if (preview.isNull())
         return false;
     const QRect target = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    // Réduction en conservant le ratio, puis dessin centré à la taille obtenue.
-    // (drawImage(target, ...) ré-étirerait l'image pour remplir tout le rectangle.)
-    const QImage fitted = m_mosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    const QPoint topLeft(target.left() + (target.width() - fitted.width()) / 2,
-                         target.top() + (target.height() - fitted.height()) / 2);
-    p.drawImage(topLeft, fitted);
-    if (withSeams) drawSeamLines(p, QRectF(topLeft, fitted.size()), m_seamLines);
+    const QSizeF fittedSize = QSizeF(preview.size()).scaled(target.size(), Qt::KeepAspectRatio);
+    const QPointF topLeft(target.left() + (target.width() - fittedSize.width()) / 2.0,
+                          target.top() + (target.height() - fittedSize.height()) / 2.0);
+    const QRectF imageRect(topLeft, fittedSize);
+    p.drawImage(imageRect, preview);
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
+    toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
+    drawMosaicTiles(p, imageRect, toScreen);
+    if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
     return true;
 }
 
@@ -692,7 +731,7 @@ void ArtworkCanvas::drawPainting(QPainter &p, const QRect &r)
     p.drawRect(r);
 }
 
-void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path,
+void ArtworkCanvas::drawPhoto(QPainter &p, const QRectF &r, const QString &path,
                               int rotation, bool flipped)
 {
         // Taille à lire : celle qui sera vraiment affichée, zoom de la vue et densité de l'écran compris.
@@ -723,13 +762,13 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path,
         return;
     }
 
-    const QSize targetSize = image.size().scaled(r.size(), Qt::KeepAspectRatio);
-    const QRect targetRect(r.left() + (r.width() - targetSize.width()) / 2,
-                           r.top() + (r.height() - targetSize.height()) / 2,
-                           targetSize.width(), targetSize.height());
+    const QSizeF targetSize = QSizeF(image.size()).scaled(r.size(), Qt::KeepAspectRatio);
+    const QRectF targetRect(r.left() + (r.width() - targetSize.width()) / 2.0,
+                            r.top() + (r.height() - targetSize.height()) / 2.0,
+                            targetSize.width(), targetSize.height());
 
     p.save();
-    p.setClipRect(r);
+    p.setClipRect(r, p.hasClipping() ? Qt::IntersectClip : Qt::ReplaceClip);
     p.drawImage(targetRect, image);
     p.restore();
 }

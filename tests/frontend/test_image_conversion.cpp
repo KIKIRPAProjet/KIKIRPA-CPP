@@ -15,6 +15,7 @@
 
 #include <QColor>
 #include <QImage>
+#include <QImageReader>
 #include <QSize>
 #include <QString>
 #include <QTemporaryDir>
@@ -90,4 +91,21 @@ TEST(ImageConversionTest, PyramidalPreviewKeepsTheRgbOfTheCache) {
 
     ASSERT_FALSE(preview.isNull());
     EXPECT_EQ(preview.pixelColor(0, 0), QColor(RED_LEVEL, GREEN_LEVEL, BLUE_LEVEL));
+}
+
+TEST(ImageConversionTest, ReadPreviewImageLiftsQtAllocationLimit) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString imagePath = directory.filePath(QStringLiteral("large.png"));
+
+    QImage source(1024, 512, QImage::Format_RGB32);
+    source.fill(QColor(RED_LEVEL, GREEN_LEVEL, BLUE_LEVEL));
+    ASSERT_TRUE(source.save(imagePath));
+
+    QImageReader::setAllocationLimit(1);
+    const QImage preview = readPreviewImage(imagePath, QSize(128, 128));
+
+    ASSERT_FALSE(preview.isNull());
+    EXPECT_EQ(preview.size(), QSize(128, 64));
+    EXPECT_EQ(QImageReader::allocationLimit(), 0);
 }

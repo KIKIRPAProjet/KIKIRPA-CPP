@@ -64,6 +64,8 @@ public:
         update();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture dans les modes Assemblage et Export
+    void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
+    bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
     void setPairOverlayMode(bool enabled); //superposer les deux tuiles (différence) en vue Paire
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
@@ -131,10 +133,11 @@ private:
     void drawEmptyState(QPainter &p);
     void drawGrid(QPainter &p);
     void drawPainting(QPainter &p, const QRect &r);
-    void drawPhoto(QPainter &p, const QRect &r, const QString &path,
+    void drawPhoto(QPainter &p, const QRectF &r, const QString &path,
                    int rotation = 0, bool flipped = false);
     // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
@@ -185,6 +188,7 @@ private:
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
     bool seamVisible = true;
+    bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
     bool m_pairIsolated = false;

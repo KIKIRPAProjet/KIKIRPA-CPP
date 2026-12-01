@@ -191,6 +191,42 @@ TEST(PipelineResultsTest, ResultTilesKeepIdsSizesAndGridCells) {
     EXPECT_EQ(resultTiles.at(2).name, QStringLiteral("photo_2"));
 }
 
+// Les positions absolues et territoires sont ramenés dans le repère de l'aperçu, trous compris.
+TEST(PipelineResultsTest, AttachMosaicPositionsAndTerritoriesMapsTilesToPreviewFrame) {
+    constexpr double PREVIEW_SCALE = 0.5;
+    constexpr double NEGATIVE_X = -100.0;
+    constexpr double POSITIVE_X = 220.0;
+    constexpr double POSITIVE_Y = 40.0;
+    constexpr int OUTER_SIZE = 200;
+    constexpr int HOLE_MIN = 60;
+    constexpr int HOLE_MAX = 140;
+    constexpr double INSIDE_X = 20.0;
+    constexpr double HOLE_CENTER_X = 50.0;
+
+    auto resultTiles = FrontendNs::buildResultTiles(makeTiles());
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {NEGATIVE_X, 0.0}, 0.0},
+        {1, {POSITIVE_X, POSITIVE_Y}, 0.0},
+        {2, {0.0, 0.0}, 0.0},
+    };
+    FrontendNs::attachMosaicPositions(resultTiles, positions, PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(0).mosaicRect.left(), 0.0);
+    EXPECT_DOUBLE_EQ(resultTiles.at(0).mosaicRect.width(), TILE_WIDTH * PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(1).mosaicRect.left(), (POSITIVE_X - NEGATIVE_X) * PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(1).mosaicRect.top(), POSITIVE_Y * PREVIEW_SCALE);
+
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0,
+         {{{0, 0}, {OUTER_SIZE, 0}, {OUTER_SIZE, OUTER_SIZE}, {0, OUTER_SIZE}}},
+         {{{{HOLE_MIN, HOLE_MIN}, {HOLE_MAX, HOLE_MIN}, {HOLE_MAX, HOLE_MAX}, {HOLE_MIN, HOLE_MAX}}}}}};
+    FrontendNs::attachTileTerritories(resultTiles, territories, PREVIEW_SCALE);
+    EXPECT_TRUE(resultTiles.at(0).hasTerritory);
+    EXPECT_TRUE(resultTiles.at(0).territoryClip.contains(QPointF(INSIDE_X, INSIDE_X)));
+    EXPECT_FALSE(resultTiles.at(0).territoryClip.contains(QPointF(HOLE_CENTER_X, HOLE_CENTER_X)));
+    EXPECT_TRUE(resultTiles.at(1).hasTerritory);
+    EXPECT_TRUE(resultTiles.at(1).territoryClip.isEmpty());
+}
+
 // La zone estimée par overlap-estimation est recopiée dans la paire, même en échec : on voit où elle a été cherchée.
 TEST(PipelineResultsTest, OverlapEstimateIsAttachedToItsPair) {
     auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
