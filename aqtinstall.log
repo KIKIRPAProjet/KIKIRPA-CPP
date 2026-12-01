@@ -1,0 +1,14 @@
+2026-11-20 11:53:15,771 - aqt.main - INFO - installer 23772 aqtinstall(aqt) v3.3.0 on Python 3.11.0b4 [CPython MSC v.1932 64 bit (AMD64)]
+2026-11-20 11:53:15,771 - aqt.helper - DEBUG - helper 23772 Attempt to download checksum at https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/Updates.xml.sha256
+2026-11-20 11:53:17,150 - aqt.helper - DEBUG - helper 23772 Attempt to download checksum at https://download.qt.io/online/qtsdkrepository/windows_x86/extensions/qtwebengine/683/msvc2022_64/Updates.xml.sha256
+2026-11-20 11:53:17,984 - aqt.archives - INFO - archives 23772 Found extension qtwebengine
+2026-11-20 11:53:18,000 - aqt.helper - DEBUG - helper 23772 Attempt to download checksum at https://download.qt.io/online/qtsdkrepository/windows_x86/extensions/qtpdf/683/msvc2022_64/Updates.xml.sha256
+2026-11-20 11:53:18,677 - aqt.archives - INFO - archives 23772 Found extension qtpdf
+2026-11-20 11:53:20,991 - aqt.helper - DEBUG - helper 30716 Attempt to download checksum at https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/qt.qt6.683.addons.qtimageformats.win64_msvc2022_64/6.8.3-0-202503201308qtimageformats-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z.sha256
+2026-11-20 11:53:21,344 - aqt.helper - INFO - helper 30716 Downloading qtimageformats...
+2026-11-20 11:53:21,346 - aqt.installer - DEBUG - installer 30716 Download URL: https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/qt.qt6.683.addons.qtimageformats.win64_msvc2022_64/6.8.3-0-202503201308qtimageformats-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z
+2026-11-20 11:53:21,688 - aqt.helper - DEBUG - helper 30716 Asked to redirect(302) to: https://mirrors.20i.com/pub/qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/qt.qt6.683.addons.qtimageformats.win64_msvc2022_64/6.8.3-0-202503201308qtimageformats-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z
+2026-11-20 11:53:21,688 - aqt.helper - INFO - helper 30716 Redirected: mirrors.20i.com
+2026-11-20 11:53:22,925 - aqt.installer - INFO - installer 30716 Finished installation of qtimageformats-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z in 1.93759570
+2026-11-20 11:53:23,148 - aqt.main - INFO - installer 23772 Finished installation
+2026-11-20 11:53:23,148 - aqt.main - INFO - installer 23772 Time elapsed: 7.37597880 second
