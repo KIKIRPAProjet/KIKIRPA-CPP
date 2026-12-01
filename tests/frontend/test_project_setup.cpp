@@ -198,11 +198,18 @@ std::vector<std::string> stepNames(const FrontendNs::Json &script) {
   return names;
 }
 
-// Les méthodes par défaut donnent le même script qu'avant leur ajout.
-TEST_F(ProjectSetupTestClass, DefaultChoicesKeepThePreviousPipeline) {
-  const std::vector<std::string> expected{"import", "phase-correlation", "absolute-pos", "intensity-correction",
-                                          "graphcut", "fusion", "export"};
+// Par défaut, le recouvrement est mesuré (#258) ; « Réglage de la grille » redonne le script d'avant les méthodes.
+TEST_F(ProjectSetupTestClass, DefaultChoicesMeasureTheOverlap) {
+  const std::vector<std::string> expected{"import", "overlap-estimation", "phase-correlation", "absolute-pos",
+                                          "intensity-correction", "graphcut", "fusion", "export"};
   EXPECT_EQ(stepNames(model.createBackendScript()), expected);
+
+  FrontendNs::ProjectSetup setup = model.getSetup();
+  setup.pipelineChoices.estimateOverlap = false;
+  model.setSetup(setup);
+  const std::vector<std::string> gridOverlap{"import", "phase-correlation", "absolute-pos", "intensity-correction",
+                                             "graphcut", "fusion", "export"};
+  EXPECT_EQ(stepNames(model.createBackendScript()), gridOverlap);
 }
 
 // Recouvrement réel et SIFT (avec son Vote 2D automatique) : les étapes sont ajoutées à leur place, et le backend
@@ -235,7 +242,7 @@ TEST_F(ProjectSetupTestClass, PassesBothOverlapsAndRailMarginToPhaseCorrelation)
 
   const FrontendNs::Json script = model.createBackendScript();
   EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
-  const FrontendNs::Json &phaseStep = script.at("pipeline").at("steps").at(1);
+  const FrontendNs::Json &phaseStep = script.at("pipeline").at("steps").at(2);
   ASSERT_EQ(phaseStep.at("name"), "phase-correlation");
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.21);
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "verticalOverlap"), 0.26);
@@ -287,10 +294,10 @@ TEST_F(ProjectSetupTestClass, LightGlueGetsVote2DAndTheBuildModel) {
   model.setSetup(setup);
 
   const FrontendNs::Json script = model.createBackendScript();
-  const std::vector<std::string> expected{"import", "lightglue", "vote-2d", "absolute-pos",
+  const std::vector<std::string> expected{"import", "overlap-estimation", "lightglue", "vote-2d", "absolute-pos",
                                           "intensity-correction", "graphcut", "fusion", "export"};
   EXPECT_EQ(stepNames(script), expected);
-  EXPECT_EQ(parameterValue(script.at("pipeline").at("steps").at(1), "modelPath"), FrontendNs::LIGHTGLUE_MODEL_PATH);
+  EXPECT_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "modelPath"), FrontendNs::LIGHTGLUE_MODEL_PATH);
 }
 
 // Corrections manuelles (onglet Paire) : manual-matches est ajouté après l'appariement, avant le positionnement, avec
@@ -301,10 +308,10 @@ TEST_F(ProjectSetupTestClass, ManualCorrectionsAddManualMatchesBeforePositioning
   model.setSetup(setup);
 
   const FrontendNs::Json script = model.createBackendScript();
-  const std::vector<std::string> expected{"import", "phase-correlation", "manual-matches", "absolute-pos",
-                                          "intensity-correction", "graphcut", "fusion", "export"};
+  const std::vector<std::string> expected{"import", "overlap-estimation", "phase-correlation", "manual-matches",
+                                          "absolute-pos", "intensity-correction", "graphcut", "fusion", "export"};
   EXPECT_EQ(stepNames(script), expected);
-  const FrontendNs::Json &corrections = parameterValue(script.at("pipeline").at("steps").at(2), "corrections");
+  const FrontendNs::Json &corrections = parameterValue(script.at("pipeline").at("steps").at(3), "corrections");
   ASSERT_EQ(corrections.size(), 1U);
   EXPECT_EQ(corrections.at(0).at("tileIdB"), 1);
   EXPECT_EQ(corrections.at(0).at("pointsInA"), FrontendNs::Json::parse("[[500.0, 40.0]]"));
@@ -317,8 +324,8 @@ TEST_F(ProjectSetupTestClass, DynamicProgrammingReplacesGraphCut) {
   model.setSetup(setup);
 
   const FrontendNs::Json script = model.createBackendScript();
-  const std::vector<std::string> expected{"import", "phase-correlation", "absolute-pos", "intensity-correction",
-                                          "dynamic-programming-dijkstra", "fusion", "export"};
+  const std::vector<std::string> expected{"import", "overlap-estimation", "phase-correlation", "absolute-pos",
+                                          "intensity-correction", "dynamic-programming-dijkstra", "fusion", "export"};
   EXPECT_EQ(stepNames(script), expected);
   EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
 }
@@ -331,7 +338,7 @@ TEST_F(ProjectSetupTestClass, LightGlueUsesTheModelPathOfTheSetup) {
   model.setSetup(setup);
 
   const FrontendNs::Json script = model.createBackendScript();
-  const fs::path written(parameterValue(script.at("pipeline").at("steps").at(1), "modelPath").get<std::string>());
+  const fs::path written(parameterValue(script.at("pipeline").at("steps").at(2), "modelPath").get<std::string>());
   EXPECT_TRUE(written.is_absolute());
   EXPECT_EQ(written, setup.lightGlueModelPath);
 }
