@@ -34,6 +34,8 @@
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "alignment_tab.h"
+#include "assembly_tab.h"
+#include "project_onboarding_panel.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
 #include "workspace_status_bar.h"
@@ -210,12 +212,19 @@ void MainWindow::setupProjectGridConnections()
             this, &MainWindow::updateStatus);
     connect(projectGrid, &ProjectGrid::pyramidProgressChanged,
         this, [this](const QString& message, int percentage) {
+            if (ProjectOnboardingPanel *onboarding = workspaceUI->onboardingPanel())
+                onboarding->setPyramidProgress(message, percentage);
+
             // Le pipeline garde la priorité sur la barre commune.
             if (pipelineRunner->isRunning())
                 return;
 
             updateProgress(message, percentage);
         });
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
+        if (ProjectOnboardingPanel *onboarding = workspaceUI->onboardingPanel())
+            onboarding->updateProjectState(projectGrid->state(), projectGrid->isGeneratingPyramids());
+    });
     connect(projectGrid, &ProjectGrid::logRequested,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(projectGrid, &ProjectGrid::tilesImported,
@@ -381,6 +390,29 @@ void MainWindow::setupPageConnections()
         menuBar()->setVisible(index != 0);
         statusBar()->setVisible(index != 0);
     });
+    if (ProjectOnboardingPanel *onboarding = workspaceUI->onboardingPanel()) {
+        connect(onboarding, &ProjectOnboardingPanel::openGridRequested, this, [this]() {
+            setMode(1);
+        });
+        connect(onboarding, &ProjectOnboardingPanel::stageGuideHovered, this, [this](int stageIndex) {
+            if (RightPanel *right = workspaceUI->rightPanel()) {
+                if (AssemblyTab *assembly = right->assemblyTab())
+                    assembly->highlightStage(stageIndex);
+            }
+        });
+        connect(onboarding, &ProjectOnboardingPanel::stageGuideClicked, this, [this](int stageIndex) {
+            sideBarVisible = true;
+            refreshRightPanelVisibility();
+            if (QTabWidget *tabs = workspaceUI->rightTabs()) {
+                if (tabs->count() > 1 && tabs->isTabVisible(1))
+                    tabs->setCurrentIndex(1);
+            }
+            if (RightPanel *right = workspaceUI->rightPanel()) {
+                if (AssemblyTab *assembly = right->assemblyTab())
+                    assembly->highlightStage(stageIndex);
+            }
+        });
+    }
     menuBar()->setVisible(false);
     statusBar()->setVisible(false);
 }
@@ -857,9 +889,11 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
-        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Tuiles -> Grille et Chaîne,
-        // Alignement -> Paire, Image finale -> Calques. Projet et Ligne de couture n'ont pas de panneau de droite.
+        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Projet -> Chaîne, Tuiles -> Grille et Chaîne,
+        // Alignement -> Paire, Image finale -> Calques. Ligne de couture n'a pas de panneau de droite.
         const auto isShown = [this](int index) {
+            if (currentMode == 0)
+                return index == 1;
             if (currentMode == 1)
                 return index == 0 || index == 1;
             if (currentMode == kModeAlignment)
@@ -914,6 +948,8 @@ void MainWindow::setMode(int mode)
         QStringLiteral("pairOverlayButton"))) {
         overlayBtn->setVisible(isPairMode);
     }
+    if (currentMode != 0 && workspaceUI->rightPanel() && workspaceUI->rightPanel()->assemblyTab())
+        workspaceUI->rightPanel()->assemblyTab()->highlightStage(-1);
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
     // Boutons d'export et de recadrage uniquement en mode Image finale (kModeExport)

@@ -21,6 +21,7 @@
 #include <QSignalBlocker>
 #include <QStandardItemModel>
 #include <QVariant>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 
 namespace {
@@ -94,6 +95,33 @@ AssemblyTab::AssemblyTab(MainWindow *mainWindow, ProjectGrid *projectGrid, QWidg
     chainLayout->addSpacing(12);
     setupStepList(chainLayout);
     chainLayout->addStretch(1);
+
+    m_highlightAnim = new QVariantAnimation(this);
+    m_highlightAnim->setDuration(750);
+    m_highlightAnim->setLoopCount(-1);
+    m_highlightAnim->setStartValue(0.0);
+    m_highlightAnim->setKeyValueAt(0.5, 1.0);
+    m_highlightAnim->setEndValue(0.0);
+    connect(m_highlightAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) {
+        const double t = value.toDouble();
+        const QList<QComboBox *> stages = {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo};
+        if (m_highlightedStage < 0 || m_highlightedStage >= stages.size())
+            return;
+        QComboBox *target = stages.at(m_highlightedStage);
+        if (!target)
+            return;
+        const QColor borderColor = QColor::fromRgbF(
+            0.29 + 0.25 * t,
+            0.61 + 0.21 * t,
+            0.92 + 0.08 * t);
+        const QColor bgColor = QColor::fromRgbF(
+            0.17 + 0.06 * t,
+            0.26 + 0.09 * t,
+            0.35 + 0.12 * t);
+        target->setStyleSheet(QStringLiteral(
+            "QComboBox { border:1px solid %1; background:%2; color:#ffffff; }")
+                                  .arg(borderColor.name(), bgColor.name()));
+    });
 
     updateChoices(m_projectGrid->state().pipelineChoices);
 }
@@ -254,6 +282,33 @@ void AssemblyTab::refreshStepList(const FrontendNs::PipelineChoices &choices)
         height += m_stepList->sizeHintForRow(row);
     m_stepList->setFixedHeight(height + 4);
     setActiveStep(m_activeStep);
+}
+
+void AssemblyTab::highlightStage(int stageIndex)
+{
+    const QList<QComboBox *> stages = {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo};
+    m_highlightedStage = (stageIndex >= 0 && stageIndex < stages.size()) ? stageIndex : -1;
+
+    for (int i = 0; i < stages.size(); ++i) {
+        QComboBox *combo = stages.at(i);
+        if (!combo)
+            continue;
+        const bool active = (i == m_highlightedStage);
+        if (auto *rowLabel = qobject_cast<QLabel *>(m_methodsForm->labelForField(combo))) {
+            rowLabel->setStyleSheet(active
+                                        ? QStringLiteral("color:#8ec8ff; font-weight:600;")
+                                        : QString());
+        }
+        if (!active)
+            combo->setStyleSheet(QString());
+    }
+
+    if (m_highlightedStage >= 0) {
+        if (m_highlightAnim && m_highlightAnim->state() != QAbstractAnimation::Running)
+            m_highlightAnim->start();
+    } else if (m_highlightAnim) {
+        m_highlightAnim->stop();
+    }
 }
 
 void AssemblyTab::setActiveStep(int stepNumber)

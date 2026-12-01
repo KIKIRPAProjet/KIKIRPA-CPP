@@ -97,6 +97,11 @@ QWidget *WorkspaceUI::projectInfoPanel() const
     return m_centerArea ? m_centerArea->projectInfoPanel() : nullptr;
 }
 
+ProjectOnboardingPanel *WorkspaceUI::onboardingPanel() const
+{
+    return m_centerArea ? m_centerArea->onboardingPanel() : nullptr;
+}
+
 QLabel *WorkspaceUI::zoomLabel() const
 {
     return m_centerArea ? m_centerArea->zoomLabel() : nullptr;
@@ -164,7 +169,8 @@ void WorkspaceUI::setImageLayers(const QVector<ImageLayer> &layers, const QRectF
 void WorkspaceUI::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
 {
     if (m_centerArea) {
-        m_centerArea->updateProjectInfo(projectName, gridState);
+        const bool generating = m_projectGrid && m_projectGrid->isGeneratingPyramids();
+        m_centerArea->updateProjectInfo(projectName, gridState, generating);
     }
 
     if (m_topToolbars) {

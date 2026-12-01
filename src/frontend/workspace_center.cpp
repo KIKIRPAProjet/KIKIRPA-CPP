@@ -3,17 +3,20 @@
 #include "mainwindow.h"
 #include "frontendutils.h"
 #include "artworkcanvas.h"
+#include "project_onboarding_panel.h"
 
 #include <algorithm>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
+#include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QMessageBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QScrollArea>
 #include <QSignalBlocker>
 
 WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
@@ -32,20 +35,25 @@ WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
 
 void WorkspaceCenter::createProjectMode()
 {
-    m_projectInfoPanel = new QWidget(this);
-    auto *projectInfoLayout = new QVBoxLayout(m_projectInfoPanel);
-    projectInfoLayout->setContentsMargins(32, 32, 32, 32);
-    projectInfoLayout->setSpacing(14);
+    auto *scrollArea = new QScrollArea(this);
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
+    m_projectInfoPanel = scrollArea;
 
-    auto *projectInfoTitle = new QLabel(tr("Informations du projet"), m_projectInfoPanel);
+    auto *content = new QWidget(scrollArea);
+    auto *projectInfoLayout = new QVBoxLayout(content);
+    projectInfoLayout->setContentsMargins(28, 24, 28, 24);
+    projectInfoLayout->setSpacing(12);
+
+    auto *projectInfoTitle = new QLabel(tr("Informations du projet"), content);
     projectInfoTitle->setStyleSheet(QStringLiteral("font-size:18px;font-weight:600;"));
     projectInfoLayout->addWidget(projectInfoTitle);
 
     auto *projectNameForm = new QFormLayout;
-    m_projectNameEdit = new QLineEdit(m_projectInfoPanel);
+    m_projectNameEdit = new QLineEdit(content);
     m_projectNameEdit->setObjectName(QStringLiteral("projectNameEdit"));
 
-    auto *renameProject = FrontendUtils::makeButton(tr("Renommer"), m_projectInfoPanel);
+    auto *renameProject = FrontendUtils::makeButton(tr("Renommer"), content);
     renameProject->setEnabled(false);
     auto *projectNameRow = new QHBoxLayout;
     projectNameRow->addWidget(m_projectNameEdit, 1);
@@ -78,15 +86,18 @@ void WorkspaceCenter::createProjectMode()
 
     projectInfoLayout->addLayout(projectNameForm);
 
-    m_projectFolderLabel = FrontendUtils::mutedLabel(QString(), m_projectInfoPanel);
+    m_projectFolderLabel = FrontendUtils::mutedLabel(QString(), content);
     m_projectFolderLabel->setWordWrap(true);
     projectInfoLayout->addWidget(m_projectFolderLabel);
 
-    m_projectFormatLabel = new QLabel(m_projectInfoPanel);
+    m_projectFormatLabel = new QLabel(content);
     m_projectFormatLabel->setWordWrap(true);
     projectInfoLayout->addWidget(m_projectFormatLabel);
 
-    projectInfoLayout->addStretch();
+    m_onboardingPanel = new ProjectOnboardingPanel(content);
+    projectInfoLayout->addWidget(m_onboardingPanel, 1);
+
+    scrollArea->setWidget(content);
 }
 
 void WorkspaceCenter::createCanvasAndControls()
@@ -208,7 +219,8 @@ void WorkspaceCenter::createCanvasAndControls()
     });
 }
 
-void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
+void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState,
+                                        bool generatingPyramids)
 {
     m_projectNameEdit->setText(projectName);
 
@@ -239,4 +251,7 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
     m_projectFormatLabel->setStyleSheet(allFilesValid
             ? QStringLiteral("color:#66c98a;")
             : QStringLiteral("color:#e0a45f;"));
+
+    if (m_onboardingPanel)
+        m_onboardingPanel->updateProjectState(gridState, generatingPyramids);
 }
