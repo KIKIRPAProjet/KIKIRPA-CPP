@@ -439,10 +439,6 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
             return pyramidPreview;
     }
 
-    // Lève le plafond Qt de 256 Mio (y compris hors main.cpp, ex. tests) pour les grandes images sans pyramide prête.
-    if (QImageReader::allocationLimit() != 0)
-        QImageReader::setAllocationLimit(0);
-
     QImageReader reader(path);
     reader.setAutoTransform(true);
     reader.setAllocationLimit(0);
