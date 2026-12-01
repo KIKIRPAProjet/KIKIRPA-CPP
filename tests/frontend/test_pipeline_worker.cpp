@@ -833,7 +833,8 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
     canvas->setSeamVisible(false);
     selectMode("mode3");   // Ligne de couture
-    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    const QImage seamViewBeforeCrop = canvas->grab().toImage();
+    EXPECT_NE(seamViewBeforeCrop, fusedWithoutSeams);
     selectMode("mode2");   // Alignement
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
     selectMode("mode4");   // Image finale
@@ -855,6 +856,14 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     EXPECT_NEAR(normalizedCrop.center().x(), 0.5, 0.01);
     EXPECT_NEAR(normalizedCrop.center().y(), 0.5, 0.01);
     EXPECT_NEAR(normalizedCrop.width(), (delta.x() + 1.0) / (canvas->width() - 48), 0.01);
+
+    // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
+    // concerne que l'export.
+    selectMode("mode3");
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (resetView)
+    EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
+    selectMode("mode4");
+    ASSERT_TRUE(canvas->isCropped());
     canvas->resetCrop();
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 }

@@ -298,13 +298,14 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
-    // Les coutures des vues Ligne de couture et Image finale utilisent le repère de la mosaïque entière.
+    // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
+    // recadrage ne concerne que l'export.
     if (m_originalMosaicPreview.isNull())
         return false;
     const QRect target = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     // Réduction en conservant le ratio, puis dessin centré à la taille obtenue.
     // (drawImage(target, ...) ré-étirerait l'image pour remplir tout le rectangle.)
-    const QImage fitted = m_mosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const QImage fitted = m_originalMosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
     const QPoint topLeft(target.left() + (target.width() - fitted.width()) / 2,
                          target.top() + (target.height() - fitted.height()) / 2);
     p.drawImage(topLeft, fitted);
