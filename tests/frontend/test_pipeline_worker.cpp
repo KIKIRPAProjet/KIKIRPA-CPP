@@ -2,13 +2,21 @@
 // Tests unitaires de PipelineWorkerClass et PipelineRunnerClass :
 // Couvre l'exécution complète, la pause puis la reprise, l'arrêt (annulation),
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
+#include "artworkcanvas.h"
+#include "image_layer.h"
+#include "image_layer_loader.h"
+#include "left_toolbar.h"
+#include "mainwindow.h"
+#include "pipeline_results.h"
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
 #include "logpanel.h"
-#include "mainwindow.h"
 #include "top_toolbars.h"
+#include "projectgrid.h"
 
+#include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
 
@@ -24,13 +32,19 @@
 
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
+#include <QtCore/QRectF>
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
+#include <QtGui/QColor>
 #include <QtGui/QImage>
+#include <QtGui/QMouseEvent>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QCheckBox>
+#include <QtWidgets/QComboBox>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QSlider>
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
@@ -40,6 +54,8 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -139,6 +155,36 @@ namespace {
             {"pipeline", {{"steps", steps}}},
             {"run", {{"checkpointDirectory", IONs::pathToUtf8(checkpointDirectory)}}}
         };
+    }
+
+    constexpr int FIRST_TIFF_GRAY = 220;
+    constexpr int SECOND_TIFF_GRAY = 144;
+    constexpr int CANVAS_GRAY = 0x48;
+    constexpr int HALF_OPACITY = 50;
+    constexpr int DOUBLE_ZOOM = 200;
+    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
+
+    void writeGrayPatch(const fs::path& path, int x, int gray) {
+        constexpr int patchWidth = 112;
+        constexpr int patchHeight = 112;
+        constexpr int patchTop = (TILE_HEIGHT - patchHeight) / 2;
+        cv::Mat tile = IONs::readImage(path, cv::IMREAD_UNCHANGED);
+        tile(cv::Rect(x, patchTop, patchWidth, patchHeight)).setTo(cv::Scalar(gray * 256));
+        IONs::writeImage(path, tile);
+    }
+
+    int grayAt(const QImage& image, const QPoint& point) {
+        const QColor color = image.pixelColor(point);
+        EXPECT_EQ(color.red(), color.green());
+        EXPECT_EQ(color.green(), color.blue());
+        return color.red();
+    }
+
+    void sendMouse(ArtworkCanvas& canvas, QEvent::Type type, QPoint point,
+                   Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, QPointF(point), QPointF(canvas.mapToGlobal(point)),
+                          button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(&canvas, &event);
     }
 
     class PipelineWorkerTestClass : public ::testing::Test {
@@ -430,7 +476,7 @@ TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
     MainWindow window;
     auto *toolbars = window.findChild<TopToolbars *>();
     auto *projectMode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
-    auto *alignmentMode = window.findChild<QPushButton *>(QStringLiteral("mode3"));
+    auto *alignmentMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
     ASSERT_NE(toolbars, nullptr);
     ASSERT_NE(projectMode, nullptr);
     ASSERT_NE(alignmentMode, nullptr);
@@ -438,7 +484,7 @@ TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
     EXPECT_TRUE(projectMode->isEnabled());
     EXPECT_FALSE(alignmentMode->isEnabled());
 
-    toolbars->setModeEnabled(3, true);
+    toolbars->setModeEnabled(2, true);
     ASSERT_TRUE(alignmentMode->isEnabled());
     ASSERT_FALSE(alignmentMode->toolTip().isEmpty());
 
@@ -663,6 +709,230 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_FALSE(mosaic.empty());
     EXPECT_GT(mosaic.cols, TILE_WIDTH);
     EXPECT_GT(mosaic.rows, TILE_HEIGHT);
+}
+
+TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
+    constexpr int firstPatchLeft = 124;
+    constexpr int secondPatchLeft = 164;
+    const auto firstPath = tilesDirectory / "img_C00_R00.tif";
+    const auto secondPath = tilesDirectory / "img_C01_R00.tif";
+    writeGrayPatch(firstPath, firstPatchLeft, FIRST_TIFF_GRAY);
+    writeGrayPatch(secondPath, secondPatchLeft, SECOND_TIFF_GRAY);
+
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *canvas = window.findChild<ArtworkCanvas *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(canvas, nullptr);
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+    grid->createNewProject(QString::fromStdString(IONs::pathToUtf8(tilesDirectory)),
+                           {QString::fromStdString(IONs::pathToUtf8(firstPath)),
+                            QString::fromStdString(IONs::pathToUtf8(secondPath))});
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+
+    PipelineResults results;
+    QVector<ImageLayer> layers;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::imageLayersReady, &loop,
+                     [&](const QVector<ImageLayer>& emitted) { layers = emitted; });
+    QObject::connect(runner, &PipelineRunnerClass::resultsReady, &loop,
+                     [&](const PipelineResults& emitted) { results = emitted; });
+
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    ASSERT_FALSE(runner->isRunning());
+    ASSERT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+    ASSERT_EQ(results.tiles.size(), 2);
+    ASSERT_EQ(layers.size(), 2);
+    ASSERT_FALSE(results.seams.isEmpty());
+    constexpr double pyramidScale = 8.0;
+    EXPECT_NEAR((layers[1].worldRect.left() - layers[0].worldRect.left()) * pyramidScale, TILE_SHIFT, 2.0);
+    EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
+
+    auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
+    auto *global = window.findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
+    auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
+    auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
+    auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
+    ASSERT_NE(assembly, nullptr);
+    ASSERT_NE(global, nullptr);
+    ASSERT_NE(individual, nullptr);
+    ASSERT_NE(selector, nullptr);
+    ASSERT_NE(visible, nullptr);
+
+    ASSERT_TRUE(assembly->isEnabled());
+    assembly->click();
+    canvas->setFixedSize(768, 400);
+    canvas->resetView();
+    window.show();
+    QApplication::processEvents();
+
+    const QPoint firstPixel(canvas->width() / 4, canvas->height() / 2);
+    const QPoint secondPixel(canvas->width() * 3 / 4, firstPixel.y());
+    const QImage opaque = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(opaque, firstPixel), FIRST_TIFF_GRAY);
+    EXPECT_EQ(grayAt(opaque, secondPixel), SECOND_TIFF_GRAY);
+
+    selector->setCurrentIndex(selector->findData(layers[1].id));
+    individual->setValue(HALF_OPACITY);
+    const QImage individualHalf = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(individualHalf, firstPixel), FIRST_TIFF_GRAY);
+    EXPECT_NEAR(grayAt(individualHalf, secondPixel), (SECOND_TIFF_GRAY + CANVAS_GRAY) / 2.0, 1);
+
+    global->setValue(HALF_OPACITY);
+    const QImage globalHalf = canvas->grab().toImage();
+    EXPECT_NEAR(grayAt(globalHalf, firstPixel), (FIRST_TIFF_GRAY + CANVAS_GRAY) / 2.0, 1);
+    EXPECT_NEAR(grayAt(globalHalf, secondPixel), (SECOND_TIFF_GRAY + 3 * CANVAS_GRAY) / 4.0, 1);
+
+    visible->click();
+    const QImage hidden = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(hidden, secondPixel), CANVAS_GRAY);
+    EXPECT_EQ(grayAt(hidden, firstPixel), grayAt(globalHalf, firstPixel));
+
+    global->setValue(global->maximum());
+    canvas->setZoom(DOUBLE_ZOOM);
+    const QPoint zoomedProbe(canvas->width() / 8, firstPixel.y());
+    EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
+    EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
+
+    canvas->resetView();
+    const QImage beforeGridChange = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
+    auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(alignment, nullptr);
+    alignment->click();
+    grid->swapGridTiles(0, 1);
+    assembly->click();
+    QApplication::processEvents();
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+    EXPECT_NE(beforeGridChange.pixelColor(firstPixel),
+              canvas->grab().toImage().pixelColor(firstPixel));
+}
+
+TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *canvas = window.findChild<ArtworkCanvas *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(canvas, nullptr);
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+    grid->createNewProject(QString::fromStdString(IONs::pathToUtf8(tilesDirectory)),
+                           {QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C00_R00.tif")),
+                            QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C01_R00.tif"))});
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    ASSERT_FALSE(canvas->mosaicPreview().isNull());
+
+    canvas->setFixedSize(768, 400);
+    canvas->resetView();
+    window.show();
+    QApplication::processEvents();
+    const QImage originalMosaic = canvas->mosaicPreview();
+
+    auto selectMode = [&](const char *name) {
+        auto *button = window.findChild<QPushButton *>(QString::fromLatin1(name));
+        ASSERT_NE(button, nullptr);
+        ASSERT_TRUE(button->isEnabled());
+        button->click();
+    };
+    selectMode("mode4");   // Image finale, calques superposés
+    const QImage withSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(false);
+    const QImage withoutSeams = canvas->grab().toImage();
+    EXPECT_NE(withSeams, withoutSeams);
+
+    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
+    ASSERT_NE(fused, nullptr);
+    fused->click();
+    const QImage fusedWithoutSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
+    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    canvas->setSeamVisible(false);
+    selectMode("mode3");   // Ligne de couture
+    const QImage seamViewBeforeCrop = canvas->grab().toImage();
+    EXPECT_NE(seamViewBeforeCrop, fusedWithoutSeams);
+    selectMode("mode2");   // Alignement
+    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    selectMode("mode4");   // Image finale
+    EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+
+    canvas->setActiveTool(CROP_TOOL);
+    canvas->setZoom(DOUBLE_ZOOM);
+    const QPoint center(canvas->width() / 2, canvas->height() / 2);
+    const QPoint delta(100, 60);
+    sendMouse(*canvas, QEvent::MouseButtonPress, center - delta, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(*canvas, QEvent::MouseMove, center + delta, Qt::NoButton, Qt::LeftButton);
+    sendMouse(*canvas, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
+    ASSERT_TRUE(canvas->hasActiveCropSelection());
+    canvas->applyCrop();
+    ASSERT_TRUE(canvas->isCropped());
+    EXPECT_LT(canvas->mosaicPreview().width(), originalMosaic.width());
+    EXPECT_LT(canvas->mosaicPreview().height(), originalMosaic.height());
+    const QRectF normalizedCrop = canvas->cropNormalizedRect();
+    EXPECT_NEAR(normalizedCrop.center().x(), 0.5, 0.01);
+    EXPECT_NEAR(normalizedCrop.center().y(), 0.5, 0.01);
+    EXPECT_NEAR(normalizedCrop.width(), (delta.x() + 1.0) / (canvas->width() - 48), 0.01);
+
+    // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
+    // concerne que l'export.
+    selectMode("mode3");
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (resetView)
+    EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
+    selectMode("mode4");
+    ASSERT_TRUE(canvas->isCropped());
+    canvas->resetCrop();
+    EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+}
+
+// Chargeur des calques d'Image finale : il s'arrête entre deux tuiles dès que l'annulation est demandée, et réduit les
+// pixels lus avant de les convertir, sans changer la place de la tuile dans la mosaïque.
+TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConversion) {
+    const fs::path cacheDirectory = rootDirectory / "layer_cache";
+    DataNs::TileList tiles;
+    std::vector<DataNs::TilePositionData> positions;
+    for (const char *name : {"img_C00_R00.tif", "img_C01_R00.tif"}) {
+        const fs::path source = tilesDirectory / name;
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+        ASSERT_TRUE(IONs::preparePyramidCache(source, cacheDirectory, entry, errorMessage)) << errorMessage;
+        const int tileId = static_cast<int>(tiles.size());
+        tiles.push_back(std::make_shared<DataNs::TileClass>(tileId, source, entry.pyramidPath, entry.width,
+                                                            entry.height, entry.type));
+        positions.push_back({tileId, cv::Point2d(tileId * TILE_SHIFT, 0.0), 0.0});
+    }
+
+    QRectF bounds;
+    ASSERT_EQ(buildImageLayers(tiles, positions, 3, &bounds).size(), 2);
+    EXPECT_FALSE(bounds.isEmpty());
+
+    // Arrêt demandé après la première tuile : la seconde n'est pas lue, et rien n'est rendu.
+    int checks = 0;
+    const auto stopAfterFirstTile = [&checks]() { return ++checks > 1; };
+    EXPECT_TRUE(buildImageLayers(tiles, positions, 3, &bounds, stopAfterFirstTile).isEmpty());
+    EXPECT_EQ(checks, 2);
+    EXPECT_TRUE(bounds.isEmpty());
+
+    const ImageLayer full = loadLowResolutionLayer(*tiles[0], positions[0], 3);
+    const ImageLayer half = loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.5);
+    ASSERT_FALSE(full.image.isNull());
+    EXPECT_EQ(half.image.width(), qRound(full.image.width() * 0.5));
+    EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
+    EXPECT_EQ(half.worldRect, full.worldRect);
+    EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
 }
 
 int main(int argc, char** argv) {
