@@ -1163,6 +1163,8 @@ void MainWindow::removeCancelRunButton()
 
 void MainWindow::setLogVisible(bool visible)
 {
+    // Un changement explicite (menu, « − », lancement d'un calcul) annule la restauration attendue par Tab.
+    logHiddenByTab = false;
     workspaceUI->logPanel()->setVisible(visible);
     menuBarManager->setLogVisible(visible);
 }
@@ -1188,8 +1190,9 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         workspaceUI->rightTabs()->setVisible(sideBarVisible);
         // Un journal réduit par « − » reste réduit quand Tab réaffiche les panneaux.
         if (!sideBarVisible) {
-            logHiddenByTab = !workspaceUI->logPanel()->isHidden();
+            const bool logWasOpen = !workspaceUI->logPanel()->isHidden();
             setLogVisible(false);
+            logHiddenByTab = logWasOpen;
         } else if (logHiddenByTab) {
             setLogVisible(true);
         }
