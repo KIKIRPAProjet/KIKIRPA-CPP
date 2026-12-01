@@ -1186,7 +1186,13 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
     if (event->key() == Qt::Key_Tab) {
         sideBarVisible = !sideBarVisible;
         workspaceUI->rightTabs()->setVisible(sideBarVisible);
-        setLogVisible(sideBarVisible);
+        // Un journal réduit par « − » reste réduit quand Tab réaffiche les panneaux.
+        if (!sideBarVisible) {
+            logHiddenByTab = !workspaceUI->logPanel()->isHidden();
+            setLogVisible(false);
+        } else if (logHiddenByTab) {
+            setLogVisible(true);
+        }
         event->accept();
         return;
     }

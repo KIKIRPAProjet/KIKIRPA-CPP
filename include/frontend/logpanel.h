@@ -22,12 +22,12 @@ public:
     explicit LogPanel(MainWindow *mainWindow, QWidget *parent = nullptr);
 
 public slots:
-    void appendLog(const QString &message, const QString &level);
 /**
  *  @brief reçoit un message du backend de l'étape en cours et l'ajouté à l'affichage du journal
  * @param message le message à afficher
  * @param level le niveau du message (info, warning, error)
  */
+    void appendLog(const QString &message, const QString &level);
 
 signals:
     // Demande uniquement de masquer le panneau ; les messages et le calcul sont conservés.
