@@ -4,6 +4,7 @@
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
 #include "artworkcanvas.h"
 #include "image_layer.h"
+#include "image_layer_loader.h"
 #include "left_toolbar.h"
 #include "mainwindow.h"
 #include "pipeline_results.h"
@@ -13,6 +14,8 @@
 #include "logpanel.h"
 #include "projectgrid.h"
 
+#include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
 
@@ -28,6 +31,7 @@
 
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
+#include <QtCore/QRectF>
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
@@ -49,6 +53,8 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -866,6 +872,43 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     ASSERT_TRUE(canvas->isCropped());
     canvas->resetCrop();
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+}
+
+// Chargeur des calques d'Image finale : il s'arrête entre deux tuiles dès que l'annulation est demandée, et réduit les
+// pixels lus avant de les convertir, sans changer la place de la tuile dans la mosaïque.
+TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConversion) {
+    const fs::path cacheDirectory = rootDirectory / "layer_cache";
+    DataNs::TileList tiles;
+    std::vector<DataNs::TilePositionData> positions;
+    for (const char *name : {"img_C00_R00.tif", "img_C01_R00.tif"}) {
+        const fs::path source = tilesDirectory / name;
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+        ASSERT_TRUE(IONs::preparePyramidCache(source, cacheDirectory, entry, errorMessage)) << errorMessage;
+        const int tileId = static_cast<int>(tiles.size());
+        tiles.push_back(std::make_shared<DataNs::TileClass>(tileId, source, entry.pyramidPath, entry.width,
+                                                            entry.height, entry.type));
+        positions.push_back({tileId, cv::Point2d(tileId * TILE_SHIFT, 0.0), 0.0});
+    }
+
+    QRectF bounds;
+    ASSERT_EQ(buildImageLayers(tiles, positions, 3, &bounds).size(), 2);
+    EXPECT_FALSE(bounds.isEmpty());
+
+    // Arrêt demandé après la première tuile : la seconde n'est pas lue, et rien n'est rendu.
+    int checks = 0;
+    const auto stopAfterFirstTile = [&checks]() { return ++checks > 1; };
+    EXPECT_TRUE(buildImageLayers(tiles, positions, 3, &bounds, stopAfterFirstTile).isEmpty());
+    EXPECT_EQ(checks, 2);
+    EXPECT_TRUE(bounds.isEmpty());
+
+    const ImageLayer full = loadLowResolutionLayer(*tiles[0], positions[0], 3);
+    const ImageLayer half = loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.5);
+    ASSERT_FALSE(full.image.isNull());
+    EXPECT_EQ(half.image.width(), qRound(full.image.width() * 0.5));
+    EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
+    EXPECT_EQ(half.worldRect, full.worldRect);
+    EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
 }
 
 int main(int argc, char** argv) {

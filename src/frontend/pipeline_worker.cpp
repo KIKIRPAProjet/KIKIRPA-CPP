@@ -378,7 +378,10 @@ QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
         const auto& positions = dataStore.get<std::vector<DataNs::TilePositionData>>("positions");
         if (positions.empty())
             return {};
-        auto layers = buildImageLayers(tiles, positions, 3, &bounds);
+        // L'annulation est vérifiée entre deux tuiles ; processExecutionResult émet ensuite pipelineCancelled.
+        auto layers = buildImageLayers(tiles, positions, 3, &bounds, [this]() { return cancelRequested.load(); });
+        if (cancelRequested.load())
+            return {};
         // Une superposition incomplète montrerait une œuvre trouée sans le dire : Image finale affiche alors la
         // mosaïque fusionnée, qui contient toutes les tuiles.
         if (layers.size() != static_cast<qsizetype>(tiles.size())) {

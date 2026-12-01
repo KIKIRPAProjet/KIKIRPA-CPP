@@ -8,6 +8,8 @@
 
 #include <QDebug>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -44,13 +46,16 @@ QRectF layerWorldRect(const DataNs::TileClass& tile, const DataNs::TilePositionD
 
 ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
                                   const DataNs::TilePositionData& position,
-                                  int level)
+                                  int level,
+                                  double shrink)
 {
     const int tileId = tile.getId();
     const std::string context = "Tile ID " + std::to_string(tileId) +
                                 ", TIFF level " + std::to_string(level);
     if (level < 0 || level >= DataNs::LEVEL_COUNT)
         throw std::invalid_argument(context + ": invalid pyramid level");
+    if (!(shrink > 0.0 && shrink <= 1.0))
+        throw std::invalid_argument(context + ": shrink factor must be in ]0, 1]");
     if (position.tileId != tileId)
         throw std::invalid_argument(context + ": position belongs to tile ID " +
                                     std::to_string(position.tileId));
@@ -68,6 +73,11 @@ ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
     if (!reader.readLevel(level, pixels, errorMessage))
         throw std::runtime_error(context + ": cannot read '" +
                                  IONs::pathToUtf8(tile.getTiff()) + "': " + errorMessage);
+    // Réduction sur les pixels lus (16 bits compris) : la QImage n'existe jamais à la taille du niveau.
+    if (shrink < 1.0) {
+        const cv::Size reduced(std::max(1, cvRound(pixels.cols * shrink)), std::max(1, cvRound(pixels.rows * shrink)));
+        cv::resize(pixels, pixels, reduced, 0.0, 0.0, cv::INTER_AREA);
+    }
 
     const QImage preview = FrontendUtils::matToQImage(pixels);
     if (preview.isNull())
@@ -84,7 +94,8 @@ ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
 QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
                                      const std::vector<DataNs::TilePositionData>& positions,
                                      int level,
-                                     QRectF* bounds)
+                                     QRectF* bounds,
+                                     const std::function<bool()>& stopRequested)
 {
     std::map<int, const DataNs::TilePositionData*> positionsById;
     for (const auto& position : positions) {
@@ -114,12 +125,16 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
     QVector<ImageLayer> layers;
     QRectF worldBounds;
     for (const auto& tile : tiles) {
+        // Annulation entre deux tuiles : sans attendre la fin du lot.
+        if (stopRequested && stopRequested()) {
+            if (bounds)
+                *bounds = QRectF();
+            return {};
+        }
         const auto& position = *positionsById.at(tile->getId());
-        ImageLayer layer = loadLowResolutionLayer(*tile, position, level);
+        ImageLayer layer = loadLowResolutionLayer(*tile, position, level, shrink);
         if (bounds)
             worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
-        if (shrink < 1.0 && !layer.image.isNull())
-            layer.image = layer.image.scaled(layer.image.size() * shrink, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         if (!layer.image.isNull())
             layers.push_back(std::move(layer));
     }
