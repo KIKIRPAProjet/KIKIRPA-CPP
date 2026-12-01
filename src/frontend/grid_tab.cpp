@@ -95,7 +95,9 @@ void GridTab::createTileActions(QVBoxLayout *layout)
     tileActions->addWidget(m_flipTileButton);
     layout->addLayout(tileActions);
 
-    m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
+    m_emptyCellButton = FrontendUtils::makeButton(tr("Cases vides non prises en charge"), m_gridTabPage);
+    m_emptyCellButton->setEnabled(false);
+    m_emptyCellButton->setToolTip(tr("Le calcul exige une tuile dans chaque case."));
     layout->addWidget(m_emptyCellButton);
 }
 
@@ -431,7 +433,12 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
     }
 
     const bool canRestore = hasSelection && tile.empty;
-    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Marquer une case vide"));
+    m_emptyCellButton->setEnabled(canRestore);
+    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile")
+                                          : tr("Cases vides non prises en charge"));
+    m_emptyCellButton->setToolTip(canRestore
+        ? tr("Restaurer cette tuile dans la grille.")
+        : tr("Le calcul exige une tuile dans chaque case."));
 }
 
 /**

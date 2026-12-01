@@ -255,11 +255,24 @@ void ProjectGrid::validateGrid()
         }
     }
 
-    for (int index = 0;
-         index < qMin(cellCount, static_cast<int>(gridState.gridTiles.size())); ++index) {
-        const GridTile &tile = gridState.gridTiles.at(index);
-        if (tile.path.isEmpty())
+    for (int index = 0; index < cellCount; ++index) {
+        const GridTile tile = index < gridState.gridTiles.size()
+            ? gridState.gridTiles.at(index)
+            : GridTile{};
+        const QString cellDescription = tr("ligne %1, colonne %2")
+            .arg(index / gridState.gridColumns + 1)
+            .arg(index % gridState.gridColumns + 1);
+        if (tile.empty) {
+            errors.append(tr("La case en %1 est marquée vide, mais le calcul exige une tuile dans chaque case.")
+                              .arg(cellDescription));
+        }
+        if (tile.path.isEmpty()) {
+            if (!tile.empty) {
+                errors.append(tr("Aucune tuile n'est affectée à la case en %1.")
+                                  .arg(cellDescription));
+            }
             continue;
+        }
         const QString absolutePath = QFileInfo(tile.path).absoluteFilePath();
         if (assignedPaths.contains(absolutePath)) {
             errors.append(tr("La même image est affectée à plusieurs cases : %1")
@@ -439,7 +452,11 @@ void ProjectGrid::toggleSelectedCellEmpty()
     }
     while (gridState.gridTiles.size() <= cell)
         gridState.gridTiles.append(GridTile{});
-    gridState.gridTiles[cell].empty = !gridState.gridTiles.at(cell).empty;
+    if (!gridState.gridTiles.at(cell).empty) {
+        emit statusRequested(tr("Les cases vides ne sont pas prises en charge : le calcul exige une tuile dans chaque case."));
+        return;
+    }
+    gridState.gridTiles[cell].empty = false;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();

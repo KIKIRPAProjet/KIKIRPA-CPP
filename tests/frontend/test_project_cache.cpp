@@ -57,6 +57,73 @@ namespace {
 
     QString toQString(const fs::path& path) { return QString::fromStdString(IONs::pathToUtf8(path)); }
 
+    TEST(ProjectGridTest, CannotMarkCellEmptyAndExplainsConstraint) {
+        ProjectGrid grid;
+        ProjectGrid::State state;
+        state.gridRows = 1;
+        state.gridColumns = 1;
+        state.gridTiles.append(GridTile{});
+        grid.setState(state);
+
+        QString status;
+        QObject::connect(&grid, &ProjectGrid::statusRequested, &grid,
+                         [&status](const QString& message) { status = message; });
+        grid.toggleSelectedCellEmpty();
+
+        EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+        EXPECT_NE(status.indexOf(QStringLiteral("chaque case")), -1);
+
+        state.gridTiles[0].empty = true;
+        grid.setState(state);
+        grid.toggleSelectedCellEmpty();
+        EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+    }
+
+    TEST(ProjectGridTest, ValidationRejectsPreviouslyMarkedEmptyCells) {
+        ProjectGrid grid;
+        ProjectGrid::State state;
+        state.gridRows = 1;
+        state.gridColumns = 1;
+        GridTile tile;
+        tile.empty = true;
+        state.gridTiles.append(tile);
+        grid.setState(state);
+
+        bool valid = true;
+        QStringList errors;
+        QObject::connect(&grid, &ProjectGrid::gridValidationCompleted, &grid,
+                         [&valid, &errors](bool isValid, int, const QStringList& validationErrors) {
+                             valid = isValid;
+                             errors = validationErrors;
+                         });
+        grid.validateGrid();
+
+        EXPECT_FALSE(valid);
+        EXPECT_NE(errors.join(QLatin1Char('\n')).indexOf(QStringLiteral("tuile dans chaque case")), -1);
+    }
+
+    TEST(ProjectGridTest, ValidationExplainsUnassignedGridCells) {
+        ProjectGrid grid;
+        ProjectGrid::State state;
+        state.gridRows = 1;
+        state.gridColumns = 2;
+        state.gridTiles.append(GridTile{});
+        state.gridTiles.append(GridTile{});
+        grid.setState(state);
+
+        bool valid = true;
+        QStringList errors;
+        QObject::connect(&grid, &ProjectGrid::gridValidationCompleted, &grid,
+                         [&valid, &errors](bool isValid, int, const QStringList& validationErrors) {
+                             valid = isValid;
+                             errors = validationErrors;
+                         });
+        grid.validateGrid();
+
+        EXPECT_FALSE(valid);
+        EXPECT_NE(errors.join(QLatin1Char('\n')).indexOf(QStringLiteral("Aucune tuile n'est affectée")), -1);
+    }
+
     // Fichier quelconque de `size` octets, dossiers créés au besoin.
     fs::path writeFile(const fs::path& directory, const std::string& fileName, std::size_t size) {
         fs::create_directories(directory);

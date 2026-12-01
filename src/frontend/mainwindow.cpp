@@ -744,9 +744,14 @@ void MainWindow::applyLoadedProject(const QString &path)
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
     if (resume) {
-        pipelineRunner->setScriptJson(QString::fromStdString(projectData.backendScript.dump()));
-        pipelineRunner->setStartFromStepName(QString());
-        pipelineRunner->startRun(1, true);
+        projectGrid->validateGrid();
+        if (projectGrid->state().gridValidated) {
+            pipelineRunner->setScriptJson(QString::fromStdString(projectData.backendScript.dump()));
+            pipelineRunner->setStartFromStepName(QString());
+            pipelineRunner->startRun(1, true);
+        } else {
+            updateStatus(tr("Reprise impossible : corrigez puis validez la grille avant de relancer le calcul."));
+        }
     }
     switchingProject = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
@@ -1140,6 +1145,11 @@ void MainWindow::requestRun(int firstStep)
     if (projectGrid->state().tilePaths.isEmpty()) {
         QMessageBox::warning(this, tr("Aucune tuile importée"),
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
+        return;
+    }
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez vérifier la grille puis cliquer sur « Valider la grille » avant de lancer le calcul."));
         return;
     }
 
