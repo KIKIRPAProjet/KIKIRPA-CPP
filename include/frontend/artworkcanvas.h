@@ -178,8 +178,7 @@ private:
     void drawEmptyState(QPainter &p);
     void drawGrid(QPainter &p);
     void drawPainting(QPainter &p, const QRect &r);
-    void drawPhoto(QPainter &p, const QRect &r, const QString &path,
-                   int rotation = 0, bool flipped = false);
+    void drawPhoto(QPainter &p, const QRect &r, const QString &path);
     bool drawAssemblyLayers(QPainter &p);
     // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
