@@ -331,6 +331,9 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
+        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()
+                && !confirmDiscardUnsavedChanges())
+            return;
         workspaceUI->pages()->setCurrentIndex(0);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
