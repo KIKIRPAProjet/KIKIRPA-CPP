@@ -85,17 +85,23 @@ private:
     bool projectModified = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    QString pendingResumeScriptJson;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
     void requestRun(int firstStep);
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
+    // Affiche le panneau de droite seulement s'il est demandé et que le mode courant y montre un onglet.
+    void refreshRightPanelVisibility();
+    // Masque ou affiche le journal et garde son action de menu cohérente.
+    void setLogVisible(bool visible);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
+    void resumeLoadedProject(const QString &scriptJson);
     void openCurrentProjectFromHome();
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
@@ -116,11 +122,11 @@ private:
     // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
     QString lastExportDirectory;
     bool projectCreated = false;
-    int currentMode = 4;
+    int currentMode = 3;
     int zoomPercent = 100;
     bool sideBarVisible = true;
-    bool logVisible = false;
-    bool maskVisible = true;
+    // Vrai si Tab a masqué un journal ouvert : seul ce journal-là est rouvert au Tab suivant.
+    bool logHiddenByTab = false;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;
     bool isClosing = false;

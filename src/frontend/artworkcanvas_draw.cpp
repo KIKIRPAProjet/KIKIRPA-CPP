@@ -298,16 +298,51 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
-    if (m_mosaicPreview.isNull())
+    // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
+    // recadrage ne concerne que l'export.
+    if (m_originalMosaicPreview.isNull())
         return false;
     const QRect target = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     // Réduction en conservant le ratio, puis dessin centré à la taille obtenue.
     // (drawImage(target, ...) ré-étirerait l'image pour remplir tout le rectangle.)
-    const QImage fitted = m_mosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const QImage fitted = m_originalMosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
     const QPoint topLeft(target.left() + (target.width() - fitted.width()) / 2,
                          target.top() + (target.height() - fitted.height()) / 2);
     p.drawImage(topLeft, fitted);
     if (withSeams) drawSeamLines(p, QRectF(topLeft, fitted.size()), m_seamLines);
+    return true;
+}
+
+void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
+{
+    drawSeamLines(p, imageRect, m_seamLines);
+}
+
+bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
+{
+    if (imageLayers.isEmpty()) return false;
+    QRectF bounds = imageLayerBounds;
+    if (bounds.isEmpty()) {
+        for (const ImageLayer &layer : imageLayers)
+            bounds = bounds.united(layer.worldRect);
+    }
+    if (bounds.isEmpty()) return false;
+
+    const QRectF area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    const qreal scale = qMin(area.width() / bounds.width(), area.height() / bounds.height());
+    const QSizeF size = bounds.size() * scale;
+    const QRectF frame(area.center() - QPointF(size.width(), size.height()) / 2, size);
+    p.save();
+    p.setClipRect(frame);
+    for (const ImageLayer &layer : imageLayers) {
+        if (!layer.visible || layer.image.isNull()) continue;
+        const QRectF target(frame.topLeft() + (layer.worldRect.topLeft() - bounds.topLeft()) * scale,
+                            layer.worldRect.size() * scale);
+        p.setOpacity(globalImageLayerOpacity * layer.opacity);
+        p.drawImage(target, layer.image);
+    }
+    p.restore();
+    if (seamVisible) drawSeamLines(p, frame, m_seamLines);
     return true;
 }
 
@@ -593,7 +628,7 @@ void ArtworkCanvas::drawGrid(QPainter &p)
         }
 
         if (!tile.path.isEmpty()) {
-            drawPhoto(p, cell, tile.path, tile.rotation, tile.flipped);
+            drawPhoto(p, cell, tile.path);
             if (tile.empty)
                 p.fillRect(cell, QColor(20, 20, 20, 170));
         } else {
@@ -626,7 +661,7 @@ void ArtworkCanvas::drawGrid(QPainter &p)
         p.setPen(QPen((index == selectedGridCell || isDragTarget) ? QColor("#4b9bea") : QColor("#e8c638"),
                       (index == selectedGridCell || isDragTarget) ? 3 : 1, Qt::DashLine));
         p.setBrush(Qt::NoBrush);
-        p.drawRect(cell.adjusted(1, 1, -2, -2));  
+        p.drawRect(cell.adjusted(1, 1, -2, -2));
     }
 
     p.setPen(QColor("#eeeeee"));
@@ -692,14 +727,13 @@ void ArtworkCanvas::drawPainting(QPainter &p, const QRect &r)
     p.drawRect(r);
 }
 
-void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path,
-                              int rotation, bool flipped)
+void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
 {
         // Taille à lire : celle qui sera vraiment affichée, zoom de la vue et densité de l'écran compris.
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
     const int bucket = previewBucket(r, screenScale);
-    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(rotation).arg(flipped ? 1 : 0);
+    const QString key = QStringLiteral("%1|%2").arg(path).arg(bucket);
 
     QImage image;
     if (const QImage *cached = m_imageCache.object(key)) {
@@ -707,11 +741,6 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path,
     } else {
         image = readPreviewImage(path, QSize(bucket, bucket));
         if (!image.isNull()) {
-            // Miroir et rotation appliqués une fois, à la mise en cache, et non à chaque dessin.
-            if (flipped)
-                image = image.mirrored(true, false);
-            if (rotation != 0)
-                image = image.transformed(QTransform().rotate(rotation), Qt::SmoothTransformation);
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
         }

@@ -53,9 +53,8 @@ std::filesystem::path currentProjectCacheDirectory;
 namespace FrontendUtils {
 
 const QStringList MODE_NAMES = {
-    QObject::tr("Projet"), QObject::tr("Tuiles"), QObject::tr("Masques"),
-    QObject::tr("Alignement"), QObject::tr("Ligne de couture"), QObject::tr("Assemblage"),
-    QObject::tr("Image finale")
+    QObject::tr("Projet"), QObject::tr("Tuiles"), QObject::tr("Alignement"),
+    QObject::tr("Ligne de couture"), QObject::tr("Image finale")
 };
 
 // Libellé affiché de chaque step du registre que l'interface peut mettre dans le script.
@@ -342,7 +341,7 @@ QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPat
     const int levelCount = reader.getLevelCount();
     if (levelCount <= 0)
         return {};
-    
+
     // Taille de l'image une fois ajustée dans maximumSize (ratio conservé) : c'est elle que le niveau doit couvrir.
     // Comparer à maximumSize lui-même ferait lire la pleine résolution dès que la boîte est carrée.
     int fullWidth = 0;

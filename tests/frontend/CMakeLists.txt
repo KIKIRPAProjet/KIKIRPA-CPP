@@ -1,4 +1,5 @@
 add_executable(test_frontend_project_setup test_project_setup.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_project_setup)
 target_link_libraries(test_frontend_project_setup PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_project_setup PRIVATE cxx_std_17)
 include(GoogleTest)
@@ -7,7 +8,7 @@ kikirpa_copy_onnxruntime_dlls(test_frontend_project_serializer)
 target_link_libraries(test_frontend_project_serializer PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_project_serializer PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_project_serializer PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
-gtest_discover_tests(test_frontend_project_setup PROPERTIES ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(test_frontend_project_setup PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_pipeline_worker test_pipeline_worker.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_pipeline_worker)
@@ -16,7 +17,7 @@ target_compile_features(test_frontend_pipeline_worker PRIVATE cxx_std_17)
 # Une seule variable par ENVIRONMENT : dans les PROPERTIES de gtest_discover_tests, une liste « a;b » n'est pas
 # transmise de la même façon selon la version de CMake. QT_QPA_PLATFORM=offscreen est posé par le main du test
 # (qputenv), avant la création de la QApplication.
-gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES LABELS "integration" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_preview_benchmark test_preview_benchmark.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_preview_benchmark)
@@ -48,3 +49,9 @@ kikirpa_copy_onnxruntime_dlls(test_frontend_project_grid)
 target_link_libraries(test_frontend_project_grid PRIVATE kikirpa_frontend GTest::gtest_main)
 target_compile_features(test_frontend_project_grid PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_project_grid PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_frontend_mainwindow_resume test_mainwindow_resume.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_mainwindow_resume)
+target_link_libraries(test_frontend_mainwindow_resume PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_mainwindow_resume PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_mainwindow_resume PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
