@@ -68,9 +68,8 @@ void MainWindow::showExportDialog()
     auto *imagePathEdit = new QLineEdit(&dialog);
     const QString defaultImageName = projectName.isEmpty() ? QStringLiteral("mosaic.tif")
                                                            : (projectName + QStringLiteral(".tif"));
-    const QString defaultImagePath = outputDirectory.isEmpty()
-        ? defaultImageName
-        : QDir(outputDirectory).filePath(defaultImageName);
+    // Le dernier dossier choisi pour ce projet, sinon <travail>/<projet>/ (créé à l'export s'il n'existe pas).
+    const QString defaultImagePath = QDir(defaultExportDirectory()).filePath(defaultImageName);
     imagePathEdit->setText(defaultImagePath);
     auto *browseButton = new QPushButton(tr("Parcourir…"), &dialog);
     imagePathLayout->addWidget(imagePathEdit);
@@ -204,14 +203,14 @@ void MainWindow::showExportDialog()
             }
         }
 
+        // Retenu pour le prochain export de ce projet ; le cache et le calcul n'en dépendent pas.
         const QFileInfo fileInfo(destination);
-        outputDirectory = fileInfo.absolutePath();
+        lastExportDirectory = fileInfo.absolutePath();
         markProjectModified();
 
         if (report->isChecked()) {
             const QString reportName = projectName + QStringLiteral("_rapport.html");
-            const QString defaultPath = outputDirectory.isEmpty()
-                ? reportName : QDir(outputDirectory).filePath(reportName);
+            const QString defaultPath = QDir(lastExportDirectory).filePath(reportName);
             const QString path = QFileDialog::getSaveFileName(&dialog, tr("Enregistrer le rapport"),
                 defaultPath, tr("Rapport HTML (*.html)"));
             if (!path.isEmpty()) {

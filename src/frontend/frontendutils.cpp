@@ -19,11 +19,19 @@
 #include "core/io/pyramid_cache.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <system_error>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -34,6 +42,13 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QtMath>
+
+namespace {
+// Dossier de cache du projet ouvert (setProjectCacheDirectory). Écrit par le fil de l'interface, lu aussi par les fils
+// de calcul (aperçus) : protégé par un verrou.
+std::mutex projectCacheMutex;
+std::filesystem::path currentProjectCacheDirectory;
+}
 
 namespace FrontendUtils {
 
@@ -220,7 +235,23 @@ QImage matToQImage(const cv::Mat &mat)
     return {};
 }
 
-// Pyramide de `sourcePath` dans le cache partagé avec le backend (core/io/pyramid_cache.h), à côté de l'image.
+void setProjectCacheDirectory(const std::filesystem::path &cacheDirectory)
+{
+    const std::lock_guard<std::mutex> lock(projectCacheMutex);
+    currentProjectCacheDirectory = cacheDirectory;
+}
+
+std::filesystem::path projectCacheDirectory()
+{
+    {
+        const std::lock_guard<std::mutex> lock(projectCacheMutex);
+        if (!currentProjectCacheDirectory.empty())
+            return currentProjectCacheDirectory;
+    }
+    return IONs::defaultCacheDirectory();
+}
+
+// Pyramide de `sourcePath` dans le cache partagé avec le backend (core/io/pyramid_cache.h), sous le cache du projet.
 // Chemin vide si elle n'existe pas encore ou si elle a été produite à partir d'une autre version de l'image : l'aperçu
 // relit alors la source.
 QString findPyramidPathForSource(const QString &sourcePath)
@@ -236,37 +267,68 @@ QString findPyramidPathForSource(const QString &sourcePath)
 
     const std::filesystem::path source = IONs::pathFromUtf8(sourcePath.toStdString());
     const std::filesystem::path pyramid =
-        IONs::pyramidCachePath(IONs::pyramidCacheDirectory(source.parent_path()), source);
+        IONs::pyramidCachePath(IONs::pyramidCacheDirectory(projectCacheDirectory()), source);
     if (!IONs::isPyramidCacheValid(source, pyramid))
         return {};
     return QString::fromStdString(IONs::pathToUtf8(pyramid));
 }
 
-std::vector<std::filesystem::path> projectCacheDirectories(const QString &tileDirectory,
-                                                           const QStringList &tilePaths)
+std::uintmax_t cacheDirectorySize(const std::filesystem::path &cacheDirectory, std::error_code &errorCode)
 {
-    std::vector<std::filesystem::path> cacheDirectories;
-    const auto remember = [&cacheDirectories](const std::filesystem::path &imagesDirectory) {
-        if (imagesDirectory.empty())
-            return;
-        // lexically_normal : deux écritures du même dossier (séparateurs, « . ») ne doivent pas compter deux fois,
-        // sinon la place annoncée à l'utilisateur est doublée.
-        const std::filesystem::path cacheDirectory =
-            IONs::pyramidCacheDirectory(imagesDirectory).lexically_normal();
-        if (std::find(cacheDirectories.begin(), cacheDirectories.end(), cacheDirectory) == cacheDirectories.end())
-            cacheDirectories.push_back(cacheDirectory);
-    };
-
-    // Le dossier du projet d'abord : c'est celui que l'interface montre, et il a un cache même si aucune de ses
-    // images n'est encore placée dans la grille.
-    if (!tileDirectory.isEmpty())
-        remember(IONs::pathFromUtf8(tileDirectory.toStdString()));
-    for (const QString &tilePath : tilePaths) {
-        if (tilePath.isEmpty())
-            continue;
-        remember(IONs::pathFromUtf8(tilePath.toStdString()).parent_path());
+    errorCode.clear();
+    std::error_code existsError;
+    if (!std::filesystem::exists(cacheDirectory, existsError)) {
+        errorCode = existsError;   // posé seulement si l'existence n'a pas pu être établie
+        return 0;
     }
-    return cacheDirectories;
+    std::uintmax_t total = 0;
+    std::error_code entryError;
+    auto entry = std::filesystem::recursive_directory_iterator(cacheDirectory, errorCode);
+    for (const auto end = std::filesystem::recursive_directory_iterator(); !errorCode && entry != end;
+         entry.increment(errorCode)) {
+        // file_size rend (uintmax_t)-1 en cas d'erreur : sans ce test, un fichier illisible ferait un total absurde,
+        // annoncé à l'utilisateur dans la question.
+        if (!entry->is_regular_file(entryError) || entryError) continue;
+        const std::uintmax_t size = entry->file_size(entryError);
+        if (!entryError) total += size;
+    }
+    return total;
+}
+
+std::size_t clearProjectCache(const std::filesystem::path &cacheDirectory, bool *failed)
+{
+    // Les pyramides d'abord, par la fonction du cache, qui retire chaque pyramide avec sa provenance.
+    const std::filesystem::path pyramids = IONs::pyramidCacheDirectory(cacheDirectory);
+    bool anyFailure = false;
+    std::size_t removed = IONs::removeAllPyramids(pyramids, &anyFailure);
+
+    // Puis tout le reste : mosaïque intermédiaire, mosaic.tif, checkpoints, script. Les entrées sont d'abord listées :
+    // supprimer pendant le parcours invaliderait l'itérateur.
+    std::vector<std::filesystem::path> entries;
+    std::error_code existsError;
+    if (std::filesystem::exists(cacheDirectory, existsError)) {
+        std::error_code walkError;
+        for (auto entry = std::filesystem::directory_iterator(cacheDirectory, walkError);
+             !walkError && entry != std::filesystem::directory_iterator(); entry.increment(walkError))
+            entries.push_back(entry->path());
+        anyFailure = anyFailure || static_cast<bool>(walkError);
+    } else {
+        anyFailure = anyFailure || static_cast<bool>(existsError);
+    }
+    for (const std::filesystem::path &entry : entries) {
+        // pyramids/ compris : removeAllPyramids n'emporte que les pyramides et leur provenance, et ne signale pas un
+        // fichier verrouillé. Ce qui reste (fichier verrouillé, temporaire abandonné) part ici, ou l'échec est
+        // signalé : un vidage incomplet ne doit pas être annoncé comme terminé.
+        std::error_code removeError;
+        const std::uintmax_t count = std::filesystem::remove_all(entry, removeError);
+        if (removeError)
+            anyFailure = true;
+        else
+            removed += static_cast<std::size_t>(count);
+    }
+    if (failed != nullptr)
+        *failed = anyFailure;
+    return removed;
 }
 
 QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPath, const QSize &maximumSize)
@@ -379,6 +441,7 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
 
     QImageReader reader(path);
     reader.setAutoTransform(true);
+    reader.setAllocationLimit(0);
     const QSize sourceSize = reader.size();
     if (sourceSize.isValid()) {
         const double scale = qMin(static_cast<double>(maximumSize.width()) / sourceSize.width(),
@@ -388,7 +451,15 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
                                        qMax(1, qRound(sourceSize.height() * scale))));
     }
     QImage image = reader.read();
-    if (!image.isNull())
+    if (image.isNull()) {
+        const cv::Mat mat = IONs::readImage(IONs::pathFromUtf8(path.toStdString()), 1 /* IMREAD_COLOR */);
+        if (!mat.empty()) {
+            cv::Mat rgb;
+            cv::cvtColor(mat, rgb, cv::COLOR_BGR2RGB);
+            image = FrontendUtils::matToQImage(rgb);
+        }
+    }
+    if (!image.isNull() && (image.width() > maximumSize.width() || image.height() > maximumSize.height()))
         image = image.scaled(maximumSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     return image;
 }

@@ -1,6 +1,9 @@
 // tests/frontend/test_project_serializer.cpp
 #include "project_serializer.h"
 
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
+
 #include <gtest/gtest.h>
 
 #include <QDir>
@@ -32,7 +35,6 @@ protected:
 
     ProjectData project() const {
         ProjectData data;
-        data.outputDirectory = directory.path();
         data.backendScript = script();
         return data;
     }
@@ -42,9 +44,11 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     state.pipelineChoices.matchingStep = "sift";
     state.pipelineChoices.manualCorrections = {{0, 1, {{500.5, 40.0}, {510.0, 300.0}}, {{20.5, 42.0}, {30.0, 302.0}}}};
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
-        directory.path(), 3, state, nullptr, script()));
+        QStringLiteral("Étude_3f9a2c1b"), directory.filePath(QStringLiteral("exports")), 3, state, nullptr, script()));
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.cacheKey, QStringLiteral("Étude_3f9a2c1b"));
+    EXPECT_EQ(loaded.lastExportDirectory, directory.filePath(QStringLiteral("exports")));
     EXPECT_EQ(loaded.mode, 3);
     EXPECT_EQ(loaded.backendScript, script());
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
@@ -107,18 +111,87 @@ TEST_F(ProjectSerializerTestClass, ReportsMissingImage) {
     EXPECT_EQ(summary.issues.size(), 1);
 }
 
-TEST_F(ProjectSerializerTestClass, ReportsInaccessibleOutput) {
-    auto data = project();
-    data.outputDirectory = directory.filePath(QStringLiteral("absent"));
-    const auto summary = ProjectSerializer::summarize(data);
-    EXPECT_FALSE(summary.canResume);
-    EXPECT_EQ(summary.issues.size(), 1);
+// Un projet d'avant le dossier de travail n'a pas de clé de cache : elle est lue vide, et l'interface en tire une
+// nouvelle (pas de reprise de l'ancien cache, qui était à côté des photos).
+TEST_F(ProjectSerializerTestClass, LoadsAnEmptyCacheKeyFromAnOlderProject) {
+    writeJson(projectPath(), {{"projectName", "Ancien"}, {"outputDirectory", "C:/ancien/output"}});
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_TRUE(loaded.cacheKey.isEmpty());
+    EXPECT_TRUE(loaded.lastExportDirectory.isEmpty());
 }
 
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {
     ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("checkpoints"))));
     writeJson(directory.filePath(QStringLiteral("checkpoints/run.json")), {{"invalid", true}});
     EXPECT_FALSE(ProjectSerializer::summarize(project()).canResume);
+}
+
+
+// Revue de la #268 : un projet sans cache valide ne doit ni viser un autre dossier, ni reprendre un calcul dont les
+// checkpoints sont ailleurs. Clé « .. » (fichier modifié) : clé neuve, script retiré.
+TEST_F(ProjectSerializerTestClass, BindingReplacesAnInvalidKeyAndDropsTheScript) {
+    ProjectData data = project();
+    data.projectName = QStringLiteral("Étude");
+    data.cacheKey = QStringLiteral("..");
+
+    EXPECT_TRUE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_TRUE(IONs::isValidCacheKey(data.cacheKey.toStdString())) << data.cacheKey.toStdString();
+    EXPECT_TRUE(data.backendScript.is_null());
+    EXPECT_FALSE(ProjectSerializer::summarize(data).canResume);
+}
+
+// Ancien projet (sans clé) avec un script : pas de reprise, le calcul sera refait dans le nouveau cache.
+TEST_F(ProjectSerializerTestClass, BindingGivesALegacyProjectAKeyWithoutResume) {
+    ProjectData data = project();
+    data.projectName = QStringLiteral("Ancien");
+
+    EXPECT_TRUE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_TRUE(data.cacheKey.startsWith(QStringLiteral("Ancien_")));
+    EXPECT_TRUE(data.backendScript.is_null());
+    EXPECT_FALSE(ProjectSerializer::summarize(data).canResume);
+}
+
+// Clé valide, script écrit pour ce cache : rien ne change, la reprise reste possible.
+TEST_F(ProjectSerializerTestClass, BindingKeepsAScriptWrittenForThisCache) {
+    ProjectData data = project();
+    data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+    data.backendScript["run"]["checkpointDirectory"] =
+        IONs::pathToUtf8(IONs::cacheDirectoryForKey("Etude_0a1b2c3d") / "checkpoints");
+    const nlohmann::json saved = data.backendScript;
+
+    EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+    EXPECT_EQ(data.backendScript, saved);
+}
+
+// Clé valide, mais script dont les checkpoints sont ailleurs (projet copié d'une autre machine) : script retiré.
+TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWhoseCheckpointsAreElsewhere) {
+    ProjectData data = project();   // checkpoints dans le dossier temporaire du test
+    data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+
+    EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data));
+
+    EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+    EXPECT_TRUE(data.backendScript.is_null());
+}
+
+// "run" mal formé (fichier modifié à la main) : aucune exception ne doit sortir, le script est retiré.
+TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWithMalformedRunMetadata) {
+    for (const nlohmann::json &run : {nlohmann::json("invalide"), nlohmann::json{{"checkpointDirectory", 42}},
+                                      nlohmann::json::object()}) {
+        ProjectData data = project();
+        data.cacheKey = QStringLiteral("Etude_0a1b2c3d");
+        data.backendScript["run"] = run;
+
+        EXPECT_NO_THROW(EXPECT_FALSE(ProjectSerializer::bindToProjectCache(data))) << run.dump();
+
+        EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
+        EXPECT_TRUE(data.backendScript.is_null()) << run.dump();
+    }
 }
 
 }

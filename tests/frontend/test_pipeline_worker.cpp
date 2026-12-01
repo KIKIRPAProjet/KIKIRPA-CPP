@@ -5,6 +5,8 @@
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
+#include "logpanel.h"
+#include "mainwindow.h"
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
@@ -24,8 +26,12 @@
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
+#include <QtGui/QAction>
 #include <QtGui/QImage>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QPushButton>
+#include <QtWidgets/QTextBrowser>
+#include <QtWidgets/QToolButton>
 
 #include <atomic>
 #include <chrono>
@@ -107,16 +113,24 @@ namespace {
         return {{"valueType", "string"}, {"name", name}, {"value", value}};
     }
 
+    // Cache d'un jeu de tuiles, propre au test : <dossier des tuiles>_cache, à côté (et non dans) le dossier des
+    // tuiles. Le cache par défaut du dossier de travail est partagé par les tests qui tournent en parallèle.
+    fs::path cacheFor(const fs::path& tilesDirectory) {
+        return tilesDirectory.parent_path() / (tilesDirectory.filename().string() + "_cache");
+    }
+
     // Chaîne complète : import, phase-correlation, absolute-pos, graphcut, fusion, export.
     Json makeScript(const fs::path& tilesDirectory, const fs::path& outputDirectory, const fs::path& checkpointDirectory) {
+        const std::string cacheDirectory = IONs::pathToUtf8(cacheFor(tilesDirectory));
         const Json steps = Json::array({
             {{"name", "import"},
              {"parameters", Json::array({parameter("path", IONs::pathToUtf8(tilesDirectory)),
-                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif")})}},
+                                         parameter("format", "img_C(\\d+)_R(\\d+)\\.tif"),
+                                         parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "phase-correlation"}},
             {{"name", "absolute-pos"}},
             {{"name", "graphcut"}},
-            {{"name", "fusion"}},
+            {{"name", "fusion"}, {"parameters", Json::array({parameter("cacheDirectory", cacheDirectory)})}},
             {{"name", "export"},
              {"parameters", Json::array({parameter("outputDirectory", IONs::pathToUtf8(outputDirectory))})}}
         });
@@ -275,9 +289,8 @@ TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const QString projectPath = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "resume.kikproj"));
     ProjectGrid::State grid;
     grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
-    const QString savedOutput = QString::fromStdString(IONs::pathToUtf8(outputDirectory));
-    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"),
-                                            savedOutput, 3, grid, nullptr, script));
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"), QStringLiteral("Reprise_0000"),
+                                            QString(), 3, grid, nullptr, script));
     ProjectData reopened;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath, &reopened));
     const auto summary = ProjectSerializer::summarize(reopened);
@@ -385,6 +398,74 @@ TEST_F(PipelineWorkerTestClass, ReportsErrorWhenScriptIsInvalid) {
     EXPECT_FALSE(errorMessage.isEmpty());
 }
 
+TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
+    MainWindow window;
+    auto *mode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(mode, nullptr);
+    mode->click();
+    auto *journal = window.findChild<LogPanel *>();
+    auto *action = window.findChild<QAction *>(QStringLiteral("toggleLogAction"));
+    auto *button = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(action, nullptr);
+    ASSERT_NE(button, nullptr);
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    journal->appendLog(QStringLiteral("avant réduction"), QStringLiteral("info"));
+    button->click();
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(action->isChecked());
+    journal->appendLog(QStringLiteral("pendant réduction"), QStringLiteral("info"));
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(action->isChecked());
+    auto *text = journal->findChild<QTextBrowser *>();
+    ASSERT_NE(text, nullptr);
+    EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("avant réduction")));
+    EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
+}
+
+TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *journal = window.findChild<LogPanel *>();
+    auto *button = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    auto *action = window.findChild<QAction *>(QStringLiteral("toggleLogAction"));
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(action, nullptr);
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+    bool finished = false;
+    QEventLoop loop;
+    QObject::connect(runner, &PipelineRunnerClass::runStarted, &window, [&]() {
+        EXPECT_FALSE(journal->isHidden());
+        EXPECT_TRUE(action->isChecked());
+        button->click();
+        EXPECT_TRUE(journal->isHidden());
+        EXPECT_FALSE(action->isChecked());
+    });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, [&]() {
+        finished = true;
+        loop.quit();
+    });
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    EXPECT_TRUE(finished);
+    EXPECT_FALSE(runner->isPaused());
+    EXPECT_TRUE(fs::is_regular_file(outputDirectory / "mosaic.tif"));
+    EXPECT_TRUE(journal->isHidden());
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    auto *text = journal->findChild<QTextBrowser *>();
+    ASSERT_NE(text, nullptr);
+    EXPECT_FALSE(text->toPlainText().isEmpty());
+}
+
 // 5. Test asynchrone multi-thread via PipelineRunnerClass
 TEST_F(PipelineWorkerTestClass, AsyncRunnerExecutesInDedicatedThread) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
@@ -449,7 +530,7 @@ TEST_F(PipelineWorkerTestClass, ImportAndImmediatePipelineRunConcurrentExecution
     for (const auto& entry : fs::directory_iterator(tilesDirectory))
         if (entry.is_regular_file() && entry.path().extension() == ".tif") sources.push_back(entry.path());
     ASSERT_FALSE(sources.empty());
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tilesDirectory);
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(cacheFor(tilesDirectory));
 
     std::atomic<bool> stopBackgroundThread{false};
     std::thread backgroundPyramidGenerator([&]() {
@@ -536,8 +617,9 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_TRUE(finishedSuccess) << finishedError.toStdString();
     EXPECT_FALSE(generatedPreview.isNull());
 
-    // Vérifie que les 4 tuiles ont bien leurs pyramides dans .cache/pyramids
-    const fs::path pyramidDir = dir2x2 / ".cache" / "pyramids";
+    // Vérifie que les 4 tuiles ont bien leurs pyramides dans le cache, et rien dans le dossier des tuiles
+    const fs::path pyramidDir = IONs::pyramidCacheDirectory(cacheFor(dir2x2));
+    EXPECT_FALSE(fs::exists(dir2x2 / ".cache"));
     EXPECT_TRUE(fs::is_directory(pyramidDir));
     int pyramidCount = 0;
     for (const auto& entry : fs::directory_iterator(pyramidDir)) {
