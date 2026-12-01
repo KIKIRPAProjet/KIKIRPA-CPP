@@ -10,7 +10,11 @@
 struct ProjectData
 {
     QString projectName;
-    QString outputDirectory;
+    // Nom du dossier de cache du projet sous <travail>/.cache (IONs::newProjectCacheKey) : tiré à la création, il ne
+    // change plus, même si le projet est renommé ou déplacé. Vide pour un projet d'avant le dossier de travail.
+    QString cacheKey;
+    // Dernier dossier où le projet a été exporté, reproposé à l'export suivant. Aucun effet sur le calcul.
+    QString lastExportDirectory;
     ProjectGrid::State gridState;
     int mode = 0;
     nlohmann::json backendScript;
@@ -34,8 +38,16 @@ public:
     static bool loadFromFile(const QString &path, ProjectData *projectData,
                              QString *errorMessage = nullptr);
     static ProjectResumeSummary summarize(const ProjectData &projectData);
+    // Lie un projet ouvert à son cache sous le dossier de travail, avant toute reprise :
+    // - clé absente (projet d'avant le dossier de travail) ou invalide (« .. », chemin, nom réservé : un .kikproj
+    //   modifié ne doit jamais faire viser un autre dossier) : une clé neuve est tirée, et le script enregistré est
+    //   retiré — il désigne d'autres dossiers, la reprise est donc impossible ;
+    // - clé valide mais script dont les checkpoints ne sont pas dans <cache du projet>/checkpoints (projet copié
+    //   depuis une autre machine, ou modifié à la main) : le script est retiré, la clé est gardée.
+    // Rend true si la clé a été tirée à nouveau : le projet doit alors être enregistré.
+    static bool bindToProjectCache(ProjectData &projectData);
     static bool saveToFile(const QString &path, const QString &projectName,
-                           const QString &outputDirectory, int mode,
+                           const QString &cacheKey, const QString &lastExportDirectory, int mode,
                            const ProjectGrid::State &gridState,
                            QString *errorMessage = nullptr,
                            const nlohmann::json &backendScript = nullptr);

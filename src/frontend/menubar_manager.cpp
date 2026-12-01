@@ -82,7 +82,7 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     m_resumeAction->setEnabled(false);
     connect(m_resumeAction, &QAction::triggered, this, &MenuBarManager::resumeRequested);
     connect(assemblyMenu->addAction(tr("Relancer à partir de…")),
-            &QAction::triggered, this, [this]() { emit runRequested(6); });
+            &QAction::triggered, this, [this]() { emit runRequested(0); });
     connect(assemblyMenu->addAction(tr("Comparer deux exécutions…")),
             &QAction::triggered, this, &MenuBarManager::comparisonRequested);
 

@@ -32,6 +32,7 @@
 #include "pipeline_runner.h"
 #include "workspace_ui.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "alignment_tab.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
@@ -56,6 +57,7 @@
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QInputDialog>
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -155,6 +157,7 @@ void MainWindow::applyStyleSheet()
         "QTabWidget::pane { border:1px solid #424242; }"
         "QTabBar::tab { background:#303030; color:#aaa; padding:7px 12px; }"
         "QTabBar::tab:selected { background:#3b3b3b; color:white; border-bottom:2px solid #438bca; }"
+        "QTabBar::tab:disabled { background:#262626; color:#666; border-bottom:2px solid #262626; }"
         // Flèches de défilement des onglets (panneau étroit) : sans ces règles, le padding des QToolButton ne laisse
         // plus de place pour dessiner la flèche.
         "QTabBar::scroller { width:40px; }"
@@ -596,7 +599,6 @@ void MainWindow::invalidatePipelineResults()
 }
 
 void MainWindow::initializeNewProject(const QString &name, const QString &selectedTileDirectory,
-                                      const QString &selectedOutputDirectory,
                                       const QStringList &newTilePaths)
 {
     if (!confirmDiscardUnsavedChanges())
@@ -614,7 +616,9 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         top->setExportVisible(false);
     }
     projectName = name;
-    outputDirectory = selectedOutputDirectory;
+    // Avant createNewProject, qui lance la préparation des pyramides : elles doivent aller dans ce cache-là.
+    useProjectCache(QString::fromStdString(IONs::newProjectCacheKey(name.toStdString())));
+    lastExportDirectory.clear();
     projectPath.clear();
     projectCreated = true;
     projectGrid->createNewProject(selectedTileDirectory, newTilePaths);
@@ -649,6 +653,9 @@ void MainWindow::applyLoadedProject(const QString &path)
         QMessageBox::warning(this, tr("Ouverture impossible"), errorMessage);
         return;
     }
+    // Avant le résumé : un projet sans cache valide, ou dont le script vise d'autres dossiers, ne peut pas être
+    // repris, seulement recalculé dans son cache.
+    const bool newCacheKey = ProjectSerializer::bindToProjectCache(projectData);
 
     const ProjectResumeSummary summary = ProjectSerializer::summarize(projectData);
 
@@ -736,7 +743,12 @@ void MainWindow::applyLoadedProject(const QString &path)
         top->setExportVisible(false);
     }
     projectName = projectData.projectName;
-    outputDirectory = projectData.outputDirectory;
+    // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
+    useProjectCache(projectData.cacheKey);
+    if (newCacheKey)
+        workspaceUI->appendLog(tr("Projet sans cache valide : un nouveau cache est créé, le calcul précédent "
+                                  "n'est pas repris."));
+    lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
     if (!hasSavedGrid)
@@ -756,7 +768,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         pipelineRunner->startRun(1, true);
     }
     switchingProject = false;
-    projectModified = false;
+    projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     refreshWindowTitle();
 }
 
@@ -946,10 +958,6 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         return;
     }
 
-    if (outputDirectory.isEmpty()) {
-        outputDirectory = QDir(gridState.tileDirectory).filePath(QStringLiteral("output"));
-    }
-
     FrontendNs::ProjectSetup setup = buildCurrentProjectSetup();
 
     std::filesystem::path scriptPath;
@@ -992,9 +1000,15 @@ bool MainWindow::saveProjectToFile()
 {
     const ProjectGrid::State &gridState = projectGrid->state();
     QString path = projectPath;
-    if (path.isEmpty())
+    if (path.isEmpty()) {
+        // Proposé dans <travail>/<projet>/, que l'utilisateur peut quitter : le cache suit la clé, pas le fichier.
+        const QString proposedDirectory =
+            QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+        QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            projectName + QStringLiteral(".kikproj"), tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
+            tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+    }
     if (path.isEmpty())
         return false;
     QString errorMessage;
@@ -1007,7 +1021,8 @@ bool MainWindow::saveProjectToFile()
                                    .arg(QString::fromUtf8(exception.what())));
     }
     if (!ProjectSerializer::saveToFile(
-            path, projectName, outputDirectory, currentMode, gridState, &errorMessage, backendScript)) {
+            path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
+            backendScript)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
@@ -1064,6 +1079,27 @@ void MainWindow::refreshWindowTitle()
     setWindowModified(projectModified);
 }
 
+std::filesystem::path MainWindow::projectCacheDirectory() const
+{
+    // Sans projet (fenêtre tout juste ouverte), pas de clé : le cache par défaut, jamais le dossier des photos.
+    if (cacheKey.isEmpty())
+        return IONs::defaultCacheDirectory();
+    return IONs::cacheDirectoryForKey(cacheKey.toStdString());
+}
+
+void MainWindow::useProjectCache(const QString &key)
+{
+    cacheKey = key;
+    FrontendUtils::setProjectCacheDirectory(projectCacheDirectory());
+}
+
+QString MainWindow::defaultExportDirectory() const
+{
+    if (!lastExportDirectory.isEmpty())
+        return lastExportDirectory;
+    return QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+}
+
 FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
 {
     const auto& gridState = projectGrid->state();
@@ -1072,9 +1108,7 @@ FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
     setup.inputDirectory = gridState.tileDirectory.isEmpty()
         ? std::filesystem::current_path()
         : IONs::pathFromUtf8(gridState.tileDirectory.toStdString());
-    setup.outputDirectory = outputDirectory.isEmpty()
-        ? (setup.inputDirectory / "output")
-        : IONs::pathFromUtf8(outputDirectory.toStdString());
+    setup.cacheDirectory = projectCacheDirectory();
     setup.gridRows = gridState.gridRows;
     setup.gridColumns = gridState.gridColumns;
     setup.overlap = qBound(0.01, static_cast<double>(gridState.horizontalOverlap) / 100.0, 0.99);
@@ -1131,8 +1165,35 @@ void MainWindow::requestRun(int firstStep)
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
         return;
     }
+
+    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    if (firstStep == 0) {
+        QStringList stepNames;
+        stepNames.reserve(static_cast<int>(steps.size()));
+        for (const auto &step : steps)
+            stepNames.append(step.displayName);
+        if (stepNames.isEmpty())
+            return;
+
+        bool selected = false;
+        const QString chosen = QInputDialog::getItem(
+            this, tr("Relancer à partir de…"),
+            tr("Étape de départ :"), stepNames, 0, false, &selected);
+        if (!selected)
+            return;
+
+        const int stepIndex = stepNames.indexOf(chosen);
+        if (stepIndex < 0)
+            return;
+        firstStep = stepIndex + 1;
+    }
+
+    if (firstStep < 1 || firstStep > static_cast<int>(steps.size())) {
+        updateStatus(tr("Étape de relance invalide."));
+        return;
+    }
     // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure.
-    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep)) {
+    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, static_cast<int>(steps.size()))) {
         return;
     }
 
@@ -1146,7 +1207,6 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
         ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
         : QString();
