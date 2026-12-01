@@ -5,15 +5,25 @@
 #include "mainwindow.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "pipeline_runner.h"
+
+#include "core/io/pyramid_cache.h"
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <system_error>
+#include <vector>
+#include <QLocale>
+#include <QMessageBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
 #include <QLabel>
 #include <QSpinBox>
 #include <QDoubleSpinBox>
-#include <QComboBox>
 #include <QCheckBox>
 #include <QGroupBox>
 #include <QPushButton>
@@ -23,11 +33,8 @@
 namespace {
 constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
-constexpr double kMaxScale = 1000000.0;
 constexpr double kMaxUncertainty = 1000000.0;
-constexpr int kScaleDecimals = 6;
 constexpr int kUncertaintyDecimals = 3;
-constexpr double kScaleStep = 0.01;
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -67,6 +74,7 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     gridLayout->addWidget(createGridCaptureGroup(m_gridTabPage));
 
     createReferenceActions(gridLayout);
+    createCacheActions(gridLayout);
     gridLayout->addStretch();
 
     setWidget(m_gridTabPage);
@@ -103,6 +111,110 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 }
 
 /**
+ * Construit le bouton qui vide le cache des pyramides du projet.
+ */
+void GridTab::createCacheActions(QVBoxLayout *layout)
+{
+    m_freeCacheButton = FrontendUtils::makeButton(tr("Libérer l'espace du cache"), m_gridTabPage);
+    layout->addWidget(m_freeCacheButton);
+}
+
+/**
+ * Vide le cache des pyramides du projet, après avoir annoncé la place récupérée et demandé confirmation.
+ * Les pyramides sont des données dérivées : elles sont reconstruites au prochain calcul ou à la prochaine
+ * ouverture du projet. Rien n'est supprimé pendant un calcul : ce serait provoquer une course avec le pipeline,
+ * qui lit ces fichiers.
+ */
+bool GridTab::warnIfCacheIsInUse()
+{
+    if (m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning()) {
+        QMessageBox::information(this, tr("Calcul en cours"),
+                                 tr("Attendez la fin du calcul avant de supprimer le cache."));
+        return true;
+    }
+    // Le pipeline n'est pas le seul à se servir du cache : l'interface y écrit elle aussi, en arrière-plan,
+    // dès qu'une grille est chargée. Purger pendant cette tâche supprimerait des fichiers en cours d'écriture.
+    if (m_projectGrid->isGeneratingPyramids()) {
+        QMessageBox::information(this, tr("Préparation en cours"),
+                                 tr("Les vignettes sont en cours de préparation. Réessayez quand elle sera "
+                                    "terminée."));
+        return true;
+    }
+    return false;
+}
+
+void GridTab::updateCacheButtonState()
+{
+    const bool pipelineRunning =
+        m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning();
+    m_freeCacheButton->setEnabled(!pipelineRunning && !m_projectGrid->isGeneratingPyramids() &&
+                                  !m_projectGrid->state().tileDirectory.isEmpty());
+}
+
+void GridTab::freePyramidCache()
+{
+    // Le bouton grisé ne suffit pas : c'est de la signalisation, pas une garantie. L'état du bouton peut
+    // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
+    if (warnIfCacheIsInUse()) return;
+
+    if (m_projectGrid->state().tileDirectory.isEmpty()) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Aucun projet ouvert."));
+        return;
+    }
+    // Un seul dossier : le cache du projet ouvert, sous le dossier de travail (core/io/work_directory.h). Les
+    // caches des autres projets n'y sont pas touchés.
+    const std::filesystem::path cacheDirectory = FrontendUtils::projectCacheDirectory();
+    const QString shownDirectory = QString::fromStdString(IONs::pathToUtf8(cacheDirectory));
+    // Garde de la suppression : seul un sous-dossier direct de <travail>/.cache, nommé par une clé valide et sans
+    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .kikproj, que n'importe qui peut modifier.
+    if (!IONs::isProjectCacheDirectory(cacheDirectory)) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%1 n'est pas un dossier de cache de projet : rien n'a été supprimé.")
+                                 .arg(shownDirectory));
+        return;
+    }
+
+    // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
+    std::error_code errorCode;
+    const std::uintmax_t total = FrontendUtils::cacheDirectorySize(cacheDirectory, errorCode);
+    if (errorCode) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("Le cache n'a pas pu être parcouru : %1")
+                                 .arg(QString::fromStdString(errorCode.message())));
+        return;
+    }
+    if (total == 0) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Le cache est déjà vide."));
+        return;
+    }
+
+    const QString question = tr("Supprimer les %1 du cache de ce projet ?\n%2\n\nLes pyramides, la mosaïque "
+                                "calculée et les points de reprise seront effacés : le prochain calcul repartira du "
+                                "début, et l'image finale ne pourra plus être exportée avant ce calcul.")
+                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)), shownDirectory);
+    if (QMessageBox::question(this, tr("Libérer l'espace"), question) != QMessageBox::Yes)
+        return;
+
+    // Encore une fois, et c'est celle qui compte : la boîte de confirmation fait tourner la boucle
+    // d'événements, donc un calcul ou une préparation a pu démarrer pendant que la question était à l'écran.
+    if (warnIfCacheIsInUse()) return;
+
+    bool failed = false;
+    const std::size_t removed = FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    // Un ménage interrompu ne doit pas être annoncé comme terminé : il reste des fichiers, et c'est un deuxième
+    // appui sur le bouton qui les emportera.
+    if (failed) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%n élément(s) supprimé(s), mais une partie du cache n'a pas pu l'être. "
+                                "Réessayez pour supprimer le reste.",
+                                "", static_cast<int>(removed)));
+        return;
+    }
+    QMessageBox::information(this, tr("Libérer l'espace"),
+                             tr("%n élément(s) supprimé(s) du cache.", "", static_cast<int>(removed)));
+}
+
+/**
  * Construit le groupe de dimensions de la grille et l'ordre de prise de vue.
  */
 QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
@@ -124,25 +236,11 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     dimensions->addRow(tr("Colonnes"), m_gridColumnsSpin);
     layout->addLayout(dimensions);
 
-    auto *orderGroup = new QGroupBox(tr("Ordre de prise de vue"), container);
-    auto *orderLayout = new QVBoxLayout(orderGroup);
-    m_captureOrderCombo = new QComboBox(orderGroup);
-    m_captureOrderCombo->addItems({
-        tr("Automatique (par lignes)"),
-        tr("Serpentin vertical, bas gauche"),
-        tr("Serpentin vertical, haut droite"),
-        tr("Serpentin horizontal"),
-        tr("Par lignes"),
-        tr("Par colonnes")
-    });
-    orderLayout->addWidget(m_captureOrderCombo);
-    layout->addWidget(orderGroup);
-
     return container;
 }
 
 /**
- * construit le groupe gérant les dimensions physiques de la grille, le recouvrement et la modalité de capture.
+ * construit le groupe gérant les dimensions physiques de la grille, le recouvrement et l'incertitude.
  */
 QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 {
@@ -179,19 +277,6 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *advancedForm = new QFormLayout(advancedWidget);
     advancedForm->setContentsMargins(0, 4, 0, 0);
 
-    m_modalityCombo = new QComboBox(advancedWidget);
-    m_modalityCombo->addItems({tr("Infrarouge"), tr("Lumière visible"), tr("Ultraviolet"),
-                               tr("Radiographie"), tr("Autre")});
-    advancedForm->addRow(tr("Modalité"), m_modalityCombo);
-
-    m_scaleSpin = new QDoubleSpinBox(advancedWidget);
-    m_scaleSpin->setRange(0.0, kMaxScale);
-    m_scaleSpin->setDecimals(kScaleDecimals);
-    m_scaleSpin->setSingleStep(kScaleStep);
-    m_scaleSpin->setSpecialValueText(tr("À renseigner"));
-    m_scaleSpin->setSuffix(tr(" mm / pixel"));
-    advancedForm->addRow(tr("Échelle"), m_scaleSpin);
-
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
 
@@ -218,14 +303,11 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
  */
 void GridTab::setupConnections()
 {
-    // Dimensions et ordre de prise de vue
+    // Dimensions de la grille
     connect(m_gridRowsSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) { m_projectGrid->setGridRows(value); });
     connect(m_gridColumnsSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) { m_projectGrid->setGridColumns(value); });
-    connect(m_captureOrderCombo, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
-            [this](int value) { m_projectGrid->setCaptureOrder(value); });
-
     // Recouvrement
     connect(m_horizontalOverlapSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) { m_projectGrid->setHorizontalOverlap(value); });
@@ -234,11 +316,7 @@ void GridTab::setupConnections()
     connect(m_linkedOverlapCheck, &QCheckBox::toggled, this,
             [this](bool linked) { m_projectGrid->setOverlapsLinked(linked); });
 
-    // Modalité, échelle et incertitude
-    connect(m_modalityCombo, &QComboBox::currentTextChanged, this,
-            [this](const QString &value) { m_projectGrid->setModality(value); });
-    connect(m_scaleSpin, static_cast<void (QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged), this,
-            [this](double value) { m_projectGrid->setScaleMmPerPixel(value); });
+    // Incertitude
     connect(m_automaticUncertaintyCheck, &QCheckBox::toggled, this,
             [this](bool automatic) { m_projectGrid->setAutomaticUncertainty(automatic); });
     connect(m_uncertaintySpin, static_cast<void (QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged), this,
@@ -253,6 +331,20 @@ void GridTab::setupConnections()
             m_projectGrid, &ProjectGrid::compareReferenceImage);
     connect(m_validateGridButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::validateGrid);
+    connect(m_freeCacheButton, &QPushButton::clicked, this, &GridTab::freePyramidCache);
+
+    // L'état de la grille ne change pas quand un calcul démarre : sans ces quatre signaux, le bouton
+    // resterait actif pendant tout le run.
+    if (m_mainWindow->pipelineRunner != nullptr) {
+        for (void (PipelineRunnerClass::*signal)() :
+             {&PipelineRunnerClass::runStarted, &PipelineRunnerClass::runFinished,
+              &PipelineRunnerClass::runCancelled})
+            connect(m_mainWindow->pipelineRunner, signal, this, &GridTab::updateCacheButtonState);
+        connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
+                [this](bool) { updateCacheButtonState(); });
+    }
+    // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
+    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
@@ -267,26 +359,14 @@ void GridTab::updateParameters(const ProjectGrid::State &gridState)
 {
     setSilently(m_gridRowsSpin, &QSpinBox::setValue, gridState.gridRows);
     setSilently(m_gridColumnsSpin, &QSpinBox::setValue, gridState.gridColumns);
-    setSilently(m_captureOrderCombo, &QComboBox::setCurrentIndex, gridState.captureOrder);
     setSilently(m_horizontalOverlapSpin, &QSpinBox::setValue, gridState.horizontalOverlap);
     setSilently(m_verticalOverlapSpin, &QSpinBox::setValue, gridState.verticalOverlap);
     setSilently(m_linkedOverlapCheck, &QCheckBox::setChecked, gridState.overlapsLinked);
-    setSilently(m_scaleSpin, &QDoubleSpinBox::setValue, gridState.scaleMmPerPixel);
     setSilently(m_automaticUncertaintyCheck, &QCheckBox::setChecked, gridState.automaticUncertainty);
     setSilently(m_uncertaintySpin, &QDoubleSpinBox::setValue, gridState.uncertaintyMargin);
 
     if (m_uncertaintySpin)
         m_uncertaintySpin->setEnabled(!gridState.automaticUncertainty);
-
-    if (m_modalityCombo) {
-        const QSignalBlocker blocker(m_modalityCombo);
-        const int index = m_modalityCombo->findText(gridState.modality);
-        m_modalityCombo->setCurrentIndex(
-            index >= 0 ? index : m_modalityCombo->findText(tr("Autre")));
-        // Modalité inconnue : on la ramène à « Autre » dans le modèle aussi.
-        if (index < 0)
-            m_projectGrid->setModality(m_modalityCombo->currentText());
-    }
 }
 
 /**
@@ -352,6 +432,9 @@ void GridTab::updateReferenceLabel(const ProjectGrid::State &gridState)
 
 void GridTab::updateState(const ProjectGrid::State &gridState)
 {
+    // Pas de suppression pendant un calcul : le pipeline lit ces mêmes fichiers.
+    updateCacheButtonState();
+
     updateParameters(gridState);
     updateSummary(gridState);
 }

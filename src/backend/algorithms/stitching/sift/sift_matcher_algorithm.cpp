@@ -1,5 +1,6 @@
 // src/backend/algorithms/stitching/sift/sift_matcher_algorithm.cpp
 #include "algorithms/stitching/sift/sift_matcher_algorithm.h"
+#include "core/data/algorithm_types.h"
 
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -7,6 +8,13 @@
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
+#include <nlohmann/json.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+#include <cstddef>
 
 namespace SiftNs {
 
@@ -33,10 +41,10 @@ namespace SiftNs {
                     grey = image16Bit;
                     break;
                 case 3:
-                    cv::cvtColor(image16Bit, grey, cv::COLOR_BGR2GRAY);
+                    cv::cvtColor(image16Bit, grey, cv::COLOR_RGB2GRAY);
                     break;
                 case 4:
-                    cv::cvtColor(image16Bit, grey, cv::COLOR_BGRA2GRAY);
+                    cv::cvtColor(image16Bit, grey, cv::COLOR_RGBA2GRAY);
                     break;
                 default:
                     throw std::invalid_argument("SIFT expects 1-, 3-, or 4-channel images");

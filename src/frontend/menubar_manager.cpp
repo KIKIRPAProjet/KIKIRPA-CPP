@@ -1,3 +1,4 @@
+// src/frontend/menubar_manager.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : isoler la barre de menus réduit le couplage avec la fenêtre principale ;
@@ -19,10 +20,19 @@
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
+#include <QSignalBlocker>
 
 MenuBarManager::MenuBarManager(QObject *parent)
     : QObject(parent)
 {
+}
+
+void MenuBarManager::setLogVisible(bool visible)
+{
+    if (!logAction) return;
+    // Une mise à jour de l'affichage ne doit pas émettre une seconde demande de visibilité.
+    const QSignalBlocker blocker(logAction);
+    logAction->setChecked(visible);
 }
 
 void MenuBarManager::setupMenus(QMenuBar *menuBar)
@@ -52,8 +62,17 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-    connect(viewMenu->addAction(tr("Afficher / masquer les panneaux")),
-            &QAction::triggered, this, &MenuBarManager::togglePanelsRequested);
+	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
+	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
+	toggleSideBar->setCheckable(true);
+	toggleSideBar->setChecked(true);
+    connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
+    logAction = pannelMenu->addAction(tr("Journal"));
+    logAction->setObjectName(QStringLiteral("toggleLogAction"));
+    logAction->setCheckable(true);
+    logAction->setChecked(false);
+    connect(logAction, &QAction::toggled, this, &MenuBarManager::toggleLog);
+	viewMenu->addSeparator();
     auto *zoomIn = viewMenu->addAction(tr("Zoom avant"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);
     connect(zoomIn, &QAction::triggered, this, &MenuBarManager::zoomInRequested);
@@ -68,11 +87,13 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     connect(assemblyMenu->addAction(tr("Tout lancer"), QKeySequence(Qt::Key_F5)),
             &QAction::triggered, this, [this]() { emit runRequested(1); });
     connect(assemblyMenu->addAction(tr("Relancer à partir de…")),
-            &QAction::triggered, this, [this]() { emit runRequested(6); });
+            &QAction::triggered, this, [this]() { emit runRequested(0); });
     connect(assemblyMenu->addAction(tr("Comparer deux exécutions…")),
             &QAction::triggered, this, &MenuBarManager::comparisonRequested);
 
     auto *helpMenu = menuBar->addMenu(tr("Aide"));
     connect(helpMenu->addAction(tr("À propos")),
             &QAction::triggered, this, &MenuBarManager::aboutRequested);
+    connect(helpMenu->addAction(tr("Crédits…")),
+            &QAction::triggered, this, &MenuBarManager::creditsRequested);
 }

@@ -16,6 +16,9 @@
 //  charge et enregistre les projets au format JSON
 #include "project_serializer.h"
 
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
+
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
@@ -26,6 +29,8 @@
 #include <QSaveFile>
 
 #include <array>
+#include <filesystem>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -165,8 +170,8 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     loadedProject.projectName = valueFor(QStringLiteral("projectName"),
                                          QStringLiteral("project_name"))
                                     .toString(QFileInfo(path).completeBaseName());
-    loadedProject.outputDirectory =
-        valueFor(QStringLiteral("outputDirectory"), QStringLiteral("output_directory")).toString();
+    loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
+    loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
     if (!readResumeData(project, loadedProject, errorMessage)) return false;
 
     ProjectGrid::State &gridState = loadedProject.gridState;
@@ -188,11 +193,6 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         valueFor(QStringLiteral("overlapsLinked"), QStringLiteral("overlaps_linked")).toBool(true);
     if (gridState.overlapsLinked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
-    gridState.modality = valueFor(QStringLiteral("modality"), QStringLiteral("modality"))
-                             .toString(QStringLiteral("Infrarouge"));
-    gridState.scaleMmPerPixel = qMax(
-        0.0, valueFor(QStringLiteral("scaleMmPerPixel"),
-                      QStringLiteral("scale_mm_per_pixel")).toDouble());
     gridState.uncertaintyMargin = qMax(
         0.0, valueFor(QStringLiteral("uncertaintyMargin"),
                       QStringLiteral("uncertainty_margin")).toDouble());
@@ -225,8 +225,37 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     return true;
 }
 
+bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
+{
+    const std::string key = projectData.cacheKey.toStdString();
+    if (!IONs::isValidCacheKey(key)) {
+        projectData.cacheKey =
+            QString::fromStdString(IONs::newProjectCacheKey(projectData.projectName.toStdString()));
+        projectData.backendScript = nullptr;
+        return true;
+    }
+    if (!projectData.backendScript.is_object())
+        return false;
+    // Types vérifiés avant la lecture : un "run" mal formé (fichier modifié à la main) ferait lever json::value(),
+    // et l'exception sortirait du slot d'ouverture du projet, que Qt ne rattrape pas. Un tel script est retiré.
+    const auto run = projectData.backendScript.find("run");
+    const bool hasCheckpointDirectory = run != projectData.backendScript.end() && run->is_object() &&
+                                        run->contains("checkpointDirectory") &&
+                                        run->at("checkpointDirectory").is_string();
+    if (!hasCheckpointDirectory) {
+        projectData.backendScript = nullptr;
+        return false;
+    }
+    const std::string savedCheckpoints = run->at("checkpointDirectory").get<std::string>();
+    const std::filesystem::path expectedCheckpoints =
+        (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
+    if (savedCheckpoints.empty() || IONs::pathFromUtf8(savedCheckpoints).lexically_normal() != expectedCheckpoints)
+        projectData.backendScript = nullptr;
+    return false;
+}
+
 bool ProjectSerializer::saveToFile(const QString &path, const QString &projectName,
-                                   const QString &outputDirectory, int mode,
+                                   const QString &cacheKey, const QString &lastExportDirectory, int mode,
                                    const ProjectGrid::State &gridState,
                                    QString *errorMessage,
                                    const nlohmann::json &backendScript)
@@ -241,15 +270,14 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     project.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODate));
     project.insert(QStringLiteral("mode"), mode);
     project.insert(QStringLiteral("tileDirectory"), gridState.tileDirectory);
-    project.insert(QStringLiteral("outputDirectory"), outputDirectory);
+    project.insert(QStringLiteral("cacheKey"), cacheKey);
+    project.insert(QStringLiteral("lastExportDirectory"), lastExportDirectory);
     project.insert(QStringLiteral("gridRows"), gridState.gridRows);
     project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
     project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);
     project.insert(QStringLiteral("horizontalOverlap"), gridState.horizontalOverlap);
     project.insert(QStringLiteral("verticalOverlap"), gridState.verticalOverlap);
     project.insert(QStringLiteral("overlapsLinked"), gridState.overlapsLinked);
-    project.insert(QStringLiteral("modality"), gridState.modality);
-    project.insert(QStringLiteral("scaleMmPerPixel"), gridState.scaleMmPerPixel);
     project.insert(QStringLiteral("uncertaintyMargin"), gridState.uncertaintyMargin);
     project.insert(QStringLiteral("automaticUncertainty"), gridState.automaticUncertainty);
     project.insert(QStringLiteral("referenceImage"), gridState.referenceImagePath);

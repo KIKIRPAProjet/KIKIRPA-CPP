@@ -26,6 +26,7 @@
 #include <QPromise>
 #include <QSet>
 #include <QtConcurrentRun>
+#include <QtGlobal>
 
 #include <filesystem>
 #include <string>
@@ -33,7 +34,7 @@
 
 namespace {
 
-// Image dont la pyramide est à préparer : la source et le dossier du cache, à côté d'elle (là où l'aperçu la cherche).
+// Image dont la pyramide est à préparer : la source et le dossier du cache du projet.
 struct PyramidTask
 {
     std::filesystem::path source;
@@ -90,6 +91,7 @@ void ProjectGrid::setState(const State &state)
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::createNewProject(const QString &tileDirectory, const QStringList &tilePaths)
@@ -124,6 +126,7 @@ void ProjectGrid::initializeGridFromPaths()
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
     startBackgroundPyramidGeneration();
 }
 
@@ -184,6 +187,7 @@ void ProjectGrid::importTiles(const QString &directoryPath)
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
     emit tilesImported(directoryPath, paths.size());
     startBackgroundPyramidGeneration();
 }
@@ -201,6 +205,7 @@ void ProjectGrid::importReferenceImage(const QString &path)
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
     gridState.gridValidated = false;
     emit referenceImageLoaded(gridState.referenceImagePath);
+    emit gridChanged();
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
 
@@ -289,6 +294,7 @@ void ProjectGrid::swapGridTiles(int first, int second)
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setSelectedGridCell(int cell)
@@ -307,6 +313,7 @@ void ProjectGrid::setGridRows(int rows)
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setGridColumns(int columns)
@@ -319,6 +326,7 @@ void ProjectGrid::setGridColumns(int columns)
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setCaptureOrder(int order)
@@ -327,6 +335,7 @@ void ProjectGrid::setCaptureOrder(int order)
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setHorizontalOverlap(int overlap)
@@ -336,6 +345,7 @@ void ProjectGrid::setHorizontalOverlap(int overlap)
         gridState.verticalOverlap = gridState.horizontalOverlap;
     gridState.gridValidated = false;
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setVerticalOverlap(int overlap)
@@ -345,6 +355,7 @@ void ProjectGrid::setVerticalOverlap(int overlap)
         gridState.horizontalOverlap = gridState.verticalOverlap;
     gridState.gridValidated = false;
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setOverlapsLinked(bool linked)
@@ -354,6 +365,7 @@ void ProjectGrid::setOverlapsLinked(bool linked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
     gridState.gridValidated = false;
     emit gridUpdated();
+    emit gridChanged();
 }
 
 // Les méthodes ne touchent pas à la grille : elle reste validée.
@@ -363,22 +375,7 @@ void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
         return;
     gridState.pipelineChoices = choices;
     emit gridUpdated();
-}
-
-void ProjectGrid::setModality(const QString &modality)
-{
-    if (gridState.modality == modality)
-        return;
-    gridState.modality = modality;
-    gridState.gridValidated = false;
-    emit gridUpdated();
-}
-
-void ProjectGrid::setScaleMmPerPixel(double scale)
-{
-    gridState.scaleMmPerPixel = scale;
-    gridState.gridValidated = false;
-    emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setAutomaticUncertainty(bool automatic)
@@ -386,6 +383,7 @@ void ProjectGrid::setAutomaticUncertainty(bool automatic)
     gridState.automaticUncertainty = automatic;
     gridState.gridValidated = false;
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::setUncertaintyMargin(double margin)
@@ -393,6 +391,7 @@ void ProjectGrid::setUncertaintyMargin(double margin)
     gridState.uncertaintyMargin = margin;
     gridState.gridValidated = false;
     emit gridUpdated();
+    emit gridChanged();
 }
 
 void ProjectGrid::toggleSelectedCellEmpty()
@@ -408,6 +407,26 @@ void ProjectGrid::toggleSelectedCellEmpty()
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
+    emit gridChanged();
+}
+
+void ProjectGrid::reportPyramidProgress(const QString& message)
+{
+    constexpr int COMPLETE_PERCENTAGE = 100;
+
+    const int totalCount = pyramidReusedCount + pyramidTotal;
+    const int processedCount =
+        pyramidReusedCount + pyramidSuccesses + pyramidFailures;
+    const int roundedPercentage = totalCount > 0
+        ? qRound(static_cast<double>(COMPLETE_PERCENTAGE) *
+            processedCount / totalCount)
+        : 0;
+
+    const int percentage = processedCount < totalCount
+        ? qMin(roundedPercentage, COMPLETE_PERCENTAGE - 1)
+        : roundedPercentage;
+
+    emit pyramidProgressChanged(message, percentage);
 }
 
 void ProjectGrid::startBackgroundPyramidGeneration()
@@ -416,13 +435,15 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     pyramidWatcher.cancel();
     pyramidCancelRequested = false;
 
+    // Le dossier est lu une fois, au lancement : la tâche de fond écrit là, même si un autre projet est ouvert
+    // entre-temps (ouvrir un projet annule de toute façon la tâche après l'image en cours).
+    const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
     QVector<PyramidTask> tasks;
     int reusedCount = 0;
     for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
         if (tile.path.isEmpty() || tile.empty)
             continue;
         const std::filesystem::path source = IONs::pathFromUtf8(tile.path.toStdString());
-        const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(source.parent_path());
         if (IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             ++reusedCount;
         else
@@ -432,20 +453,63 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     pyramidTotal = static_cast<int>(tasks.size());
     pyramidSuccesses = 0;
     pyramidFailures = 0;
+    pyramidReusedCount = reusedCount;
     if (tasks.isEmpty()) {
-        if (reusedCount > 0) {
-            const QString cachedMessage = tr("Vignettes optimisées déjà présentes (%1 tuiles réutilisées).")
-                .arg(reusedCount);
-            emit statusRequested(cachedMessage);
-            emit logRequested(cachedMessage);
-        }
+        const QString cachedMessage = reusedCount > 0
+            ? tr("TIFF pyramidaux prêts : %1 tuile(s) réutilisée(s).")
+            .arg(reusedCount)
+            : tr("Aucune tuile à préparer.");
+
+        reportPyramidProgress(cachedMessage);
+        emit statusRequested(cachedMessage);
+        emit logRequested(cachedMessage);
         return;
     }
 
-    const QString startMessage = tr("Préparation des vignettes optimisées (0/%1)...").arg(pyramidTotal);
+    const QString startMessage = tr("Préparation des TIFF pyramidaux : %1/%2").arg(pyramidReusedCount).arg(pyramidReusedCount + pyramidTotal);
+    reportPyramidProgress(startMessage);
     emit statusRequested(startMessage);
     emit logRequested(startMessage);
+    retireCurrentPyramidTask();
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
+    pyramidTaskStarted = true;
+    emit pyramidGenerationChanged();
+}
+
+// cancel() demande l'arrêt, il ne l'obtient pas : la tâche annulée finit l'image qu'elle avait commencée, et
+// preparePyramidCache en publie le fichier de cache. setFuture, lui, cesse immédiatement de la surveiller : plus
+// personne ne saurait qu'elle écrit encore, isGeneratingPyramids() retomberait à faux dès que la NOUVELLE tâche se
+// termine, et « Libérer l'espace » supprimerait pendant une écriture — ou verrait réapparaître des fichiers juste
+// après son ménage. Chaque tâche écartée garde donc son propre surveillant jusqu'à sa vraie fin, qui le détruit et
+// rafraîchit l'interface (le bouton peut se rallumer).
+void ProjectGrid::retireCurrentPyramidTask()
+{
+    if (!pyramidTaskStarted)
+        return;
+    const QFuture<PyramidGenerationResult> task = pyramidWatcher.future();
+    if (task.isFinished())
+        return;   // finie : elle ne peut plus rien écrire
+    auto *retired = new QFutureWatcher<PyramidGenerationResult>(this);
+    connect(retired, &QFutureWatcher<PyramidGenerationResult>::finished, this, [this, retired] {
+        retiredPyramidWatchers.removeAll(retired);
+        retired->deleteLater();
+        emit pyramidGenerationChanged();
+    });
+    retired->setFuture(task);
+    retiredPyramidWatchers.append(retired);
+}
+
+bool ProjectGrid::isGeneratingPyramids() const
+{
+    if (pyramidWatcher.isRunning())
+        return true;
+    // isFinished, et non isRunning : une tâche écartée avant même d'avoir démarré (le pool était occupé) n'est pas
+    // « en cours », mais elle s'exécutera et écrira. Tant qu'elle n'est pas finie, le cache n'est pas au repos.
+    for (const QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers)) {
+        if (!retired->future().isFinished())
+            return true;
+    }
+    return false;
 }
 
 void ProjectGrid::cancelBackgroundPyramidGeneration()
@@ -461,23 +525,39 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 {
     if (pyramidWatcher.isCanceled())
         return;
-    const PyramidGenerationResult result = pyramidWatcher.resultAt(resultIndex);
+
+    const PyramidGenerationResult result =
+        pyramidWatcher.resultAt(resultIndex);
+
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
         emit gridUpdated();
-    } else {
-        ++pyramidFailures;
-        emit logRequested(tr("Erreur vignette (%1) : %2").arg(result.fileName, result.errorMessage));
     }
-    const int processed = pyramidSuccesses + pyramidFailures;
-    if (processed < pyramidTotal)
-        emit statusRequested(tr("Préparation des vignettes optimisées (%1/%2)...").arg(processed).arg(pyramidTotal));
+    else {
+        ++pyramidFailures;
+        emit logRequested(
+            tr("Erreur vignette (%1) : %2")
+            .arg(result.fileName, result.errorMessage));
+    }
+
+    const int processedCount =
+        pyramidReusedCount + pyramidSuccesses + pyramidFailures;
+    const int totalCount = pyramidReusedCount + pyramidTotal;
+    const QString progressMessage =
+        tr("Préparation des TIFF pyramidaux : %1/%2")
+        .arg(processedCount).arg(totalCount);
+
+    reportPyramidProgress(progressMessage);
+    if (processedCount < totalCount)
+        emit statusRequested(progressMessage);
 }
 
 // Fin de la tâche. Annulée par une nouvelle grille : rien à dire, la tâche suivante prend le relais. Annulée au
 // lancement du calcul : on le note, l'import du backend préparera les pyramides restantes.
 void ProjectGrid::handlePyramidGenerationFinished()
 {
+    // Avant tout retour anticipé : la tâche est finie dans les deux cas, annulée comprise.
+    emit pyramidGenerationChanged();
     const int processed = pyramidSuccesses + pyramidFailures;
     if (pyramidWatcher.isCanceled()) {
         if (pyramidCancelRequested)
@@ -485,9 +565,14 @@ void ProjectGrid::handlePyramidGenerationFinished()
                                   .arg(processed).arg(pyramidTotal));
         return;
     }
+    const int readyCount = pyramidReusedCount + pyramidSuccesses;
     const QString finalMessage = pyramidFailures == 0
-        ? tr("%1 vignettes optimisées (TIFF pyramidaux prêts).").arg(pyramidSuccesses)
-        : tr("%1 vignettes optimisées, %2 échec(s).").arg(pyramidSuccesses).arg(pyramidFailures);
+        ? tr("TIFF pyramidaux prêts : %1 tuile(s), dont %2 réutilisée(s).")
+        .arg(readyCount).arg(pyramidReusedCount)
+        : tr("Préparation terminée : %1 tuile(s) prête(s), %2 échec(s).")
+        .arg(readyCount).arg(pyramidFailures);
+
+    reportPyramidProgress(finalMessage);
     emit statusRequested(finalMessage);
     emit logRequested(finalMessage);
 }
