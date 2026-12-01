@@ -334,16 +334,25 @@ void GridTab::setupConnections()
 
     // Actions sur la tuile et la grille
     connect(m_importFolderButton, &QPushButton::clicked, this, [this]() { m_mainWindow->chooseTilesDirectory(); });
-    connect(m_addTileButton, &QPushButton::clicked, this, [this]() {
+    // Ajouter, remplacer ou retirer une tuile efface toutes les corrections manuelles (onglet Paire) :
+    // on prévient quand il y en a.
+    const auto keepsCorrections = [this](const QString &title) {
+        const qulonglong count = m_projectGrid->state().pipelineChoices.manualCorrections.size();
+        return count == 0 || QMessageBox::question(this, title,
+                   tr("Les %1 correction(s) manuelle(s) de paires seront effacées. Continuer ?").arg(count))
+                   == QMessageBox::Yes;
+    };
+    connect(m_addTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Choisir une tuile pour la case"), QString(), tr("Images TIFF (*.tif *.tiff)"));
-        if (!path.isEmpty())
+        if (!path.isEmpty() && keepsCorrections(tr("Ajouter la tuile")))
             m_projectGrid->addTileToSelectedCell(path);
     });
-    // Le retrait perd la validation de la grille et les corrections manuelles : il est confirmé.
-    connect(m_removeTileButton, &QPushButton::clicked, this, [this]() {
+    // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
+    connect(m_removeTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
         if (QMessageBox::question(this, tr("Supprimer la tuile"),
-                                  tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes)
+                                  tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes
+                && keepsCorrections(tr("Supprimer la tuile")))
             m_projectGrid->removeSelectedTile();
     });
     connect(m_emptyCellButton, &QPushButton::clicked,

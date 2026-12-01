@@ -643,8 +643,8 @@ void MainWindow::invalidatePipelineResults()
     if (auto *top = workspaceUI->topToolbars()) {
         top->setExportVisible(false);
         top->resetModesAvailability();
-        const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
-        if (hasTiles) {
+        // Tuiles reste ouvert dès qu'un projet existe : c'est là qu'on importe ou ajoute les tuiles (#182).
+        if (projectCreated) {
             top->setModeEnabled(1, true); // Tuiles
         }
         if (!top->isModeEnabled(currentMode)) {
@@ -683,7 +683,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     setMode(0);
     refreshProjectInfo();
     const int tileCount = projectGrid->state().tilePaths.size();
-    if (tileCount > 0 && workspaceUI->topToolbars()) {
+    if (workspaceUI->topToolbars()) {   // même vide : les tuiles s'importent dans ce mode (#182)
         workspaceUI->topToolbars()->setModeEnabled(1, true); // Tuiles
     }
     workspaceUI->homePage()->setCurrentProjectInfo(
@@ -812,9 +812,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     projectCreated = true;
     refreshProjectInfo();
 
-    // Si le projet sauvegardé contient des tuiles, on les réactive
-    const int tileCount = projectGrid->state().tilePaths.size();
-    if (tileCount > 0 && workspaceUI->topToolbars()) {
+    if (workspaceUI->topToolbars()) {   // même vide : les tuiles s'importent dans ce mode (#182)
         workspaceUI->topToolbars()->setModeEnabled(1, true); // Tuiles
     }
 
