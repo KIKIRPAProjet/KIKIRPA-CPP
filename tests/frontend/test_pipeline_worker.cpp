@@ -12,6 +12,7 @@
 #include "pipeline_runner.h"
 #include "project_serializer.h"
 #include "logpanel.h"
+#include "top_toolbars.h"
 #include "projectgrid.h"
 
 #include "core/data/algorithm_types.h"
@@ -469,6 +470,29 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     ASSERT_NE(text, nullptr);
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("avant réduction")));
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
+}
+
+TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *projectMode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    auto *alignmentMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(projectMode, nullptr);
+    ASSERT_NE(alignmentMode, nullptr);
+
+    EXPECT_TRUE(projectMode->isEnabled());
+    EXPECT_FALSE(alignmentMode->isEnabled());
+
+    toolbars->setModeEnabled(2, true);
+    ASSERT_TRUE(alignmentMode->isEnabled());
+    ASSERT_FALSE(alignmentMode->toolTip().isEmpty());
+
+    toolbars->resetModesAvailability();
+
+    EXPECT_TRUE(projectMode->isEnabled());
+    EXPECT_FALSE(alignmentMode->isEnabled());
+    EXPECT_TRUE(alignmentMode->toolTip().isEmpty());
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
