@@ -61,6 +61,7 @@
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QSplitter>
 #include <QTimer>
 #include <QtMath>
 #include <QProgressDialog>
@@ -289,6 +290,47 @@ void MainWindow::setupHomePageConnections()
             this, &MainWindow::openCurrentProjectFromHome);
 }
 
+void MainWindow::setParametersVisible(bool visible)
+{
+    auto* panel = workspaceUI->rightPanel();
+    auto* splitter = qobject_cast<QSplitter*>(panel->parentWidget());
+
+    if (visible != sideBarVisible) {
+        if (!visible) {
+            // Mémoriser la largeur avant que le panneau soit masqué.
+            m_parametersPanelWidth = panel->width();
+            panel->hide();
+        }
+        else {
+            panel->show();
+
+            if (splitter && m_parametersPanelWidth > 0) {
+                auto sizes = splitter->sizes();
+                const int panelIndex = splitter->indexOf(panel);
+                const int centerIndex = panelIndex - 1;
+
+                if (centerIndex >= 0 && panelIndex < sizes.size()) {
+                    const int availableWidth =
+                        sizes.at(centerIndex) + sizes.at(panelIndex);
+                    const int restoredWidth = qMax(
+                        panel->minimumWidth(), m_parametersPanelWidth);
+
+                    sizes[panelIndex] = restoredWidth;
+                    sizes[centerIndex] =
+                        qMax(0, availableWidth - restoredWidth);
+
+                    // Le splitter respecte aussi les tailles minimales
+                    // si la fenêtre a été réduite pendant le masquage.
+                    splitter->setSizes(sizes);
+                }
+            }
+        }
+    }
+
+    sideBarVisible = visible;
+    workspaceUI->topToolbars()->setParametersVisible(visible);
+}
+
 void MainWindow::setupMenuConnections()
 {
     connect(menuBarManager, &MenuBarManager::newProjectRequested,
@@ -307,9 +349,8 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
-        sideBarVisible = !sideBarVisible;
-        workspaceUI->rightTabs()->setVisible(sideBarVisible);
-    });
+        setParametersVisible(!sideBarVisible);
+        });
     connect(menuBarManager, &MenuBarManager::zoomInRequested, this, [this]() {
         zoomPercent = qMin(1600, zoomPercent + 10);
         workspaceUI->zoomLabel()->setText(QStringLiteral("%1 %").arg(zoomPercent));
@@ -1239,8 +1280,7 @@ void MainWindow::updateProgress(const QString &stepName, int percentage)
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Tab) {
-        sideBarVisible = !sideBarVisible;
-        workspaceUI->rightTabs()->setVisible(sideBarVisible);
+        setParametersVisible(!sideBarVisible);
         workspaceUI->logPanel()->setVisible(sideBarVisible);
         event->accept();
         return;

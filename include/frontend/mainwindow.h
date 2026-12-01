@@ -78,6 +78,7 @@ private:
     void refreshProjectInfo();
     void invalidatePipelineResults();
     void saveProject();
+    void setParametersVisible(bool visible);// Affiche ou masque les paramètres et synchronise leur bouton.
     bool saveProjectToFile();
     bool confirmDiscardUnsavedChanges();
     void markProjectModified();
@@ -119,6 +120,7 @@ private:
     int currentMode = 4;
     int zoomPercent = 100;
     bool sideBarVisible = true;
+    int m_parametersPanelWidth = 0;// Largeur conservée lors du masquage, pour cette session.
     bool logVisible = false;
     bool maskVisible = true;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;

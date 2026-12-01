@@ -8,6 +8,7 @@ class ProjectGrid;
 class PipelineRunnerClass;
 class QHBoxLayout;
 class QPushButton;
+class QGridLayout;
 
 // Barre supérieure regroupant les modes d'affichage
 // et les commandes de contrôle du calcul asynchrone (Lancer, Pause, Reprendre).
@@ -21,6 +22,8 @@ public:
     void updateDubiousState(int dubiousCount);
     // Affiche ou masque le bouton d'exportation de la mosaïque finale selon sa disponibilité.
     void setExportVisible(bool visible);
+    // Synchronise le bouton avec la visibilité des paramètres.
+    void setParametersVisible(bool visible);
 
 public slots:
     // Aligne l'intitulé du bouton principal (Lancer / Pause / Reprendre) sur l'état du runner.
@@ -41,4 +44,6 @@ private:
     QPushButton *m_runButton = nullptr;
     QPushButton *m_stopButton = nullptr;
     QPushButton *m_exportButton = nullptr;
+    QPushButton* m_parametersButton = nullptr;
+    QGridLayout* m_toolbarLayout = nullptr;
 };
