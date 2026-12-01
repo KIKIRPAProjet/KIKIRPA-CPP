@@ -309,9 +309,8 @@ namespace StepsNs {
             // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
             const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
-            DataNs::TileList tiles = createTiles(
-                imageFiles, outputDirectory,
-                [this](const StepNs::Progress& progress) { reportProgress(progress); });
+            DataNs::TileList tiles = createTiles(imageFiles, outputDirectory,
+                                                 [this](const StepNs::Progress& progress) { reportProgress(progress); });
             linkNeighbours(tiles);
             output.tiles = std::move(tiles);
             // Ménage à la fin, et pas au début : les pyramides de ce run viennent d'avoir un dernier emploi neuf,

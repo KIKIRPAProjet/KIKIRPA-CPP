@@ -64,6 +64,15 @@ namespace PipelineNs {
             throw std::invalid_argument("run.startFromStep: unknown step '" + runState.startFromStep + "'");
         }
 
+        // Garantit la remise à zéro du callback de progression même en cas de sortie anormale.
+        struct ScopedProgressCallback {
+            StepNs::StepClass& step;
+            explicit ScopedProgressCallback(StepNs::StepClass& targetStep) : step(targetStep) {}
+            ScopedProgressCallback(const ScopedProgressCallback&) = delete;
+            ScopedProgressCallback& operator=(const ScopedProgressCallback&) = delete;
+            ~ScopedProgressCallback() { step.setProgressCallback({}); }
+        };
+
     }
 
     void PipelineClass::configure(const Json& scriptJson) {
@@ -177,6 +186,7 @@ namespace PipelineNs {
                                           progress.completedCount, progress.totalCount, progress.phase});
                     });
             }
+            const ScopedProgressCallback progressGuard{*step};
             bool succeeded = false;
             std::string errorMessage;
             try {
@@ -184,7 +194,6 @@ namespace PipelineNs {
             } catch (const std::exception& exception) {   // une exception d'un step = un step en échec, pas un crash
                 errorMessage = exception.what();
             }
-            step->setProgressCallback({});
             if (!succeeded) {
                 report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
                 runState.status = RunStatus::Failed;

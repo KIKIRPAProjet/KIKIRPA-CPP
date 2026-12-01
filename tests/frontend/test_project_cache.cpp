@@ -227,6 +227,57 @@ TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
     EXPECT_EQ(percentages.last(), 100);
 }
 
+// Les entrées dupliquées ou situées hors des bornes (gridRows * gridColumns) d'une grille sauvegardée ne sont
+// pas préparées ni décodées inutilement à l'ouverture.
+TEST(ProjectCacheTest, SavedGridIgnoresDuplicatesAndOutOfGridTiles) {
+    const TestDirectory work("saved_grid_bounds");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tileA = writeTile(photos, "a.tif");
+    const fs::path tileOutOfGrid = writeTile(photos, "extra.tif");
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.tileDirectory = toQString(photos);
+    state.tilePaths = {toQString(tileA), toQString(tileOutOfGrid)};
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    // Deux fois tileA dans la grille 1x2, plus une 3e entrée hors grille.
+    state.gridTiles = {{toQString(tileA), false}, {toQString(tileA), false}, {toQString(tileOutOfGrid), false}};
+
+    QStringList messages;
+    int generationChanges = 0;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::pyramidProgressChanged, &grid,
+                     [&messages](const QString& message, int /*percentage*/) { messages.append(message); });
+
+    grid.setState(state);
+    grid.startBackgroundPyramidGeneration();
+
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    ASSERT_FALSE(messages.isEmpty());
+    EXPECT_EQ(messages.first(), QStringLiteral("Préparation des TIFF pyramidaux : 0/1"));
+    EXPECT_TRUE(messages.last().startsWith(QStringLiteral("TIFF pyramidaux prêts : 1 tuile(s)")));
+    const fs::path pyramidDir = IONs::pyramidCacheDirectory(cache);
+    EXPECT_TRUE(fs::exists(IONs::pyramidCachePath(pyramidDir, tileA)));
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(pyramidDir, tileOutOfGrid)));
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);   // NOLINT(misc-include-cleaner) : QtConcurrent et les signaux en ont besoin
     ::testing::InitGoogleTest(&argc, argv);
