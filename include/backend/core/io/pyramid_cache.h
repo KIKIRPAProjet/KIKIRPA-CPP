@@ -31,8 +31,9 @@ namespace IONs {
     //   l'ordre BGR d'OpenCV. La conversion est faite à l'écriture, une fois, au lieu d'être défaite par chaque
     //   lecteur.
 
-    // <dossier des images>/.cache/pyramids
-    std::filesystem::path pyramidCacheDirectory(const std::filesystem::path& imagesDirectory);
+    // <cacheDirectory>/pyramids : les pyramides dans le dossier de cache d'un projet ou d'un script
+    // (core/io/work_directory.h). Jamais à côté des images (issue #204).
+    std::filesystem::path pyramidCacheDirectory(const std::filesystem::path& cacheDirectory);
 
     // Chemin du TIFF pyramidal de `sourcePath` dans `cacheDirectory` (voir la règle de nommage ci-dessus).
     std::filesystem::path pyramidCachePath(const std::filesystem::path& cacheDirectory,

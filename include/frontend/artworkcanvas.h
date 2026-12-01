@@ -133,8 +133,7 @@ private:
     void drawEmptyState(QPainter &p);
     void drawGrid(QPainter &p);
     void drawPainting(QPainter &p, const QRect &r);
-    void drawPhoto(QPainter &p, const QRectF &r, const QString &path,
-                   int rotation = 0, bool flipped = false);
+    void drawPhoto(QPainter &p, const QRectF &r, const QString &path);
     // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
