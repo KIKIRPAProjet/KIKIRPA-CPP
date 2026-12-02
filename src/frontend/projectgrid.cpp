@@ -192,11 +192,10 @@ void ProjectGrid::importTiles(const QString &directoryPath)
     startBackgroundPyramidGeneration();
 }
 
-void ProjectGrid::importReferenceImage(const QString& path)
+void ProjectGrid::importReferenceImage(const QString &path)
 {
     if (path.isEmpty())
         return;
-
     if (readPreviewImage(path, QSize(600, 500)).isNull()) {
         emit messageRequested(tr("Image illisible"),
             tr("L'image de référence ne peut pas être ouverte."), true);
@@ -207,8 +206,7 @@ void ProjectGrid::importReferenceImage(const QString& path)
     // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
     emit referenceImageLoaded(gridState.referenceImagePath);
-    emit statusRequested(
-        tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
+    emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
 
 void ProjectGrid::compareReferenceImage()
