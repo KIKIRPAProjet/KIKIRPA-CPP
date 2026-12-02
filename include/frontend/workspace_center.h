@@ -7,6 +7,7 @@ class MainWindow;
 class QLabel;
 class ArtworkCanvas;
 class QLineEdit;
+class ProjectOnboardingPanel;
 
 class WorkspaceCenter : public QWidget
 {
@@ -16,9 +17,11 @@ public:
 
     ArtworkCanvas *canvas() const { return m_canvas; }
     QWidget *projectInfoPanel() const { return m_projectInfoPanel; }
+    ProjectOnboardingPanel *onboardingPanel() const { return m_onboardingPanel; }
     QLabel *zoomLabel() const { return m_zoomLabel; }
 
-    void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
+    void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState,
+                           bool generatingPyramids = false);
 
 private:
     void createProjectMode();
@@ -27,6 +30,7 @@ private:
     MainWindow *m_mainWindow;
     ArtworkCanvas *m_canvas = nullptr;
     QWidget *m_projectInfoPanel = nullptr;
+    ProjectOnboardingPanel *m_onboardingPanel = nullptr;
 
     QLineEdit *m_projectNameEdit = nullptr;
     QLabel *m_projectFolderLabel = nullptr;

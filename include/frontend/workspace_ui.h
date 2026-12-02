@@ -24,6 +24,7 @@ class WorkspaceCenter;
 class LeftToolbar;
 class RightPanel;
 class TopToolbars;
+class ProjectOnboardingPanel;
 
 class WorkspaceUI : public QObject
 {
@@ -44,6 +45,7 @@ public:
     // Les accesseurs ci-dessous déléguent aux sous-composants.
     QWidget *canvas() const;
     QWidget *projectInfoPanel() const;
+    ProjectOnboardingPanel *onboardingPanel() const;
     QLabel *zoomLabel() const;
     QTabWidget *rightTabs() const;
     LogPanel *logPanel() const { return m_logPanel; }
