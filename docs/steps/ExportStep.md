@@ -2,7 +2,7 @@
 
 Code : [export_step.h](../../include/backend/steps/export_step.h) / [export_step.cpp](../../src/backend/steps/export_step.cpp), namespace `StepsNs`.
 
-Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite sur disque par l'assemblage, sous le nom `mosaic.tif` (ou un nom configuré) dans le dossier choisi. En TIFF, le fichier est copié tel quel. `format: "psd"` produit un PSD RGB 16 bits en calques ; `format: "psb"` produit son équivalent grand document, conçu pour les images de plus de 2 Gio (y compris au-delà de 4 Gio). Les deux conservent le profil ICC éventuel et lisent l'image par bandes pour limiter la mémoire. Chaque tuile ayant reçu au moins un pixel devient un calque, limité à la boîte englobante de ses pixels et transparent là où la provenance l'attribue à une autre tuile. Les couleurs viennent de la mosaïque assemblée, donc les corrections et les coutures sont conservées exactement ; le composite fusionné est aussi inclus. PSD est limité à 30 000 pixels par côté, 32 767 calques et à 2 Gio ; PSB à 300 000 pixels par côté et 32 767 calques. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...).
+Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite sur disque par l'assemblage, sous le nom `mosaic.tif` (ou un nom configuré) dans le dossier choisi. En TIFF, le fichier est copié tel quel. `format: "psd"` produit un PSD RGB 16 bits ; `format: "psb"` produit son équivalent grand document, conçu pour les images de plus de 2 Gio (y compris au-delà de 4 Gio). Pour ces deux formats, `splitLayers` permet de choisir entre un composite aplati et un calque par tuile. Les deux conservent le profil ICC éventuel et lisent l'image par bandes pour limiter la mémoire. En mode calques, chaque tuile ayant reçu au moins un pixel devient un calque, limité à la boîte englobante de ses pixels et transparent là où la provenance l'attribue à une autre tuile. Les couleurs viennent de la mosaïque assemblée, donc les corrections et les coutures sont conservées exactement ; le composite fusionné est aussi inclus. PSD est limité à 30 000 pixels par côté, 32 767 calques et à 2 Gio ; PSB à 300 000 pixels par côté et 32 767 calques. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...).
 
 ## Entrées et sorties
 
@@ -28,15 +28,16 @@ Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite 
 | `outputDirectory` | string | vide | dossier où publier l'image ; vide = dossier Téléchargements de l'utilisateur courant. Créé s'il n'existe pas |
 | `filename` | string | `mosaic.tif` | nom du fichier de sortie. Sans extension, l'extension du format est ajoutée ; pour PSD/PSB, l'extension est normalisée en `.psd`/`.psb`. S'il existe déjà, un suffixe ` (1)`, ` (2)`... est ajouté |
 | `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après un export réussi (voir ci-dessous) |
-| `format` | string | `tiff` | `tiff` (copie sans perte), `psd` (PSD RGB 16 bits en calques) ou `psb` (PSB en calques pour les grandes images). Les extensions sont `.tif`, `.psd` et `.psb`. |
+| `format` | string | `tiff` | `tiff` (copie sans perte), `psd` ou `psb` (documents Photoshop 16 bits). Les extensions sont `.tif`, `.psd` et `.psb`. |
+| `splitLayers` | bool | `true` | En PSD/PSB, répartir les pixels dans un calque par tuile. Si `false`, écrit uniquement le composite aplati. Ignoré en TIFF. |
 
 ## Fonctionnement
 
 1. **Contrôle** : l'en-tête de `imagePath` est lu sans décoder de pixel. Le fichier doit être un TIFF tuilé, à 3 canaux de 16 bits, aux dimensions de `canvasSize`.
 2. **Nom unique** : si `<filename>` ou une de ses copies numérotées existe déjà dans le dossier de sortie, le step prend le numéro qui suit le plus élevé présent : `<nom> (1).tif`, `<nom> (2).tif`, etc. Le dernier export est ainsi toujours celui de numéro maximal, même si des copies intermédiaires ont été supprimées.
-3. **Publication** : en TIFF, `IONs::copyFileReplacing` copie le fichier sous un nom temporaire dans `outputDirectory`, puis le renomme vers le chemin unique déterminé. En PSD/PSB, les fonctions `IONs::writePsd`/`writePsb` écrivent les plans RGB 16 bits et l'alpha de chaque calque en big-endian dans un temporaire, puis ne publient le fichier qu'une fois complet. Une erreur ne pollue pas la destination.
+3. **Publication** : en TIFF, `IONs::copyFileReplacing` copie le fichier sous un nom temporaire dans `outputDirectory`, puis le renomme vers le chemin unique déterminé. En PSD/PSB, le writer écrit le composite RGB 16 bits et, si `splitLayers` est vrai, les plans RGB et l'alpha de chaque calque en big-endian dans un temporaire, puis ne publie le fichier qu'une fois complet. Une erreur ne pollue pas la destination.
 
-En TIFF, le format du fichier (blocs de 512 × 512, Deflate avec prédicteur horizontal, TIFF ou BigTIFF selon la taille) est celui qu'a choisi le writer de l'assemblage : l'export ne le réécrit pas. En PSD et PSB, chaque calque contient les pixels RGB 16 bits attribués à une seule tuile, avec un canal alpha qui rend transparents les pixels attribués aux autres ; les calques sans pixel attribué sont omis. Les calques sont rognés à leur boîte englobante, mais les trous internes restent transparents. Le composite final est inclus pour l'aperçu et correspond à l'image fusionnée. Utiliser PSB dès que le document pourrait dépasser les limites PSD, en particulier pour un export de plus de 4 Gio.
+En TIFF, le format du fichier (blocs de 512 × 512, Deflate avec prédicteur horizontal, TIFF ou BigTIFF selon la taille) est celui qu'a choisi le writer de l'assemblage : l'export ne le réécrit pas. Avec `splitLayers`, chaque calque contient les pixels RGB 16 bits attribués à une seule tuile, avec un canal alpha qui rend transparents les pixels attribués aux autres ; les calques sans pixel attribué sont omis. Les calques sont rognés à leur boîte englobante, mais les trous internes restent transparents. Le composite final est inclus pour l'aperçu et correspond à l'image fusionnée. Utiliser PSB dès que le document pourrait dépasser les limites PSD, en particulier pour un export de plus de 4 Gio.
 
 **Source conservée** : la sortie de l'assemblage reste en place. On peut ainsi refaire l'export (par exemple vers un autre dossier) sans refaire l'assemblage, dont le checkpoint reste valable. En TIFF, une copie exacte est publiée ; en PSD/PSB, le fichier est réencodé.
 
@@ -81,7 +82,7 @@ Une suppression qui échoue ne fait pas échouer l'export : le compte réel est 
 - le dossier de sortie ne peut pas être créé, ou la copie, l'écriture ou le renommage échoue ;
 - un PSD dépasse 30 000 pixels par côté, 32 767 calques ou la limite de taille de 2 Gio ;
 - un PSB dépasse 300 000 pixels par côté ou 32 767 calques ;
-- la carte de provenance ou le masque est absent, invalide ou incompatible avec la liste des tuiles.
+- `splitLayers` est activé et la carte de provenance ou le masque est absent, invalide ou incompatible avec la liste des tuiles.
 
 ## Checkpoint
 
@@ -98,7 +99,7 @@ L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/
 
 ## Mémoire
 
-En TIFF, aucune image n'est chargée. En PSD/PSB, une bande de 16 lignes au maximum est lue à la fois ; une première passe calcule les boîtes englobantes des calques, puis chaque canal est écrit en flux. La mémoire reste bornée par les bandes, indépendamment de la taille de l'image et du nombre de tuiles.
+En TIFF, aucune image n'est chargée. En PSD/PSB, une bande de 16 lignes au maximum est lue à la fois ; en mode calques, une première passe calcule les boîtes englobantes, puis chaque canal est écrit en flux. La mémoire reste bornée par les bandes, indépendamment de la taille de l'image et du nombre de tuiles.
 
 ## État de l'enchaînement
 
@@ -106,7 +107,7 @@ En TIFF, aucune image n'est chargée. En PSD/PSB, une bande de 16 lignes au maxi
 
 ## Tests
 
-`tests/core/test_export_step.cpp` (cible `export_step_tests`) : couvre notamment la publication TIFF par défaut et la création de PSD/PSB RGB 16 bits en calques (signature, sections PSD/PSB, dimensions, noms, boîtes englobantes, canaux alpha et composite), le rejet d'un format inconnu, l'incrémentation automatique sans écrasement, le cache et l'empreinte. Les images, la provenance et le masque sont synthétiques, écrits avec `TiledTiffWriterClass` dans un dossier temporaire.
+`tests/core/test_export_step.cpp` (cible `export_step_tests`) : couvre notamment la publication TIFF par défaut, la création de PSD/PSB RGB 16 bits en calques et aplatis (signature, sections, dimensions, composite ; et en mode calques, noms, boîtes englobantes et canaux alpha), le rejet d'un format inconnu, l'incrémentation automatique sans écrasement, le cache et l'empreinte. Les images, la provenance et le masque sont synthétiques, écrits avec `TiledTiffWriterClass` dans un dossier temporaire.
 
 ```text
 cmake --build --preset windows-aqt --target export_step_tests

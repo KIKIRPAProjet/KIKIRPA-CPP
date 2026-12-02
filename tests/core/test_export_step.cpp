@@ -144,7 +144,8 @@ namespace {
         step.importConfig(config);
     }
 
-    void configureFormat(StepsNs::ExportStepClass &step, const fs::path &directory, const std::string &format) {
+    void configureFormat(StepsNs::ExportStepClass &step, const fs::path &directory, const std::string &format,
+                         bool splitLayers = true) {
         const Json config = {
             {"name", "export"},
             {
@@ -158,6 +159,11 @@ namespace {
                         {"valueType", "string"},
                         {"name", "format"},
                         {"value", format}
+                    },
+                    Json{
+                        {"valueType", "bool"},
+                        {"name", "splitLayers"},
+                        {"value", splitLayers}
                     }
                 })
             }
@@ -311,6 +317,7 @@ namespace {
                 EXPECT_EQ(sample, expected);
             }
         }
+
         EXPECT_EQ(readU16(bytes, parsed.layers[0].channelOffsets[3] + 2), 0);
 
         const std::size_t canvasChannelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
@@ -326,6 +333,35 @@ namespace {
             const std::uint16_t rightExpected =
                 reference.at<cv::Vec<std::uint16_t, 3> >(0, DataNs::BLOCK_SIZE)[channel];
             EXPECT_EQ(readU16(bytes, rightSampleOffset), rightExpected);
+        }
+    }
+
+    void expectFlattenedPhotoshop(const std::vector<std::uint8_t>& bytes, std::uint16_t version) {
+        ASSERT_GE(bytes.size(), 60U);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
+        EXPECT_EQ(readU16(bytes, 4), version);
+        EXPECT_EQ(readU16(bytes, 12), 3);
+        EXPECT_EQ(readU32(bytes, 14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
+        EXPECT_EQ(readU32(bytes, 18), static_cast<std::uint32_t>(CANVAS_WIDTH));
+        EXPECT_EQ(readU16(bytes, 22), 16);
+        EXPECT_EQ(readU16(bytes, 24), 3);
+        const std::size_t lengthBytes = version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::uint64_t layerMaskLength = lengthBytes == 8 ? readU64(bytes, outerLengthOffset)
+                                                              : readU32(bytes, outerLengthOffset);
+        EXPECT_EQ(layerMaskLength, 0U);
+        const std::size_t compositeOffset = outerLengthOffset + lengthBytes;
+        const std::size_t compositeBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 6;
+        ASSERT_EQ(bytes.size(), compositeOffset + 2 + compositeBytes);
+        EXPECT_EQ(readU16(bytes, compositeOffset), 0);
+        const cv::Mat reference = makeReferenceImage(CV_16UC3);
+        const std::size_t channelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const std::size_t sampleOffset = compositeOffset + 2 + channel * channelBytes;
+            EXPECT_EQ(readU16(bytes, sampleOffset),
+                      (reference.at<cv::Vec<std::uint16_t, 3> >(0, 0))[channel]);
+            EXPECT_EQ(readU16(bytes, sampleOffset + 2),
+                      (reference.at<cv::Vec<std::uint16_t, 3> >(0, 1))[channel]);
         }
     }
 
@@ -421,6 +457,30 @@ TEST(ExportStepTest, WritesAnUncompressedRgb16PsbWhenRequested) {
     const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
                                           std::istreambuf_iterator<char>());
     expectLayeredPhotoshop(bytes, 2);
+}
+
+TEST(ExportStepTest, WritesAFlattenedRgb16PsdWhenLayerSplittingIsDisabled) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psd", false);
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    std::ifstream input(fixture.outputDirectory / "mosaic.psd", std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectFlattenedPhotoshop(bytes, 1);
+}
+
+TEST(ExportStepTest, WritesAFlattenedRgb16PsbWhenLayerSplittingIsDisabled) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psb", false);
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    std::ifstream input(fixture.outputDirectory / "mosaic.psb", std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectFlattenedPhotoshop(bytes, 2);
 }
 
 TEST(ExportStepTest, RejectsAnUnknownOutputFormat) {

@@ -92,13 +92,19 @@ void MainWindow::showExportDialog()
 
     auto *format = new QComboBox(&dialog);
     format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits, perte de précision"),
-                      tr("PSB 16 bits — calques par tuile"), tr("JPEG, perte de précision"),
-                      tr("PSD 16 bits — calques par tuile")});
+                      tr("PSB 16 bits"), tr("JPEG, perte de précision"), tr("PSD 16 bits")});
+    auto *splitLayers = new QCheckBox(tr("Créer un calque par tuile"), &dialog);
+    splitLayers->setChecked(true);
+    splitLayers->setEnabled(false);
+    connect(format, &QComboBox::currentIndexChanged, &dialog, [splitLayers](int index) {
+        splitLayers->setEnabled(index == 2 || index == 4);
+    });
     auto *report = new QCheckBox(tr("Générer le rapport d'assemblage (HTML)"), &dialog);
     report->setChecked(true);
     layout.addWidget(new QLabel(tr("Format de sortie"), &dialog));
     layout.addWidget(format);
-    layout.addWidget(new QLabel(tr("Profil ICC conservé. En PSD/PSB, un calque par tuile suit les coutures de la mosaïque."),
+    layout.addWidget(splitLayers);
+    layout.addWidget(new QLabel(tr("Profil ICC conservé. Les calques PSD/PSB suivent les coutures de la mosaïque."),
                                 &dialog));
     layout.addWidget(report);
     layout.addWidget(FrontendUtils::mutedLabel(
@@ -111,7 +117,7 @@ void MainWindow::showExportDialog()
     layout.addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    connect(exportButton, &QPushButton::clicked, this, [this, &dialog, format, report, imagePathEdit]() {
+    connect(exportButton, &QPushButton::clicked, this, [this, &dialog, format, splitLayers, report, imagePathEdit]() {
         const bool exportPsb = format->currentIndex() == 2;
         const bool exportPsd = format->currentIndex() == 4;
         const bool exportPhotoshop = exportPsb || exportPsd;
@@ -207,25 +213,32 @@ void MainWindow::showExportDialog()
                 exportRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
             }
 
-            std::vector<IONs::PhotoshopLayer> layers;
-            if (projectGrid) {
-                const auto& grid = projectGrid->state();
-                for (int index = 0; index < grid.gridRows * grid.gridColumns &&
-                                     index < grid.gridTiles.size(); ++index) {
-                    const GridTile& tile = grid.gridTiles.at(index);
-                    if (tile.path.isEmpty() || tile.empty) continue;
-                    layers.push_back({static_cast<int>(layers.size()),
-                                      QFileInfo(tile.path).fileName().toUtf8().toStdString()});
-                }
-            }
-            const std::filesystem::path provenancePath = sourcePath.parent_path() / "mosaic_provenance.tif";
-            const std::filesystem::path maskPath = sourcePath.parent_path() / "mosaic_mask.tif";
             const std::filesystem::path targetPath = IONs::pathFromUtf8(destination.toUtf8().toStdString());
-            const bool exported = exportPsb
-                                      ? IONs::writePsb(sourcePath, exportRegion, provenancePath, maskPath, layers,
-                                                       targetPath, writeError)
-                                      : IONs::writePsd(sourcePath, exportRegion, provenancePath, maskPath, layers,
-                                                       targetPath, writeError);
+            bool exported = false;
+            if (splitLayers->isChecked()) {
+                std::vector<IONs::PhotoshopLayer> layers;
+                if (projectGrid) {
+                    const auto& grid = projectGrid->state();
+                    for (int index = 0; index < grid.gridRows * grid.gridColumns &&
+                                         index < grid.gridTiles.size(); ++index) {
+                        const GridTile& tile = grid.gridTiles.at(index);
+                        if (tile.path.isEmpty() || tile.empty) continue;
+                        layers.push_back({static_cast<int>(layers.size()),
+                                          QFileInfo(tile.path).fileName().toUtf8().toStdString()});
+                    }
+                }
+                const std::filesystem::path provenancePath = sourcePath.parent_path() / "mosaic_provenance.tif";
+                const std::filesystem::path maskPath = sourcePath.parent_path() / "mosaic_mask.tif";
+                exported = exportPsb
+                               ? IONs::writePsb(sourcePath, exportRegion, provenancePath, maskPath, layers,
+                                                targetPath, writeError)
+                               : IONs::writePsd(sourcePath, exportRegion, provenancePath, maskPath, layers,
+                                                targetPath, writeError);
+            } else {
+                exported = exportPsb
+                               ? IONs::writeFlattenedPsb(sourcePath, exportRegion, targetPath, writeError)
+                               : IONs::writeFlattenedPsd(sourcePath, exportRegion, targetPath, writeError);
+            }
             if (!exported) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
                     tr("Impossible d'enregistrer le %1 : %2")

@@ -26,4 +26,12 @@ namespace IONs {
                   const std::vector<PhotoshopLayer>& layers, const std::filesystem::path& destinationPath,
                   std::string& errorMessage);
 
+    // Écrit uniquement le composite aplati, sans carte de provenance ni calques.
+    bool writeFlattenedPsd(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
+                           const std::filesystem::path& destinationPath, std::string& errorMessage);
+
+    // Écrit uniquement le composite aplati dans un grand document Photoshop.
+    bool writeFlattenedPsb(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
+                           const std::filesystem::path& destinationPath, std::string& errorMessage);
+
 }

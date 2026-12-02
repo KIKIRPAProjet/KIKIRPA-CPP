@@ -13,6 +13,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -282,8 +283,17 @@ namespace IONs {
 
         std::uint64_t documentSize(const cv::Rect& region, const std::vector<PhotoshopLayer>& layers,
                                    const std::vector<LayerBounds>& bounds, std::size_t iccSize,
-                                   bool isLargeDocument) {
+                                   bool isLargeDocument, bool includeLayers) {
             const std::uint64_t lengthBytes = isLargeDocument ? 8 : 4;
+            if (!includeLayers) {
+                const std::uint64_t resourceBytes = iccSize == 0 ? 0 : 4 + 12 + iccSize + iccSize % 2;
+                const std::uint64_t compositeBytes = checkedAdd(
+                    2, checkedMultiply(checkedMultiply(region.width, region.height), 6));
+                std::uint64_t size = 26 + 4;
+                size = checkedAdd(size, 4 + resourceBytes);
+                size = checkedAdd(size, lengthBytes);
+                return checkedAdd(size, compositeBytes);
+            }
             std::uint64_t layerInfoBytes = 2;
             for (std::size_t index = 0; index < layers.size(); ++index) {
                 const std::uint64_t area = bounds[index].area();
@@ -318,7 +328,7 @@ namespace IONs {
         bool writePhotoshopImage(const fs::path& sourceTiffPath, const cv::Rect& region,
                                  const fs::path& provenanceTiffPath, const fs::path& maskTiffPath,
                                  const std::vector<PhotoshopLayer>& inputLayers, const fs::path& destinationPath,
-                                 std::string& errorMessage, bool isLargeDocument) {
+                                 std::string& errorMessage, bool isLargeDocument, bool includeLayers) {
             errorMessage.clear();
             const std::string format = isLargeDocument ? "PSB" : "PSD";
             if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0) {
@@ -332,7 +342,7 @@ namespace IONs {
                                                          : " dimensions cannot exceed 30000 pixels");
                 return false;
             }
-            if (inputLayers.size() > MAXIMUM_PSD_LAYER_COUNT) {
+            if (includeLayers && inputLayers.size() > MAXIMUM_PSD_LAYER_COUNT) {
                 errorMessage = format + " cannot contain more than 32767 layers";
                 return false;
             }
@@ -341,8 +351,6 @@ namespace IONs {
             std::error_code filesystemError;
             try {
                 PyramidalTiffReaderClass imageReader(sourceTiffPath);
-                PyramidalTiffReaderClass provenanceReader(provenanceTiffPath);
-                PyramidalTiffReaderClass maskReader(maskTiffPath);
                 int sourceWidth = 0;
                 int sourceHeight = 0;
                 if (!imageReader.getLevelDimensions(0, sourceWidth, sourceHeight, errorMessage)) return false;
@@ -352,64 +360,69 @@ namespace IONs {
                     return false;
                 }
 
-                int provenanceWidth = 0;
-                int provenanceHeight = 0;
-                int maskWidth = 0;
-                int maskHeight = 0;
-                if (!provenanceReader.getLevelDimensions(0, provenanceWidth, provenanceHeight, errorMessage) ||
-                    !maskReader.getLevelDimensions(0, maskWidth, maskHeight, errorMessage))
-                    return false;
-                if (provenanceWidth != sourceWidth || provenanceHeight != sourceHeight ||
-                    maskWidth != sourceWidth || maskHeight != sourceHeight) {
-                    errorMessage = format + " provenance and mask dimensions must match the source TIFF";
-                    return false;
-                }
-
                 std::map<int, std::size_t> layerIndexById;
-                for (std::size_t index = 0; index < inputLayers.size(); ++index) {
-                    if (inputLayers[index].tileId < 0 || inputLayers[index].tileId > 65535 ||
-                        !layerIndexById.emplace(inputLayers[index].tileId, index).second) {
-                        errorMessage = format + " layers must have unique tile IDs in the 16-bit range";
-                        return false;
-                    }
-                }
-                std::vector<LayerBounds> bounds(inputLayers.size());
-                for (int rowOffset = 0; rowOffset < region.height; rowOffset += ROWS_PER_READ) {
-                    const int rowCount = std::min(ROWS_PER_READ, region.height - rowOffset);
-                    const cv::Rect rectangle(region.x, region.y + rowOffset, region.width, rowCount);
-                    cv::Mat provenance;
-                    cv::Mat mask;
-                    if (!readBand(provenanceReader, rectangle, CV_16UC1, provenance, errorMessage) ||
-                        !readBand(maskReader, rectangle, CV_8UC1, mask, errorMessage))
-                        return false;
-                    for (int row = 0; row < rowCount; ++row) {
-                        const auto* ids = provenance.ptr<std::uint16_t>(row);
-                        const auto* valid = mask.ptr<std::uint8_t>(row);
-                        for (int column = 0; column < region.width; ++column) {
-                            if (valid[column] == 0) continue;
-                            const auto found = layerIndexById.find(ids[column]);
-                            if (found == layerIndexById.end()) {
-                                errorMessage = format + " provenance references unknown tile ID " +
-                                               std::to_string(ids[column]);
-                                return false;
-                            }
-                            LayerBounds& layerBounds = bounds[found->second];
-                            const int x = column;
-                            const int y = rowOffset + row;
-                            layerBounds.left = std::min(layerBounds.left, x);
-                            layerBounds.top = std::min(layerBounds.top, y);
-                            layerBounds.right = std::max(layerBounds.right, x + 1);
-                            layerBounds.bottom = std::max(layerBounds.bottom, y + 1);
-                        }
-                    }
-                }
-
+                std::unique_ptr<PyramidalTiffReaderClass> provenanceReader;
+                std::unique_ptr<PyramidalTiffReaderClass> maskReader;
                 std::vector<PhotoshopLayer> layers;
                 std::vector<LayerBounds> activeBounds;
-                for (std::size_t index = 0; index < inputLayers.size(); ++index) {
-                    if (bounds[index].empty()) continue;
-                    layers.push_back(inputLayers[index]);
-                    activeBounds.push_back(bounds[index]);
+                if (includeLayers) {
+                    provenanceReader = std::make_unique<PyramidalTiffReaderClass>(provenanceTiffPath);
+                    maskReader = std::make_unique<PyramidalTiffReaderClass>(maskTiffPath);
+                    int provenanceWidth = 0;
+                    int provenanceHeight = 0;
+                    int maskWidth = 0;
+                    int maskHeight = 0;
+                    if (!provenanceReader->getLevelDimensions(0, provenanceWidth, provenanceHeight, errorMessage) ||
+                        !maskReader->getLevelDimensions(0, maskWidth, maskHeight, errorMessage))
+                        return false;
+                    if (provenanceWidth != sourceWidth || provenanceHeight != sourceHeight ||
+                        maskWidth != sourceWidth || maskHeight != sourceHeight) {
+                        errorMessage = format + " provenance and mask dimensions must match the source TIFF";
+                        return false;
+                    }
+                    for (std::size_t index = 0; index < inputLayers.size(); ++index) {
+                        if (inputLayers[index].tileId < 0 || inputLayers[index].tileId > 65535 ||
+                            !layerIndexById.emplace(inputLayers[index].tileId, index).second) {
+                            errorMessage = format + " layers must have unique tile IDs in the 16-bit range";
+                            return false;
+                        }
+                    }
+                    std::vector<LayerBounds> bounds(inputLayers.size());
+                    for (int rowOffset = 0; rowOffset < region.height; rowOffset += ROWS_PER_READ) {
+                        const int rowCount = std::min(ROWS_PER_READ, region.height - rowOffset);
+                        const cv::Rect rectangle(region.x, region.y + rowOffset, region.width, rowCount);
+                        cv::Mat provenance;
+                        cv::Mat mask;
+                        if (!readBand(*provenanceReader, rectangle, CV_16UC1, provenance, errorMessage) ||
+                            !readBand(*maskReader, rectangle, CV_8UC1, mask, errorMessage))
+                            return false;
+                        for (int row = 0; row < rowCount; ++row) {
+                            const auto* ids = provenance.ptr<std::uint16_t>(row);
+                            const auto* valid = mask.ptr<std::uint8_t>(row);
+                            for (int column = 0; column < region.width; ++column) {
+                                if (valid[column] == 0) continue;
+                                const auto found = layerIndexById.find(ids[column]);
+                                if (found == layerIndexById.end()) {
+                                    errorMessage = format + " provenance references unknown tile ID " +
+                                                   std::to_string(ids[column]);
+                                    return false;
+                                }
+                                LayerBounds& layerBounds = bounds[found->second];
+                                const int x = column;
+                                const int y = rowOffset + row;
+                                layerBounds.left = std::min(layerBounds.left, x);
+                                layerBounds.top = std::min(layerBounds.top, y);
+                                layerBounds.right = std::max(layerBounds.right, x + 1);
+                                layerBounds.bottom = std::max(layerBounds.bottom, y + 1);
+                            }
+                        }
+                    }
+
+                    for (std::size_t index = 0; index < inputLayers.size(); ++index) {
+                        if (bounds[index].empty()) continue;
+                        layers.push_back(inputLayers[index]);
+                        activeBounds.push_back(bounds[index]);
+                    }
                 }
 
                 std::vector<std::uint8_t> iccProfile;
@@ -421,7 +434,7 @@ namespace IONs {
                     return false;
                 }
                 const std::uint64_t expectedSize =
-                    documentSize(region, layers, activeBounds, iccProfile.size(), isLargeDocument);
+                    documentSize(region, layers, activeBounds, iccProfile.size(), isLargeDocument, includeLayers);
                 if (!isLargeDocument && expectedSize > MAXIMUM_PSD_FILE_SIZE) {
                     errorMessage = "PSD file would exceed the 2 GiB format limit";
                     return false;
@@ -439,45 +452,52 @@ namespace IONs {
                 writePhotoshopHeader(output, isLargeDocument, static_cast<std::uint32_t>(region.width),
                                      static_cast<std::uint32_t>(region.height), iccProfile);
                 const std::streampos outerLengthPosition = output.tellp();
-                if (isLargeDocument)
-                    writeU64(output, 0);
-                else
-                    writeU32(output, 0);
-                const std::streampos layerInfoLengthPosition = output.tellp();
-                if (isLargeDocument)
-                    writeU64(output, 0);
-                else
-                    writeU32(output, 0);
-                const std::streampos layerInfoStart = output.tellp();
-                writeU16(output, static_cast<std::uint16_t>(layers.size()));
-                for (std::size_t index = 0; index < layers.size(); ++index)
-                    writeLayerRecord(output, isLargeDocument, activeBounds[index], layers[index].name);
-                for (std::size_t index = 0; index < layers.size(); ++index) {
-                    for (int channel = 0; channel < 4; ++channel) {
-                        writeLayerChannel(output, imageReader, provenanceReader, maskReader, region,
-                                          activeBounds[index], layers[index].tileId, channel, errorMessage);
-                        if (!errorMessage.empty()) throw std::runtime_error(errorMessage);
+                if (!includeLayers) {
+                    if (isLargeDocument)
+                        writeU64(output, 0);
+                    else
+                        writeU32(output, 0);
+                } else {
+                    if (isLargeDocument)
+                        writeU64(output, 0);
+                    else
+                        writeU32(output, 0);
+                    const std::streampos layerInfoLengthPosition = output.tellp();
+                    if (isLargeDocument)
+                        writeU64(output, 0);
+                    else
+                        writeU32(output, 0);
+                    const std::streampos layerInfoStart = output.tellp();
+                    writeU16(output, static_cast<std::uint16_t>(layers.size()));
+                    for (std::size_t index = 0; index < layers.size(); ++index)
+                        writeLayerRecord(output, isLargeDocument, activeBounds[index], layers[index].name);
+                    for (std::size_t index = 0; index < layers.size(); ++index) {
+                        for (int channel = 0; channel < 4; ++channel) {
+                            writeLayerChannel(output, imageReader, *provenanceReader, *maskReader, region,
+                                              activeBounds[index], layers[index].tileId, channel, errorMessage);
+                            if (!errorMessage.empty()) throw std::runtime_error(errorMessage);
+                        }
                     }
-                }
-                const std::streampos layerInfoEnd = output.tellp();
-                const std::uint64_t layerInfoLength =
-                    static_cast<std::uint64_t>(layerInfoEnd - layerInfoStart);
-                writeU32(output, 0); // Global layer mask info
-                const std::streampos layerMaskEnd = output.tellp();
-                const std::uint64_t layerMaskLength =
-                    static_cast<std::uint64_t>(layerMaskEnd - layerInfoLengthPosition);
+                    const std::streampos layerInfoEnd = output.tellp();
+                    const std::uint64_t layerInfoLength =
+                        static_cast<std::uint64_t>(layerInfoEnd - layerInfoStart);
+                    writeU32(output, 0); // Global layer mask info
+                    const std::streampos layerMaskEnd = output.tellp();
+                    const std::uint64_t layerMaskLength =
+                        static_cast<std::uint64_t>(layerMaskEnd - layerInfoLengthPosition);
 
-                output.seekp(layerInfoLengthPosition);
-                if (isLargeDocument)
-                    writeU64(output, layerInfoLength);
-                else
-                    writeU32(output, static_cast<std::uint32_t>(layerInfoLength));
-                output.seekp(outerLengthPosition);
-                if (isLargeDocument)
-                    writeU64(output, layerMaskLength);
-                else
-                    writeU32(output, static_cast<std::uint32_t>(layerMaskLength));
-                output.seekp(layerMaskEnd);
+                    output.seekp(layerInfoLengthPosition);
+                    if (isLargeDocument)
+                        writeU64(output, layerInfoLength);
+                    else
+                        writeU32(output, static_cast<std::uint32_t>(layerInfoLength));
+                    output.seekp(outerLengthPosition);
+                    if (isLargeDocument)
+                        writeU64(output, layerMaskLength);
+                    else
+                        writeU32(output, static_cast<std::uint32_t>(layerMaskLength));
+                    output.seekp(layerMaskEnd);
+                }
                 writeComposite(output, imageReader, region, errorMessage);
                 output.close();
                 if (!errorMessage.empty()) {
@@ -505,13 +525,23 @@ namespace IONs {
                   const fs::path& maskTiffPath, const std::vector<PhotoshopLayer>& layers,
                   const fs::path& destinationPath, std::string& errorMessage) {
         return writePhotoshopImage(sourceTiffPath, region, provenanceTiffPath, maskTiffPath, layers,
-                                   destinationPath, errorMessage, false);
+                                   destinationPath, errorMessage, false, true);
     }
 
     bool writePsb(const fs::path& sourceTiffPath, const cv::Rect& region, const fs::path& provenanceTiffPath,
                   const fs::path& maskTiffPath, const std::vector<PhotoshopLayer>& layers,
                   const fs::path& destinationPath, std::string& errorMessage) {
         return writePhotoshopImage(sourceTiffPath, region, provenanceTiffPath, maskTiffPath, layers,
-                                   destinationPath, errorMessage, true);
+                                   destinationPath, errorMessage, true, true);
+    }
+
+    bool writeFlattenedPsd(const fs::path& sourceTiffPath, const cv::Rect& region,
+                           const fs::path& destinationPath, std::string& errorMessage) {
+        return writePhotoshopImage(sourceTiffPath, region, {}, {}, {}, destinationPath, errorMessage, false, false);
+    }
+
+    bool writeFlattenedPsb(const fs::path& sourceTiffPath, const cv::Rect& region,
+                           const fs::path& destinationPath, std::string& errorMessage) {
+        return writePhotoshopImage(sourceTiffPath, region, {}, {}, {}, destinationPath, errorMessage, true, false);
     }
 }

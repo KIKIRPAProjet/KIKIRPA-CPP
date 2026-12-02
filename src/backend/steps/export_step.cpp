@@ -127,6 +127,16 @@ namespace StepsNs {
             return false;
         }
 
+        bool configuredSplitLayers(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return true;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "splitLayers" && parameter.contains("value") &&
+                    parameter["value"].is_boolean())
+                    return parameter["value"].get<bool>();
+            }
+            return true;
+        }
+
         std::string configuredFilename(const Json& configJson) {
             const std::string format = configuredFormat(configJson);
             if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
@@ -299,9 +309,14 @@ namespace StepsNs {
             const fs::path imagePath = nextExportPath(directory, filename);
             const cv::Rect imageRegion({0, 0}, mosaic.canvasSize);
             const bool isTiff = format == "tiff";
+            const bool splitLayers = configuredSplitLayers(config);
             bool exported = false;
             if (isTiff) {
                 exported = IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            } else if (!splitLayers) {
+                exported = format == "psb"
+                               ? IONs::writeFlattenedPsb(mosaic.imagePath, imageRegion, imagePath, errorMessage)
+                               : IONs::writeFlattenedPsd(mosaic.imagePath, imageRegion, imagePath, errorMessage);
             } else {
                 if (!tiles) {
                     result["error"] = "Photoshop export requires the source tile list";
@@ -347,7 +362,8 @@ namespace StepsNs {
         stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
                                  {"string", "filename", initialInput.filename},
                                  {"bool", "removeMosaicCache", initialInput.removeMosaicCache},
-                                 {"string", "format", initialInput.format}};
+                                 {"string", "format", initialInput.format},
+                                 {"bool", "splitLayers", initialInput.splitLayers}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}, {"Tiles", "tiles"}};
         configJson = stepConfig;
     }
