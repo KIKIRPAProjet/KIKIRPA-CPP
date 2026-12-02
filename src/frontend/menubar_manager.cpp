@@ -44,7 +44,7 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     auto *openAction = fileMenu->addAction(tr("Ouvrir un projet…"));
     openAction->setShortcut(QKeySequence::Open);
     connect(openAction, &QAction::triggered, this, &MenuBarManager::openProjectRequested);
-    auto *importAction = fileMenu->addAction(tr("Importer un dossier de photos…"));
+    auto *importAction = fileMenu->addAction(tr("Importer un dossier de tuiles…"));
     importAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
     connect(importAction, &QAction::triggered, this, &MenuBarManager::importTilesRequested);
     auto *saveAction = fileMenu->addAction(tr("Enregistrer le projet"));
@@ -55,15 +55,16 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     exportAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
     connect(exportAction, &QAction::triggered, this, &MenuBarManager::exportRequested);
     fileMenu->addSeparator();
-    connect(fileMenu->addAction(tr("Retour à l’accueil")),
-            &QAction::triggered, this, &MenuBarManager::homeRequested);
+    auto *homeAction = fileMenu->addAction(tr("Retour à l’accueil"));
+    homeAction->setObjectName(QStringLiteral("homeAction"));
+    connect(homeAction, &QAction::triggered, this, &MenuBarManager::homeRequested);
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
+	auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+	auto *toggleSideBar = pannelMenu->addAction(tr("Panneau latéral"));
 	toggleSideBar->setCheckable(true);
 	toggleSideBar->setChecked(true);
     connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
