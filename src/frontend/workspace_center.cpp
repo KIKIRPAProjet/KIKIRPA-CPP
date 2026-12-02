@@ -147,29 +147,17 @@ void WorkspaceCenter::createCanvasAndControls()
 
     static_cast<QVBoxLayout *>(layout())->addWidget(canvasControls);
 
-    auto applyZoom = [this](int targetZoom) {
-        m_mainWindow->zoomPercent = qBound(5, targetZoom, 1600);
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(m_mainWindow->zoomPercent));
-        m_canvas->setZoom(m_mainWindow->zoomPercent);
-    };
-
-    connect(minus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(m_mainWindow->zoomPercent - 10);
+    connect(minus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomOut(m_canvas->zoom()));
     });
-    connect(plus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(m_mainWindow->zoomPercent + 10);
+    connect(plus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomIn(m_canvas->zoom()));
     });
-    connect(fit, &QPushButton::clicked, this, [this]() {
-        m_mainWindow->zoomPercent = 100;
-        m_zoomLabel->setText(QStringLiteral("100 %"));
-        m_canvas->resetView();
-    });
-    connect(oneToOne, &QPushButton::clicked, this, [applyZoom]() {
-        applyZoom(100);
-    });
-    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](int zoom) {
-        m_mainWindow->zoomPercent = zoom;
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(zoom));
+    connect(fit, &QPushButton::clicked, m_canvas, &ArtworkCanvas::fitToWindow);
+    connect(oneToOne, &QPushButton::clicked, this, [this]() { m_canvas->setZoom(100); });
+    // Le zoom est celui du canevas : boutons, menu, molette et « Ajuster » passent tous par ce signal.
+    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
+        m_zoomLabel->setText(FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
     });
     connect(overviewBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvas->isPickingPoints()) {
@@ -228,7 +216,13 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
                 ++validFiles;
         }   
     const bool allFilesValid = !folderFiles.isEmpty() && validFiles == folderFiles.size();
-    
+    // Un projet se crée maintenant sans tuiles : rien à juger tant qu'aucune n'est importée.
+    if (gridState.tilePaths.isEmpty()) {
+        m_projectFormatLabel->setText(tr("Format : aucune tuile importée pour le moment."));
+        m_projectFormatLabel->setStyleSheet(QStringLiteral("color:#8a8a8a;"));
+        return;
+    }
+
     m_projectFormatLabel->setText(allFilesValid
             ? tr("Format : tous les éléments sont au format TIFF compatible (%1 fichier(s)).")
                   .arg(validFiles)

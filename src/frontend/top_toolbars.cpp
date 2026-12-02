@@ -48,7 +48,7 @@ void TopToolbars::createModeButtons(QWidget *stages, QHBoxLayout *stageLayout)
         auto *button = FrontendUtils::makeButton(label, stages);
         button->setCheckable(true);
         button->setObjectName(QStringLiteral("mode%1").arg(i));
-        
+
         // Seul le mode 0 (1 Projet) est actif au démarrage
         button->setEnabled(i == 0);
 
