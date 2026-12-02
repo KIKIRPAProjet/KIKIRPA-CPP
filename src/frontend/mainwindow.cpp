@@ -324,6 +324,12 @@ void MainWindow::setupHomePageConnections()
             this, &MainWindow::applyLoadedProject);
     connect(workspaceUI->homePage(), &HomePage::currentProjectRequested,
             this, &MainWindow::openCurrentProjectFromHome);
+    // Tout retour à l'espace de travail reprend le projet (carte « Projet courant », fin d'un calcul…) :
+    // la réponse « Ne pas enregistrer » donnée depuis l'accueil ne vaut plus.
+    connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this]() {
+        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage())
+            unsavedChangesDiscarded = false;
+    });
 }
 
 void MainWindow::setupMenuConnections()
@@ -339,6 +345,12 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
+        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
+            if (!confirmDiscardUnsavedChanges())
+                return;
+            // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
+            unsavedChangesDiscarded = projectModified;
+        }
         workspaceUI->pages()->setCurrentIndex(0);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
@@ -1124,6 +1136,10 @@ bool MainWindow::confirmDiscardUnsavedChanges()
 {
     if (!projectModified)
         return true;
+    if (unsavedChangesDiscarded) {
+        unsavedChangesDiscarded = false;
+        return true;
+    }
 
     QMessageBox question(this);
     question.setIcon(QMessageBox::Question);
@@ -1148,6 +1164,7 @@ void MainWindow::markProjectModified()
     if (switchingProject)
         return;
     projectModified = true;
+    unsavedChangesDiscarded = false;
     refreshWindowTitle();
 }
 
