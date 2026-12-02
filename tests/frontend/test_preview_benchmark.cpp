@@ -236,7 +236,9 @@ TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     canvas.setGridCallbacks([](int) {}, [&](int a, int b) {
         swappedFrom = a;
         swappedTo = b;
-        // Comme MainWindow, une permutation invalide l'aperçu et le chemin de la mosaïque.
+        // Comme ProjectGrid, la permutation sélectionne la case d'arrivée avant d'invalider la mosaïque.
+        qSwap(tiles[a], tiles[b]);
+        canvas.setGridState(2, 6, tiles, b);
         canvas.setMosaicPreview(QImage());
         canvas.setMosaicFilePath(QString());
     });
@@ -276,6 +278,14 @@ TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     EXPECT_EQ(swappedTo, 1);
     EXPECT_EQ(canvas.zoom(), 100);
     EXPECT_EQ(horizontalScroll->value(), 140);
+
+    // La quatrième case dépasse du bord droit. La sélection la ramène à l'écran sans dézoomer.
+    swappedFrom = swappedTo = -1;
+    drag(secondCell - offset, QPointF(700, 175));
+    EXPECT_EQ(swappedFrom, 1);
+    EXPECT_EQ(swappedTo, 3);
+    EXPECT_EQ(canvas.zoom(), 100);
+    EXPECT_GT(horizontalScroll->value(), 140);
 }
 
 TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
