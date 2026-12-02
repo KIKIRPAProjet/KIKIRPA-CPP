@@ -215,6 +215,22 @@ TEST_F(ProjectGridValidationTest, InvalidateGridCancelsValidationAndNotifies) {
     EXPECT_EQ(notifications, 1);
 }
 
+TEST_F(ProjectGridValidationTest, EmptyActionOnlyRestoresAnExistingTile)
+{
+    grid.toggleSelectedCellEmpty();
+    EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+    EXPECT_TRUE(grid.state().gridValidated);
+
+    auto savedGrid = grid.state();
+    savedGrid.gridTiles[0].empty = true;
+    savedGrid.gridValidated = false;
+    grid.setState(savedGrid);
+    grid.toggleSelectedCellEmpty();
+    EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+    grid.validateGrid();
+    EXPECT_TRUE(grid.state().gridValidated);
+}
+
 TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
     grid.setGridColumns(2);   // deuxième case sans photo
     grid.validateGrid();

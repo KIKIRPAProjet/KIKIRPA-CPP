@@ -108,7 +108,7 @@ private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
-    void resumeLoadedProject(const QString &scriptJson);
+    void resumeLoadedProject(QString scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);

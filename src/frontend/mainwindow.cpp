@@ -874,16 +874,28 @@ void MainWindow::applyLoadedProject(const QString &path)
         projectCreated, projectPath, projectName, projectGrid->state().tilePaths.size());
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
-    if (resume)
-        resumeLoadedProject(QString::fromStdString(projectData.backendScript.dump()));
+    if (resume) {
+        bool hasValidatedCheckpoint = false;
+        if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
+            try {
+                const auto currentScript = nlohmann::json::parse(generatePipelineScript(1).toStdString());
+                const auto current = PipelineNs::buildPipeline(currentScript).exportConfig();
+                const auto saved = PipelineNs::buildPipeline(projectData.backendScript).exportConfig();
+                hasValidatedCheckpoint = current.at("pipeline") == saved.at("pipeline");
+            } catch (const std::exception &) {
+                // Sans configuration comparable, la validation explicite reste nécessaire.
+            }
+        }
+        resumeLoadedProject(QString::fromStdString(projectData.backendScript.dump()), hasValidatedCheckpoint);
+    }
     switchingProject = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     refreshWindowTitle();
 }
 
-void MainWindow::resumeLoadedProject(const QString &scriptJson)
+void MainWindow::resumeLoadedProject(QString scriptJson, bool hasValidatedCheckpoint)
 {
-    if (!projectGrid->state().gridValidated) {
+    if (!projectGrid->state().gridValidated && !hasValidatedCheckpoint) {
         pendingResumeScriptJson = scriptJson;
         updateStatus(tr("Projet ouvert. Validez la grille pour reprendre le calcul sauvegardé."));
         return;
@@ -1140,7 +1152,7 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
             .arg(QString::fromStdString(IONs::pathToUtf8(scriptPath))));
 
     if (!pendingResumeScriptJson.isEmpty())
-        resumeLoadedProject(pendingResumeScriptJson);
+        resumeLoadedProject(pendingResumeScriptJson, false);
 }
 
 void MainWindow::handleTilesImported(const QString &directory, int importedCount)
