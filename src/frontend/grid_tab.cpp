@@ -9,12 +9,14 @@
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <system_error>
 #include <vector>
+#include <QFileDialog>
 #include <QLocale>
 #include <QMessageBox>
 #include <QVBoxLayout>
@@ -34,25 +36,6 @@ constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
 constexpr double kMaxUncertainty = 1000000.0;
 constexpr int kUncertaintyDecimals = 3;
-
-// Place occupée par un dossier de cache. Boucle explicite, et non « for (… : directory_iterator(…, errorCode)) » :
-// l'error_code ne couvre que la construction, et l'incrément, lui, **lève**. Une erreur d'énumération remonterait
-// donc en std::filesystem_error dans un slot Qt, qui ne rattrape pas les exceptions.
-std::uintmax_t pyramidCacheSize(const std::filesystem::path &cacheDirectory, std::error_code &errorCode)
-{
-    std::uintmax_t total = 0;
-    std::error_code entryError;
-    auto entry = std::filesystem::directory_iterator(cacheDirectory, errorCode);
-    for (const auto end = std::filesystem::directory_iterator(); !errorCode && entry != end;
-         entry.increment(errorCode)) {
-        // file_size rend (uintmax_t)-1 en cas d'erreur : sans ce test, un fichier illisible ferait un
-        // total absurde, annoncé à l'utilisateur dans la question.
-        if (!entry->is_regular_file(entryError) || entryError) continue;
-        const std::uintmax_t size = entry->file_size(entryError);
-        if (!entryError) total += size;
-    }
-    return total;
-}
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -102,17 +85,19 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
 }
 
 /**
- * Construit les boutons d'action sur la tuile sélectionnée (pivoter, retourner, case vide).
+ * Construit les boutons d'action sur la tuile sélectionnée (ajout, retrait, case vide).
  */
 void GridTab::createTileActions(QVBoxLayout *layout)
 {
-    auto *tileActions = new QHBoxLayout;
-    m_rotateTileButton = FrontendUtils::makeButton(tr("Pivoter 90°"), m_gridTabPage);
-    m_flipTileButton = FrontendUtils::makeButton(tr("Retourner"), m_gridTabPage);
-    tileActions->addWidget(m_rotateTileButton);
-    tileActions->addWidget(m_flipTileButton);
-    layout->addLayout(tileActions);
-
+    m_importFolderButton = FrontendUtils::makeButton(tr("Importer un dossier de tuiles…"), m_gridTabPage);
+    m_importFolderButton->setToolTip(tr("Ajoute à la grille toutes les tuiles d'un dossier (Ctrl+I)"));
+    layout->addWidget(m_importFolderButton);
+    auto *tileEditLayout = new QHBoxLayout;
+    m_addTileButton = FrontendUtils::makeButton(tr("Ajouter tuile…"), m_gridTabPage);
+    m_removeTileButton = FrontendUtils::makeButton(tr("Supprimer tuile"), m_gridTabPage);
+    tileEditLayout->addWidget(m_addTileButton);
+    tileEditLayout->addWidget(m_removeTileButton);
+    layout->addLayout(tileEditLayout);
     m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
     layout->addWidget(m_emptyCellButton);
 }
@@ -182,33 +167,26 @@ void GridTab::freePyramidCache()
     // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
     if (warnIfCacheIsInUse()) return;
 
-    const ProjectGrid::State &projectState = m_projectGrid->state();
-    if (projectState.tileDirectory.isEmpty()) {
+    if (m_projectGrid->state().tileDirectory.isEmpty()) {
         QMessageBox::information(this, tr("Libérer l'espace"), tr("Aucun projet ouvert."));
         return;
     }
-    // Un projet peut avoir importé des tuiles de plusieurs dossiers, et chaque pyramide vit à côté de son
-    // image : il y a donc un cache par dossier, et tileDirectory ne nomme que le dernier importé.
-    const std::vector<std::filesystem::path> cacheDirectories =
-        FrontendUtils::projectCacheDirectories(projectState.tileDirectory, projectState.tilePaths);
+    // Un seul dossier : le cache du projet ouvert, sous le dossier de travail (core/io/work_directory.h). Les
+    // caches des autres projets n'y sont pas touchés.
+    const std::filesystem::path cacheDirectory = FrontendUtils::projectCacheDirectory();
+    const QString shownDirectory = QString::fromStdString(IONs::pathToUtf8(cacheDirectory));
+    // Garde de la suppression : seul un sous-dossier direct de <travail>/.cache, nommé par une clé valide et sans
+    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .kikproj, que n'importe qui peut modifier.
+    if (!IONs::isProjectCacheDirectory(cacheDirectory)) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%1 n'est pas un dossier de cache de projet : rien n'a été supprimé.")
+                                 .arg(shownDirectory));
+        return;
+    }
 
     // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
-    std::uintmax_t total = 0;
     std::error_code errorCode;
-    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
-        // exists efface l'error_code dès qu'il sait répondre : un code posé ici veut dire « statut inconnu »
-        // (partage réseau disparu, droits refusés), et non « pas de cache ». Passer outre reviendrait à annoncer
-        // un total amputé d'un dossier, sans le dire — et un dossier lisible suivant effacerait même le code.
-        std::error_code existsError;
-        const bool directoryIsThere = std::filesystem::exists(cacheDirectory, existsError);
-        if (existsError) {
-            errorCode = existsError;
-            break;
-        }
-        if (!directoryIsThere) continue;
-        total += pyramidCacheSize(cacheDirectory, errorCode);
-        if (errorCode) break;
-    }
+    const std::uintmax_t total = FrontendUtils::cacheDirectorySize(cacheDirectory, errorCode);
     if (errorCode) {
         QMessageBox::warning(this, tr("Libérer l'espace"),
                              tr("Le cache n'a pas pu être parcouru : %1")
@@ -220,9 +198,10 @@ void GridTab::freePyramidCache()
         return;
     }
 
-    const QString question = tr("Supprimer %1 de pyramides en cache ? Elles seront reconstruites au prochain "
-                                "calcul ou à la prochaine ouverture du projet.")
-                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)));
+    const QString question = tr("Supprimer les %1 du cache de ce projet ?\n%2\n\nLes pyramides, la mosaïque "
+                                "calculée et les points de reprise seront effacés : le prochain calcul repartira du "
+                                "début, et l'image finale ne pourra plus être exportée avant ce calcul.")
+                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)), shownDirectory);
     if (QMessageBox::question(this, tr("Libérer l'espace"), question) != QMessageBox::Yes)
         return;
 
@@ -230,24 +209,19 @@ void GridTab::freePyramidCache()
     // d'événements, donc un calcul ou une préparation a pu démarrer pendant que la question était à l'écran.
     if (warnIfCacheIsInUse()) return;
 
-    bool enumerationFailed = false;
-    std::size_t removed = 0;
-    for (const std::filesystem::path &cacheDirectory : cacheDirectories) {
-        bool directoryFailed = false;
-        removed += IONs::removeAllPyramids(cacheDirectory, &directoryFailed);
-        enumerationFailed = enumerationFailed || directoryFailed;
-    }
-    // Un parcours interrompu ne doit pas être annoncé comme un ménage terminé : il reste des fichiers, et
-    // c'est un deuxième appui sur le bouton qui les emportera.
-    if (enumerationFailed) {
+    bool failed = false;
+    const std::size_t removed = FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    // Un ménage interrompu ne doit pas être annoncé comme terminé : il reste des fichiers, et c'est un deuxième
+    // appui sur le bouton qui les emportera.
+    if (failed) {
         QMessageBox::warning(this, tr("Libérer l'espace"),
-                             tr("%n fichier(s) supprimé(s), mais le cache n'a pas pu être parcouru en entier. "
+                             tr("%n élément(s) supprimé(s), mais une partie du cache n'a pas pu l'être. "
                                 "Réessayez pour supprimer le reste.",
                                 "", static_cast<int>(removed)));
         return;
     }
     QMessageBox::information(this, tr("Libérer l'espace"),
-                             tr("%n fichier(s) supprimé(s) du cache.", "", static_cast<int>(removed)));
+                             tr("%n élément(s) supprimé(s) du cache.", "", static_cast<int>(removed)));
 }
 
 /**
@@ -359,10 +333,28 @@ void GridTab::setupConnections()
             [this](double value) { m_projectGrid->setUncertaintyMargin(value); });
 
     // Actions sur la tuile et la grille
-    connect(m_rotateTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::rotateSelectedTile);
-    connect(m_flipTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::flipSelectedTile);
+    connect(m_importFolderButton, &QPushButton::clicked, this, [this]() { m_mainWindow->chooseTilesDirectory(); });
+    // Ajouter, remplacer ou retirer une tuile efface toutes les corrections manuelles (onglet Paire) :
+    // on prévient quand il y en a.
+    const auto keepsCorrections = [this](const QString &title) {
+        const qulonglong count = m_projectGrid->state().pipelineChoices.manualCorrections.size();
+        return count == 0 || QMessageBox::question(this, title,
+                   tr("Les %1 correction(s) manuelle(s) de paires seront effacées. Continuer ?").arg(count))
+                   == QMessageBox::Yes;
+    };
+    connect(m_addTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Choisir une tuile pour la case"), QString(), tr("Images TIFF (*.tif *.tiff)"));
+        if (!path.isEmpty() && keepsCorrections(tr("Ajouter la tuile")))
+            m_projectGrid->addTileToSelectedCell(path);
+    });
+    // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
+    connect(m_removeTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
+        if (QMessageBox::question(this, tr("Supprimer la tuile"),
+                                  tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes
+                && keepsCorrections(tr("Supprimer la tuile")))
+            m_projectGrid->removeSelectedTile();
+    });
     connect(m_emptyCellButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::toggleSelectedCellEmpty);
     connect(m_importReferenceButton, &QPushButton::clicked, this,
@@ -388,7 +380,9 @@ void GridTab::setupConnections()
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
-        [this](int first, int second) { m_projectGrid->swapGridTiles(first, second); });
+        [this](int first, int second) { m_projectGrid->swapGridTiles(first, second); },
+        [this](int) { if (m_addTileButton->isEnabled()) m_addTileButton->click(); },     // double-clic sur une case
+        [this]() { if (m_removeTileButton->isEnabled()) m_removeTileButton->click(); }); // touche Suppr
 }
 
 /**
@@ -450,17 +444,16 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
             tile.empty ? tr("Case sélectionnée : %1 (vide)").arg(label)
                        : tr("Case sélectionnée : %1").arg(label));
     } else {
-        const QString state = tile.empty ? tr("vide")
-                                         : (tile.flipped ? tr("retournée") : tr("normale"));
+        const QString fileName = QFileInfo(tile.path).fileName();
         m_selectedGridTileLabel->setText(
-            tr("Sélection : %1 · %2 · %3° · %4")
-                .arg(label, QFileInfo(tile.path).fileName())
-                .arg(tile.rotation)
-                .arg(state));
+            tile.empty ? tr("Sélection : %1 · %2 (vide)").arg(label,fileName)
+            :tr("Sélection : %1 · %2").arg(label, fileName));
     }
 
     const bool canRestore = hasSelection && tile.empty;
     m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Marquer une case vide"));
+    m_addTileButton->setEnabled(selected >= 0 && selected < gridState.gridRows * gridState.gridColumns);
+    m_removeTileButton->setEnabled(hasSelection && (!tile.path.isEmpty() || tile.empty));
 }
 
 /**
