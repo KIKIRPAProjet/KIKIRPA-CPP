@@ -1,43 +1,203 @@
-// tests/frontend/test_project_grid.cpp
-// Validation de la grille (#171) : posée par validateGrid, annulée par une modification ou par invalidateGrid.
 #include "projectgrid.h"
+#include "frontendutils.h"
+
+#include "core/io/pyramid_cache.h"
+#include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/core.hpp>
 
-#include <QtCore/QString>
-#include <QtCore/QTemporaryDir>
-#include <QtGui/QImage>
+#include <QFileInfo>
+#include <QStringList>
+#include <QTemporaryDir>
+
+#include <filesystem>
+#include <string>
 
 namespace {
 
-    // Grille 1 x 1 avec une image lisible, déjà validée.
-    class ProjectGridValidationTest : public ::testing::Test {
-        protected:
-            void SetUp() override {
-                ASSERT_TRUE(directory.isValid());
-                const QString path = directory.filePath(QStringLiteral("tile.png"));
-                QImage image(8, 8, QImage::Format_RGB888);
-                image.fill(Qt::gray);
-                ASSERT_TRUE(image.save(path));
+class ProjectGridTest : public ::testing::Test
+{
+protected:
+    // Cache du projet dans le dossier du test : la grille y cherche (et y préparerait) les pyramides.
+    void SetUp() override
+    {
+        ASSERT_TRUE(directory.isValid());
+        FrontendUtils::setProjectCacheDirectory(IONs::pathFromUtf8(directory.path().toStdString()) / "cache");
+    }
 
-                GridTile tile;
-                tile.path = path;
-                ProjectGrid::State state;
-                state.gridRows = 1;
-                state.gridColumns = 1;
-                state.tilePaths = {path};
-                state.gridTiles = {tile};
-                grid.setState(state);
-                ASSERT_FALSE(grid.state().gridValidated);
-                grid.validateGrid();
-                ASSERT_TRUE(grid.state().gridValidated);
-            }
+    void TearDown() override { FrontendUtils::setProjectCacheDirectory({}); }
 
-            QTemporaryDir directory;
-            ProjectGrid grid;
-    };
+    void createCachedTiff(QString &path)
+    {
+        path = directory.filePath(QStringLiteral("tile.tif"));
+        // Chemin UTF-8 converti par IONs : cv::imwrite avec un std::string échoue sur un chemin non ASCII sous Windows.
+        const std::filesystem::path source = IONs::pathFromUtf8(path.toStdString());
+        ASSERT_TRUE(IONs::writeImage(source, cv::Mat(64, 64, CV_8UC3, cv::Scalar(10, 20, 30))));
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+        ASSERT_TRUE(IONs::preparePyramidCache(
+            source, IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory()), entry, errorMessage))
+            << errorMessage;
+    }
 
+    QTemporaryDir directory;
+};
+
+TEST_F(ProjectGridTest, AddingTileUpdatesGridAndInvalidatesPipelineState)
+{
+    ASSERT_TRUE(directory.isValid());
+    QString path;
+    createCachedTiff(path);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    state.selectedGridCell = 0;
+    state.gridValidated = true;
+    state.gridTiles.resize(2);
+    state.pipelineChoices.manualCorrections = {{0, 1, {{10.0, 20.0}}, {{30.0, 40.0}}}};
+    grid.setState(state);
+
+    int gridUpdatedCount = 0;
+    int gridChangedCount = 0;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, [&gridUpdatedCount]() { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, [&gridChangedCount]() { ++gridChangedCount; });
+
+    grid.addTileToSelectedCell(path);
+
+    ASSERT_EQ(grid.state().gridTiles.size(), 2);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, QFileInfo(path).absoluteFilePath());
+    EXPECT_EQ(grid.state().tilePaths, QStringList{QFileInfo(path).absoluteFilePath()});
+    EXPECT_FALSE(grid.state().gridValidated);
+    EXPECT_TRUE(grid.state().pipelineChoices.manualCorrections.empty());
+    EXPECT_EQ(gridUpdatedCount, 1);
+    EXPECT_EQ(gridChangedCount, 1);
 }
+
+TEST_F(ProjectGridTest, AddingDuplicateOrNonTiffTileIsRejected)
+{
+    ASSERT_TRUE(directory.isValid());
+    QString path;
+    createCachedTiff(path);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    state.selectedGridCell = 0;
+    state.tilePaths.append(QFileInfo(path).absoluteFilePath());
+    state.gridTiles.resize(2);
+    state.gridTiles[1].path = QFileInfo(path).absoluteFilePath();
+    grid.setState(state);
+
+    int gridChangedCount = 0;
+    int statusCount = 0;
+    QObject::connect(&grid, &ProjectGrid::gridChanged, [&gridChangedCount]() { ++gridChangedCount; });
+    QObject::connect(&grid, &ProjectGrid::statusRequested,
+                     [&statusCount](const QString &) { ++statusCount; });
+
+    grid.addTileToSelectedCell(path);
+    grid.addTileToSelectedCell(directory.filePath(QStringLiteral("unsupported.png")));
+
+    EXPECT_TRUE(grid.state().gridTiles.at(0).path.isEmpty());
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, QFileInfo(path).absoluteFilePath());
+    EXPECT_EQ(grid.state().tilePaths.size(), 1);
+    EXPECT_EQ(gridChangedCount, 0);
+    EXPECT_EQ(statusCount, 2);
+}
+
+TEST_F(ProjectGridTest, RemovingTileInvalidatesPipelineState)
+{
+    ASSERT_TRUE(directory.isValid());
+    QString path;
+    createCachedTiff(path);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 1;
+    state.gridColumns = 1;
+    state.selectedGridCell = 0;
+    state.gridValidated = true;
+    state.tilePaths.append(QFileInfo(path).absoluteFilePath());
+    state.gridTiles.resize(1);
+    state.gridTiles[0].path = QFileInfo(path).absoluteFilePath();
+    state.pipelineChoices.manualCorrections = {{0, 1, {{10.0, 20.0}}, {{30.0, 40.0}}}};
+    grid.setState(state);
+
+    int gridUpdatedCount = 0;
+    int gridChangedCount = 0;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, [&gridUpdatedCount]() { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, [&gridChangedCount]() { ++gridChangedCount; });
+
+    grid.removeSelectedTile();
+
+    EXPECT_TRUE(grid.state().gridTiles.at(0).path.isEmpty());
+    EXPECT_TRUE(grid.state().tilePaths.isEmpty());
+    EXPECT_FALSE(grid.state().gridValidated);
+    EXPECT_TRUE(grid.state().pipelineChoices.manualCorrections.empty());
+    EXPECT_EQ(gridUpdatedCount, 1);
+    EXPECT_EQ(gridChangedCount, 1);
+}
+
+// La référence ne sert qu'à la comparaison : l'importer après un calcul ne doit pas effacer la mosaïque (#288).
+TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
+{
+    ASSERT_TRUE(directory.isValid());
+    QString path;
+    createCachedTiff(path);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridValidated = true;
+    state.pipelineChoices.manualCorrections = {{0, 1, {{10.0, 20.0}}, {{30.0, 40.0}}}};
+    grid.setState(state);
+
+    int gridUpdatedCount = 0;
+    int gridChangedCount = 0;
+    QStringList loadedPaths;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, [&gridUpdatedCount]() { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, [&gridChangedCount]() { ++gridChangedCount; });
+    QObject::connect(&grid, &ProjectGrid::referenceImageLoaded,
+                     [&loadedPaths](const QString &loadedPath) { loadedPaths.append(loadedPath); });
+
+    grid.importReferenceImage(path);
+
+    EXPECT_EQ(grid.state().referenceImagePath, QFileInfo(path).absoluteFilePath());
+    EXPECT_TRUE(grid.state().gridValidated);
+    EXPECT_EQ(grid.state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(loadedPaths, QStringList{QFileInfo(path).absoluteFilePath()});
+    EXPECT_EQ(gridUpdatedCount, 0);
+    EXPECT_EQ(gridChangedCount, 0);
+}
+
+class ProjectGridValidationTest : public ProjectGridTest
+{
+protected:
+    void SetUp() override
+    {
+        ProjectGridTest::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        QString path;
+        createCachedTiff(path);
+        ASSERT_FALSE(HasFatalFailure());
+
+        GridTile tile;
+        tile.path = path;
+        ProjectGrid::State state;
+        state.gridRows = 1;
+        state.gridColumns = 1;
+        state.tilePaths = {path};
+        state.gridTiles = {tile};
+        grid.setState(state);
+        ASSERT_FALSE(grid.state().gridValidated);
+        grid.validateGrid();
+        ASSERT_TRUE(grid.state().gridValidated);
+    }
+
+    ProjectGrid grid;
+};
 
 TEST_F(ProjectGridValidationTest, EditingTheGridCancelsValidation) {
     grid.setHorizontalOverlap(30);
@@ -62,4 +222,6 @@ TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
     grid.setGridColumns(1);
     grid.validateGrid();
     EXPECT_TRUE(grid.state().gridValidated);
+}
+
 }
