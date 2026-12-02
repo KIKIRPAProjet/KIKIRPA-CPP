@@ -40,6 +40,7 @@
 #include <QtGui/QAction>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
@@ -488,6 +489,11 @@ TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     ASSERT_NE(seams, nullptr);
     toolbars->setModeEnabled(1, true);
     toolbars->setModeEnabled(3, true);
+    const auto pressTab = [&window]() {
+        // Qt intercepte Tab sans modificateur pour déplacer le focus avant keyPressEvent.
+        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::ControlModifier);
+        QApplication::sendEvent(&window, &event);
+    };
 
     tiles->click();   // Tuiles
     ASSERT_TRUE(parameters->isEnabled());
@@ -496,14 +502,16 @@ TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     seams->click();   // Ligne de couture
     EXPECT_FALSE(parameters->isEnabled());
     EXPECT_FALSE(parameters->isChecked());
+    pressTab();
 
     tiles->click();
     ASSERT_TRUE(parameters->isEnabled());
     EXPECT_TRUE(parameters->isChecked());
 
-    parameters->click();
+    pressTab();
     EXPECT_FALSE(parameters->isChecked());
     seams->click();
+    pressTab();
     tiles->click();
     EXPECT_TRUE(parameters->isEnabled());
     EXPECT_FALSE(parameters->isChecked());

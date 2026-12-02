@@ -87,6 +87,18 @@ namespace {
 using FrontendUtils::kModeExport;
 using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
+
+bool hasVisibleParameterTab(const QTabWidget *tabs)
+{
+    if (!tabs)
+        return false;
+    for (int index = 0; index < tabs->count(); ++index) {
+        if (tabs->isTabVisible(index))
+            return true;
+    }
+    return false;
+}
+
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
@@ -978,9 +990,7 @@ void MainWindow::refreshRightPanelVisibility()
     QTabWidget *tabs = workspaceUI->rightTabs();
     if (!tabs)
         return;
-    bool hasShownTab = false;
-    for (int index = 0; index < tabs->count(); ++index)
-        hasShownTab = hasShownTab || tabs->isTabVisible(index);
+    const bool hasShownTab = hasVisibleParameterTab(tabs);
     const bool showPanel = sideBarVisible && hasShownTab;
     workspaceUI->topToolbars()->setParametersState(hasShownTab, showPanel);
     menuBarManager->setParametersState(hasShownTab, showPanel);
@@ -1394,7 +1404,7 @@ void MainWindow::updateProgress(const QString &stepName, int percentage)
 
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Tab) {
+    if (event->key() == Qt::Key_Tab && hasVisibleParameterTab(workspaceUI->rightTabs())) {
         setParametersVisible(!sideBarVisible);
 
         // Tab restaure uniquement un journal qu'il avait lui-même masqué.
