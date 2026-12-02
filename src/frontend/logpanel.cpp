@@ -81,26 +81,47 @@ struct ParsedLogMessage
     int jsonByteSize = 0;
 };
 
-// Valide un éventuel suffixe JSON en fin de message pour éviter les faux positifs sur les accolades de texte.
+// Détermine le préfixe JSON attendu en fin de message selon le délimiteur fermant ('}' ou ']').
+QString expectedJsonPrefix(const QString &message)
+{
+    if (message.endsWith(QLatin1Char('}'))) {
+        return QStringLiteral(" {");
+    }
+    if (message.endsWith(QLatin1Char(']'))) {
+        return QStringLiteral(" [");
+    }
+    return QString();
+}
+
+// Valide un éventuel suffixe JSON (objet ou tableau) en fin de message en ignorant les accolades/crochets de texte.
 ParsedLogMessage parseLogMessage(const QString &message)
 {
-    const int jsonStart = message.indexOf(QStringLiteral(" {"));
-    if (jsonStart <= 0 || !message.endsWith(QLatin1Char('}'))) {
+    const QString jsonPrefix = expectedJsonPrefix(message);
+    if (jsonPrefix.isEmpty()) {
         return {message, QString(), 0};
     }
 
-    const QByteArray rawJson = message.mid(jsonStart + 1).toUtf8();
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(rawJson, &parseError);
-    if (parseError.error != QJsonParseError::NoError || document.isNull()) {
-        return {message, QString(), 0};
+    int searchFrom = 1;
+    while (searchFrom < message.size()) {
+        const int jsonStart = message.indexOf(jsonPrefix, searchFrom);
+        if (jsonStart <= 0) {
+            break;
+        }
+
+        const QByteArray rawJson = message.mid(jsonStart + 1).toUtf8();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(rawJson, &parseError);
+        if (parseError.error == QJsonParseError::NoError && !document.isNull()) {
+            return {
+                message.left(jsonStart),
+                QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed(),
+                static_cast<int>(rawJson.size())
+            };
+        }
+        searchFrom = jsonStart + 1;
     }
 
-    return {
-        message.left(jsonStart),
-        QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed(),
-        static_cast<int>(rawJson.size())
-    };
+    return {message, QString(), 0};
 }
 
 // Formate une taille en octets ou kilooctets pour l'aperçu du JSON rétracté.
@@ -214,15 +235,17 @@ QString highlightJsonHtml(const QString &formattedJson)
 }
 
 // Génère le lien compact affiché lorsque le JSON est rétracté par défaut.
-QString formatCollapsedJsonLink(int entryIndex, int jsonByteSize)
+QString formatCollapsedJsonLink(int entryIndex, int jsonByteSize, bool isArray)
 {
     const QString sizeLabel = formatByteSize(jsonByteSize);
+    const QString previewGlyph = isArray ? QStringLiteral("[&#8230;]") : QStringLiteral("{&#8230;}");
     return QStringLiteral(
-        " <a href=\"%1:%2\" style=\"color:%3; text-decoration:none;\">&#9654; {&#8230;}</a>"
-        " <span style=\"color:%4;\">(%5)</span>")
+        " <a href=\"%1:%2\" style=\"color:%3; text-decoration:none;\">&#9654; %4</a>"
+        " <span style=\"color:%5;\">(%6)</span>")
         .arg(QString::fromLatin1(TOGGLE_LINK_SCHEME))
         .arg(entryIndex)
         .arg(QString::fromLatin1(JSON_LINK_COLOR),
+             previewGlyph,
              QString::fromLatin1(JSON_SUFFIX_COLOR),
              sizeLabel);
 }
@@ -336,6 +359,7 @@ void LogPanel::appendLog(const QString &message, const QString &level)
         QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))
     };
     entries.append(entry);
+    incrementSeverityCount(entry.severity);
     updateFilterLabels();
     if (isEntryVisible(entry)) {
         const int entryIndex = static_cast<int>(entries.size()) - 1;
@@ -404,7 +428,8 @@ QString LogPanel::formatEntry(const LogEntry &entry, int entryIndex) const
         bodyHtml += entry.isJsonExpanded
             ? formatExpandedJsonHeader(entryIndex, tr("Masquer JSON"), tr("Copier")) +
                   formatJsonCodeTable(entry.formattedJson, monoFontFamily)
-            : formatCollapsedJsonLink(entryIndex, entry.jsonByteSize);
+            : formatCollapsedJsonLink(
+                  entryIndex, entry.jsonByteSize, entry.formattedJson.startsWith(QLatin1Char('[')));
     }
 
     return QStringLiteral("<div style=\"margin-bottom:3px;%1\">%2 %3</div>")
@@ -432,39 +457,35 @@ void LogPanel::handleAnchorClicked(const QUrl &link)
     }
 }
 
+void LogPanel::incrementSeverityCount(LogSeverity severity)
+{
+    switch (severity) {
+    case LogSeverity::Info:
+        ++severityCounts.info;
+        break;
+    case LogSeverity::Success:
+        ++severityCounts.success;
+        break;
+    case LogSeverity::Warning:
+        ++severityCounts.warning;
+        break;
+    case LogSeverity::Error:
+        ++severityCounts.error;
+        break;
+    }
+}
+
 void LogPanel::updateFilterLabels()
 {
-    int infoCount = 0;
-    int successCount = 0;
-    int warningCount = 0;
-    int errorCount = 0;
+    infoCheckBox->setText(tr("Info (%1)").arg(severityCounts.info));
+    successCheckBox->setText(tr("Succès (%1)").arg(severityCounts.success));
+    warningCheckBox->setText(tr("Avertissement (%1)").arg(severityCounts.warning));
+    errorCheckBox->setText(tr("Erreur (%1)").arg(severityCounts.error));
 
-    for (const LogEntry &entry : entries) {
-        switch (entry.severity) {
-        case LogSeverity::Info:
-            ++infoCount;
-            break;
-        case LogSeverity::Success:
-            ++successCount;
-            break;
-        case LogSeverity::Warning:
-            ++warningCount;
-            break;
-        case LogSeverity::Error:
-            ++errorCount;
-            break;
-        }
-    }
-
-    infoCheckBox->setText(tr("Info (%1)").arg(infoCount));
-    successCheckBox->setText(tr("Succès (%1)").arg(successCount));
-    warningCheckBox->setText(tr("Avertissement (%1)").arg(warningCount));
-    errorCheckBox->setText(tr("Erreur (%1)").arg(errorCount));
-
-    warningCheckBox->setStyleSheet(warningCount > 0
+    warningCheckBox->setStyleSheet(severityCounts.warning > 0
         ? QStringLiteral("QCheckBox { spacing: 4px; color:#f0a03c; font-weight:600; }")
         : QString());
-    errorCheckBox->setStyleSheet(errorCount > 0
+    errorCheckBox->setStyleSheet(severityCounts.error > 0
         ? QStringLiteral("QCheckBox { spacing: 4px; color:#ef5149; font-weight:600; }")
         : QString());
 
@@ -494,6 +515,7 @@ void LogPanel::refreshLog()
 void LogPanel::clearLog()
 {
     entries.clear();
+    severityCounts = {};
     textBrowser->clear();
     updateFilterLabels();
 }

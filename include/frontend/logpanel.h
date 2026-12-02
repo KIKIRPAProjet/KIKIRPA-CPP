@@ -57,7 +57,16 @@ private:
         QString time;
     };
 
+    struct SeverityCounts
+    {
+        int info = 0;
+        int success = 0;
+        int warning = 0;
+        int error = 0;
+    };
+
     static LogSeverity parseSeverity(const QString &level);
+    void incrementSeverityCount(LogSeverity severity);
     bool isEntryVisible(const LogEntry &entry) const;
     // Formate une entrée en HTML ; l'index identifie les liens de dépliage et de copie du JSON.
     QString formatEntry(const LogEntry &entry, int entryIndex) const;
@@ -73,6 +82,7 @@ private:
     QPushButton *clearButton = nullptr;
     QTextBrowser *textBrowser = nullptr;
     QVector<LogEntry> entries;
+    SeverityCounts severityCounts;
     QString monoFontFamily;
     MainWindow *m_mainWindow = nullptr;
 };
