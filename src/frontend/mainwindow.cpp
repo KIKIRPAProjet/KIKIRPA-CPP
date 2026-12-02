@@ -324,6 +324,12 @@ void MainWindow::setupHomePageConnections()
             this, &MainWindow::applyLoadedProject);
     connect(workspaceUI->homePage(), &HomePage::currentProjectRequested,
             this, &MainWindow::openCurrentProjectFromHome);
+    // Tout retour à l'espace de travail reprend le projet (carte « Projet courant », fin d'un calcul…) :
+    // la réponse « Ne pas enregistrer » donnée depuis l'accueil ne vaut plus.
+    connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this]() {
+        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage())
+            unsavedChangesDiscarded = false;
+    });
 }
 
 void MainWindow::setupMenuConnections()
@@ -853,7 +859,6 @@ void MainWindow::applyLoadedProject(const QString &path)
 
 void MainWindow::openCurrentProjectFromHome()
 {
-    unsavedChangesDiscarded = false;
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     setMode(1);
     updateStatus(tr("Projet courant : %1").arg(projectName));

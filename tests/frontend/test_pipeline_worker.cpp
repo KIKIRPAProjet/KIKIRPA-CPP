@@ -616,6 +616,24 @@ TEST_F(HomeNavigationTestClass, ResumingTheProjectAsksAgain) {
     EXPECT_EQ(pages->currentWidget(), workspace);
 }
 
+// setMode sans changement de mode (comme à la fin d'un calcul déjà en mode Export) ramène l'espace de travail
+// sans marquer le projet modifié : quitter doit quand même reposer la question.
+TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
+    auto *currentModeButton = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(currentModeButton, nullptr);
+    ASSERT_TRUE(markProjectModified());
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+
+    currentModeButton->click();
+    ASSERT_EQ(pages->currentWidget(), workspace);
+
+    answerNextQuestion(QMessageBox::RejectRole);
+    EXPECT_FALSE(window.close());
+    QApplication::processEvents();
+    EXPECT_TRUE(questionShown);
+}
+
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
     MainWindow window;
     auto *runner = window.findChild<PipelineRunnerClass *>();
