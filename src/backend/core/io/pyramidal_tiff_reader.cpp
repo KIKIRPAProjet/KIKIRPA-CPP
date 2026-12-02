@@ -10,6 +10,7 @@
 #include <tiffio.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -58,6 +59,14 @@ namespace IONs {
             cv::Rect region;
         };
 
+        struct OpenedRegionContext {
+            const std::filesystem::path& tiffPath;
+            TIFF* tiffFile;
+            ReadRequest request;
+            cv::Mat& output;
+            std::string& errorMessage;
+        };
+
         struct RegionReadContext {
             TIFF* tiffFile = nullptr;
             cv::Rect region;
@@ -67,6 +76,51 @@ namespace IONs {
             std::string& errorMessage;
         };
 
+        struct StripReadContext {
+            TIFF* tiffFile;
+            const cv::Rect& region;
+            const ImageMetadata& image;
+            cv::Mat& output;
+            std::string& errorMessage;
+        };
+
+        struct StripCopyContext {
+            const cv::Rect& region;
+            cv::Mat& output;
+            size_t pixelSize;
+            size_t imageRowBytes;
+            size_t copiedBytes;
+            std::string& errorMessage;
+        };
+
+        struct StripRows {
+            int first;
+            int end;
+            int stripFirst;
+        };
+
+        struct StripIterationContext {
+            const StripReadContext& read;
+            const StripCopyContext& copy;
+            std::vector<std::uint8_t>& buffer;
+            tmsize_t size;
+            int height;
+        };
+
+        struct RowOffsetReadContext {
+            const cv::Rect& region;
+            cv::Mat& output;
+            std::string& errorMessage;
+            std::ifstream& stream;
+            std::uint64_t* stripOffsets;
+            size_t pixelSize;
+            size_t imageRowBytes;
+            size_t copiedBytes;
+            int stripHeight;
+            std::uint32_t stripCount;
+        };
+
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
         void copyTilePixels(
             const RegionReadContext& context,
             const cv::Rect& copiedRect,
@@ -84,6 +138,30 @@ namespace IONs {
             if (TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets))
                 return 1 + static_cast<int>(subIfdCount);
             return 1;
+        }
+
+        TIFF* openTiffForReading(const std::filesystem::path& tiffPath, std::string& errorMessage) {
+            TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
+            if (tiffFile == nullptr)
+                errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
+            return tiffFile;
+        }
+
+        void recordFileLevelCount(TIFF* tiffFile, int* fileLevelCount) {
+            // Compte les niveaux avec le même handle que celui qui sera lu.
+            if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
+        }
+
+        bool validateLevel(int level, std::string& errorMessage) {
+            if (level >= 0) return true;
+            errorMessage = "pyramid level must be non-negative";
+            return false;
+        }
+
+        bool validateRegion(const cv::Rect& region, std::string& errorMessage) {
+            if (region.x >= 0 && region.y >= 0 && region.width > 0 && region.height > 0) return true;
+            errorMessage = "region must have positive dimensions and non-negative coordinates";
+            return false;
         }
 
         bool selectLevel(TIFF* tiffFile, int level, std::string& errorMessage) {
@@ -201,6 +279,7 @@ namespace IONs {
             return true;
         }
 
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
         void copyTilePixels(
             const RegionReadContext& context,
             const cv::Rect& copiedRect,
@@ -240,9 +319,8 @@ namespace IONs {
             return true;
         }
 
-        // Les deux fonctions qui suivent lisent une image à BANDES. Le cache, lui, est toujours tuilé : elles ne
-        // servent qu'à lire une région directement dans l'image de l'œuvre, qui est l'organisation habituelle des
-        // TIFF d'acquisition.
+        // Ces helpers lisent une image à BANDES. Le cache, lui, est toujours tuilé : ils ne servent qu'à lire une
+        // région directement dans l'image de l'œuvre, qui est l'organisation habituelle des TIFF d'acquisition.
 
         // RowsPerStrip vaut très souvent 0xFFFFFFFF : c'est la façon normative d'écrire « toute l'image dans une
         // seule bande », et le défaut de libtiff dans ce cas. Le convertir tel quel en int donne **-1**, et
@@ -254,47 +332,66 @@ namespace IONs {
                 std::min<std::uint32_t>(rowsPerStrip, static_cast<std::uint32_t>(imageHeight)));
         }
 
-        // Chemin ordinaire : libtiff décode les bandes que la région recoupe. Coût proportionnel à la hauteur
-        // d'une bande, donc inutilisable sur une image compressée d'une seule bande de plusieurs milliers de
-        // lignes : c'est à l'appelant de le savoir avant de choisir ce fichier (voir la sonde du lecteur de tuile).
-        bool readStrips(TIFF* tiffFile, const cv::Rect& region, const ImageMetadata& image, cv::Mat& output,
-                        std::string& errorMessage) {
-            uint32_t rowsPerStrip = 0;
-            if (!TIFFGetField(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0) {
-                errorMessage = "cannot read TIFF rows per strip";
-                return false;
-            }
-            const tmsize_t stripSize = TIFFStripSize(tiffFile);
-            if (stripSize <= 0) {
-                errorMessage = "cannot determine TIFF strip size";
-                return false;
-            }
-            const size_t pixelSize = CV_ELEM_SIZE(image.type);
-            const size_t imageRowBytes = static_cast<size_t>(image.width) * pixelSize;
-            const size_t copiedBytes = static_cast<size_t>(region.width) * pixelSize;
-            std::vector<std::uint8_t> strip(static_cast<size_t>(stripSize));
-
-            const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
-            for (int firstRow = region.y; firstRow < region.y + region.height;) {
-                const int stripIndex = firstRow / stripHeight;
-                const int stripFirstRow = stripIndex * stripHeight;
-                const tmsize_t decodedBytes = TIFFReadEncodedStrip(
-                    tiffFile, static_cast<tstrip_t>(stripIndex), strip.data(), stripSize);
-                if (decodedBytes <= 0) {
-                    errorMessage = "cannot read TIFF strip";
+        bool copyStripRows(
+            const StripCopyContext& context,
+            const std::vector<std::uint8_t>& strip,
+            tmsize_t decodedBytes,
+            const StripRows& rows
+        ) {
+            for (int row = rows.first; row < rows.end; ++row) {
+                const size_t sourceOffset = static_cast<size_t>(row - rows.stripFirst) * context.imageRowBytes +
+                    static_cast<size_t>(context.region.x) * context.pixelSize;
+                if (sourceOffset + context.copiedBytes > static_cast<size_t>(decodedBytes)) {
+                    context.errorMessage = "TIFF strip is shorter than its declared rows";
                     return false;
                 }
-                const int lastRow = std::min(region.y + region.height, stripFirstRow + stripHeight);
-                for (int row = firstRow; row < lastRow; ++row) {
-                    const size_t sourceOffset = (static_cast<size_t>(row - stripFirstRow)) * imageRowBytes +
-                                               static_cast<size_t>(region.x) * pixelSize;
-                    if (sourceOffset + copiedBytes > static_cast<size_t>(decodedBytes)) {
-                        errorMessage = "TIFF strip is shorter than its declared rows";
-                        return false;
-                    }
-                    std::memcpy(output.ptr(row - region.y), strip.data() + sourceOffset, copiedBytes);
-                }
-                firstRow = lastRow;
+                std::memcpy(
+                    context.output.ptr(row - context.region.y),
+                    strip.data() + sourceOffset,
+                    context.copiedBytes);
+            }
+            return true;
+        }
+
+        bool readStrip(StripIterationContext& context, int firstRow, int& nextRow) {
+            const int stripIndex = firstRow / context.height;
+            const int stripFirstRow = stripIndex * context.height;
+            const tmsize_t decodedBytes = TIFFReadEncodedStrip(
+                context.read.tiffFile, static_cast<tstrip_t>(stripIndex), context.buffer.data(), context.size);
+            if (decodedBytes <= 0) {
+                context.read.errorMessage = "cannot read TIFF strip";
+                return false;
+            }
+            nextRow = std::min(
+                context.read.region.y + context.read.region.height, stripFirstRow + context.height);
+            return copyStripRows(
+                context.copy, context.buffer, decodedBytes, {firstRow, nextRow, stripFirstRow});
+        }
+
+        // libtiff décode chaque bande recoupée par la région; le coût dépend de la hauteur des bandes.
+        bool readStrips(const StripReadContext& context) {
+            uint32_t rowsPerStrip = 0;
+            if (!TIFFGetField(context.tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0) {
+                context.errorMessage = "cannot read TIFF rows per strip";
+                return false;
+            }
+            const tmsize_t stripSize = TIFFStripSize(context.tiffFile);
+            if (stripSize <= 0) {
+                context.errorMessage = "cannot determine TIFF strip size";
+                return false;
+            }
+            const size_t pixelSize = CV_ELEM_SIZE(context.image.type);
+            const size_t imageRowBytes = static_cast<size_t>(context.image.width) * pixelSize;
+            const size_t copiedBytes = static_cast<size_t>(context.region.width) * pixelSize;
+            const StripCopyContext copyContext{
+                context.region, context.output, pixelSize, imageRowBytes, copiedBytes, context.errorMessage};
+            std::vector<std::uint8_t> strip(static_cast<size_t>(stripSize));
+            const int stripHeight = stripHeightOf(rowsPerStrip, context.image.height);
+            StripIterationContext iterationContext{context, copyContext, strip, stripSize, stripHeight};
+            for (int firstRow = context.region.y; firstRow < context.region.y + context.region.height;) {
+                int nextRow = 0;
+                if (!readStrip(iterationContext, firstRow, nextRow)) return false;
+                firstRow = nextRow;
             }
             return true;
         }
@@ -312,87 +409,88 @@ namespace IONs {
                    compression == COMPRESSION_NONE && TIFFIsByteSwapped(tiffFile) == 0;
         }
 
-        // false seulement si la lecture échoue vraiment ; `unsupported` dit que ce chemin ne s'applique pas et que
-        // l'appelant doit passer par les bandes (fichier illisible en parallèle, décalages absents).
-        bool readRowsByOffset(const std::filesystem::path& tiffPath, TIFF* tiffFile, const cv::Rect& region,
-                              const ImageMetadata& image, cv::Mat& output, bool& unsupported,
-                              std::string& errorMessage) {
+        bool readRowByOffset(const RowOffsetReadContext& context, int row) {
+            const int stripIndex = row / context.stripHeight;
+            // stripOffsets est prêté par libtiff : vérifier sa borne avant l'accès.
+            if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= context.stripCount) {
+                context.errorMessage = "TIFF strip index is out of range";
+                return false;
+            }
+            const std::uint64_t offset = context.stripOffsets[stripIndex] +
+                static_cast<std::uint64_t>(row - stripIndex * context.stripHeight) * context.imageRowBytes +
+                static_cast<std::uint64_t>(context.region.x) * context.pixelSize;
+            context.stream.seekg(static_cast<std::streamoff>(offset));
+            context.stream.read(
+                reinterpret_cast<char*>(context.output.ptr(row - context.region.y)),
+                static_cast<std::streamsize>(context.copiedBytes));
+            if (context.stream) return true;
+            context.errorMessage = "cannot read TIFF rows at their offset";
+            return false;
+        }
+
+        // L'échec est fatal; unsupported indique seulement que le chemin par offsets ne s'applique pas.
+        bool readRowsByOffset(const OpenedRegionContext& opened, const ImageMetadata& image, bool& unsupported) {
             unsupported = true;
             uint32_t rowsPerStrip = 0;
             std::uint64_t* stripOffsets = nullptr;
-            if (!TIFFGetFieldDefaulted(tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
-                !TIFFGetField(tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr)
+            if (!TIFFGetFieldDefaulted(opened.tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
+                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr)
                 return false;
-            std::ifstream stream(tiffPath, std::ios::binary);
+            std::ifstream stream(opened.tiffPath, std::ios::binary);
             if (!stream) return false;   // le fichier est déjà ouvert par libtiff : si le partage le refuse, on
                                          // retombe sur les bandes au lieu d'échouer.
             unsupported = false;
 
             const size_t pixelSize = CV_ELEM_SIZE(image.type);
             const size_t imageRowBytes = static_cast<size_t>(image.width) * pixelSize;
-            const size_t copiedBytes = static_cast<size_t>(region.width) * pixelSize;
+            const size_t copiedBytes = static_cast<size_t>(opened.request.region.width) * pixelSize;
             const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
-            const auto stripCount = static_cast<std::uint32_t>(TIFFNumberOfStrips(tiffFile));
-            for (int row = region.y; row < region.y + region.height; ++row) {
-                const int stripIndex = row / stripHeight;
-                // stripOffsets est un tableau que libtiff nous prête : on n'y entre jamais sans borne, même si
-                // l'arithmétique ci-dessus est désormais saine. Une incohérence du fichier redevient une
-                // lecture par bandes, pas un accès hors du tableau.
-                if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= stripCount) {
-                    errorMessage = "TIFF strip index is out of range";
-                    return false;
-                }
-                const std::uint64_t offset = stripOffsets[stripIndex] +
-                    static_cast<std::uint64_t>(row - stripIndex * stripHeight) * imageRowBytes +
-                    static_cast<std::uint64_t>(region.x) * pixelSize;
-                stream.seekg(static_cast<std::streamoff>(offset));
-                stream.read(reinterpret_cast<char*>(output.ptr(row - region.y)),
-                            static_cast<std::streamsize>(copiedBytes));
-                if (!stream) {
-                    errorMessage = "cannot read TIFF rows at their offset";
-                    return false;
-                }
+            const RowOffsetReadContext context{
+                opened.request.region, opened.output, opened.errorMessage, stream, stripOffsets, pixelSize,
+                imageRowBytes, copiedBytes, stripHeight,
+                static_cast<std::uint32_t>(TIFFNumberOfStrips(opened.tiffFile))};
+            for (int row = opened.request.region.y;
+                 row < opened.request.region.y + opened.request.region.height; ++row) {
+                if (!readRowByOffset(context, row)) return false;
             }
             return true;
         }
 
-        bool readOpenedRegion(
-            const std::filesystem::path& tiffPath,
-            TIFF* tiffFile,
-            const ReadRequest& request,
-            cv::Mat& output,
-            std::string& errorMessage
-        ) {
-            if (!selectLevel(tiffFile, request.level, errorMessage)) return false;
+        bool readTiledRegion(const OpenedRegionContext& opened, const ImageMetadata& image) {
+            TileMetadata tile;
+            if (!getTileMetadata(opened.tiffFile, image.type, tile, opened.errorMessage)) return false;
+            std::vector<std::uint8_t> tileBuffer(static_cast<size_t>(tile.size));
+            RegionReadContext context{
+                opened.tiffFile, opened.request.region, tile, opened.output, tileBuffer, opened.errorMessage};
+            return readTiles(context);
+        }
+
+        bool readStripRegion(const OpenedRegionContext& opened, const ImageMetadata& image) {
+            if (canReadRowsByOffset(opened.tiffFile)) {
+                bool unsupported = false;
+                if (readRowsByOffset(opened, image, unsupported)) return true;
+                if (!unsupported) return false;
+            }
+            return readStrips({
+                opened.tiffFile, opened.request.region, image, opened.output, opened.errorMessage});
+        }
+
+        bool readOpenedRegion(const OpenedRegionContext& opened) {
+            if (!selectLevel(opened.tiffFile, opened.request.level, opened.errorMessage)) return false;
 
             ImageMetadata image;
-            if (!getImageMetadata(tiffFile, image, errorMessage)) return false;
-            if (request.region.x > image.width - request.region.width ||
-                request.region.y > image.height - request.region.height) {
-                errorMessage = "region is outside the requested pyramid level";
+            if (!getImageMetadata(opened.tiffFile, image, opened.errorMessage)) return false;
+            const cv::Rect& region = opened.request.region;
+            if (region.x > image.width - region.width || region.y > image.height - region.height) {
+                opened.errorMessage = "region is outside the requested pyramid level";
                 return false;
             }
 
-            output.create(request.region.height, request.region.width, image.type);
-            // Trois organisations possibles : tuilée (le cache, et certaines sources), non compressée à bandes
-            // (lecture par décalage), et compressée à bandes (décodage des bandes recoupées).
-            if (!TIFFIsTiled(tiffFile)) {
-                if (canReadRowsByOffset(tiffFile)) {
-                    bool unsupported = false;
-                    if (readRowsByOffset(tiffPath, tiffFile, request.region, image, output, unsupported,
-                                         errorMessage))
-                        return true;
-                    if (!unsupported) return false;
-                }
-                return readStrips(tiffFile, request.region, image, output, errorMessage);
-            }
-
-            TileMetadata tile;
-            if (!getTileMetadata(tiffFile, image.type, tile, errorMessage)) return false;
-            std::vector<std::uint8_t> tileBuffer(static_cast<size_t>(tile.size));
-            RegionReadContext context{
-                tiffFile, request.region, tile, output, tileBuffer, errorMessage};
-            return readTiles(context);
+            opened.output.create(region.height, region.width, image.type);
+            // Cache/source tuilé, bandes non compressées lues par décalage, ou bandes compressées décodées.
+            return TIFFIsTiled(opened.tiffFile)
+                ? readTiledRegion(opened, image)
+                : readStripRegion(opened, image);
         }
 
     }
@@ -408,42 +506,30 @@ namespace IONs {
     ) const {
         errorMessage.clear();
         output.release();
-        if (level < 0) {
-            errorMessage = "pyramid level must be non-negative";
-            return false;
-        }
+        if (!validateLevel(level, errorMessage)) return false;
 
-        TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
-        if (tiffFile == nullptr) {
-            errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
-            return false;
-        }
-
-        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
-        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
-        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
-
-        if (!selectLevel(tiffFile, level, errorMessage)) {
-            TIFFClose(tiffFile);
-            return false;
-        }
+        TIFF* tiffFile = openTiffForReading(tiffPath, errorMessage);
+        if (tiffFile == nullptr) return false;
+        recordFileLevelCount(tiffFile, fileLevelCount);
 
         ImageMetadata image;
-        if (!getImageMetadata(tiffFile, image, errorMessage)) {
+        if (!selectLevel(tiffFile, level, errorMessage) || !getImageMetadata(tiffFile, image, errorMessage)) {
             TIFFClose(tiffFile);
             return false;
         }
 
         const ReadRequest request{level, cv::Rect(0, 0, image.width, image.height)};
-        const bool success = readOpenedRegion(tiffPath, tiffFile, request, output, errorMessage);
+        const bool success = readOpenedRegion({tiffPath, tiffFile, request, output, errorMessage});
         TIFFClose(tiffFile);
         if (!success) output.release();
         return success;
     }
 
+    // Conserver l'API existante à paramètres de sortie pour les appelants externes.
+    // NOLINTNEXTLINE(readability-function-size)
     bool PyramidalTiffReaderClass::getLevelDimensions(
         int level,
-        int& width,
+        int& width, // NOLINT(bugprone-easily-swappable-parameters)
         int& height,
         std::string& errorMessage,
         int* fileLevelCount
@@ -451,28 +537,15 @@ namespace IONs {
         errorMessage.clear();
         width = 0;
         height = 0;
-        if (level < 0) {
-            errorMessage = "pyramid level must be non-negative";
-            return false;
-        }
+        if (!validateLevel(level, errorMessage)) return false;
 
-        TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
-        if (tiffFile == nullptr) {
-            errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
-            return false;
-        }
-
-        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
-        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
-        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
-
-        if (!selectLevel(tiffFile, level, errorMessage)) {
-            TIFFClose(tiffFile);
-            return false;
-        }
+        TIFF* tiffFile = openTiffForReading(tiffPath, errorMessage);
+        if (tiffFile == nullptr) return false;
+        recordFileLevelCount(tiffFile, fileLevelCount);
 
         ImageMetadata image;
-        const bool success = getImageMetadata(tiffFile, image, errorMessage);
+        const bool success =
+            selectLevel(tiffFile, level, errorMessage) && getImageMetadata(tiffFile, image, errorMessage);
         TIFFClose(tiffFile);
         if (success) {
             width = image.width;
@@ -489,6 +562,149 @@ namespace IONs {
         return levelCount;
     }
 
+    // NOLINTNEXTLINE(readability-function-size)
+    bool PyramidalTiffReaderClass::readPyramidDimensions(
+        std::vector<cv::Size>& dimensions,
+        std::string& errorMessage
+    ) const {
+        errorMessage.clear();
+        dimensions.clear();
+
+        TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
+        if (tiffFile == nullptr) {
+            errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
+            return false;
+        }
+
+        if (!TIFFSetDirectory(tiffFile, 0)) {
+            errorMessage = "cannot select TIFF base directory";
+            TIFFClose(tiffFile);
+            return false;
+        }
+
+        ImageMetadata image;
+        if (!getImageMetadata(tiffFile, image, errorMessage)) {
+            TIFFClose(tiffFile);
+            return false;
+        }
+        dimensions.emplace_back(image.width, image.height);
+
+        uint16_t subIfdCount = 0;
+        toff_t* subIfdOffsets = nullptr;
+        const bool hasSubIfds =
+            TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) != 0;
+        if (hasSubIfds && subIfdCount > 0 && subIfdOffsets == nullptr) {
+            errorMessage = "cannot read TIFF pyramid offsets";
+            dimensions.clear();
+            TIFFClose(tiffFile);
+            return false;
+        }
+        for (uint16_t index = 0; hasSubIfds && index < subIfdCount; ++index) {
+            if (!selectLevel(tiffFile, static_cast<int>(index) + 1, errorMessage)) {
+                dimensions.clear();
+                TIFFClose(tiffFile);
+                return false;
+            }
+            if (!getImageMetadata(tiffFile, image, errorMessage)) {
+                dimensions.clear();
+                TIFFClose(tiffFile);
+                return false;
+            }
+            dimensions.emplace_back(image.width, image.height);
+        }
+
+        TIFFClose(tiffFile);
+        return true;
+    }
+
+    // Conserver l'API existante à paramètres de sortie pour les appelants externes.
+    // NOLINTNEXTLINE(readability-function-size,bugprone-easily-swappable-parameters)
+    bool PyramidalTiffReaderClass::readViewport(
+        const cv::Point2d& origin,
+        const cv::Size& viewportSize,
+        double zoomPercent,
+        PyramidViewportRegion& output,
+        std::string& errorMessage
+    ) const {
+        output = {};
+        errorMessage.clear();
+        if (viewportSize.width <= 0 || viewportSize.height <= 0) {
+            errorMessage = "viewport size must be positive";
+            return false;
+        }
+        if (zoomPercent <= 0.0) {
+            errorMessage = "zoom percentage must be positive";
+            return false;
+        }
+
+        std::vector<cv::Size> dimensions;
+        if (!readPyramidDimensions(dimensions, errorMessage) || dimensions.empty()) {
+            return false;
+        }
+
+        const cv::Size fullSize = dimensions.front();
+        const double scale = zoomPercent / 100.0;
+        const double requestedRight = origin.x + viewportSize.width / scale;
+        const double requestedBottom = origin.y + viewportSize.height / scale;
+        if (!std::isfinite(requestedRight) || !std::isfinite(requestedBottom)) {
+            errorMessage = "viewport coordinates exceed the supported range";
+            return false;
+        }
+
+        const double left = std::max(0.0, origin.x);
+        const double top = std::max(0.0, origin.y);
+        const double right = std::min(static_cast<double>(fullSize.width), requestedRight);
+        const double bottom = std::min(static_cast<double>(fullSize.height), requestedBottom);
+        if (right <= left || bottom <= top) {
+            errorMessage = "viewport does not intersect the TIFF image";
+            return false;
+        }
+
+        int selectedLevel = 0;
+        double bestDistance = std::numeric_limits<double>::infinity();
+        for (int level = 0; level < static_cast<int>(dimensions.size()); ++level) {
+            const cv::Size levelSize = dimensions.at(static_cast<size_t>(level));
+            const double displayPixelsPerLevelPixelX =
+                scale * fullSize.width / levelSize.width;
+            const double displayPixelsPerLevelPixelY =
+                scale * fullSize.height / levelSize.height;
+            const double distance = std::max(
+                std::abs(std::log(displayPixelsPerLevelPixelX)),
+                std::abs(std::log(displayPixelsPerLevelPixelY)));
+            if (distance < bestDistance) {
+                selectedLevel = level;
+                bestDistance = distance;
+            }
+        }
+
+        const cv::Size levelSize = dimensions.at(static_cast<size_t>(selectedLevel));
+        const double levelScaleX = static_cast<double>(levelSize.width) / fullSize.width;
+        const double levelScaleY = static_cast<double>(levelSize.height) / fullSize.height;
+        const int regionLeft = static_cast<int>(std::floor(left * levelScaleX));
+        const int regionTop = static_cast<int>(std::floor(top * levelScaleY));
+        const int regionRight = std::min(
+            levelSize.width, static_cast<int>(std::ceil(right * levelScaleX)));
+        const int regionBottom = std::min(
+            levelSize.height, static_cast<int>(std::ceil(bottom * levelScaleY)));
+        if (regionRight <= regionLeft || regionBottom <= regionTop) {
+            errorMessage = "viewport maps to an empty pyramid region";
+            return false;
+        }
+
+        output.level = selectedLevel;
+        output.region = cv::Rect(regionLeft, regionTop,
+                                 regionRight - regionLeft, regionBottom - regionTop);
+        output.fullResolutionRegion = cv::Rect2d(
+            regionLeft / levelScaleX, regionTop / levelScaleY,
+            output.region.width / levelScaleX, output.region.height / levelScaleY);
+        if (!readRegion(output.level, output.region, output.pixels, errorMessage)) {
+            output = {};
+            return false;
+        }
+        return true;
+    }
+
+    // NOLINTNEXTLINE(readability-function-size,bugprone-easily-swappable-parameters)
     bool PyramidalTiffReaderClass::readRegion(
         int level,
         const cv::Rect& region,
@@ -498,32 +714,20 @@ namespace IONs {
     ) const {
         errorMessage.clear();
         output.release();
-        if (level < 0) {
-            errorMessage = "pyramid level must be non-negative";
-            return false;
-        }
-        if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0) {
-            errorMessage = "region must have positive dimensions and non-negative coordinates";
-            return false;
-        }
+        if (!validateLevel(level, errorMessage) || !validateRegion(region, errorMessage)) return false;
 
-        TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
-        if (tiffFile == nullptr) {
-            errorMessage = "cannot open TIFF: " + IONs::pathToUtf8(tiffPath);
-            return false;
-        }
-
-        // Compté sur CETTE ouverture : c’est le fichier qu’on s’apprête à lire, et non celui qu’un autre
-        // fil aurait publié entre-temps. Un comptage fait à part ne dirait rien du fichier réellement lu.
-        if (fileLevelCount != nullptr) *fileLevelCount = levelCountOfOpenFile(tiffFile);
+        TIFF* tiffFile = openTiffForReading(tiffPath, errorMessage);
+        if (tiffFile == nullptr) return false;
+        recordFileLevelCount(tiffFile, fileLevelCount);
 
         const ReadRequest request{level, region};
-        const bool success = readOpenedRegion(tiffPath, tiffFile, request, output, errorMessage);
+        const bool success = readOpenedRegion({tiffPath, tiffFile, request, output, errorMessage});
         TIFFClose(tiffFile);
         if (!success) output.release();
         return success;
     }
 
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     bool PyramidalTiffReaderClass::readMetadata(
         std::vector<uint8_t>& iccProfile,
         double& scaleX,
