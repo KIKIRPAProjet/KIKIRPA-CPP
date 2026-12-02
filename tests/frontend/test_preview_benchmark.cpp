@@ -236,6 +236,9 @@ TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     canvas.setGridCallbacks([](int) {}, [&](int a, int b) {
         swappedFrom = a;
         swappedTo = b;
+        // Comme MainWindow, une permutation invalide l'aperçu et le chemin de la mosaïque.
+        canvas.setMosaicPreview(QImage());
+        canvas.setMosaicFilePath(QString());
     });
 
     // À 100 %, les cadres font 240 px de large, avec une marge de 24 px et un espace de 18 px.
@@ -271,6 +274,8 @@ TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     drag(firstCell - offset, secondCell - offset);
     EXPECT_EQ(swappedFrom, 0);
     EXPECT_EQ(swappedTo, 1);
+    EXPECT_EQ(canvas.zoom(), 100);
+    EXPECT_EQ(horizontalScroll->value(), 140);
 }
 
 TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {

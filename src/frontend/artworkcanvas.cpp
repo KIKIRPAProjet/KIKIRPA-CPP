@@ -901,7 +901,7 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
     // Sans TIFF, la mosaïque s'affiche à la taille de son aperçu ; avec, à la taille du TIFF (setMosaicFilePath).
     if (m_mosaicFilePath.isEmpty())
         m_mosaicFullDimensions = image.size();
-    if (image.isNull())
+    if (image.isNull() || modeValue == GRID_MODE)
         update();
     else
         fitToWindow();
@@ -923,7 +923,10 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
     if (!path.isEmpty() && IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
                                .getLevelDimensions(0, width, height, error))
         m_mosaicFullDimensions = QSize(width, height);
-    fitToWindow();
+    if (modeValue == GRID_MODE)
+        update();
+    else
+        fitToWindow();
 }
 
 QRect ArtworkCanvas::mosaicDisplayedRect() const
