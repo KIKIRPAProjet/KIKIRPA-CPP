@@ -147,6 +147,7 @@ void MainWindow::applyStyleSheet()
     setStyleSheet(QStringLiteral(
         "QMainWindow,QWidget { background:#303030; color:#d5d5d5; font-size:12px; }"
         "QMenuBar,QMenu { background:#242424; color:#dedede; }"
+        "QMenu::item { padding:5px 32px 5px 24px; }"
         "QMenuBar::item:selected,QMenu::item:selected { background:#3d6e9d; }"
         "QToolBar { background:#2c2c2c; border:0; spacing:4px; }"
         "QPushButton,QComboBox,QSpinBox,QLineEdit { background:#3b3b3b;"
