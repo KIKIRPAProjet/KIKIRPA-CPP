@@ -15,6 +15,7 @@ struct ProjectData
     QString cacheKey;
     // Dernier dossier où le projet a été exporté, reproposé à l'export suivant. Aucun effet sur le calcul.
     QString lastExportDirectory;
+    QString assemblyReportJson;
     ProjectGrid::State gridState;
     int mode = 0;
     nlohmann::json backendScript;
@@ -50,5 +51,6 @@ public:
                            const QString &cacheKey, const QString &lastExportDirectory, int mode,
                            const ProjectGrid::State &gridState,
                            QString *errorMessage = nullptr,
-                           const nlohmann::json &backendScript = nullptr);
+                           const nlohmann::json& backendScript = nullptr,
+                           const QString& assemblyReportJson = QString());
 };

@@ -1,5 +1,6 @@
 // src/frontend/pipeline_worker.cpp
 #include "pipeline_worker.h"
+#include "assembly_report.h"
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
@@ -22,15 +23,11 @@
 #include <QRegularExpression>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
 
 namespace {
-
-    // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
-    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
 
     // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
@@ -277,6 +274,8 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
 
     // Décode le format standard des messages backend : "Step X/Y OK" ou "Step X/Y failed"
     // La progression n'est pas temporisée : elle reflète l'achèvement effectif de chaque algorithme.
+    // Initialisation à la première utilisation, pas pendant le chargement du programme.
+    static const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
     const QRegularExpressionMatch match = STEP_PROGRESS_REGEX.match(message);
     if (!match.hasMatch()) {
         return;
@@ -337,8 +336,11 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
                     QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
             }
         }
+        PipelineResults results = collectResults(preview.size());
+        results.assemblyReportJson = collectAssemblyReport();
+
         emit progressChanged(100);
-        emit resultsReady(collectResults(preview.size()));
+        emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
@@ -477,4 +479,17 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));
     }
     return results;
+}
+
+QString PipelineWorkerClass::collectAssemblyReport()
+{
+    if (!pipeline) return {};
+    try {
+        return FrontendNs::captureAssemblyReport(*pipeline);
+    } catch (const std::exception& exception) {
+        emit logMessageReceived(
+            tr("Données du rapport d’assemblage indisponibles : %1")
+                .arg(QString::fromUtf8(exception.what())), QStringLiteral("warning"));
+        return {};
+    }
 }

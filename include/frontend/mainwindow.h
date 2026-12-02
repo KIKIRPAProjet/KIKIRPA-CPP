@@ -43,6 +43,8 @@ private:
     friend class WorkspaceCenter;
     friend class WorkspaceStatusBar;
     QString mosaicFilePath;
+    // Données du rapport associées au dernier calcul terminé.
+    QString m_assemblyReportJson;
 
     void keyPressEvent(QKeyEvent *event) override;
 

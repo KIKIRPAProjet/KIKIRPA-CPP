@@ -62,6 +62,8 @@ class PipelineWorkerClass : public QObject {
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        // Capture les paramètres et transformations du calcul terminé.
+        QString collectAssemblyReport();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;

@@ -1,0 +1,34 @@
+// include/frontend/assembly_report.h
+#pragma once
+
+#include <QRect>
+#include <QString>
+#include <QJsonObject>
+
+namespace PipelineNs { class PipelineClass; }
+
+namespace FrontendNs {
+
+    struct AssemblyReportExport {
+        QString projectName;
+        QString imageFile;
+        QString format;
+        // Rectangle réellement exporté, en pixels dans la mosaïque source.
+        // Vide si aucun recadrage n'a été appliqué.
+        QRect crop;
+        QJsonObject tiffMetadata;
+    };
+
+    // Capture uniquement les données du calcul terminé ; ne consulte pas les réglages UI.
+    QString captureAssemblyReport(const PipelineNs::PipelineClass& pipeline);
+
+    // Lit les caractéristiques du fichier exporté sans charger ses pixels.
+    QJsonObject readReportTiffMetadata(const QString& imagePath);
+
+    // Produit un document autonome, sans dépendance réseau.
+    // Toutes les données variables sont échappées avant insertion dans le HTML.
+    QString buildAssemblyReportHtml(
+        const QString& snapshotJson,
+        const AssemblyReportExport& exportInfo);
+
+}

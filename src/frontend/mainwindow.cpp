@@ -88,6 +88,8 @@ constexpr int kModeExport = 4;   // Image finale
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
+    // Qt exposes WId as an integer on Windows; DWM requires the original HWND.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- Required Qt/Win32 handle conversion.
     auto *hwnd = reinterpret_cast<HWND>(widget->winId());
     if (!hwnd)
         return;
@@ -247,6 +249,8 @@ void MainWindow::setupPipelineConnections()
     // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         mosaicFilePath.clear();
+        m_assemblyReportJson.clear();
+        markProjectModified();
         workspaceUI->setImageLayers({});
         projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
@@ -588,6 +592,12 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 {
     if (pipelineResultsStale)
         return;
+    // Les résultats intermédiaires ne contiennent pas de rapport.
+    // Seule la fin réussie du calcul fournit cet historique.
+    if (!results.assemblyReportJson.isEmpty()) {
+        m_assemblyReportJson = results.assemblyReportJson;
+        markProjectModified();
+    }
     int preservedPairIndex = 0;
     bool selectedPairPreserved = false;
     if (!m_pairs.isEmpty() && m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size() && !results.pairs.isEmpty()) {
@@ -638,6 +648,7 @@ void MainWindow::invalidatePipelineResults()
     }
     refreshPairViews();
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
     if (auto *top = workspaceUI->topToolbars()) {
@@ -661,6 +672,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         return;
     switchingProject = true;
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
@@ -792,6 +804,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     
     switchingProject = true;
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setMosaicPreview(QImage());
@@ -812,6 +825,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     projectGrid->setState(projectData.gridState);
     if (!hasSavedGrid)
         projectGrid->initializeGridFromPaths();
+    m_assemblyReportJson = projectData.assemblyReportJson;
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();
@@ -1097,8 +1111,9 @@ bool MainWindow::saveProjectToFile()
                                    .arg(QString::fromUtf8(exception.what())));
     }
     if (!ProjectSerializer::saveToFile(
-            path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
-            backendScript)) {
+        path, projectName, cacheKey, lastExportDirectory, currentMode,
+        gridState, &errorMessage, backendScript,
+        m_assemblyReportJson)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;

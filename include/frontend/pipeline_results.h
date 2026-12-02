@@ -42,6 +42,9 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
+    // Historique du calcul terminé, destiné au rapport et à la sauvegarde.
+    // Vide pour les résultats intermédiaires ou si la collecte échoue.
+    QString assemblyReportJson;
 };
 Q_DECLARE_METATYPE(PipelineResults)
 

@@ -941,3 +941,28 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+
+TEST_F(PipelineWorkerTestClass, AssemblyHistorySurvivesCheckpointResume) {
+    PipelineWorkerClass worker;
+    QString snapshot;
+    QObject::connect(&worker, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
+        if (!results.assemblyReportJson.isEmpty()) snapshot = results.assemblyReportJson;
+    });
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    worker.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_FALSE(snapshot.isEmpty());
+    const Json first = Json::parse(snapshot.toStdString());
+    ASSERT_EQ(first.at("tiles").size(), 2U);
+    ASSERT_EQ(first.at("mosaicPlacements").size(), 2U);
+    EXPECT_EQ(first.at("mosaicPlacements").at(0).at("x"), 0);
+    EXPECT_FALSE(first.contains("softwareBuild"));
+    snapshot.clear();
+    worker.runPipeline(QString::fromStdString(script.dump()), QString(), true, true);
+    ASSERT_FALSE(snapshot.isEmpty());
+    const Json resumed = Json::parse(snapshot.toStdString());
+    EXPECT_EQ(resumed.at("tiles"), first.at("tiles"));
+    EXPECT_EQ(resumed.at("positions"), first.at("positions"));
+    EXPECT_EQ(resumed.at("mosaicPlacements"), first.at("mosaicPlacements"));
+    EXPECT_EQ(resumed.at("steps"), first.at("steps"));
+}
