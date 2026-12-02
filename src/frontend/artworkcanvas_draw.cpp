@@ -356,9 +356,11 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+// Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
-    if (!tileProvenanceVisible || m_resultTiles.isEmpty() || imageRect.isEmpty()) return;
+    if (!tileProvenanceVisible || modeValue != FrontendUtils::kModeSeam || m_resultTiles.isEmpty() ||
+        imageRect.isEmpty()) return;
     const QTransform world = p.worldTransform();
     const QRectF viewport(rect());
     for (int index = 0; index < m_resultTiles.size(); ++index) {
