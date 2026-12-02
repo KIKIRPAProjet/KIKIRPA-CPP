@@ -21,6 +21,7 @@
 #include <QScrollBar>
 #include <QSizePolicy>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -303,6 +304,14 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
             .arg(QString::fromLatin1(LOG_BACKGROUND_COLOR), QString::fromLatin1(LOG_BORDER_COLOR)));
     layout->addWidget(textBrowser);
     addTab(content, tr("Journal"));
+    auto *minimizeButton = new QToolButton(this);
+    minimizeButton->setObjectName(QStringLiteral("minimizeLogButton"));
+    minimizeButton->setText(QStringLiteral("−"));
+    minimizeButton->setAccessibleName(tr("Réduire le journal"));
+    minimizeButton->setToolTip(tr("Masquer le journal sans interrompre le calcul"));
+    minimizeButton->setAutoRaise(true);
+    setCornerWidget(minimizeButton, Qt::TopRightCorner);
+    connect(minimizeButton, &QToolButton::clicked, this, &LogPanel::minimizeRequested);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
     updateFilterLabels();

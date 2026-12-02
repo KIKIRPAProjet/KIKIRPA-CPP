@@ -4,6 +4,7 @@
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
@@ -176,17 +177,23 @@ namespace IONs {
         // niveaux réduits, un peu plus du quart de ce qu'il pèserait. La demi-résolution est calculée ici exactement
         // comme le writer l'aurait faite, pour que le niveau 1 de la pyramide soit le même dans les deux cas.
         // `image` est libérée dès que possible : une seule image pleine résolution à la fois.
-        bool writePyramidFile(cv::Mat& image, const PyramidCacheEntry& entry, std::string& errorMessage) {
-            if (!entry.levelZeroInSource) return createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage);
+        bool writePyramidFile(cv::Mat& image, const PyramidCacheEntry& entry, const PyramidalTiffOptions& options,
+                              std::string& errorMessage) {
+            if (!entry.levelZeroInSource)
+                return createPyramidalTiledTiff(image, entry.pyramidPath, errorMessage, options);
             cv::Mat reducedLevel;
             cv::resize(image, reducedLevel, cv::Size(), HALF_RESOLUTION, HALF_RESOLUTION, cv::INTER_AREA);
             image.release();
-            return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, DataNs::LEVEL_COUNT - 1);
+            PyramidalTiffOptions reducedOptions = options;
+            reducedOptions.levelCount = DataNs::LEVEL_COUNT - 1;
+            return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, reducedOptions);
         }
 
+        // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
+        // celle de l'ancienne version, et le cache sera refait au prochain passage.
+        // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
+        // bloquant : la pyramide est alors écrite sans profil.
         bool createPyramid(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
-            // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
-            // celle de l'ancienne version, et le cache sera refait au prochain passage.
             const nlohmann::json fingerprint = sourceFingerprint(sourcePath);
             // La sonde décide, image par image, si le niveau 0 peut rester dans l'œuvre : voir
             // core/io/tile_pixel_reader.h.
@@ -198,6 +205,13 @@ namespace IONs {
             }
             swapToDeclaredChannelOrder(image);   // BGR d'OpenCV -> RGB déclaré par le TIFF ; les dimensions et le
                                                  // type ne changent pas, entry les garde tels quels.
+
+            PyramidalTiffOptions options;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            std::string metaError;
+            PyramidalTiffReaderClass(sourcePath).readMetadata(options.iccProfile, scaleX, scaleY, metaError);
+
             entry.width = image.cols;
             entry.height = image.rows;
             entry.type = image.type();
@@ -206,7 +220,7 @@ namespace IONs {
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
-            if (!writePyramidFile(image, entry, errorMessage)) return false;
+            if (!writePyramidFile(image, entry, options, errorMessage)) return false;
             return writeProvenance(entry.pyramidPath, fingerprint, errorMessage);
         }
 

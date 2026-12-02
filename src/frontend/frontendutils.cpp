@@ -23,6 +23,7 @@
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -52,9 +53,8 @@ std::filesystem::path currentProjectCacheDirectory;
 namespace FrontendUtils {
 
 const QStringList MODE_NAMES = {
-    QObject::tr("Projet"), QObject::tr("Tuiles"), QObject::tr("Masques"),
-    QObject::tr("Alignement"), QObject::tr("Ligne de couture"), QObject::tr("Assemblage"),
-    QObject::tr("Image finale")
+    QObject::tr("Projet"), QObject::tr("Tuiles"), QObject::tr("Alignement"),
+    QObject::tr("Ligne de couture"), QObject::tr("Image finale")
 };
 
 // Libellé affiché de chaque step du registre que l'interface peut mettre dans le script.
@@ -341,7 +341,7 @@ QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPat
     const int levelCount = reader.getLevelCount();
     if (levelCount <= 0)
         return {};
-    
+
     // Taille de l'image une fois ajustée dans maximumSize (ratio conservé) : c'est elle que le niveau doit couvrir.
     // Comparer à maximumSize lui-même ferait lire la pleine résolution dès que la boîte est carrée.
     int fullWidth = 0;
@@ -440,6 +440,7 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
 
     QImageReader reader(path);
     reader.setAutoTransform(true);
+    reader.setAllocationLimit(0);
     const QSize sourceSize = reader.size();
     if (sourceSize.isValid()) {
         const double scale = qMin(static_cast<double>(maximumSize.width()) / sourceSize.width(),
@@ -449,7 +450,15 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
                                        qMax(1, qRound(sourceSize.height() * scale))));
     }
     QImage image = reader.read();
-    if (!image.isNull())
+    if (image.isNull()) {
+        const cv::Mat mat = IONs::readImage(IONs::pathFromUtf8(path.toStdString()), 1 /* IMREAD_COLOR */);
+        if (!mat.empty()) {
+            cv::Mat rgb;
+            cv::cvtColor(mat, rgb, cv::COLOR_BGR2RGB);
+            image = FrontendUtils::matToQImage(rgb);
+        }
+    }
+    if (!image.isNull() && (image.width() > maximumSize.width() || image.height() > maximumSize.height()))
         image = image.scaled(maximumSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     return image;
 }

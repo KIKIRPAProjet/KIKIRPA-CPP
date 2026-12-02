@@ -1,4 +1,8 @@
 // include/frontend/logpanel.h
+/**
+ * @class LogPanel
+ * @brief Panneau de journalisation pour afficher les messages du backend
+ */
 #pragma once
 
 #include <QString>
@@ -28,6 +32,10 @@ public slots:
     void appendLog(const QString &message, const QString &level);
     // Vide les entrées affichées et réinitialise les compteurs (ex. lors d'un changement de projet).
     void clearLog();
+
+signals:
+    // Demande uniquement de masquer le panneau ; les messages et le calcul sont conservés.
+    void minimizeRequested();
 
 private:
     enum class LogSeverity : std::uint8_t

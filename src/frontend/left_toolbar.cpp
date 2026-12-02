@@ -56,53 +56,20 @@ QIcon makeToolIcon(int index)
         p.drawPolygon(arrow);
         break;
     }
-    case 3: { // Pinceau / Bic
-        p.drawLine(QPointF(14.8, 4.2), QPointF(7.2, 11.8));
-        p.drawLine(QPointF(16.2, 5.6), QPointF(8.6, 13.2));
-        p.drawLine(QPointF(14.8, 4.2), QPointF(16.2, 5.6));
-        QPolygonF tip;
-        tip << QPointF(7.2, 11.8) << QPointF(8.6, 13.2) << QPointF(4.4, 15.6);
-        p.setBrush(QColor(QStringLiteral("#e2e2e2")));
-        p.drawPolygon(tip);
-        break;
-    }
-    case 4: { // Gomme
-        QPolygonF body;
-        body << QPointF(10.5, 4.2) << QPointF(16.0, 9.7)
-             << QPointF(9.6, 16.0) << QPointF(4.1, 10.5);
-        p.drawPolygon(body);
-        p.drawLine(QPointF(7.3, 7.4), QPointF(12.8, 12.9));
-        p.drawLine(QPointF(9.6, 16.0), QPointF(15.8, 16.0));
-        break;
-    }
-    case 5: { // Lasso
-        QPen dashPen(QColor(QStringLiteral("#e2e2e2")), 1.5, Qt::DashLine, Qt::RoundCap);
-        p.setPen(dashPen);
-        p.drawEllipse(QRectF(4.2, 4.2, 11.6, 9.4));
-        p.setPen(pen);
-        p.drawLine(QPointF(10.0, 13.6), QPointF(8.2, 16.6));
-        break;
-    }
-    case 6: { // Rectangle
-        QPen dashPen(QColor(QStringLiteral("#e2e2e2")), 1.5, Qt::DashLine, Qt::SquareCap);
-        p.setPen(dashPen);
-        p.drawRect(QRectF(4.2, 5.2, 11.6, 9.6));
-        break;
-    }
-    case 7: { // Point (cible)
+    case 3: { // Point (cible)
         p.drawLine(QPointF(10.0, 4.0), QPointF(10.0, 16.0));
         p.drawLine(QPointF(4.0, 10.0), QPointF(16.0, 10.0));
         p.drawEllipse(QRectF(7.2, 7.2, 5.6, 5.6));
         break;
     }
-    case 8: { // Mesure (règle)
+    case 4: { // Mesure (règle)
         p.drawLine(QPointF(4.2, 13.8), QPointF(15.8, 6.2));
         p.drawLine(QPointF(6.2, 12.5), QPointF(7.2, 14.0));
         p.drawLine(QPointF(9.8, 10.1), QPointF(11.1, 12.1));
         p.drawLine(QPointF(13.5, 7.7), QPointF(14.5, 9.2));
         break;
     }
-    case 9: { // Recadrer (deux coins de cadre)
+    case 5: { // Recadrer (deux coins de cadre)
         p.drawLine(QPointF(6.0, 3.5), QPointF(6.0, 14.0));
         p.drawLine(QPointF(6.0, 14.0), QPointF(16.5, 14.0));
         p.drawLine(QPointF(3.5, 6.0), QPointF(14.0, 6.0));
@@ -125,12 +92,10 @@ LeftToolbar::LeftToolbar(QWidget *parent)
     toolLayout->setContentsMargins(4, 5, 4, 5);
 
     m_toolNames = {tr("Main (H)"), tr("Zoom (Z)"), tr("Sélection (V)"),
-        tr("Pinceau (B)"), tr("Gomme (E)"), tr("Lasso (L)"), tr("Rectangle (M)"),
         tr("Point (P)"), tr("Mesure (I)"), tr("Recadrer (C)")};
 
     const QList<Qt::Key> shortcuts = {Qt::Key_H, Qt::Key_Z, Qt::Key_V,
-                                      Qt::Key_B, Qt::Key_E, Qt::Key_L,
-                                      Qt::Key_M, Qt::Key_P, Qt::Key_I, Qt::Key_C};
+                                      Qt::Key_P, Qt::Key_I, Qt::Key_C};
 
     auto *toolGroup = new QButtonGroup(this);
     toolGroup->setExclusive(true);
