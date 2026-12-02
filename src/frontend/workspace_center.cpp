@@ -121,6 +121,12 @@ void WorkspaceCenter::createCanvasAndControls()
     overlayDiff->setObjectName(QStringLiteral("pairOverlayButton"));
     overlayDiff->setVisible(false);
 
+    auto *provenanceBtn = FrontendUtils::makeButton(tr("Provenance des tuiles"), canvasControls);
+    provenanceBtn->setCheckable(true);
+    provenanceBtn->setToolTip(tr("Colorer chaque zone selon la tuile d'origine des pixels"));
+    provenanceBtn->setObjectName(QStringLiteral("tileProvenanceButton"));
+    provenanceBtn->setVisible(false);
+
     canvasControlsLayout->addWidget(minus);
     canvasControlsLayout->addWidget(plus);
     canvasControlsLayout->addWidget(m_zoomLabel);
@@ -128,6 +134,7 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(oneToOne);
     canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
+    canvasControlsLayout->addWidget(provenanceBtn);
     canvasControlsLayout->addStretch();
 
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
@@ -178,6 +185,12 @@ void WorkspaceCenter::createCanvasAndControls()
         m_mainWindow->updateStatus(checked
             ? tr("Vue Paire : superposition (différence) activée.")
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
+    });
+    connect(provenanceBtn, &QPushButton::toggled, this, [this](bool checked) {
+        m_canvas->setTileProvenanceVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Provenance des tuiles affichée (une couleur par tuile).")
+            : tr("Provenance des tuiles masquée."));
     });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
         if (m_canvas->hasActiveCropSelection()) {

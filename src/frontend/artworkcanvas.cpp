@@ -824,6 +824,14 @@ void ArtworkCanvas::setSeamVisible(bool visible)
     }
 }
 
+void ArtworkCanvas::setTileProvenanceVisible(bool visible)
+{
+    if (tileProvenanceVisible != visible) {
+        tileProvenanceVisible = visible;
+        update();
+    }
+}
+
 void ArtworkCanvas::setAlignmentErrorVisible(bool visible)
 {
     if (alignmentErrorVisible != visible) {

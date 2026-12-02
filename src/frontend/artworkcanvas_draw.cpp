@@ -71,6 +71,25 @@ const QColor OVERLAP_FILL(251, 191, 36, 22);
 const QColor POINT_RING(0, 0, 0, 110);               // fin cerne sombre : le point reste visible sur fond clair
 const QColor LABEL_COLOR(168, 168, 168);
 const QColor SELECTED_LABEL_COLOR(255, 255, 255);
+constexpr int PROVENANCE_HUE_START = 25;
+constexpr int PROVENANCE_HUE_STEP = 115;
+constexpr int PROVENANCE_HUE_RANGE = 295;   // évite le rouge/rose (320°-20°) réservé à la seamline
+constexpr int PROVENANCE_SATURATION = 205;
+constexpr int PROVENANCE_VALUE = 235;
+constexpr int PROVENANCE_ALPHA = 90;
+
+QColor tileProvenanceColor(int index)
+{
+    const int hue = PROVENANCE_HUE_START + ((index * PROVENANCE_HUE_STEP) % PROVENANCE_HUE_RANGE);
+    return QColor::fromHsv(hue, PROVENANCE_SATURATION, PROVENANCE_VALUE, PROVENANCE_ALPHA);
+}
+
+void fillTileProvenance(QPainter &p, const QPainterPath &clip, const QRectF &tileRect, int index)
+{
+    const QColor tint = tileProvenanceColor(index);
+    if (!clip.isEmpty()) p.fillPath(clip, tint);
+    else p.fillRect(tileRect, tint);
+}
 
 void strokePath(QPainter &p, const QPainterPath &path, const QColor &color, qreal width,
                 Qt::PenStyle style = Qt::SolidLine)
@@ -337,6 +356,24 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+// Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
+void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
+{
+    if (!tileProvenanceVisible || modeValue != FrontendUtils::kModeSeam || m_resultTiles.isEmpty() ||
+        imageRect.isEmpty()) return;
+    const QTransform world = p.worldTransform();
+    const QRectF viewport(rect());
+    for (int index = 0; index < m_resultTiles.size(); ++index) {
+        const ResultTile &tile = m_resultTiles.at(index);
+        if (tile.mosaicRect.isEmpty()) continue;
+        if (tile.hasTerritory && tile.territoryClip.isEmpty()) continue;
+        const QRectF tileRect = toScreen.mapRect(tile.mosaicRect);
+        if (!world.mapRect(tileRect).intersects(viewport)) continue;
+        const QPainterPath clip = tile.territoryClip.isEmpty() ? QPainterPath() : toScreen.map(tile.territoryClip);
+        fillTileProvenance(p, clip, tileRect, index);
+    }
+}
+
 QRect ArtworkCanvas::contentRect() const
 {
     QSize size;
@@ -379,6 +416,10 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     if (!m_mosaicFilePath.isEmpty())
         drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
+    toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
+    drawMosaicTiles(p, imageRect, toScreen);
     if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
     return true;
 }

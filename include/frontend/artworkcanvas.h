@@ -140,6 +140,8 @@ public:
             update();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
+    void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
+    bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
     void setPairOverlayMode(bool enabled); //superposer les deux tuiles (différence) en vue Paire
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
@@ -214,6 +216,7 @@ private:
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
     // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
     void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
@@ -303,6 +306,7 @@ private:
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
     bool seamVisible = true;
+    bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
     bool m_pairIsolated = false;
