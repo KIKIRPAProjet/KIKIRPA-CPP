@@ -20,7 +20,7 @@ namespace StepsNs {
         // Supprimer le cache de la mosaïque (les trois TIFF de `fusion`) après un export réussi. Faux par
         // défaut : voir le header pour ce que ça coûte à une reprise.
         bool removeMosaicCache = false;
-        // Format de sortie : "tiff" (défaut), "psd" (PSD aplati 16 bits) ou "psb" (grand document).
+        // Format de sortie : "tiff" (défaut), "psd" ou "psb", avec un calque par tuile source pour Photoshop.
         std::string format = "tiff";
     };
 
@@ -32,8 +32,8 @@ namespace StepsNs {
 
     // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : contrôle de son
     // en-tête (dimensions, RGB 16 bits tuilé), puis copie sous un nom temporaire et renommage, ou écrit un document
-    // Photoshop aplati 16 bits par bandes (PSD ou PSB). Si un export de ce nom existe déjà, le fichier prend le numéro
-    // qui suit le plus élevé présent : " (1)", " (2)"... Le checkpoint du step reste valable tant que ce dernier
+    // document Photoshop 16 bits en calques par bandes (PSD ou PSB). Si un export de ce nom existe déjà, le fichier
+    // prend le numéro qui suit le plus élevé présent : " (1)", " (2)"... Le checkpoint du step reste valable tant que ce dernier
     // export est là, inchangé.
     //
     // Avec removeMosaicCache, les trois TIFF de `fusion` (<dossier des images>/.cache/mosaic) sont supprimés après
@@ -47,7 +47,8 @@ namespace StepsNs {
     //
     // Nom : "export". Paramètres : outputDirectory (string, vide = Téléchargements), filename (string, vide =
     // mosaic.tif), removeMosaicCache (bool, faux par défaut), format ("tiff", "psd" ou "psb", défaut "tiff").
-    // Entrée : "Mosaic" ("mosaic"). Sortie de fichier : TIFF, PSD ou PSB selon format (ni provenance ni masque).
+    // Entrées : "Mosaic" ("mosaic") et "Tiles" ("tiles"). Sortie de fichier : TIFF, PSD ou PSB selon format
+    // (ni provenance ni masque).
     // getResult() : "image" (path, bigTiff, format), "canvasSize" et, avec removeMosaicCache,
     // "removedMosaicCacheFiles".
     // Ce step est terminal : il ne publie pas de donnée pour un step suivant.

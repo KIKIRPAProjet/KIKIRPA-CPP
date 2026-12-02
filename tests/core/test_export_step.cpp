@@ -3,6 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/step/data_store.h"
@@ -62,6 +63,7 @@ namespace {
     cv::Mat makeReferenceImage(int type) {
         // Canaux différents : une inversion RGB / BGR se verrait.
         cv::Mat image(testCanvasSize(), type, cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
+        image(cv::Rect(0, 0, 1, 1)).setTo(cv::Scalar::all(0));
         image(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
                 .setTo(cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
         return image;
@@ -82,9 +84,29 @@ namespace {
     DataNs::Mosaic makeMosaic(const fs::path &directory, int imageType) {
         DataNs::Mosaic mosaic;
         mosaic.imagePath = directory / "mosaic_image.tif";
+        mosaic.provenancePath = directory / "mosaic_provenance.tif";
+        mosaic.maskPath = directory / "mosaic_mask.tif";
         mosaic.canvasSize = testCanvasSize();
         writeTiledImage(mosaic.imagePath, makeReferenceImage(imageType));
+        cv::Mat provenance(testCanvasSize(), CV_16UC1, cv::Scalar(0));
+        provenance(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
+            .setTo(cv::Scalar(1));
+        cv::Mat mask(testCanvasSize(), CV_8UC1, cv::Scalar(255));
+        mask.at<std::uint8_t>(0, 0) = 0;
+        writeTiledImage(mosaic.provenancePath, provenance);
+        writeTiledImage(mosaic.maskPath, mask);
         return mosaic;
+    }
+
+    DataNs::TileList makeTiles() {
+        return {
+            std::make_shared<DataNs::TileClass>(0, "left.tif", "left-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3),
+            std::make_shared<DataNs::TileClass>(1, "right.tif", "right-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3),
+            std::make_shared<DataNs::TileClass>(2, "empty.tif", "empty-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3)
+        };
     }
 
     void configureOutputDirectory(StepsNs::ExportStepClass &step, const fs::path &directory) {
@@ -150,6 +172,163 @@ namespace {
         return names;
     }
 
+    std::uint16_t readU16(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8) | bytes[offset + 1]);
+    }
+
+    std::uint32_t readU32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
+               (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
+               (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
+               static_cast<std::uint32_t>(bytes[offset + 3]);
+    }
+
+    std::uint64_t readU64(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return (static_cast<std::uint64_t>(readU32(bytes, offset)) << 32) | readU32(bytes, offset + 4);
+    }
+
+    struct ParsedLayer {
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        std::string name;
+        std::vector<std::int16_t> channelIds;
+        std::vector<std::size_t> channelOffsets;
+        std::vector<std::uint64_t> channelLengths;
+    };
+
+    struct ParsedPhotoshop {
+        std::uint16_t version = 0;
+        std::uint64_t layerMaskLength = 0;
+        std::uint64_t layerInfoLength = 0;
+        std::size_t compositeOffset = 0;
+        std::vector<ParsedLayer> layers;
+    };
+
+    ParsedPhotoshop parsePhotoshop(const std::vector<std::uint8_t>& bytes) {
+        ParsedPhotoshop result;
+        result.version = readU16(bytes, 4);
+        const std::size_t lengthBytes = result.version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::size_t innerLengthOffset = outerLengthOffset + lengthBytes;
+        const std::size_t layerInfoStart = innerLengthOffset + lengthBytes;
+        result.layerMaskLength = lengthBytes == 8 ? readU64(bytes, outerLengthOffset)
+                                                 : readU32(bytes, outerLengthOffset);
+        result.layerInfoLength = lengthBytes == 8 ? readU64(bytes, innerLengthOffset)
+                                                  : readU32(bytes, innerLengthOffset);
+        const std::uint16_t layerCount = readU16(bytes, layerInfoStart);
+        std::size_t cursor = layerInfoStart + 2;
+        for (std::uint16_t layerIndex = 0; layerIndex < layerCount; ++layerIndex) {
+            ParsedLayer layer;
+            layer.top = static_cast<std::int32_t>(readU32(bytes, cursor));
+            layer.left = static_cast<std::int32_t>(readU32(bytes, cursor + 4));
+            layer.bottom = static_cast<std::int32_t>(readU32(bytes, cursor + 8));
+            layer.right = static_cast<std::int32_t>(readU32(bytes, cursor + 12));
+            const std::uint16_t channelCount = readU16(bytes, cursor + 16);
+            cursor += 18;
+            for (std::uint16_t channel = 0; channel < channelCount; ++channel) {
+                layer.channelIds.push_back(static_cast<std::int16_t>(readU16(bytes, cursor)));
+                cursor += 2;
+                const std::uint64_t length = lengthBytes == 8 ? readU64(bytes, cursor) : readU32(bytes, cursor);
+                layer.channelLengths.push_back(length);
+                cursor += lengthBytes;
+            }
+            const std::uint32_t extraLength = readU32(bytes, cursor + 12);
+            const std::size_t extraStart = cursor + 16;
+            const std::size_t nameOffset = extraStart + 8;
+            const std::uint8_t nameLength = bytes[nameOffset];
+            layer.name.assign(bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset + 1),
+                              bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset + 1 + nameLength));
+            cursor = extraStart + extraLength;
+            result.layers.push_back(std::move(layer));
+        }
+        for (ParsedLayer& layer : result.layers) {
+            for (const std::uint64_t length : layer.channelLengths) {
+                layer.channelOffsets.push_back(cursor);
+                cursor += static_cast<std::size_t>(length);
+            }
+        }
+        result.compositeOffset = innerLengthOffset + static_cast<std::size_t>(result.layerMaskLength);
+        return result;
+    }
+
+    void expectLayeredPhotoshop(const std::vector<std::uint8_t>& bytes, std::uint16_t version) {
+        ASSERT_GE(bytes.size(), 60U);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
+        EXPECT_EQ(readU16(bytes, 4), version);
+        EXPECT_EQ(readU16(bytes, 12), 3);
+        EXPECT_EQ(readU32(bytes, 14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
+        EXPECT_EQ(readU32(bytes, 18), static_cast<std::uint32_t>(CANVAS_WIDTH));
+        EXPECT_EQ(readU16(bytes, 22), 16);
+        EXPECT_EQ(readU16(bytes, 24), 3);
+        EXPECT_EQ(readU32(bytes, 26), 0);
+        EXPECT_EQ(readU32(bytes, 30), 0);
+
+        const ParsedPhotoshop parsed = parsePhotoshop(bytes);
+        EXPECT_GT(parsed.layerMaskLength, 0U);
+        EXPECT_GT(parsed.layerInfoLength, 0U);
+        ASSERT_EQ(parsed.layers.size(), 2U);
+        EXPECT_EQ(parsed.layers[0].name, "left.tif");
+        EXPECT_EQ(parsed.layers[1].name, "right.tif");
+        EXPECT_EQ(parsed.layers[0].left, 0);
+        EXPECT_EQ(parsed.layers[0].top, 0);
+        EXPECT_EQ(parsed.layers[0].right, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(parsed.layers[0].bottom, CANVAS_HEIGHT);
+        EXPECT_EQ(parsed.layers[1].left, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(parsed.layers[1].top, 0);
+        EXPECT_EQ(parsed.layers[1].right, CANVAS_WIDTH);
+        EXPECT_EQ(parsed.layers[1].bottom, CANVAS_HEIGHT);
+
+        const std::size_t lengthBytes = version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::size_t innerLengthOffset = outerLengthOffset + lengthBytes;
+        const std::size_t layerInfoStart = innerLengthOffset + lengthBytes;
+        EXPECT_EQ(layerInfoStart + parsed.layerInfoLength + 4, outerLengthOffset + lengthBytes +
+                  parsed.layerMaskLength);
+        EXPECT_EQ(readU32(bytes, layerInfoStart + static_cast<std::size_t>(parsed.layerInfoLength)), 0);
+        EXPECT_EQ(parsed.compositeOffset, outerLengthOffset + lengthBytes + parsed.layerMaskLength);
+        const std::size_t compositeBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 6;
+        ASSERT_EQ(bytes.size(), parsed.compositeOffset + 2 + compositeBytes);
+        EXPECT_EQ(readU16(bytes, parsed.compositeOffset), 0);
+        for (std::size_t layerIndex = 0; layerIndex < parsed.layers.size(); ++layerIndex) {
+            const ParsedLayer& layer = parsed.layers[layerIndex];
+            ASSERT_EQ(layer.channelIds, (std::vector<std::int16_t>{0, 1, 2, -1}));
+            ASSERT_EQ(layer.channelOffsets.size(), 4U);
+            const std::size_t area = static_cast<std::size_t>(layer.right - layer.left) *
+                                     (layer.bottom - layer.top);
+            for (std::size_t channel = 0; channel < 4; ++channel) {
+                EXPECT_EQ(layer.channelLengths[channel], 2 + area * 2);
+                EXPECT_EQ(readU16(bytes, layer.channelOffsets[channel]), 0);
+            }
+            const std::size_t sampleInChannel = layerIndex == 0 ? 4 : 2;
+            const std::uint16_t alpha = readU16(bytes, layer.channelOffsets[3] + sampleInChannel);
+            EXPECT_EQ(alpha, 65535);
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const std::uint16_t sample = readU16(bytes, layer.channelOffsets[channel] + sampleInChannel);
+                const std::uint16_t expected = static_cast<std::uint16_t>(
+                    (layerIndex == 0 ? 1 : 30) * (channel + 1) * LEFT_VALUE);
+                EXPECT_EQ(sample, expected);
+            }
+        }
+        EXPECT_EQ(readU16(bytes, parsed.layers[0].channelOffsets[3] + 2), 0);
+
+        const std::size_t canvasChannelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
+        const cv::Mat reference = makeReferenceImage(CV_16UC3);
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const std::size_t sampleOffset = parsed.compositeOffset + 2 + channel * canvasChannelBytes;
+            const std::uint16_t leftExpected = reference.at<cv::Vec<std::uint16_t, 3> >(0, 0)[channel];
+            EXPECT_EQ(readU16(bytes, sampleOffset), leftExpected);
+            const std::uint16_t nextLeftExpected = reference.at<cv::Vec<std::uint16_t, 3> >(0, 1)[channel];
+            EXPECT_EQ(readU16(bytes, sampleOffset + 2), nextLeftExpected);
+            const std::size_t rightSampleOffset =
+                sampleOffset + static_cast<std::size_t>(DataNs::BLOCK_SIZE) * 2;
+            const std::uint16_t rightExpected =
+                reference.at<cv::Vec<std::uint16_t, 3> >(0, DataNs::BLOCK_SIZE)[channel];
+            EXPECT_EQ(readU16(bytes, rightSampleOffset), rightExpected);
+        }
+    }
+
     void configureCacheRemoval(StepsNs::ExportStepClass &step, const fs::path &directory, bool remove) {
         const Json config = {
             {"name", "export"},
@@ -183,6 +362,7 @@ namespace {
 
         explicit ExportFixture(int imageType) {
             dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+            dataStore.replace("tiles", makeTiles());
             const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
@@ -223,36 +403,7 @@ TEST(ExportStepTest, WritesAnUncompressedRgb16PsdWhenRequested) {
     ASSERT_TRUE(input);
     const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
                                           std::istreambuf_iterator<char>());
-    ASSERT_GE(bytes.size(), 40U);
-    EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
-    const auto readU16 = [&bytes](std::size_t offset) {
-        return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8) | bytes[offset + 1]);
-    };
-    const auto readU32 = [&bytes](std::size_t offset) {
-        return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
-               (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
-               (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
-               static_cast<std::uint32_t>(bytes[offset + 3]);
-    };
-    EXPECT_EQ(readU16(4), 1);
-    EXPECT_EQ(readU16(12), 3);
-    EXPECT_EQ(readU32(14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
-    EXPECT_EQ(readU32(18), static_cast<std::uint32_t>(CANVAS_WIDTH));
-    EXPECT_EQ(readU16(22), 16);
-    EXPECT_EQ(readU16(24), 3);
-    EXPECT_EQ(readU32(26), 0);
-    EXPECT_EQ(readU32(30), 0);
-    EXPECT_EQ(readU32(34), 0);
-    EXPECT_EQ(readU16(38), 0);
-
-    const std::size_t channelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
-    ASSERT_EQ(bytes.size(), 40 + channelBytes * 3);
-    for (std::size_t channel = 0; channel < 3; ++channel) {
-        const std::size_t sampleOffset = 40 + channel * channelBytes;
-        const std::uint16_t sample = static_cast<std::uint16_t>(
-            (static_cast<std::uint16_t>(bytes[sampleOffset]) << 8) | bytes[sampleOffset + 1]);
-        EXPECT_EQ(sample, static_cast<std::uint16_t>((channel + 1) * LEFT_VALUE));
-    }
+    expectLayeredPhotoshop(bytes, 1);
 }
 
 TEST(ExportStepTest, WritesAnUncompressedRgb16PsbWhenRequested) {
@@ -269,41 +420,7 @@ TEST(ExportStepTest, WritesAnUncompressedRgb16PsbWhenRequested) {
     ASSERT_TRUE(input);
     const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
                                           std::istreambuf_iterator<char>());
-    ASSERT_GE(bytes.size(), 44U);
-    EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
-    const auto readU16 = [&bytes](std::size_t offset) {
-        return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8) | bytes[offset + 1]);
-    };
-    const auto readU32 = [&bytes](std::size_t offset) {
-        return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
-               (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
-               (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
-               static_cast<std::uint32_t>(bytes[offset + 3]);
-    };
-    const auto readU64 = [&readU32](std::size_t offset) {
-        return (static_cast<std::uint64_t>(readU32(offset)) << 32) | readU32(offset + 4);
-    };
-    EXPECT_EQ(readU16(4), 2);
-    EXPECT_EQ(readU16(12), 3);
-    EXPECT_EQ(readU32(14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
-    EXPECT_EQ(readU32(18), static_cast<std::uint32_t>(CANVAS_WIDTH));
-    EXPECT_EQ(readU16(22), 16);
-    EXPECT_EQ(readU16(24), 3);
-    EXPECT_EQ(readU32(26), 0);
-    EXPECT_EQ(readU32(30), 0);
-    EXPECT_EQ(readU64(34), 0);
-    EXPECT_EQ(readU16(42), 0);
-
-    const std::size_t channelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
-    ASSERT_EQ(bytes.size(), 44 + channelBytes * 3);
-    const cv::Mat reference = makeReferenceImage(CV_16UC3);
-    for (std::size_t channel = 0; channel < 3; ++channel) {
-        const std::size_t sampleOffset = 44 + channel * channelBytes;
-        const std::uint16_t sample = static_cast<std::uint16_t>(
-            (static_cast<std::uint16_t>(bytes[sampleOffset]) << 8) | bytes[sampleOffset + 1]);
-        const std::uint16_t expected = reference.at<cv::Vec<std::uint16_t, 3> >(0, 0)[channel];
-        EXPECT_EQ(sample, expected);
-    }
+    expectLayeredPhotoshop(bytes, 2);
 }
 
 TEST(ExportStepTest, RejectsAnUnknownOutputFormat) {
@@ -446,7 +563,7 @@ TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
-    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
+    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 3);
     EXPECT_FALSE(fs::exists(mosaicImage));
     EXPECT_FALSE(fs::exists(fixture.fusionDirectory)); // il ne restait que ce fichier
     // L'export, lui, est bien là : c'est tout l'intérêt.

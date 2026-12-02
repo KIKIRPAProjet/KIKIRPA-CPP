@@ -8,6 +8,7 @@
 
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
 #include "core/io/psd_writer.h"
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -278,7 +280,8 @@ namespace StepsNs {
             return removedCount;
         }
 
-        bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
+        bool exportMosaic(const DataNs::Mosaic& mosaic, const DataNs::TileList* tiles, const Json& config,
+                          ExportOutput& output, Json& result) {
             const std::string format = configuredFormat(config);
             if (format != "tiff" && format != "psd" && format != "psb") {
                 result["error"] = "unsupported export format '" + format + "'";
@@ -296,11 +299,29 @@ namespace StepsNs {
             const fs::path imagePath = nextExportPath(directory, filename);
             const cv::Rect imageRegion({0, 0}, mosaic.canvasSize);
             const bool isTiff = format == "tiff";
-            const bool exported = isTiff
-                                      ? IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage)
-                                      : format == "psb"
-                                            ? IONs::writePsb(mosaic.imagePath, imageRegion, imagePath, errorMessage)
-                                            : IONs::writePsd(mosaic.imagePath, imageRegion, imagePath, errorMessage);
+            bool exported = false;
+            if (isTiff) {
+                exported = IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            } else {
+                if (!tiles) {
+                    result["error"] = "Photoshop export requires the source tile list";
+                    return false;
+                }
+                std::vector<IONs::PhotoshopLayer> layers;
+                layers.reserve(tiles->size());
+                for (const auto& tile : *tiles) {
+                    if (!tile) {
+                        result["error"] = "Photoshop export received a null source tile";
+                        return false;
+                    }
+                    layers.push_back({tile->getId(), IONs::pathToUtf8(tile->getSource().filename())});
+                }
+                exported = format == "psb"
+                               ? IONs::writePsb(mosaic.imagePath, imageRegion, mosaic.provenancePath,
+                                                mosaic.maskPath, layers, imagePath, errorMessage)
+                               : IONs::writePsd(mosaic.imagePath, imageRegion, mosaic.provenancePath,
+                                                mosaic.maskPath, layers, imagePath, errorMessage);
+            }
             if (!exported) {
                 result["error"] = errorMessage;
                 return false;
@@ -327,7 +348,7 @@ namespace StepsNs {
                                  {"string", "filename", initialInput.filename},
                                  {"bool", "removeMosaicCache", initialInput.removeMosaicCache},
                                  {"string", "format", initialInput.format}};
-        stepConfig.inputs = {{"Mosaic", "mosaic"}};
+        stepConfig.inputs = {{"Mosaic", "mosaic"}, {"Tiles", "tiles"}};
         configJson = stepConfig;
     }
 
@@ -353,7 +374,9 @@ namespace StepsNs {
         try {
             if (!dataStore) throw std::runtime_error("data store is not available");
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
-            return exportMosaic(mosaic, configJson, output, result);
+            const DataNs::TileList* tiles =
+                dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
+            return exportMosaic(mosaic, tiles, configJson, output, result);
         } catch (const std::exception& exception) {
             result["error"] = exception.what();
             return false;

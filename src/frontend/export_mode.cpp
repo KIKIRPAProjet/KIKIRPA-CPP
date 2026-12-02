@@ -47,6 +47,8 @@
 #include <QVBoxLayout>
 #include <QFile>
 
+#include <vector>
+
 void MainWindow::showExportDialog()
 {
     if (mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile()) {
@@ -90,12 +92,14 @@ void MainWindow::showExportDialog()
 
     auto *format = new QComboBox(&dialog);
     format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits, perte de précision"),
-                      tr("PSB"), tr("JPEG, perte de précision"), tr("PSD 16 bits")});
+                      tr("PSB 16 bits — calques par tuile"), tr("JPEG, perte de précision"),
+                      tr("PSD 16 bits — calques par tuile")});
     auto *report = new QCheckBox(tr("Générer le rapport d'assemblage (HTML)"), &dialog);
     report->setChecked(true);
     layout.addWidget(new QLabel(tr("Format de sortie"), &dialog));
     layout.addWidget(format);
-    layout.addWidget(new QLabel(tr("Profil ICC des tuiles conservé"), &dialog));
+    layout.addWidget(new QLabel(tr("Profil ICC conservé. En PSD/PSB, un calque par tuile suit les coutures de la mosaïque."),
+                                &dialog));
     layout.addWidget(report);
     layout.addWidget(FrontendUtils::mutedLabel(
         tr("L'export de la mosaïque en pleine résolution sera généré par le backend."),
@@ -181,7 +185,8 @@ void MainWindow::showExportDialog()
         const bool isCropped = canvas && canvas->isCropped();
 
         if (exportPhotoshop) {
-            IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(mosaicFilePath.toStdString()));
+            const std::filesystem::path sourcePath = IONs::pathFromUtf8(mosaicFilePath.toUtf8().toStdString());
+            IONs::PyramidalTiffReaderClass reader(sourcePath);
             int fullWidth = 0;
             int fullHeight = 0;
             std::string writeError;
@@ -202,11 +207,25 @@ void MainWindow::showExportDialog()
                 exportRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
             }
 
+            std::vector<IONs::PhotoshopLayer> layers;
+            if (projectGrid) {
+                const auto& grid = projectGrid->state();
+                for (int index = 0; index < grid.gridRows * grid.gridColumns &&
+                                     index < grid.gridTiles.size(); ++index) {
+                    const GridTile& tile = grid.gridTiles.at(index);
+                    if (tile.path.isEmpty() || tile.empty) continue;
+                    layers.push_back({static_cast<int>(layers.size()),
+                                      QFileInfo(tile.path).fileName().toUtf8().toStdString()});
+                }
+            }
+            const std::filesystem::path provenancePath = sourcePath.parent_path() / "mosaic_provenance.tif";
+            const std::filesystem::path maskPath = sourcePath.parent_path() / "mosaic_mask.tif";
+            const std::filesystem::path targetPath = IONs::pathFromUtf8(destination.toUtf8().toStdString());
             const bool exported = exportPsb
-                                      ? IONs::writePsb(IONs::pathFromUtf8(mosaicFilePath.toStdString()), exportRegion,
-                                                       IONs::pathFromUtf8(destination.toStdString()), writeError)
-                                      : IONs::writePsd(IONs::pathFromUtf8(mosaicFilePath.toStdString()), exportRegion,
-                                                       IONs::pathFromUtf8(destination.toStdString()), writeError);
+                                      ? IONs::writePsb(sourcePath, exportRegion, provenancePath, maskPath, layers,
+                                                       targetPath, writeError)
+                                      : IONs::writePsd(sourcePath, exportRegion, provenancePath, maskPath, layers,
+                                                       targetPath, writeError);
             if (!exported) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
                     tr("Impossible d'enregistrer le %1 : %2")
