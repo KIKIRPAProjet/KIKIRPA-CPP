@@ -21,6 +21,7 @@
 #include "workspace_ui.h"
 
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/psd_writer.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 
@@ -81,7 +82,7 @@ void MainWindow::showExportDialog()
             &dialog,
             tr("Choisir l'emplacement de l'image finale"),
             imagePathEdit->text(),
-            tr("Image TIFF (*.tif *.tiff);;Tous les fichiers (*.*)"));
+            tr("Images Photoshop (*.psd *.psb);;Image TIFF (*.tif *.tiff);;Tous les fichiers (*.*)"));
         if (!path.isEmpty()) {
             imagePathEdit->setText(path);
         }
@@ -89,7 +90,7 @@ void MainWindow::showExportDialog()
 
     auto *format = new QComboBox(&dialog);
     format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits, perte de précision"),
-                      tr("PSB"), tr("JPEG, perte de précision")});
+                      tr("PSB"), tr("JPEG, perte de précision"), tr("PSD 16 bits")});
     auto *report = new QCheckBox(tr("Générer le rapport d'assemblage (HTML)"), &dialog);
     report->setChecked(true);
     layout.addWidget(new QLabel(tr("Format de sortie"), &dialog));
@@ -107,9 +108,12 @@ void MainWindow::showExportDialog()
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     connect(exportButton, &QPushButton::clicked, this, [this, &dialog, format, report, imagePathEdit]() {
-        if (format->currentIndex() != 0) {
+        const bool exportPsb = format->currentIndex() == 2;
+        const bool exportPsd = format->currentIndex() == 4;
+        const bool exportPhotoshop = exportPsb || exportPsd;
+        if (format->currentIndex() != 0 && !exportPhotoshop) {
             QMessageBox::information(&dialog, tr("Format non disponible"),
-                tr("Seul l'export TIFF 16 bits est actuellement pris en charge."));
+                tr("Les formats disponibles sont le TIFF 16 bits, le PSD 16 bits et le PSB 16 bits."));
             return;
         }
         const QString chosenPath = imagePathEdit->text().trimmed();
@@ -126,17 +130,31 @@ void MainWindow::showExportDialog()
         }
 
         QString destination = chosenPath;
+        const QString expectedExtension = exportPsb ? QStringLiteral(".psb")
+                                        : exportPsd ? QStringLiteral(".psd")
+                                                    : QStringLiteral(".tif");
         if (QFileInfo(destination).suffix().isEmpty()) {
-            destination += QStringLiteral(".tif");
+            destination += expectedExtension;
+        } else if (exportPhotoshop &&
+                   QFileInfo(destination).suffix().compare(exportPsb ? QStringLiteral("psb") : QStringLiteral("psd"),
+                                                            Qt::CaseInsensitive) != 0) {
+            const QFileInfo chosenFile(destination);
+            destination = chosenFile.dir().filePath(chosenFile.completeBaseName() + expectedExtension);
         }
 
         const QFileInfo requestedFile(destination);
         const QString extension = requestedFile.suffix();
 
-        if (extension.compare(QStringLiteral("tif"), Qt::CaseInsensitive) != 0 &&
-            extension.compare(QStringLiteral("tiff"), Qt::CaseInsensitive) != 0) {
+        const bool isTiffExtension = extension.compare(QStringLiteral("tif"), Qt::CaseInsensitive) == 0 ||
+                                     extension.compare(QStringLiteral("tiff"), Qt::CaseInsensitive) == 0;
+        const bool isPsdExtension = extension.compare(QStringLiteral("psd"), Qt::CaseInsensitive) == 0;
+        const bool isPsbExtension = extension.compare(QStringLiteral("psb"), Qt::CaseInsensitive) == 0;
+        if ((exportPsd && !isPsdExtension) || (exportPsb && !isPsbExtension) ||
+            (!exportPhotoshop && !isTiffExtension)) {
             QMessageBox::warning(&dialog, tr("Format non pris en charge"),
-                tr("Cet export produit un TIFF. Choisissez une extension .tif ou .tiff."));
+                exportPsd ? tr("Cet export produit un PSD. Choisissez une extension .psd.")
+                : exportPsb ? tr("Cet export produit un PSB. Choisissez une extension .psb.")
+                            : tr("Cet export produit un TIFF. Choisissez une extension .tif ou .tiff."));
             return;
         }
 
@@ -162,7 +180,41 @@ void MainWindow::showExportDialog()
         auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
         const bool isCropped = canvas && canvas->isCropped();
 
-        if (isCropped) {
+        if (exportPhotoshop) {
+            IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(mosaicFilePath.toStdString()));
+            int fullWidth = 0;
+            int fullHeight = 0;
+            std::string writeError;
+            if (!reader.getLevelDimensions(0, fullWidth, fullHeight, writeError)) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Impossible de lire les dimensions de la mosaïque source : %1")
+                        .arg(QString::fromStdString(writeError)));
+                return;
+            }
+
+            cv::Rect exportRegion(0, 0, fullWidth, fullHeight);
+            if (isCropped) {
+                const QRectF normalizedCropRect = canvas->cropNormalizedRect();
+                const int cropX = qBound(0, static_cast<int>(normalizedCropRect.x() * fullWidth), fullWidth - 1);
+                const int cropY = qBound(0, static_cast<int>(normalizedCropRect.y() * fullHeight), fullHeight - 1);
+                const int cropWidth = qBound(1, static_cast<int>(normalizedCropRect.width() * fullWidth), fullWidth - cropX);
+                const int cropHeight = qBound(1, static_cast<int>(normalizedCropRect.height() * fullHeight), fullHeight - cropY);
+                exportRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
+            }
+
+            const bool exported = exportPsb
+                                      ? IONs::writePsb(IONs::pathFromUtf8(mosaicFilePath.toStdString()), exportRegion,
+                                                       IONs::pathFromUtf8(destination.toStdString()), writeError)
+                                      : IONs::writePsd(IONs::pathFromUtf8(mosaicFilePath.toStdString()), exportRegion,
+                                                       IONs::pathFromUtf8(destination.toStdString()), writeError);
+            if (!exported) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Impossible d'enregistrer le %1 : %2")
+                        .arg(exportPsb ? QStringLiteral("PSB") : QStringLiteral("PSD"),
+                             QString::fromStdString(writeError)));
+                return;
+            }
+        } else if (isCropped) {
             const QRectF normalizedCropRect = canvas->cropNormalizedRect();
             IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(mosaicFilePath.toStdString()));
             int fullWidth = 0;
@@ -232,7 +284,7 @@ void MainWindow::showExportDialog()
             }
         }
 
-        updateStatus(tr("TIFF exporté : %1")
+        updateStatus(tr("Image exportée : %1")
                          .arg(fileInfo.absoluteFilePath()));
         dialog.accept();
     });
