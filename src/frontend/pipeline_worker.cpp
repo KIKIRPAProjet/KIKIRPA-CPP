@@ -11,6 +11,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "frontendutils.h"
+#include "image_layer_loader.h"
 
 #include <filesystem>
 #include <fstream>
@@ -31,7 +32,7 @@ namespace {
     // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
     const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
 
-    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI.
+    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
@@ -277,16 +278,27 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
     // Décode le format standard des messages backend : "Step X/Y OK" ou "Step X/Y failed"
     // La progression n'est pas temporisée : elle reflète l'achèvement effectif de chaque algorithme.
     const QRegularExpressionMatch match = STEP_PROGRESS_REGEX.match(message);
-    if (!match.hasMatch()) return;
+    if (!match.hasMatch()) {
+        return;
+    }
 
     const int stepIndex = match.captured(1).toInt();
-    const int total = match.captured(2).toInt();
+    const int stepCount = match.captured(2).toInt();
     const QString status = match.captured(3);
 
-    emit progressChanged((stepIndex * 100) / qMax(1, total));
+    emit progressChanged((stepIndex * 100) / qMax(1, stepCount));
     if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
-        emit stepCompleted(stepIndex, total, QString());
-        if (stepIndex < total) emit stepStarted(stepIndex + 1, total, QString());
+        const auto& dataStore = pipeline->getDataStore();
+        const bool hasPreviewSource = dataStore.has("territories") || dataStore.has("mosaic");
+        const QImage preview = hasPreviewSource ? generatePreviewImage() : QImage();
+        if (!preview.isNull()) {
+            emit intermediatePreviewReady(preview);
+        }
+        emit resultsReady(collectResults(preview.size()));
+        emit stepCompleted(stepIndex, stepCount, QString());
+        if (stepIndex < stepCount) {
+            emit stepStarted(stepIndex + 1, stepCount, QString());
+        }
     }
 }
 
@@ -307,6 +319,14 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
     }
 
     if (success) {
+        const QImage preview = generatePreviewImage();
+        QRectF layerBounds;
+        const QVector<ImageLayer> layers = collectImageLayers(layerBounds);
+        if (cancelRequested.load()) {
+            emit pipelineCancelled();
+            return;
+        }
+
         const auto& dataStore = pipeline->getDataStore();
 
         if (dataStore.has("mosaic")) {
@@ -318,8 +338,8 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             }
         }
         emit progressChanged(100);
-        const QImage preview = generatePreviewImage();
         emit resultsReady(collectResults(preview.size()));
+        emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
     }
@@ -357,6 +377,37 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     }
 
     processExecutionResult(success, executionError);
+}
+
+QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
+{
+    const auto& dataStore = pipeline->getDataStore();
+    if (!dataStore.has("positions") || !dataStore.has("tiles"))
+        return {};
+    try {
+        const auto& tiles = dataStore.get<DataNs::TileList>("tiles");
+        const auto& positions = dataStore.get<std::vector<DataNs::TilePositionData>>("positions");
+        if (positions.empty())
+            return {};
+        // L'annulation est vérifiée entre deux tuiles ; processExecutionResult émet ensuite pipelineCancelled.
+        auto layers = buildImageLayers(tiles, positions, 3, &bounds, [this]() { return cancelRequested.load(); });
+        if (cancelRequested.load())
+            return {};
+        // Une superposition incomplète montrerait une œuvre trouée sans le dire : Image finale affiche alors la
+        // mosaïque fusionnée, qui contient toutes les tuiles.
+        if (layers.size() != static_cast<qsizetype>(tiles.size())) {
+            emit logMessageReceived(tr("Superposition des tuiles indisponible (tuile en rotation) : "
+                                       "la mosaïque fusionnée est affichée."),
+                                    QStringLiteral("warning"));
+            bounds = QRectF();
+            return {};
+        }
+        return layers;
+    } catch (const std::exception& exception) {
+        emit logMessageReceived(tr("Impossible de charger les calques TIFF : %1").arg(exception.what()),
+                                QStringLiteral("warning"));
+    }
+    return {};
 }
 
 QImage PipelineWorkerClass::generatePreviewImage() {

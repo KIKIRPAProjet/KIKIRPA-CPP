@@ -54,7 +54,8 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
     addTab(m_gridTab, tr("Grille"));   // GridTab est déjà une zone de défilement
     addTab(makeScrollable(m_assemblyTab, this), tr("Chaîne"));
     m_alignmentTabIndex = addTab(makeScrollable(m_alignmentTab, this), tr("Paire"));
-    addTab(makeScrollable(new MasksTab(m_mainWindow, canvas, this), this), tr("Calques"));
+    m_masksTab = new MasksTab(m_mainWindow, canvas, this);
+    addTab(makeScrollable(m_masksTab, this), tr("Calques"));
 }
 
 //affichage de l'onglet pair
@@ -73,6 +74,12 @@ void RightPanel::updateGridState(const ProjectGrid::State &gridState)
     if (m_assemblyTab) {
         m_assemblyTab->updateChoices(gridState.pipelineChoices);   // méthodes de l'onglet Chaîne (ex. projet rouvert)
     }
+}
+
+void RightPanel::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
+{
+    if (m_masksTab)
+        m_masksTab->setImageLayers(layers, bounds);
 }
 
 void RightPanel::setActiveStep(int stepNumber)

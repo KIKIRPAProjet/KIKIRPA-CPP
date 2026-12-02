@@ -84,6 +84,8 @@ private:
     void markProjectModified();
     void refreshWindowTitle();
     bool projectModified = false;
+    // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
+    bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
@@ -92,6 +94,8 @@ private:
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
+    // Affiche le panneau de droite seulement s'il est demandé et que le mode courant y montre un onglet.
+    void refreshRightPanelVisibility();
     // Masque ou affiche le journal et garde son action de menu cohérente.
     void setLogVisible(bool visible);
 
@@ -119,15 +123,13 @@ private:
     // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
     QString lastExportDirectory;
     bool projectCreated = false;
-    int currentMode = 4;
-    int zoomPercent = 100;
+    int currentMode = 0;
     bool sideBarVisible = true;
     // Largeur conservée lors du masquage, pour cette session.
     int m_parametersPanelWidth = 0;
 
     // Vrai si Tab a masqué un journal ouvert.
     bool logHiddenByTab = false;
-    bool maskVisible = true;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;
     bool isClosing = false;

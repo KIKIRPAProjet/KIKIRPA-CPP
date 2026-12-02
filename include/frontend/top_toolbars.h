@@ -8,6 +8,7 @@ class ProjectGrid;
 class PipelineRunnerClass;
 class QHBoxLayout;
 class QPushButton;
+class QButtonGroup;
 class QGridLayout;
 
 // Barre supérieure regroupant les modes d'affichage
@@ -25,6 +26,13 @@ public:
     // Synchronise le bouton avec la visibilité des paramètres.
     void setParametersVisible(bool visible);
 
+    // Active ou désactive l'accès à un mode donné dans la barre supérieure.
+    void setModeEnabled(int modeIndex, bool enabled);
+    // Indique si le bouton correspondant au mode est actuellement cliquable.
+    bool isModeEnabled(int modeIndex) const;
+    // Réinitialise la disponibilité : seul le mode 0 (Projet) reste actif.
+    void resetModesAvailability();
+
 public slots:
     // Aligne l'intitulé du bouton principal (Lancer / Pause / Reprendre) sur l'état du runner.
     void updateRunButtonState();
@@ -37,6 +45,8 @@ private:
 
     // Réagit au clic sur le bouton principal selon qu'on soit en cours de calcul, en pause ou au repos.
     void handleRunButtonClicked();
+
+    QButtonGroup *m_modeGroup = nullptr;
 
     MainWindow *m_mainWindow;
     PipelineRunnerClass *m_pipelineRunner;
