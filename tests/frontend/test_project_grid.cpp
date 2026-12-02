@@ -141,4 +141,35 @@ TEST_F(ProjectGridTest, RemovingTileInvalidatesPipelineState)
     EXPECT_EQ(gridChangedCount, 1);
 }
 
+// La référence ne sert qu'à la comparaison : l'importer après un calcul ne doit pas effacer la mosaïque (#288).
+TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
+{
+    ASSERT_TRUE(directory.isValid());
+    QString path;
+    createCachedTiff(path);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridValidated = true;
+    state.pipelineChoices.manualCorrections = {{0, 1, {{10.0, 20.0}}, {{30.0, 40.0}}}};
+    grid.setState(state);
+
+    int gridUpdatedCount = 0;
+    int gridChangedCount = 0;
+    QStringList loadedPaths;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, [&gridUpdatedCount]() { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, [&gridChangedCount]() { ++gridChangedCount; });
+    QObject::connect(&grid, &ProjectGrid::referenceImageLoaded,
+                     [&loadedPaths](const QString &loadedPath) { loadedPaths.append(loadedPath); });
+
+    grid.importReferenceImage(path);
+
+    EXPECT_EQ(grid.state().referenceImagePath, QFileInfo(path).absoluteFilePath());
+    EXPECT_TRUE(grid.state().gridValidated);
+    EXPECT_EQ(grid.state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(loadedPaths, QStringList{QFileInfo(path).absoluteFilePath()});
+    EXPECT_EQ(gridUpdatedCount, 0);
+    EXPECT_EQ(gridChangedCount, 0);
+}
+
 }

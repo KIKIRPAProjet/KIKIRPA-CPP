@@ -202,10 +202,10 @@ void ProjectGrid::importReferenceImage(const QString &path)
         return;
     }
 
+    // La référence sert à la comparaison : son import ne modifie
+    // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
-    gridState.gridValidated = false;
     emit referenceImageLoaded(gridState.referenceImagePath);
-    emit gridChanged();
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
 
