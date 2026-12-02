@@ -20,8 +20,10 @@ namespace StepsNs {
         // Supprimer le cache de la mosaïque (les trois TIFF de `fusion`) après un export réussi. Faux par
         // défaut : voir le header pour ce que ça coûte à une reprise.
         bool removeMosaicCache = false;
-        // Format de sortie : "tiff" (défaut), "psd" ou "psb", avec un calque par tuile source pour Photoshop.
+        // Format de sortie : "tiff" (défaut), "psd" ou "psb".
         std::string format = "tiff";
+        // En PSD/PSB, répartir les pixels dans un calque par tuile source.
+        bool splitLayers = true;
     };
 
     struct ExportOutput {
@@ -40,8 +42,9 @@ namespace StepsNs {
 
     // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : contrôle de son
     // en-tête (dimensions, RGB 16 bits tuilé), puis copie sous un nom temporaire, conversion JPEG Baseline 8 bits
-    // en streaming si filename se termine par .jpg/.jpeg, ou écrit un document Photoshop 16 bits en calques
-    // (PSD ou PSB selon format). Les pixels ne sont jamais chargés en entier en mémoire. Si un export de ce nom existe
+    // en streaming si filename se termine par .jpg/.jpeg, ou écrit un document Photoshop 16 bits (PSD ou PSB),
+    // en calques par défaut ou aplati selon splitLayers. Les pixels ne sont jamais chargés en entier en mémoire.
+    // Si un export de ce nom existe
     // déjà, le fichier prend le numéro qui suit le plus élevé présent : " (1)", " (2)"... Le checkpoint du step reste
     // valable tant que ce dernier export est là, inchangé.
     //
@@ -55,7 +58,8 @@ namespace StepsNs {
     //   - l'aperçu de la mosaïque de l'interface n'a plus rien à lire.
     //
     // Nom : "export". Paramètres : outputDirectory (string, vide = Téléchargements), filename (string, vide =
-    // mosaic.tif), removeMosaicCache (bool, faux par défaut), format ("tiff", "psd" ou "psb", défaut "tiff").
+    // mosaic.tif), removeMosaicCache (bool, faux par défaut), format ("tiff", "psd" ou "psb", défaut "tiff"),
+    // splitLayers (bool, vrai par défaut ; utilisé en PSD/PSB).
     // Entrées : "Mosaic" ("mosaic") et "Tiles" ("tiles"). Sortie : TIFF, JPEG (si filename finit par .jpg/.jpeg),
     // PSD ou PSB (ni provenance ni masque).
     // getResult() : "image" (path, bigTiff, format), "canvasSize" et, avec removeMosaicCache,
