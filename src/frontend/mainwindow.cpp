@@ -339,9 +339,12 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
-        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()
-                && !confirmDiscardUnsavedChanges())
-            return;
+        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
+            if (!confirmDiscardUnsavedChanges())
+                return;
+            // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
+            unsavedChangesDiscarded = projectModified;
+        }
         workspaceUI->pages()->setCurrentIndex(0);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
@@ -850,6 +853,7 @@ void MainWindow::applyLoadedProject(const QString &path)
 
 void MainWindow::openCurrentProjectFromHome()
 {
+    unsavedChangesDiscarded = false;
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     setMode(1);
     updateStatus(tr("Projet courant : %1").arg(projectName));
@@ -1127,6 +1131,10 @@ bool MainWindow::confirmDiscardUnsavedChanges()
 {
     if (!projectModified)
         return true;
+    if (unsavedChangesDiscarded) {
+        unsavedChangesDiscarded = false;
+        return true;
+    }
 
     QMessageBox question(this);
     question.setIcon(QMessageBox::Question);
@@ -1151,6 +1159,7 @@ void MainWindow::markProjectModified()
     if (switchingProject)
         return;
     projectModified = true;
+    unsavedChangesDiscarded = false;
     refreshWindowTitle();
 }
 

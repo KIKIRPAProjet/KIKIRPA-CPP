@@ -83,6 +83,8 @@ private:
     void markProjectModified();
     void refreshWindowTitle();
     bool projectModified = false;
+    // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
+    bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.

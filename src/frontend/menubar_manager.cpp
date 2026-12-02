@@ -55,8 +55,9 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     exportAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
     connect(exportAction, &QAction::triggered, this, &MenuBarManager::exportRequested);
     fileMenu->addSeparator();
-    connect(fileMenu->addAction(tr("Retour à l’accueil")),
-            &QAction::triggered, this, &MenuBarManager::homeRequested);
+    auto *homeAction = fileMenu->addAction(tr("Retour à l’accueil"));
+    homeAction->setObjectName(QStringLiteral("homeAction"));
+    connect(homeAction, &QAction::triggered, this, &MenuBarManager::homeRequested);
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
