@@ -8,9 +8,13 @@
 #include <QApplication>
 #include <QtConcurrent>
 #include <QEvent>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
+#include <QScrollBar>
+#include <QTimer>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -25,7 +29,6 @@ constexpr double kZoomWheelFactor = 1.15;
 constexpr qsizetype kImageCacheMaxBytes = 64 * 1024 * 1024; // 64 Mio max pour le cache d'aperçus
 
 using FrontendUtils::kModeExport;
-using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
 using FrontendUtils::kModeSeam;
 
@@ -68,6 +71,30 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         }
         update();
     });
+    initializeGridNavigation();
+}
+
+void ArtworkCanvas::setImagePaths(const QStringList &paths)
+{
+    imagePaths = paths;
+    m_imageCache.clear();
+    m_pyramidLevels.clear();
+    m_failedPreviewKey.clear();
+    m_failedViewportKey.clear();
+    updateGridNavigation();
+}
+
+void ArtworkCanvas::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    updateGridNavigation();
+}
+
+void ArtworkCanvas::hideEvent(QHideEvent* event)
+{
+    m_panning = false;
+    cancelGridDrag();
+    QWidget::hideEvent(event);
 }
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
@@ -116,14 +143,23 @@ void ArtworkCanvas::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 void ArtworkCanvas::setMode(int mode)
 {
     if (modeValue != mode) {
+        m_panning = false;
+        cancelGridDrag();
         modeValue = mode;
-        fitToWindow();
-        update();
+        updateGridNavigation();
+        if (modeValue != GRID_MODE)
+            fitToWindow();
     }
 }
 
 void ArtworkCanvas::setZoom(qreal zoom)
 {
+    if (modeValue == GRID_MODE) {
+        const qreal boundedZoom = qBound(qreal(GRID_MIN_ZOOM_PERCENT), zoom, qreal(GRID_MAX_ZOOM_PERCENT));
+        setGridTileWidth(qRound(GRID_DEFAULT_TILE_WIDTH * boundedZoom / 100.0));
+        return;
+    }
+
     const qreal newZoom = qBound(qreal(kMinZoomPercent), zoom, qreal(kMaxZoomPercent));
     if (newZoom != zoomPercent) {
         if (zoomPercent > 0) {
@@ -158,8 +194,13 @@ QTransform ArtworkCanvas::viewTransform() const
 
 void ArtworkCanvas::fitToWindow()
 {
+    if (modeValue == GRID_MODE) {
+        fitGridToViewport();
+        return;
+    }
+
     m_panOffset = QPointF(0.0, 0.0);
-    const QSize content = modeValue == kModeGrid ? QSize() : contentRect().size();
+    const QSize content = contentRect().size();
     zoomPercent = 100.0;
     if (!content.isEmpty()) {
         const QRect target = rect().adjusted(24, 24, -24, -24);
@@ -172,13 +213,24 @@ void ArtworkCanvas::fitToWindow()
 }
 
 void ArtworkCanvas::setGridState(int rows, int columns,
-    const QVector<GridTile>& tiles, int selectedCell)
+    const QVector<GridTile>& tiles,
+    int selectedCell)
 {
+    const bool dimensionsChanged =
+        gridRows != rows || gridColumns != columns;
+    const bool selectionChanged = selectedGridCell != selectedCell;
+
+    if (dimensionsChanged)
+        cancelGridDrag();
+
     gridRows = rows;
     gridColumns = columns;
     gridTiles = tiles;
     selectedGridCell = selectedCell;
-    update();
+    updateGridNavigation();
+
+    if ((dimensionsChanged || selectionChanged) && dragStartCell < 0)
+        ensureGridSelectionVisible();
 }
 
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
@@ -258,26 +310,25 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
     setFocus();
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton) {
-        dragStartCell = gridCellAt(event->pos());
-        if (dragStartCell >= 0) {
-            dragTargetCell = dragStartCell;
-            selectedGridCell = dragStartCell;
+    if (modeValue == GRID_MODE) {
+        if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
+            cancelGridDrag();
             m_panning = false;
-            setCursor(Qt::ClosedHandCursor);
-            if (selectionChangedCallback)
-                selectionChangedCallback(selectedGridCell);
-            update();
-            event->accept();
-            return;
+            dragStartCell = event->button() == Qt::LeftButton ? gridCellAt(event->pos()) : -1;
+            if (dragStartCell >= 0) {
+                gridPressPosition = event->pos();
+                dragTargetCell = dragStartCell;
+                selectedGridCell = dragStartCell;
+                setCursor(Qt::ClosedHandCursor);
+                if (selectionChangedCallback)
+                    selectionChangedCallback(selectedGridCell);
+                update();
+            } else if (gridViewportRect.contains(event->pos())) {
+                m_panning = true;
+                m_lastPanPos = event->pos();
+                setCursor(Qt::ClosedHandCursor);
+            }
         }
-
-        // Clic hors tuile (sur le fond) : déplacement panoramique au maintien du clic gauche
-        dragStartCell = -1;
-        dragTargetCell = -1;
-        m_panning = true;
-        m_lastPanPos = event->pos();
-        setCursor(Qt::ClosedHandCursor);
         event->accept();
         return;
     }
@@ -322,7 +373,7 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
 void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
     // Grille : double-clic sur une case pour y mettre (ou remplacer) une tuile.
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton && cellDoubleClickedCallback) {
+    if (modeValue == GRID_MODE && event->button() == Qt::LeftButton && cellDoubleClickedCallback) {
         const int cell = gridCellAt(event->pos());
         if (cell >= 0) {
             selectedGridCell = cell;
@@ -359,10 +410,32 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
         event->accept();
         return;
     }
-    if (modeValue == kModeGrid && dragStartCell >= 0) {
-        const int hovered = gridCellAt(event->pos());
-        if (hovered != dragTargetCell) {
-            dragTargetCell = hovered;
+    if (modeValue == GRID_MODE) {
+        if (m_panning) {
+            if (event->buttons() & (Qt::LeftButton | Qt::MiddleButton)) {
+                const QPoint delta = event->pos() - m_lastPanPos;
+                gridHorizontalScrollBar->setValue(gridHorizontalScrollBar->value() - delta.x());
+                gridVerticalScrollBar->setValue(gridVerticalScrollBar->value() - delta.y());
+                m_lastPanPos = event->pos();
+            } else {
+                m_panning = false;
+                unsetCursor();
+            }
+        } else if (dragStartCell >= 0) {
+            if (!(event->buttons() & Qt::LeftButton)) {
+                cancelGridDrag();
+                event->accept();
+                return;
+            }
+
+            const int distance =
+                (event->pos() - gridPressPosition).manhattanLength();
+            if (!gridDragActive && distance >= QApplication::startDragDistance()) {
+                gridDragActive = true;
+                gridAutoScrollTimer->start();
+            }
+
+            dragTargetCell = gridCellAt(event->pos());
             update();
         }
         event->accept();
@@ -507,27 +580,22 @@ void ArtworkCanvas::leaveEvent(QEvent *event)
 
 void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (modeValue == kModeGrid && event->button() == Qt::LeftButton) {
-        if (dragStartCell >= 0) {
-            const int targetCell = gridCellAt(event->pos());
-            if (targetCell >= 0 && targetCell != dragStartCell) {
-                if (cellsSwappedCallback)
-                    cellsSwappedCallback(dragStartCell, targetCell);
-            }
-            dragStartCell = -1;
-            dragTargetCell = -1;
-            unsetCursor();
-            update();
-            event->accept();
-            return;
-        }
-        if (m_panning) {
-            m_panning = false;
-            unsetCursor();
-            update();
-            event->accept();
-            return;
-        }
+    if (modeValue == GRID_MODE) {
+        const int sourceCell = dragStartCell;
+        const int targetCell = gridCellAt(event->pos());
+        const bool shouldSwap =
+            event->button() == Qt::LeftButton &&
+            gridDragActive && sourceCell >= 0 &&
+            targetCell >= 0 && targetCell != sourceCell;
+
+        m_panning = false;
+        cancelGridDrag();
+
+        if (shouldSwap && cellsSwappedCallback)
+            cellsSwappedCallback(sourceCell, targetCell);
+
+        event->accept();
+        return;
     }
 
     if (m_panning && (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton)) {
@@ -568,6 +636,10 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 
 void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 {
+    if (modeValue == GRID_MODE) {
+        handleGridWheel(event);
+        return;
+    }
     const int delta = event->angleDelta().y();
     if (delta == 0) {
         QWidget::wheelEvent(event);
@@ -591,8 +663,14 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 
 void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
 {
+    if (modeValue == GRID_MODE && event->key() == Qt::Key_Escape) {
+        m_panning = false;
+        cancelGridDrag();
+        event->accept();
+        return;
+    }
     // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
-    if (modeValue == kModeGrid && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
+    if (modeValue == GRID_MODE && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
             && cellDeleteRequestedCallback) {
         cellDeleteRequestedCallback();
         event->accept();
@@ -627,13 +705,31 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     QWidget::keyPressEvent(event);
 }
 
-int ArtworkCanvas::gridCellAt(const QPoint &point) const
+int ArtworkCanvas::gridCellAt(const QPoint& point) const
 {
-    const QPoint scenePos = viewTransform().inverted().map(point);
-    for (int index = 0; index < gridCellRects.size(); ++index)
-        if (gridCellRects.at(index).contains(scenePos))
-            return index;
-    return -1;
+    if (!hasActiveImages() || !gridViewportRect.contains(point))
+        return -1;
+
+    const QPointF scenePosition =
+        getGridTransform().inverted().map(QPointF(point));
+    const QPointF relativePosition =
+        scenePosition - QPointF(GRID_MARGIN, GRID_MARGIN);
+    if (relativePosition.x() < 0.0 || relativePosition.y() < 0.0)
+        return -1;
+
+    const QSize cellSize = getGridCellSize();
+    const int columnIndex = static_cast<int>(
+        relativePosition.x() / (cellSize.width() + GRID_COLUMN_GAP));
+    const int rowIndex = static_cast<int>(
+        relativePosition.y() / (cellSize.height() + GRID_ROW_GAP));
+
+    if (columnIndex >= qMax(1, gridColumns) ||
+        rowIndex >= qMax(1, gridRows))
+        return -1;
+
+    const int cellIndex = rowIndex * qMax(1, gridColumns) + columnIndex;
+    return QRectF(getGridCellRect(cellIndex)).contains(scenePosition)
+        ? cellIndex : -1;
 }
 
 // Dessine la zone de recouvrement (orange) et les points retenus (verts) / rejetés (rouges) de la paire courante.
@@ -698,8 +794,8 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
-    if (modeValue == kModeGrid) {
-        drawInView([&] { drawGrid(p); return true; });
+    if (modeValue == GRID_MODE) {
+        drawGrid(p);
         return;
     }
 
@@ -740,7 +836,8 @@ void ArtworkCanvas::setPairOverlayMode(bool enabled)
 {
     if (pairOverlayMode != enabled) {
         pairOverlayMode = enabled;
-        fitToWindow();
+        if (modeValue == kModePair)
+            fitToWindow();
         emit pairViewModeChanged();
     }
 }
@@ -749,7 +846,8 @@ void ArtworkCanvas::setPairIsolated(bool isolated)
 {
     if (m_pairIsolated != isolated) {
         m_pairIsolated = isolated;
-        fitToWindow();
+        if (modeValue == kModePair)
+            fitToWindow();
         emit pairViewModeChanged();
     }
 }
@@ -803,7 +901,7 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
     // Sans TIFF, la mosaïque s'affiche à la taille de son aperçu ; avec, à la taille du TIFF (setMosaicFilePath).
     if (m_mosaicFilePath.isEmpty())
         m_mosaicFullDimensions = image.size();
-    if (image.isNull())
+    if (image.isNull() || modeValue == GRID_MODE)
         update();
     else
         fitToWindow();
@@ -825,7 +923,10 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
     if (!path.isEmpty() && IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
                                .getLevelDimensions(0, width, height, error))
         m_mosaicFullDimensions = QSize(width, height);
-    fitToWindow();
+    if (modeValue == GRID_MODE)
+        update();
+    else
+        fitToWindow();
 }
 
 QRect ArtworkCanvas::mosaicDisplayedRect() const

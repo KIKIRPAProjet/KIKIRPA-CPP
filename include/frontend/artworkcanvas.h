@@ -1,3 +1,4 @@
+// include/frontend/artworkcanvas.h
 #pragma once
 
 #include "projectgrid.h"
@@ -22,16 +23,21 @@
 #include <functional>
 #include <optional>
 
+class QHideEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QPaintEvent;
 class QPainter;
+class QResizeEvent;
+class QScrollBar;
+class QTimer;
 class QWheelEvent;
 
 /**
  * Zone d'affichage centrale : œuvre, grille de tuiles, paire, couture et image finale.
- * L'implémentation est répartie entre artworkcanvas.cpp (événements, paintEvent)
- * et artworkcanvas_draw.cpp (fonctions de dessin).
+ * Les événements sont dans artworkcanvas.cpp, le dessin dans
+ * artworkcanvas_draw.cpp et la navigation de la grille dans
+ * artworkcanvas_grid.cpp.
  */
 class ArtworkCanvas final : public QWidget
 {
@@ -42,7 +48,7 @@ public:
 
     void setMode(int mode);
     void setZoom(qreal zoom);
-    qreal zoom() const { return zoomPercent; }
+    qreal zoom() const { return modeValue == GRID_MODE ? getGridZoomPercent() : zoomPercent; }
     // Recentre la vue et choisit le zoom qui fait tenir le contenu du mode dans le widget.
     void fitToWindow();
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
@@ -174,15 +180,7 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
-    void setImagePaths(const QStringList &paths)
-    {
-        imagePaths = paths;
-        m_imageCache.clear();
-        m_pyramidLevels.clear();
-        m_failedPreviewKey.clear();
-        m_failedViewportKey.clear();
-        update();
-    }
+    void setImagePaths(const QStringList &paths);
 
     signals:
         void zoomChanged(qreal zoomPercent);
@@ -202,6 +200,8 @@ protected:
     void paintEvent(QPaintEvent *) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
 private:
     // artworkcanvas_draw.cpp
@@ -220,6 +220,8 @@ private:
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
+    // Pourcentage réellement affiché, ajustement à la fenêtre compris.
+    int getGridZoomPercent() const;
     void drawTilesOverview(QPainter &p);
     void drawFocusedPair(QPainter &p);
     void drawSuperposedPair(QPainter &p);
@@ -238,6 +240,27 @@ private:
     void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                          qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
+
+    // Navigation propre à la grille, indépendante du zoom des autres vues.
+    void initializeGridNavigation();
+    void updateGridNavigation();
+    void updateGridScrollBars();
+    void setGridTileWidth(int widthPixels);
+    void fitGridToViewport();
+    void ensureGridSelectionVisible();
+    void cancelGridDrag();
+    void autoScrollGrid();
+    void handleGridWheel(QWheelEvent* event);
+
+    // Géométrie en pixels logiques, avant le défilement et l'ajustement global.
+    QSize getGridCellSize() const;
+    QSize getGridContentSize() const;
+    QRect getGridCellRect(int cellIndex) const;
+    QTransform getGridTransform() const;
+
+    void drawGridCell(QPainter& painter, int cellIndex);
+    void drawGridCellLabel(QPainter& painter, const QRect& cellRect,
+        int cellIndex);
 
     enum class CropHandle : std::uint8_t {
         None,
@@ -262,7 +285,6 @@ private:
     qreal globalImageLayerOpacity = 1.0;
     bool fusedMosaicVisible = false;
     QVector<GridTile> gridTiles;
-    QVector<QRect> gridCellRects;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
     std::function<void(int)> cellDoubleClickedCallback;
@@ -323,4 +345,29 @@ private:
     CropHandle m_activeHandle = CropHandle::None;
     QPoint m_cropDragStart;
     QRect m_cropRectAtDragStart;
+
+    static constexpr int GRID_MODE = 1;
+    static constexpr int GRID_DEFAULT_TILE_WIDTH = 240;
+    static constexpr int GRID_MIN_ZOOM_PERCENT = 70;
+    static constexpr int GRID_MAX_ZOOM_PERCENT = 200;
+    static constexpr int GRID_MIN_TILE_WIDTH = GRID_DEFAULT_TILE_WIDTH * GRID_MIN_ZOOM_PERCENT / 100;
+    static constexpr int GRID_MAX_TILE_WIDTH = GRID_DEFAULT_TILE_WIDTH * GRID_MAX_ZOOM_PERCENT / 100;
+    static constexpr int GRID_MARGIN = 24;
+    static constexpr int GRID_COLUMN_GAP = 18;
+    static constexpr int GRID_ROW_GAP = 20;
+    static constexpr int GRID_LABEL_HEIGHT = 24;
+    static constexpr int GRID_SUMMARY_HEIGHT = 32;
+    static constexpr qreal GRID_HEIGHT_RATIO = 0.75;
+
+    // Les widgets sont possédés par leur parent Qt.
+    QScrollBar* gridHorizontalScrollBar = nullptr;
+    QScrollBar* gridVerticalScrollBar = nullptr;
+    QTimer* gridAutoScrollTimer = nullptr;
+
+    QRect gridViewportRect;
+    int gridTileWidth = GRID_DEFAULT_TILE_WIDTH;
+    qreal gridDisplayScale = 1.0;
+    bool gridFitsViewport = false;
+    bool gridDragActive = false;
+    QPoint gridPressPosition;
 };

@@ -16,7 +16,7 @@
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPointingDevice>
-#include <QThreadPool>
+#include <QScrollBar>
 
 #include <chrono>
 #include <filesystem>
@@ -184,18 +184,17 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
 
-    // 1. Mode Tuiles (Grid) : le zoom peut être modifié et lu
+    // Le zoom manuel de la grille est limité à 70–200 %.
     canvas.setMode(FrontendUtils::kModeGrid);
     EXPECT_EQ(canvas.zoom(), 100);
+    canvas.setZoom(150);
+    EXPECT_EQ(canvas.zoom(), 150);
     canvas.setZoom(250);
-    EXPECT_EQ(canvas.zoom(), 250);
+    EXPECT_EQ(canvas.zoom(), 200);
     canvas.setZoom(33.25);
-    EXPECT_DOUBLE_EQ(canvas.zoom(), 33.25);
-    // Dézoom minimal (1%)
-    canvas.setZoom(1);
-    EXPECT_EQ(canvas.zoom(), 1);
+    EXPECT_EQ(canvas.zoom(), 70);
     canvas.setZoom(0);
-    EXPECT_EQ(canvas.zoom(), 1);
+    EXPECT_EQ(canvas.zoom(), 70);
 
     // 2. Mode Image finale : vérification du zoom 100% = 1 pixel image pour 1 pixel écran
     const QImage testMosaic(2000, 1000, QImage::Format_RGB888);
@@ -220,44 +219,73 @@ TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     canvas.resize(800, 600);
     canvas.setMode(FrontendUtils::kModeGrid);
 
-    QVector<GridTile> tiles(4);
+    QVector<GridTile> tiles(12);
     tiles[0].path = QStringLiteral("dummy1.tif");
     tiles[1].path = QStringLiteral("dummy2.tif");
-    canvas.setGridState(2, 2, tiles, 0);
+    canvas.setGridState(2, 6, tiles, 0);
+    QScrollBar *horizontalScroll = nullptr;
+    for (QScrollBar *bar : canvas.findChildren<QScrollBar *>()) {
+        if (bar->orientation() == Qt::Horizontal)
+            horizontalScroll = bar;
+    }
+    ASSERT_NE(horizontalScroll, nullptr);
+    ASSERT_GE(horizontalScroll->maximum(), 100);
+    ASSERT_EQ(horizontalScroll->value(), 0);
     int swappedFrom = -1;
     int swappedTo = -1;
     canvas.setGridCallbacks([](int) {}, [&](int a, int b) {
         swappedFrom = a;
         swappedTo = b;
+        // Comme ProjectGrid, la permutation sélectionne la case d'arrivée avant d'invalider la mosaïque.
+        qSwap(tiles[a], tiles[b]);
+        canvas.setGridState(2, 6, tiles, b);
+        canvas.setMosaicPreview(QImage());
+        canvas.setMosaicFilePath(QString());
     });
-    canvas.grab();   // le dessin place les cases (drawGrid)
 
-    // 2x2 cases de 367x254 px à partir de (24, 48), 18 px entre colonnes et 20 px entre lignes, zoom 100 %.
-    const auto drag = [&](const QPointF &from, const QPointF &to) {
-        sendMouseEvent(canvas, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
-        sendMouseEvent(canvas, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
-        sendMouseEvent(canvas, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    // À 100 %, les cadres font 240 px de large, avec une marge de 24 px et un espace de 18 px.
+    const auto drag = [&](const QPointF &from, const QPointF &to, Qt::MouseButton button = Qt::LeftButton) {
+        sendMouseEvent(canvas, QEvent::MouseButtonPress, from, button, button);
+        sendMouseEvent(canvas, QEvent::MouseMove, to, Qt::NoButton, button);
+        sendMouseEvent(canvas, QEvent::MouseButtonRelease, to, button, Qt::NoButton);
     };
 
-    // Glisser une tuile sur la case voisine les échange.
-    drag(QPointF(207, 175), QPointF(592, 175));
+    const QPointF firstCell(144, 175);
+    const QPointF secondCell(402, 175);
+    drag(firstCell, secondCell);
     EXPECT_EQ(swappedFrom, 0);
     EXPECT_EQ(swappedTo, 1);
 
-    // Glisser le fond déplace la vue de (40, 20) ; bouger ensuite sans bouton ne la déplace plus.
+    // Glisser dans la marge supérieure fait défiler la grille sans permuter de tuiles.
     swappedFrom = swappedTo = -1;
-    drag(QPointF(10, 10), QPointF(50, 30));
+    drag(QPointF(300, 40), QPointF(200, 40));
+    ASSERT_EQ(horizontalScroll->value(), 100);
     sendMouseEvent(canvas, QEvent::MouseMove, QPointF(80, 80), Qt::NoButton, Qt::NoButton);
+    EXPECT_EQ(horizontalScroll->value(), 100);
     EXPECT_EQ(swappedFrom, -1);
+    EXPECT_EQ(swappedTo, -1);
 
-    // (70, 315) n'est dans la case 0 qu'avec ce déplacement exact : sans lui, c'est l'espace entre deux lignes.
-    drag(QPointF(70, 315), QPointF(600, 200));
+    // La molette enfoncée peut faire défiler la grille en partant d'une tuile.
+    drag(QPointF(302, 175), QPointF(262, 175), Qt::MiddleButton);
+    EXPECT_EQ(horizontalScroll->value(), 140);
+    EXPECT_EQ(swappedFrom, -1);
+    EXPECT_EQ(swappedTo, -1);
+
+    // Le défilement décale les coordonnées à l'écran. Les mêmes cases doivent être échangées.
+    const QPointF offset(horizontalScroll->value(), 0);
+    drag(firstCell - offset, secondCell - offset);
     EXPECT_EQ(swappedFrom, 0);
     EXPECT_EQ(swappedTo, 1);
+    EXPECT_EQ(canvas.zoom(), 100);
+    EXPECT_EQ(horizontalScroll->value(), 140);
 
-    // Le dessin a lancé la lecture des aperçus : la finir avant la sortie, que la QApplication laissée ouverte
-    // ne bloquerait pas sinon.
-    QThreadPool::globalInstance()->waitForDone();
+    // La quatrième case dépasse du bord droit. La sélection la ramène à l'écran sans dézoomer.
+    swappedFrom = swappedTo = -1;
+    drag(secondCell - offset, QPointF(700, 175));
+    EXPECT_EQ(swappedFrom, 1);
+    EXPECT_EQ(swappedTo, 3);
+    EXPECT_EQ(canvas.zoom(), 100);
+    EXPECT_GT(horizontalScroll->value(), 140);
 }
 
 TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {

@@ -1,3 +1,5 @@
+// src/frontend/artworkcanvas_draw.cpp
+
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "core/io/pyramidal_tiff_reader.h"
@@ -20,11 +22,9 @@
 #include <utility>
 
 namespace {
-constexpr int kGridGapX = 18;
-constexpr int kGridGapY = 20;
-constexpr int kLabelBarHeight = 21;
-constexpr int kMinCellWidthForFileName = 145;
-
+constexpr int GRID_TEXT_PADDING = 6;
+constexpr int GRID_MIN_LABEL_SCREEN_WIDTH = 140;
+constexpr int GRID_MIN_LABEL_SCREEN_HEIGHT = 90;
 // Côté des aperçus mis en cache : la taille affichée (zoom compris), arrondie à la puissance de deux supérieure,
 // entre ces deux bornes. Une grille de 50 tuiles tient alors en quelques dizaines de Mo, et zoomer de 10 % ne
 // relit pas l'image.
@@ -707,94 +707,118 @@ void ArtworkCanvas::drawEmptyState(QPainter &p)
     p.restore();
 }
 
-void ArtworkCanvas::drawGrid(QPainter &p)
+void ArtworkCanvas::drawGrid(QPainter& painter)
 {
-    const int rows = qMax(1, gridRows);
-    const int columns = qMax(1, gridColumns);
-    const int cellCount = rows * columns;
-    const int gapX = kGridGapX;
-    const int gapY = kGridGapY;
-    const QRect area = rect().adjusted(24, 48, -24, -24);
-    const int cellW = qMax(1, (area.width() - (columns - 1) * gapX) / columns);
-    const int cellH = qMax(1, (area.height() - (rows - 1) * gapY) / rows);
-    const int gridW = columns * cellW + (columns - 1) * gapX;
-    const int gridH = rows * cellH + (rows - 1) * gapY;
-    const int left = area.left() + (area.width() - gridW) / 2;
-    const int top = area.top() + (area.height() - gridH) / 2;
-    gridCellRects.clear();
-    gridCellRects.reserve(cellCount);
-
+    const int cellCount = qMax(1, gridRows) * qMax(1, gridColumns);
+    const QTransform transform = getGridTransform();
     int activeTileCount = 0;
-    for (int index = 0; index < qMin(cellCount, static_cast<int>(gridTiles.size())); ++index) {
-        const GridTile &tile = gridTiles.at(index);
-        if (!tile.path.isEmpty() && !tile.empty)
+
+    painter.save();
+    painter.setClipRect(gridViewportRect, Qt::IntersectClip);
+    painter.setWorldTransform(transform, true);
+
+    for (int cellIndex = 0; cellIndex < cellCount; ++cellIndex) {
+        if (cellIndex < gridTiles.size() &&
+            !gridTiles.at(cellIndex).path.isEmpty() &&
+            !gridTiles.at(cellIndex).empty)
             ++activeTileCount;
+
+        // Les images hors écran ne sont ni lues ni redessinées.
+        const QRectF screenRect =
+            transform.mapRect(QRectF(getGridCellRect(cellIndex)));
+        if (screenRect.intersects(QRectF(gridViewportRect)))
+            drawGridCell(painter, cellIndex);
     }
 
-    for (int index = 0; index < cellCount; ++index) {
-        const int row = index / columns;
-        const int column = index % columns;
-        const QRect cell(left + column * (cellW + gapX),
-                         top + row * (cellH + gapY), cellW, cellH);
-        gridCellRects.append(cell);
-        const GridTile tile = index < gridTiles.size() ? gridTiles.at(index) : GridTile{};
+    painter.restore();
+    painter.setPen(QColor("#eeeeee"));
+    const QRect summaryRect(
+        GRID_TEXT_PADDING, gridViewportRect.top() - GRID_SUMMARY_HEIGHT,
+        width() - 2 * GRID_TEXT_PADDING, GRID_SUMMARY_HEIGHT);
+    painter.drawText(summaryRect, Qt::AlignLeft | Qt::AlignVCenter,
+        tr("Grille %1 × %2 : %3 tuile(s)")
+        .arg(gridRows).arg(gridColumns).arg(activeTileCount));
+}
 
-        if (tile.path.isEmpty() && !tile.empty) {
-            if (index == selectedGridCell) {
-                p.setPen(QPen(QColor("#4b9bea"), 2, Qt::DashLine));
-                p.setBrush(Qt::NoBrush);
-                p.drawRect(cell.adjusted(1, 1, -2, -2));
-                p.setPen(QColor("#4b9bea"));
-                p.drawText(cell, Qt::AlignCenter, tr("+ Ajouter une tuile"));
-            } else {
-                p.setPen(QPen(QColor("#555555"), 1, Qt::DashLine));
-                p.setBrush(Qt::NoBrush);
-                p.drawRect(cell.adjusted(1, 1, -2, -2));
-            }
-            continue;
-        }
+void ArtworkCanvas::drawGridCell(QPainter& painter, int cellIndex)
+{
+    const QRect cellRect = getGridCellRect(cellIndex);
+    const GridTile fallbackTile;
+    const GridTile& tile = cellIndex < gridTiles.size()
+        ? gridTiles.at(cellIndex) : fallbackTile;
+    painter.fillRect(cellRect, QColor("#282828"));
 
-        if (!tile.path.isEmpty()) {
-            drawPhoto(p, cell, tile.path);
-            if (tile.empty)
-                p.fillRect(cell, QColor(20, 20, 20, 170));
-        } else {
-            p.fillRect(cell, QColor("#282828"));
-        }
+    if (!tile.path.isEmpty()) {
+        const QRect imageRect =
+            cellRect.adjusted(0, 0, 0, -GRID_LABEL_HEIGHT);
+        drawPhoto(painter, imageRect, tile.path);
+    }
+    if (tile.empty)
+        painter.fillRect(cellRect, QColor(20, 20, 20, 170));
 
-        p.fillRect(QRect(cell.left(), cell.bottom() - kLabelBarHeight, cell.width(), kLabelBarHeight),
-                   QColor(0, 0, 0, 170));
-        p.setPen(QColor("#ffffff"));
-        const QString cellLabel = QStringLiteral("r%1_c%2")
-            .arg(row, 2, 10, QLatin1Char('0')).arg(column, 2, 10, QLatin1Char('0'));
-        p.drawText(QRect(cell.left() + 6, cell.bottom() - 20, cell.width() - 12, 19),
-                   Qt::AlignLeft | Qt::AlignVCenter, cellLabel);
-        if (!tile.path.isEmpty() && !tile.empty && cell.width() > kMinCellWidthForFileName) {
-            const QString fileName = QFontMetrics(p.font()).elidedText(
-                QFileInfo(tile.path).fileName(), Qt::ElideRight, cell.width() / 2);
-            p.drawText(QRect(cell.left() + cell.width() / 2, cell.bottom() - 20,
-                             cell.width() / 2 - 5, 19),
-                       Qt::AlignRight | Qt::AlignVCenter, fileName);
-        } else if (tile.path.isEmpty() || tile.empty) {
-            p.setPen(tile.empty ? QColor("#e8c638") : QColor("#aaaaaa"));
-            p.drawText(cell.adjusted(5, 4, -5, -24), Qt::AlignCenter,
-                       tile.empty ? tr("CASE VIDE") : tr("Déposer une tuile ici"));
-        }
+    drawGridCellLabel(painter, cellRect, cellIndex);
 
-        const bool isDragTarget = (dragStartCell >= 0 && index == dragTargetCell && index != dragStartCell);
-        if (isDragTarget)
-            p.fillRect(cell, QColor(75, 155, 234, 55));
+    const bool isDragTarget =
+        gridDragActive && cellIndex == dragTargetCell &&
+        cellIndex != dragStartCell;
+    if (isDragTarget)
+        painter.fillRect(cellRect, QColor(75, 155, 234, 55));
 
-        p.setPen(QPen((index == selectedGridCell || isDragTarget) ? QColor("#4b9bea") : QColor("#e8c638"),
-                      (index == selectedGridCell || isDragTarget) ? 3 : 1, Qt::DashLine));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(cell.adjusted(1, 1, -2, -2));
+    const bool selected = cellIndex == selectedGridCell;
+    const bool highlighted = selected || isDragTarget;
+    const bool unassigned = tile.path.isEmpty() && !tile.empty;
+    const QColor normalBorder(unassigned ? "#555555" : "#e8c638");
+
+    if (selected && unassigned &&
+        cellRect.width() * gridDisplayScale >= GRID_MIN_LABEL_SCREEN_WIDTH &&
+        cellRect.height() * gridDisplayScale >= GRID_MIN_LABEL_SCREEN_HEIGHT) {
+        painter.setPen(QColor("#4b9bea"));
+        painter.drawText(cellRect.adjusted(0, 0, 0, -GRID_LABEL_HEIGHT),
+                         Qt::AlignCenter, tr("+ Ajouter une tuile"));
     }
 
-    p.setPen(QColor("#eeeeee"));
-    p.drawText(QRect(18, 12, width() - 36, 24), Qt::AlignLeft,
-               tr("Grille %1 × %2 : %3 tuile(s), glisser pour permuter")
-                   .arg(rows).arg(columns).arg(activeTileCount));
+    QPen border(highlighted ? QColor("#4b9bea") : normalBorder,
+        highlighted ? 3 : 1, Qt::DashLine);
+    border.setCosmetic(true);
+    painter.setPen(border);
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRect(cellRect.adjusted(1, 1, -2, -2));
+}
+
+void ArtworkCanvas::drawGridCellLabel(QPainter& painter,
+    const QRect& cellRect,
+    int cellIndex)
+{
+    // En vue d'ensemble, masquer le texte devenu illisible.
+    if (cellRect.width() * gridDisplayScale < GRID_MIN_LABEL_SCREEN_WIDTH ||
+        cellRect.height() * gridDisplayScale < GRID_MIN_LABEL_SCREEN_HEIGHT)
+        return;
+
+    const GridTile fallbackTile;
+    const GridTile& tile = cellIndex < gridTiles.size()
+        ? gridTiles.at(cellIndex) : fallbackTile;
+    const int columnCount = qMax(1, gridColumns);
+    QString label = QStringLiteral("r%1_c%2")
+        .arg(cellIndex / columnCount, 2, 10, QLatin1Char('0'))
+        .arg(cellIndex % columnCount, 2, 10, QLatin1Char('0'));
+
+    if (tile.empty)
+        label += tr(" — CASE VIDE");
+    else if (tile.path.isEmpty())
+        label += tr(" — Déposer une tuile ici");
+    else
+        label += QStringLiteral(" — ") + QFileInfo(tile.path).fileName();
+
+    const QRect labelRect(
+        cellRect.left(), cellRect.bottom() - GRID_LABEL_HEIGHT + 1,
+        cellRect.width(), GRID_LABEL_HEIGHT);
+    painter.fillRect(labelRect, QColor(0, 0, 0, 170));
+    painter.setPen(Qt::white);
+    painter.drawText(
+        labelRect.adjusted(GRID_TEXT_PADDING, 0, -GRID_TEXT_PADDING, 0),
+        Qt::AlignLeft | Qt::AlignVCenter,
+        QFontMetrics(painter.font()).elidedText(
+            label, Qt::ElideRight, labelRect.width() - 2 * GRID_TEXT_PADDING));
 }
 
 void ArtworkCanvas::drawPainting(QPainter &p, const QRect &r)
@@ -883,7 +907,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
                            targetSize.width(), targetSize.height());
 
     p.save();
-    p.setClipRect(r);
+    p.setClipRect(r, Qt::IntersectClip);
     p.drawImage(targetRect, image);
 
     // Hors grille, la zone visible est relue plus finement dans la pyramide quand on zoome.
