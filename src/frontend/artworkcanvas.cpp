@@ -311,9 +311,10 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
     }
     setFocus();
     if (modeValue == GRID_MODE) {
-        if (event->button() == Qt::LeftButton) {
+        if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
             cancelGridDrag();
-            dragStartCell = gridCellAt(event->pos());
+            m_panning = false;
+            dragStartCell = event->button() == Qt::LeftButton ? gridCellAt(event->pos()) : -1;
             if (dragStartCell >= 0) {
                 gridPressPosition = event->pos();
                 dragTargetCell = dragStartCell;
@@ -411,7 +412,7 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
     }
     if (modeValue == GRID_MODE) {
         if (m_panning) {
-            if (event->buttons() & Qt::LeftButton) {
+            if (event->buttons() & (Qt::LeftButton | Qt::MiddleButton)) {
                 const QPoint delta = event->pos() - m_lastPanPos;
                 gridHorizontalScrollBar->setValue(gridHorizontalScrollBar->value() - delta.x());
                 gridVerticalScrollBar->setValue(gridVerticalScrollBar->value() - delta.y());
