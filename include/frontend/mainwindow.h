@@ -26,7 +26,6 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override = default;
-    void markProjectModified();
 
 public slots:
     void updateProgress(const QString &stepName, int percentage);
@@ -81,6 +80,7 @@ private:
     void saveProject();
     bool saveProjectToFile();
     bool confirmDiscardUnsavedChanges();
+    void markProjectModified();
     void refreshWindowTitle();
     bool projectModified = false;
     bool switchingProject = false;
@@ -121,7 +121,6 @@ private:
     QString lastExportDirectory;
     bool projectCreated = false;
     int currentMode = 0;
-    qreal zoomPercent = 100.0;
     bool sideBarVisible = true;
     // Vrai si Tab a masqué un journal ouvert : seul ce journal-là est rouvert au Tab suivant.
     bool logHiddenByTab = false;

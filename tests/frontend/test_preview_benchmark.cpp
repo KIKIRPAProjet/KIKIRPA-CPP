@@ -16,6 +16,7 @@
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPointingDevice>
+#include <QThreadPool>
 
 #include <chrono>
 #include <filesystem>
@@ -184,7 +185,7 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     canvas.resize(800, 600);
 
     // 1. Mode Tuiles (Grid) : le zoom peut être modifié et lu
-    canvas.setMode(1); // kModeGrid
+    canvas.setMode(FrontendUtils::kModeGrid);
     EXPECT_EQ(canvas.zoom(), 100);
     canvas.setZoom(250);
     EXPECT_EQ(canvas.zoom(), 250);
@@ -213,42 +214,50 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     EXPECT_EQ(displayedRect.height(), testMosaic.height());
 }
 
-TEST(ArtworkCanvasZoomTest, GridPanOnLeftClickHoldAndRelease) {
+TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
     ensureQApplication();
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
-    canvas.setMode(1); // kModeGrid
-    canvas.setZoom(200);
+    canvas.setMode(FrontendUtils::kModeGrid);
 
-    // Initialisation avec des tuiles
     QVector<GridTile> tiles(4);
     tiles[0].path = QStringLiteral("dummy1.tif");
     tiles[1].path = QStringLiteral("dummy2.tif");
     canvas.setGridState(2, 2, tiles, 0);
-    // Vérification du glisser-déposer de tuiles (survol et échange)
     int swappedFrom = -1;
     int swappedTo = -1;
     canvas.setGridCallbacks([](int) {}, [&](int a, int b) {
         swappedFrom = a;
         swappedTo = b;
     });
+    canvas.grab();   // le dessin place les cases (drawGrid)
 
-    // Clic et glisser sur une tuile
-    sendMouseEvent(canvas, QEvent::MouseButtonPress, QPointF(200, 200), Qt::LeftButton, Qt::LeftButton);
-    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(400, 200), Qt::NoButton, Qt::LeftButton);
-    sendMouseEvent(canvas, QEvent::MouseButtonRelease, QPointF(400, 200), Qt::LeftButton, Qt::NoButton);
+    // 2x2 cases de 367x254 px à partir de (24, 48), 18 px entre colonnes et 20 px entre lignes, zoom 100 %.
+    const auto drag = [&](const QPointF &from, const QPointF &to) {
+        sendMouseEvent(canvas, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        sendMouseEvent(canvas, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+        sendMouseEvent(canvas, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    };
 
-    // 1. Clic gauche enfoncé sur le fond hors tuile (par ex. (10, 10) dans la marge)
-    sendMouseEvent(canvas, QEvent::MouseButtonPress, QPointF(10, 10), Qt::LeftButton, Qt::LeftButton);
+    // Glisser une tuile sur la case voisine les échange.
+    drag(QPointF(207, 175), QPointF(592, 175));
+    EXPECT_EQ(swappedFrom, 0);
+    EXPECT_EQ(swappedTo, 1);
 
-    // 2. Déplacement avec clic gauche maintenu sur le fond
-    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(50, 30), Qt::NoButton, Qt::LeftButton);
-
-    // 3. Relâchement du clic gauche (MouseButtonRelease) : doit quitter immédiatement le panning
-    sendMouseEvent(canvas, QEvent::MouseButtonRelease, QPointF(50, 30), Qt::LeftButton, Qt::NoButton);
-
-    // 4. Déplacement de la souris sans bouton enfoncé : ne doit PLUS modifier la vue
+    // Glisser le fond déplace la vue de (40, 20) ; bouger ensuite sans bouton ne la déplace plus.
+    swappedFrom = swappedTo = -1;
+    drag(QPointF(10, 10), QPointF(50, 30));
     sendMouseEvent(canvas, QEvent::MouseMove, QPointF(80, 80), Qt::NoButton, Qt::NoButton);
+    EXPECT_EQ(swappedFrom, -1);
+
+    // (70, 315) n'est dans la case 0 qu'avec ce déplacement exact : sans lui, c'est l'espace entre deux lignes.
+    drag(QPointF(70, 315), QPointF(600, 200));
+    EXPECT_EQ(swappedFrom, 0);
+    EXPECT_EQ(swappedTo, 1);
+
+    // Le dessin a lancé la lecture des aperçus : la finir avant la sortie, que la QApplication laissée ouverte
+    // ne bloquerait pas sinon.
+    QThreadPool::globalInstance()->waitForDone();
 }
 
 TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
@@ -278,7 +287,6 @@ TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
 
     // Lecture par viewport : à 100% de zoom, lit au niveau 0 pleine résolution
     const auto vp100 = FrontendUtils::readPyramidalViewport(pyramidPathQt, QPointF(100, 100), QSize(300, 200), 100.0);
-    EXPECT_TRUE(vp100.isValid);
     EXPECT_EQ(vp100.level, 0);
     EXPECT_FALSE(vp100.image.isNull());
     EXPECT_EQ(vp100.image.width(), 300);
@@ -286,7 +294,6 @@ TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
 
     // Lecture par viewport : à 25% de zoom, choisit un niveau réduit
     const auto vp25 = FrontendUtils::readPyramidalViewport(pyramidPathQt, QPointF(0, 0), QSize(100, 75), 25.0);
-    EXPECT_TRUE(vp25.isValid);
     EXPECT_EQ(vp25.level, 2);
     EXPECT_FALSE(vp25.image.isNull());
 

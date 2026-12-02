@@ -15,7 +15,6 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSignalBlocker>
-#include <QtMath>
 
 WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
     :QWidget(parent), m_mainWindow(mainWindow)
@@ -148,29 +147,17 @@ void WorkspaceCenter::createCanvasAndControls()
 
     static_cast<QVBoxLayout *>(layout())->addWidget(canvasControls);
 
-    auto applyZoom = [this](int targetZoom) {
-        m_mainWindow->zoomPercent = qBound(1, targetZoom, 1600);
-        m_zoomLabel->setText(
-            FrontendUtils::formatZoomPercent(m_mainWindow->zoomPercent) + QStringLiteral(" %"));
-        m_canvas->setZoom(m_mainWindow->zoomPercent);
-    };
-
-    connect(minus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(FrontendUtils::nextZoomOut(qRound(m_mainWindow->zoomPercent)));
+    connect(minus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomOut(m_canvas->zoom()));
     });
-    connect(plus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(FrontendUtils::nextZoomIn(qRound(m_mainWindow->zoomPercent)));
+    connect(plus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomIn(m_canvas->zoom()));
     });
-    connect(fit, &QPushButton::clicked, this, [this]() {
-        m_canvas->fitToWindow();
-    });
-    connect(oneToOne, &QPushButton::clicked, this, [applyZoom]() {
-        applyZoom(100);
-    });
+    connect(fit, &QPushButton::clicked, m_canvas, &ArtworkCanvas::fitToWindow);
+    connect(oneToOne, &QPushButton::clicked, this, [this]() { m_canvas->setZoom(100); });
+    // Le zoom est celui du canevas : boutons, menu, molette et « Ajuster » passent tous par ce signal.
     connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
-        m_mainWindow->zoomPercent = zoom;
-        m_zoomLabel->setText(
-            FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
+        m_zoomLabel->setText(FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
     });
     connect(overviewBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvas->isPickingPoints()) {

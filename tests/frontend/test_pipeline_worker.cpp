@@ -769,7 +769,7 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
     canvas->setFixedSize(768, 400);
-    canvas->resetView();
+    canvas->fitToWindow();
     window.show();
     QApplication::processEvents();
 
@@ -801,7 +801,7 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
     EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
 
-    canvas->resetView();
+    canvas->fitToWindow();
     const QImage beforeGridChange = canvas->grab().toImage();
     EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
     auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
@@ -838,7 +838,7 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     ASSERT_FALSE(canvas->mosaicPreview().isNull());
 
     canvas->setFixedSize(768, 400);
-    canvas->resetView();
+    canvas->fitToWindow();
     window.show();
     QApplication::processEvents();
     const QImage originalMosaic = canvas->mosaicPreview();
@@ -890,7 +890,7 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
     // concerne que l'export.
     selectMode("mode3");
-    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (resetView)
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (fitToWindow)
     EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
     selectMode("mode4");
     ASSERT_TRUE(canvas->isCropped());

@@ -41,8 +41,8 @@ public:
     void setMode(int mode);
     void setZoom(qreal zoom);
     qreal zoom() const { return zoomPercent; }
+    // Recentre la vue et choisit le zoom qui fait tenir le contenu du mode dans le widget.
     void fitToWindow();
-    void resetView();
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
     {
         imageLayers = layers;
@@ -102,9 +102,8 @@ public:
     void setPyramidLoading(bool loading) { m_pyramidLoading = loading; update(); }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
+    // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
     void setMosaicFilePath(const QString &path);
-    const QString &mosaicFilePath() const { return m_mosaicFilePath; }
-    QSize mosaicFullDimensions() const { return m_mosaicFullDimensions; }
 
     // Retourne l'aperçu actuel de la mosaïque (recadré ou original).
     const QImage &mosaicPreview() const { return m_mosaicPreview; }
@@ -122,7 +121,7 @@ public:
         }
         m_resultTiles = tiles;
         m_allPairs = pairs;
-        if (modeValue == FrontendUtils::kModePair)
+        if (!preserveViewState && modeValue == FrontendUtils::kModePair)
             fitToWindow();
         else
             update();
@@ -205,8 +204,11 @@ private:
     bool drawAssemblyLayers(QPainter &p);
     // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
-    // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
+    // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
+    // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
+    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
@@ -219,7 +221,9 @@ private:
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
-    QSize contentSize() const;
+    // Contenu du mode à l'échelle 1, centré dans le widget (repère non zoomé) ; vide si la vue est déjà ajustée au
+    // widget (paire isolée) ou n'a rien à montrer.
+    QRect contentRect() const;
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
     void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
@@ -282,8 +286,6 @@ private:
     QPointF m_panOffset;
     QPoint m_lastPanPos;
     bool m_panning = false;
-    QPoint m_panStartPos;
-    int m_clickedGridCell = -1;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
     QFutureWatcher<QImage> *m_previewWatcher = nullptr;

@@ -83,8 +83,9 @@
 #endif
 
 namespace {
-constexpr int kModeAlignment = 2;   // Alignement (voir FrontendUtils::MODE_NAMES)
-constexpr int kModeExport = 4;   // Image finale
+using FrontendUtils::kModeExport;
+using FrontendUtils::kModeGrid;
+using FrontendUtils::kModePair;
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
@@ -134,11 +135,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         connect(canvasView, &ArtworkCanvas::pairClicked, this, &MainWindow::selectPair);
         connect(canvasView, &ArtworkCanvas::importTilesRequested,
                 this, &MainWindow::chooseTilesDirectory);
-        connect(canvasView, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
-            zoomPercent = zoom;
-            workspaceUI->zoomLabel()->setText(
-                FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
-        });
     }
 
     auto *nextDubiousShortcut = new QShortcut(QKeySequence(Qt::Key_N), this);
@@ -351,16 +347,12 @@ void MainWindow::setupMenuConnections()
         refreshRightPanelVisibility();
     });
     connect(menuBarManager, &MenuBarManager::zoomInRequested, this, [this]() {
-        zoomPercent = FrontendUtils::nextZoomIn(qRound(zoomPercent));
-        workspaceUI->zoomLabel()->setText(
-            FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setZoom(zoomPercent);
+        auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        canvas->setZoom(FrontendUtils::nextZoomIn(canvas->zoom()));
     });
     connect(menuBarManager, &MenuBarManager::zoomOutRequested, this, [this]() {
-        zoomPercent = FrontendUtils::nextZoomOut(qRound(zoomPercent));
-        workspaceUI->zoomLabel()->setText(
-            FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setZoom(zoomPercent);
+        auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        canvas->setZoom(FrontendUtils::nextZoomOut(canvas->zoom()));
     });
     connect(menuBarManager, &MenuBarManager::fitToWindowRequested, this, [this]() {
         if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -435,7 +427,7 @@ void MainWindow::selectPair(int pairIndex)
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
     refreshPairViews();
 
-    if (currentMode == kModeAlignment && workspaceUI->rightPanel()) {
+    if (currentMode == kModePair && workspaceUI->rightPanel()) {
         workspaceUI->rightPanel()->showPairTab();
     }
 
@@ -448,7 +440,7 @@ void MainWindow::selectNextDubiousPair()
 {
     if (m_pairs.isEmpty())
         return;
-    setMode(kModeAlignment);
+    setMode(kModePair);
     for (int offset = 1; offset <= m_pairs.size(); ++offset) {
         const int idx = (m_currentPairIndex + offset) % m_pairs.size();
         // Paires à vérifier et paires en échec, comme le filtre « À vérifier seulement » de l'onglet Paire.
@@ -589,7 +581,7 @@ void MainWindow::refreshPairViews()
         status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
     }
 
-    if (currentMode == kModeAlignment && !m_pairs.isEmpty()) {
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
         if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
             label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
                                .arg(currentPair.tileA, currentPair.tileB));
@@ -630,7 +622,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 
         // Si le calcul a produit des correspondances de paires
         if (!results.pairs.isEmpty()) {
-            top->setModeEnabled(kModeAlignment, true);
+            top->setModeEnabled(kModePair, true);
         }
         // Si le calcul a produit des lignes de couture
         if (!results.seams.isEmpty()) {
@@ -873,9 +865,9 @@ void MainWindow::setMode(int mode)
         // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Tuiles -> Grille et Chaîne,
         // Alignement -> Paire, Image finale -> Calques. Projet et Ligne de couture n'ont pas de panneau de droite.
         const auto isShown = [this](int index) {
-            if (currentMode == 1)
+            if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
-            if (currentMode == kModeAlignment)
+            if (currentMode == kModePair)
                 return index == 2;
             if (currentMode == kModeExport)
                 return index == 3;
@@ -913,12 +905,12 @@ void MainWindow::setMode(int mode)
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
     if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == kModeAlignment || currentMode == kModeExport);
+        workspaceUI->leftToolbar()->setVisible(currentMode == kModePair || currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
     }
-    const bool isPairMode = (currentMode == kModeAlignment);
+    const bool isPairMode = (currentMode == kModePair);
     if (auto *overviewBtn = workspaceUI->workspace()->findChild<QWidget *>(
             QStringLiteral("pairOverviewButton"))) {
         overviewBtn->setVisible(isPairMode);
@@ -955,7 +947,7 @@ void MainWindow::setMode(int mode)
             }
         }
     }
-    if (currentMode == kModeAlignment) {
+    if (currentMode == kModePair) {
         if (workspaceUI->rightPanel())
             workspaceUI->rightPanel()->showPairTab();
         refreshPairViews();
@@ -1150,9 +1142,6 @@ bool MainWindow::confirmDiscardUnsavedChanges()
     return false;
 }
 
-#ifdef _MSC_VER
-__declspec(noinline)
-#endif
 void MainWindow::markProjectModified()
 {
     if (switchingProject)
@@ -1161,9 +1150,6 @@ void MainWindow::markProjectModified()
     refreshWindowTitle();
 }
 
-#ifdef _MSC_VER
-__declspec(noinline)
-#endif
 void MainWindow::refreshWindowTitle()
 {
     const QString baseTitle = tr("KIK-IRPA Assemblage");

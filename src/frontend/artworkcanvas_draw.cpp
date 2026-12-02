@@ -7,6 +7,7 @@
 #include <QFont>
 #include <QFontMetrics>
 #include <QImage>
+#include <QImageReader>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
@@ -19,7 +20,6 @@
 #include <utility>
 
 namespace {
-constexpr int kModeGrid = 1;
 constexpr int kGridGapX = 18;
 constexpr int kGridGapY = 20;
 constexpr int kLabelBarHeight = 21;
@@ -127,20 +127,34 @@ bool hasBackendData(const FrontendUtils::PairAlignmentInfo &pair)
            !pair.tileSizeB.isEmpty();
 }
 
+// Grille des tuiles du calcul à l'échelle 1 : une case de la taille de la plus grande tuile, un espace entre deux cases.
+struct TileGrid {
+    int rows = 1;
+    int columns = 1;
+    QSize cell{1, 1};
+    double gap = 0.0;
+    QSizeF total;   // sans les bandes des noms
+};
+
+TileGrid tileGrid(const QVector<ResultTile> &tiles)
+{
+    TileGrid grid;
+    for (const ResultTile &tile : tiles) {
+        grid.rows = qMax(grid.rows, tile.row + 1);
+        grid.columns = qMax(grid.columns, tile.column + 1);
+        grid.cell = grid.cell.expandedTo(tile.size);
+    }
+    grid.gap = TILE_GAP_FRACTION * qMax(grid.cell.width(), grid.cell.height());
+    grid.total = QSizeF(grid.columns * grid.cell.width() + (grid.columns - 1) * grid.gap,
+                        grid.rows * grid.cell.height() + (grid.rows - 1) * grid.gap);
+    return grid;
+}
+
 // Vue d'ensemble : une case par (ligne, colonne), toutes de la taille de la plus grande tuile, avec la bande du nom
 // au-dessus de chaque ligne.
 std::map<int, TilePlacement> layoutTiles(const QVector<ResultTile> &tiles, const QRectF &area)
 {
-    int rows = 1;
-    int columns = 1;
-    QSize cell(1, 1);
-    for (const ResultTile &tile : tiles) {
-        rows = qMax(rows, tile.row + 1);
-        columns = qMax(columns, tile.column + 1);
-        cell = cell.expandedTo(tile.size);
-    }
-    const double gap = TILE_GAP_FRACTION * qMax(cell.width(), cell.height());
-    const QSizeF total(columns * cell.width() + (columns - 1) * gap, rows * cell.height() + (rows - 1) * gap);
+    const auto [rows, columns, cell, gap, total] = tileGrid(tiles);
     const double scale =
         qMax(MIN_SCALE, qMin(area.width() / total.width(), (area.height() - rows * LABEL_BAND) / total.height()));
     const QSizeF drawn(total.width() * scale, total.height() * scale + rows * LABEL_BAND);
@@ -293,16 +307,27 @@ std::pair<TilePlacement, TilePlacement> focusedPairPlacements(const FrontendUtil
     return {placements.at(0), placements.at(1)};
 }
 
+// Position de B dans le repère de A en vue superposée : la translation mesurée, ou B à côté de A sans mesure.
+QPointF superposedOffset(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    if (pair.totalMatches == 0 && pair.overlapInA.isEmpty() && qFuzzyIsNull(pair.dx) && qFuzzyIsNull(pair.dy)) {
+        return (pair.direction == QObject::tr("vertical"))
+                   ? QPointF(0.0, pair.tileSizeA.height() * 0.8)
+                   : QPointF(pair.tileSizeA.width() * 0.8, 0.0);
+    }
+    return {pair.dx, pair.dy};
+}
+
+QRectF superposedBounds(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    return QRectF(QPointF(0, 0), QSizeF(pair.tileSizeA)) | QRectF(superposedOffset(pair), QSizeF(pair.tileSizeB));
+}
+
 std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendUtils::PairAlignmentInfo &pair,
                                                                  const QRectF &area)
 {
-    QPointF offset(pair.dx, pair.dy);
-    if (pair.totalMatches == 0 && pair.overlapInA.isEmpty() && qFuzzyIsNull(pair.dx) && qFuzzyIsNull(pair.dy)) {
-        offset = (pair.direction == QObject::tr("vertical"))
-                     ? QPointF(0.0, pair.tileSizeA.height() * 0.8)
-                     : QPointF(pair.tileSizeA.width() * 0.8, 0.0);
-    }
-    const QRectF bounds = QRectF(QPointF(0, 0), QSizeF(pair.tileSizeA)) | QRectF(offset, QSizeF(pair.tileSizeB));
+    const QPointF offset = superposedOffset(pair);
+    const QRectF bounds = superposedBounds(pair);
     const double scale = qMax(MIN_SCALE, qMin(area.width() / bounds.width(), area.height() / bounds.height()));
     const QPointF topLeftA =
         area.center() - QPointF(bounds.width(), bounds.height()) * scale / 2.0 - bounds.topLeft() * scale;
@@ -312,113 +337,93 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+QRect ArtworkCanvas::contentRect() const
+{
+    QSize size;
+    if (modeValue == FrontendUtils::kModeExport || modeValue == FrontendUtils::kModeSeam)
+        return mosaicDisplayedRect();
+    if (modeValue == FrontendUtils::kModePair) {
+        // Mêmes cas que drawPairView ; la paire isolée est déjà ajustée au widget.
+        if (pairOverlayMode && hasBackendData(currentPair)) {
+            size = superposedBounds(currentPair).size().toSize();
+        } else if (!(m_pairIsolated && hasBackendData(currentPair)) && !m_resultTiles.isEmpty()) {
+            const TileGrid grid = tileGrid(m_resultTiles);
+            size = (grid.total + QSizeF(0.0, grid.rows * LABEL_BAND)).toSize();
+        }
+    } else if (!imagePaths.isEmpty()) {
+        size = QImageReader(imagePaths.first()).size();
+    }
+    if (size.isEmpty())
+        return {};
+    return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
+}
+
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
     // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
     // recadrage ne concerne que l'export.
-    if (m_originalMosaicPreview.isNull() && m_mosaicFilePath.isEmpty())
+    const QRectF imageRect(mosaicDisplayedRect());
+    if (imageRect.isEmpty())
         return false;
 
-    const QRect displayRect = mosaicDisplayedRect();
-    if (displayRect.isEmpty())
-        return false;
-    const QRectF imageRect(displayRect);
-
-    // 1. Fond : afficher immédiatement l'aperçu léger (m_mosaicPreview)
-    // À moins de 100% de zoom, cet aperçu léger suffit amplement et assure une fluidité totale sans lag.
-    QImage baseImage = m_originalMosaicPreview;
-    if (baseImage.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString baseKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
-        if (const QImage *cached = m_imageCache.object(baseKey)) {
-            baseImage = *cached;
-        } else if (!m_panning) {
-            requestPreview(m_mosaicFilePath, QSize(1200, 1200), baseKey);
-        }
+    QImage preview = m_originalMosaicPreview;
+    if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
+        const QString previewKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
+        if (const QImage *cached = m_imageCache.object(previewKey))
+            preview = *cached;
+        else if (!m_panning)
+            requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey);
     }
-
-    if (!baseImage.isNull()) {
-        p.drawImage(imageRect, baseImage);
-    }
-
-    // 2. Affinage par viewport multi-niveaux :
-    // - Si le fichier TIFF possède une pyramide (> 1 niveau), on affine à TOUS les niveaux de zoom
-    //   en lisant le niveau de pyramide optimal correspondant au zoom (Level 3, Level 2, Level 1, Level 0...).
-    // - S'il n'a qu'un niveau (TIFF assemblé simple avant fin de génération de la pyramide), on n'affine qu'à
-    //   fort zoom (>= 100%) pour ne pas charger tout le niveau 0 en vue d'ensemble dézoomée.
-    if (!m_mosaicFilePath.isEmpty() && QFileInfo::exists(m_mosaicFilePath)) {
-        const QString pyrPath = FrontendUtils::findPyramidPathForSource(m_mosaicFilePath);
-        const QString pathToRead = !pyrPath.isEmpty() ? pyrPath : m_mosaicFilePath;
-
-        IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(pathToRead.toStdString()));
-        const int levelCount = reader.getLevelCount();
-        const bool canRefine = (levelCount > 1) || (zoomPercent >= 100);
-
-        if (canRefine) {
-            const QTransform &world = p.worldTransform();
-            const QRectF visibleLocal = world.inverted().mapRect(QRectF(rect()));
-            const QRectF visibleInImage = visibleLocal.intersected(imageRect);
-
-            if (!visibleInImage.isEmpty()) {
-                const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
-
-                int tiffWidth = 0;
-                int tiffHeight = 0;
-                std::string err;
-                if (reader.getLevelDimensions(0, tiffWidth, tiffHeight, err) && tiffWidth > 0 && tiffHeight > 0) {
-                    // Dimensions réelles récupérées
-                } else {
-                    tiffWidth = qRound(imageRect.width());
-                    tiffHeight = qRound(imageRect.height());
-                }
-
-                const double scaleToTiffX = static_cast<double>(tiffWidth) / imageRect.width();
-                const double scaleToTiffY = static_cast<double>(tiffHeight) / imageRect.height();
-
-                // Alignement sur grille de 256 px pour éviter les recalculs / cache-miss à chaque pixel de déplacement
-                constexpr int kChunk = 256;
-                const double rawOriginX = (visibleInImage.x() - imageRect.x()) * scaleToTiffX;
-                const double rawOriginY = (visibleInImage.y() - imageRect.y()) * scaleToTiffY;
-                const double originX = std::max(0.0, std::floor(rawOriginX / kChunk) * kChunk);
-                const double originY = std::max(0.0, std::floor(rawOriginY / kChunk) * kChunk);
-                const double boundRight = std::min<double>(tiffWidth, std::ceil((rawOriginX + visibleInImage.width() * scaleToTiffX) / kChunk) * kChunk);
-                const double boundBottom = std::min<double>(tiffHeight, std::ceil((rawOriginY + visibleInImage.height() * scaleToTiffY) / kChunk) * kChunk);
-                const double chunkW = std::max(1.0, boundRight - originX);
-                const double chunkH = std::max(1.0, boundBottom - originY);
-
-                const QPointF origin(originX, originY);
-                const QSize vpScreen = boundedViewportSize(
-                    QSize(qMax(1, qRound(chunkW / scaleToTiffX * screenScale)),
-                          qMax(1, qRound(chunkH / scaleToTiffY * screenScale))));
-
-                const QString vpKey = QStringLiteral("mosaic_vp|%1|%2|%3|%4|%5|%6")
-                    .arg(pathToRead)
-                    .arg(qRound(origin.x()))
-                    .arg(qRound(origin.y()))
-                    .arg(vpScreen.width())
-                    .arg(vpScreen.height())
-                    .arg(zoomPercent);
-
-                QImage vpImage;
-                QRectF vpTarget;
-                if (const QImage *cached = m_imageCache.object(vpKey)) {
-                    vpImage = *cached;
-                    vpTarget = QRectF(imageRect.x() + originX / scaleToTiffX,
-                                      imageRect.y() + originY / scaleToTiffY,
-                                      chunkW / scaleToTiffX,
-                                      chunkH / scaleToTiffY);
-                } else if (!m_panning) {
-                    requestViewport(pathToRead, origin, vpScreen, zoomPercent, vpKey);
-                }
-
-                if (!vpImage.isNull()) {
-                    p.drawImage(vpTarget, vpImage);
-                }
-            }
-        }
-    }
+    if (!preview.isNull())
+        p.drawImage(imageRect, preview);
+    if (!m_mosaicFilePath.isEmpty())
+        drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
     if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
     return true;
+}
+
+void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
+{
+    const QTransform &world = p.worldTransform();
+    const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
+    const QRectF visible = world.inverted().mapRect(QRectF(rect())).intersected(target);
+    if (visible.isEmpty() || target.width() * screenScale <= previewWidth)
+        return;   // l'aperçu suffit
+
+    const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
+    const QString pathToRead = pyramidPath.isEmpty() ? path : pyramidPath;
+    std::vector<cv::Size> levels;
+    std::string error;
+    if (!IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(pathToRead.toStdString()))
+             .readPyramidDimensions(levels, error) || levels.front().area() <= 0)
+        return;
+    const double toLevel0 = levels.front().width / target.width();   // pixels du niveau 0 par pixel de `target`
+    // Moins d'un demi-pixel écran par pixel du niveau le plus réduit : la zone lue dépasserait de loin l'écran.
+    const double coarsestScale = static_cast<double>(levels.back().width) / levels.front().width;
+    if (screenScale / toLevel0 < coarsestScale / 2.0)
+        return;
+
+    // Zone visible dans le niveau 0, alignée sur des blocs de 256 px : un petit déplacement retrouve le bloc en cache.
+    constexpr double kBlock = 256.0;
+    const QRectF visibleInLevel0((visible.topLeft() - target.topLeft()) * toLevel0, visible.size() * toLevel0);
+    const double left = std::floor(visibleInLevel0.left() / kBlock) * kBlock;
+    const double top = std::floor(visibleInLevel0.top() / kBlock) * kBlock;
+    const double right = std::min<double>(levels.front().width, std::ceil(visibleInLevel0.right() / kBlock) * kBlock);
+    const double bottom =
+        std::min<double>(levels.front().height, std::ceil(visibleInLevel0.bottom() / kBlock) * kBlock);
+    const QRectF block(left, top, right - left, bottom - top);
+    const QSize screenSize = boundedViewportSize(
+        QSize(qRound(block.width() / toLevel0 * screenScale), qRound(block.height() / toLevel0 * screenScale)));
+    // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
+    const qreal readZoom = 100.0 * screenSize.width() / block.width();
+
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width());
+    if (const QImage *cached = m_imageCache.object(key))
+        p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
+    else if (!m_panning)
+        requestViewport(pathToRead, block.topLeft(), screenSize, readZoom, key);
 }
 
 void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
@@ -436,7 +441,10 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
     }
     if (bounds.isEmpty()) return false;
 
-    const QRectF area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    // Dans le cadre de la mosaïque, à sa taille réelle : le zoom et « Ajuster » valent pour les deux vues.
+    QRectF area(mosaicDisplayedRect());
+    if (area.isEmpty())
+        area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     const qreal scale = qMin(area.width() / bounds.width(), area.height() / bounds.height());
     const QSizeF size = bounds.size() * scale;
     const QRectF frame(area.center() - QPointF(size.width(), size.height()) / 2, size);
@@ -480,11 +488,7 @@ void ArtworkCanvas::drawPairView(QPainter &p)
 
 void ArtworkCanvas::drawTilesOverview(QPainter &p)
 {
-    const QSize nativeSize = contentSize();
-    const int totalW = nativeSize.width() > 0 ? nativeSize.width() : width();
-    const int totalH = nativeSize.height() > 0 ? nativeSize.height() : height();
-    const QRectF area((width() - totalW) / 2.0, (height() - totalH) / 2.0, totalW, totalH);
-    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, area);
+    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());
     const bool hasSelection = !m_allPairs.isEmpty();
     for (const ResultTile &tile : m_resultTiles) {
         drawPhoto(p, placements.at(tile.id).rect.toRect(), tile.imagePath);
@@ -508,8 +512,7 @@ void ArtworkCanvas::drawTilesOverview(QPainter &p)
 // recouvrement qui le contient (deux zones se chevauchent dans les coins). -1 si aucune.
 int ArtworkCanvas::pairAt(const QPointF &scenePos) const
 {
-    const QRectF area = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, area);
+    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());   // comme le dessin
     const qreal tolerance = PAIR_HIT_TOLERANCE_PX * 100.0
         / qMax(qreal(1), zoomPercent);   // px d'écran, quel que soit le zoom
     int smallestZonePair = -1;
@@ -552,13 +555,7 @@ void ArtworkCanvas::drawFocusedPair(QPainter &p)
 // B posée sur A à sa translation mesurée, à l'échelle native, le nom de la paire au-dessus.
 void ArtworkCanvas::drawSuperposedPair(QPainter &p)
 {
-    const QRectF bounds = QRectF(QPointF(0, 0), QSizeF(currentPair.tileSizeA)) |
-                          QRectF(QPointF(currentPair.dx, currentPair.dy), QSizeF(currentPair.tileSizeB));
-    const QPointF center(width() / 2.0, height() / 2.0);
-    const QPointF topLeftA = center - QPointF(bounds.width(), bounds.height()) / 2.0 - bounds.topLeft();
-    const TilePlacement placementA{QRectF(topLeftA, QSizeF(currentPair.tileSizeA)), 1.0};
-    const TilePlacement placementB{QRectF(topLeftA + QPointF(currentPair.dx, currentPair.dy),
-                                          QSizeF(currentPair.tileSizeB)), 1.0};
+    const auto [placementA, placementB] = superposedPairPlacements(currentPair, contentRect());
     drawPhoto(p, placementA.rect.toRect(), currentPair.imagePathA);
     p.setOpacity(OVERLAY_OPACITY);
     drawPhoto(p, placementB.rect.toRect(), currentPair.imagePathB);
@@ -623,12 +620,11 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
 {
     if (!hasBackendData(currentPair))
         return false;
-    const QRectF area = pairOverlayMode
-        ? QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN + LABEL_BAND, -PREVIEW_MARGIN, -PREVIEW_MARGIN)
-        : QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    // Mêmes placements que drawSuperposedPair et drawFocusedPair.
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     const auto [placementA, placementB] = pairOverlayMode
-        ? superposedPairPlacements(currentPair, area)
-        : focusedPairPlacements(currentPair, area);
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
     const auto clampToTile = [](const QPointF &point, const QSize &size) {
         return QPointF(qBound(0.0, point.x(), static_cast<double>(size.width())),
                        qBound(0.0, point.y(), static_cast<double>(size.height())));
@@ -881,75 +877,8 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     p.setClipRect(r);
     p.drawImage(targetRect, image);
 
-    // Affinage par viewport multi-niveaux hors grille (Alignement et Ligne de couture)
-    if (modeValue != kModeGrid) {
-        const QRectF visibleLocal = world.inverted().mapRect(QRectF(rect()));
-        const QRectF visibleInTile = visibleLocal.intersected(QRectF(targetRect));
-        if (!visibleInTile.isEmpty()) {
-            const QString pyrPath = FrontendUtils::findPyramidPathForSource(path);
-            const QString pathToRead = !pyrPath.isEmpty() ? pyrPath : path;
-            if (QFileInfo::exists(pathToRead)) {
-                IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(pathToRead.toStdString()));
-                int w0 = 0;
-                int h0 = 0;
-                std::string err;
-                if (reader.getLevelDimensions(0, w0, h0, err) && w0 > 0 && h0 > 0) {
-                    const double scaleX = static_cast<double>(w0) / targetRect.width();
-                    const double scaleY = static_cast<double>(h0) / targetRect.height();
-
-                    // Échelle effective de la tuile affichée à l'écran par rapport à sa pleine résolution native
-                    const double tilePixelScale = screenScale / scaleX;
-                    const double effectiveTileZoom = qMax(1.0, tilePixelScale * 100.0);
-                    const int levelCount = reader.getLevelCount();
-
-                    // Affiner dès que la tuile a une pyramide multi-niveaux et est affichée à une taille significative
-                    // (> 128 px sur l'écran), ou dès que le zoom effectif atteint 100% (pleine résolution)
-                    const double tileScreenW = targetRect.width() * screenScale;
-                    const double tileScreenH = targetRect.height() * screenScale;
-                    const bool shouldRefine = (levelCount > 1 && (tileScreenW > 128 || tileScreenH > 128)) ||
-                                              (effectiveTileZoom >= 100.0);
-
-                    if (shouldRefine) {
-                        constexpr int kChunk = 256;
-                        const double rawOriginX = (visibleInTile.x() - targetRect.left()) * scaleX;
-                        const double rawOriginY = (visibleInTile.y() - targetRect.top()) * scaleY;
-                        const double originX = std::max(0.0, std::floor(rawOriginX / kChunk) * kChunk);
-                        const double originY = std::max(0.0, std::floor(rawOriginY / kChunk) * kChunk);
-                        const double boundRight = std::min<double>(w0, std::ceil((rawOriginX + visibleInTile.width() * scaleX) / kChunk) * kChunk);
-                        const double boundBottom = std::min<double>(h0, std::ceil((rawOriginY + visibleInTile.height() * scaleY) / kChunk) * kChunk);
-                        const double chunkW = std::max(1.0, boundRight - originX);
-                        const double chunkH = std::max(1.0, boundBottom - originY);
-
-                        const QPointF origin(originX, originY);
-                        const QSize vpScreen = boundedViewportSize(
-                            QSize(qMax(1, qRound(chunkW / scaleX * screenScale)),
-                                  qMax(1, qRound(chunkH / scaleY * screenScale))));
-
-                        const QString vpKey = QStringLiteral("tile_vp|%1|%2|%3|%4|%5|%6")
-                            .arg(pathToRead).arg(qRound(origin.x())).arg(qRound(origin.y()))
-                            .arg(vpScreen.width()).arg(vpScreen.height())
-                            .arg(qRound(effectiveTileZoom));
-
-                        QImage vpImage;
-                        QRectF vpTarget;
-                        if (const QImage *cached = m_imageCache.object(vpKey)) {
-                            vpImage = *cached;
-                            vpTarget = QRectF(targetRect.left() + originX / scaleX,
-                                              targetRect.top() + originY / scaleY,
-                                              chunkW / scaleX,
-                                              chunkH / scaleY);
-                        } else if (!m_panning) {
-                            requestViewport(pathToRead, origin, vpScreen,
-                                           effectiveTileZoom, vpKey);
-                        }
-                        if (!vpImage.isNull()) {
-                            p.drawImage(vpTarget, vpImage);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    // Hors grille, la zone visible est relue plus finement dans la pyramide quand on zoome.
+    if (modeValue != FrontendUtils::kModeGrid)
+        drawVisibleRegion(p, path, QRectF(targetRect), image.width());
     p.restore();
 }
