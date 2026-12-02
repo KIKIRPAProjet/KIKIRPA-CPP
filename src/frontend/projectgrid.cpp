@@ -232,7 +232,7 @@ void ProjectGrid::compareReferenceImage()
             tr("L'image de référence ou la tuile sélectionnée ne peut pas être lue."), true);
         return;
     }
-    
+
     emit comparisonReady(gridState.referenceImagePath, tilePath, reference, tile);
 }
 

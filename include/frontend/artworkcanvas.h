@@ -11,6 +11,9 @@
 #include <QWidget>
 #include <QImage>
 #include <QCache>
+#include <QHash>
+#include <QSize>
+#include <QFutureWatcher>
 #include <QPoint>
 #include <QPointF>
 #include <QTransform>
@@ -37,8 +40,11 @@ class ArtworkCanvas final : public QWidget
 public:
     explicit ArtworkCanvas(QWidget *parent = nullptr);
 
-    void setMode(int mode) { modeValue = mode; update(); }
-    void setZoom(int zoom) { zoomPercent = zoom; update(); }
+    void setMode(int mode);
+    void setZoom(qreal zoom);
+    qreal zoom() const { return zoomPercent; }
+    // Recentre la vue et choisit le zoom qui fait tenir le contenu du mode dans le widget.
+    void fitToWindow();
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
     {
         imageLayers = layers;
@@ -87,20 +93,28 @@ public:
     }
 
     void setFusedMosaicVisible(bool visible) { fusedMosaicVisible = visible; update(); }
-    void setGridState(int rows, int columns, const QVector<GridTile>& tiles,
-        int selectedCell);
+    void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
+                      int selectedCell);
     void setGridCallbacks(std::function<void(int)> selectionChanged,
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
                           std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
-    void setPyramidLoading(bool loading) { m_pyramidLoading = loading; update(); }
+    void setPyramidLoading(bool loading)
+    {
+        m_pyramidLoading = loading;
+        m_pyramidLevels.clear();   // les pyramides générées depuis remplacent les lectures précédentes
+        update();
+    }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
+    // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
+    void setMosaicFilePath(const QString &path);
 
     // Retourne l'aperçu actuel de la mosaïque (recadré ou original).
     const QImage &mosaicPreview() const { return m_mosaicPreview; }
+    QRect mosaicDisplayedRect() const;
     // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Ligne de couture et Image finale.
     void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
@@ -114,7 +128,10 @@ public:
         }
         m_resultTiles = tiles;
         m_allPairs = pairs;
-        update();
+        if (!preserveViewState && modeValue == FrontendUtils::kModePair)
+            fitToWindow();
+        else
+            update();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
@@ -157,11 +174,18 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
-    void resetView();
-    void setImagePaths(const QStringList &paths) { imagePaths = paths; m_imageCache.clear(); update(); }
+    void setImagePaths(const QStringList &paths)
+    {
+        imagePaths = paths;
+        m_imageCache.clear();
+        m_pyramidLevels.clear();
+        m_failedPreviewKey.clear();
+        m_failedViewportKey.clear();
+        update();
+    }
 
     signals:
-        void zoomChanged(int zoomPercent);
+        void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
         // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
         void pairClicked(int pairIndex);
@@ -188,8 +212,11 @@ private:
     bool drawAssemblyLayers(QPainter &p);
     // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
-    // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
+    // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
+    // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
+    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
@@ -202,8 +229,14 @@ private:
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
+    // Contenu du mode à l'échelle 1, centré dans le widget (repère non zoomé) ; vide si la vue est déjà ajustée au
+    // widget (paire isolée) ou n'a rien à montrer.
+    QRect contentRect() const;
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
+    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
+    void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
+                         qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
 
     enum class CropHandle : std::uint8_t {
@@ -219,10 +252,10 @@ private:
         Move
     };
 
-    CropHandle hitTestCropHandle(const QPoint &pos) const;
+    CropHandle hitTestCropHandle(const QPoint &scenePos) const;
 
-    int modeValue = 3;
-    int zoomPercent = 100;
+    int modeValue = FrontendUtils::kModePair;
+    qreal zoomPercent = 100.0;
     QStringList imagePaths;
     QVector<ImageLayer> imageLayers;
     QRectF imageLayerBounds;
@@ -242,6 +275,8 @@ private:
     bool comparison = false;
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
+    QString m_mosaicFilePath;
+    QSize m_mosaicFullDimensions;
     SeamLines m_seamLines;
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
@@ -261,8 +296,17 @@ private:
     bool m_panning = false;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
+    QFutureWatcher<QImage> *m_previewWatcher = nullptr;
+    QString m_pendingPreviewKey;
+    QString m_failedPreviewKey;
+    QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
+    QString m_pendingViewportKey;
+    QString m_failedViewportKey;
+    // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
+    // Résolu une fois, pas à chaque dessin.
+    struct PyramidLevels { QString path; QVector<QSize> sizes; };
+    QHash<QString, PyramidLevels> m_pyramidLevels;
 
-    QRect mosaicDisplayedRect() const;
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
     QTransform viewTransform() const;
     // Paire de la vue d'ensemble sous ce point du repère non zoomé, -1 si aucune (artworkcanvas_draw.cpp).

@@ -83,12 +83,13 @@
 #endif
 
 namespace {
-constexpr int kModeAlignment = 2;   // Alignement (voir FrontendUtils::MODE_NAMES)
-constexpr int kModeExport = 4;   // Image finale
+using FrontendUtils::kModeExport;
+using FrontendUtils::kModeGrid;
+using FrontendUtils::kModePair;
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
-    auto *hwnd = reinterpret_cast<HWND>(widget->winId());
+    auto *hwnd = reinterpret_cast<HWND>(widget->winId()); // NOLINT(performance-no-int-to-ptr)
     if (!hwnd)
         return;
     constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
@@ -236,21 +237,23 @@ void MainWindow::setupProjectGridConnections()
 
 void MainWindow::setupPipelineConnections()
 {
-    connect(pipelineRunner, &PipelineRunnerClass::runStarted,
-            this, [this]() {
-                pipelineResultsStale = false;
-            });
     connect(pipelineRunner, &PipelineRunnerClass::mosaicFileReady,
         this, [this](const QString& imagePath) {
             if (pipelineResultsStale)
                 return;
             mosaicFilePath = imagePath;
+            if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
+                canvas->setMosaicFilePath(imagePath);
+            }
         });
 
     // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
     // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
+        pipelineResultsStale = false;
         mosaicFilePath.clear();
+        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+            canvas->setMosaicFilePath(QString());
         workspaceUI->setImageLayers({});
         projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
@@ -344,19 +347,17 @@ void MainWindow::setupMenuConnections()
         refreshRightPanelVisibility();
     });
     connect(menuBarManager, &MenuBarManager::zoomInRequested, this, [this]() {
-        zoomPercent = qMin(1600, zoomPercent + 10);
-        workspaceUI->zoomLabel()->setText(QStringLiteral("%1 %").arg(zoomPercent));
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setZoom(zoomPercent);
+        auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        canvas->setZoom(FrontendUtils::nextZoomIn(canvas->zoom()));
     });
     connect(menuBarManager, &MenuBarManager::zoomOutRequested, this, [this]() {
-        zoomPercent = qMax(5, zoomPercent - 10);
-        workspaceUI->zoomLabel()->setText(QStringLiteral("%1 %").arg(zoomPercent));
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setZoom(zoomPercent);
+        auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        canvas->setZoom(FrontendUtils::nextZoomOut(canvas->zoom()));
     });
     connect(menuBarManager, &MenuBarManager::fitToWindowRequested, this, [this]() {
-        zoomPercent = 100;
-        workspaceUI->zoomLabel()->setText(QStringLiteral("100 %"));
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->resetView();
+        if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+            canvasView->fitToWindow();
+        }
     });
 
     connect(menuBarManager, &MenuBarManager::runRequested,
@@ -426,7 +427,7 @@ void MainWindow::selectPair(int pairIndex)
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
     refreshPairViews();
 
-    if (currentMode == kModeAlignment && workspaceUI->rightPanel()) {
+    if (currentMode == kModePair && workspaceUI->rightPanel()) {
         workspaceUI->rightPanel()->showPairTab();
     }
 
@@ -439,7 +440,7 @@ void MainWindow::selectNextDubiousPair()
 {
     if (m_pairs.isEmpty())
         return;
-    setMode(kModeAlignment);
+    setMode(kModePair);
     for (int offset = 1; offset <= m_pairs.size(); ++offset) {
         const int idx = (m_currentPairIndex + offset) % m_pairs.size();
         // Paires à vérifier et paires en échec, comme le filtre « À vérifier seulement » de l'onglet Paire.
@@ -580,7 +581,7 @@ void MainWindow::refreshPairViews()
         status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
     }
 
-    if (currentMode == kModeAlignment && !m_pairs.isEmpty()) {
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
         if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
             label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
                                .arg(currentPair.tileA, currentPair.tileB));
@@ -621,7 +622,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 
         // Si le calcul a produit des correspondances de paires
         if (!results.pairs.isEmpty()) {
-            top->setModeEnabled(kModeAlignment, true);
+            top->setModeEnabled(kModePair, true);
         }
         // Si le calcul a produit des lignes de couture
         if (!results.seams.isEmpty()) {
@@ -642,8 +643,10 @@ void MainWindow::invalidatePipelineResults()
     }
     refreshPairViews();
     mosaicFilePath.clear();
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
+        canvasView->setMosaicFilePath(QString());
+    }
     if (auto *top = workspaceUI->topToolbars()) {
         top->setExportVisible(false);
         top->resetModesAvailability();
@@ -666,8 +669,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     switchingProject = true;
     mosaicFilePath.clear();
     pipelineRunner->invalidateImageLayers();
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
+        canvasView->setMosaicFilePath(QString());
+    }
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a généré de mosaïque pour ce nouveau projet.
@@ -789,12 +794,14 @@ void MainWindow::applyLoadedProject(const QString &path)
 
     if (dialog.exec() != QDialog::Accepted || !accepted)
         return;
-    
+
     switchingProject = true;
     mosaicFilePath.clear();
     pipelineRunner->invalidateImageLayers();
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
+        canvasView->setMosaicFilePath(QString());
+    }
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a été exécuté dans la session.
@@ -858,9 +865,9 @@ void MainWindow::setMode(int mode)
         // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Tuiles -> Grille et Chaîne,
         // Alignement -> Paire, Image finale -> Calques. Projet et Ligne de couture n'ont pas de panneau de droite.
         const auto isShown = [this](int index) {
-            if (currentMode == 1)
+            if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
-            if (currentMode == kModeAlignment)
+            if (currentMode == kModePair)
                 return index == 2;
             if (currentMode == kModeExport)
                 return index == 3;
@@ -898,12 +905,12 @@ void MainWindow::setMode(int mode)
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
     if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == kModeAlignment || currentMode == kModeExport);
+        workspaceUI->leftToolbar()->setVisible(currentMode == kModePair || currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
     }
-    const bool isPairMode = (currentMode == kModeAlignment);
+    const bool isPairMode = (currentMode == kModePair);
     if (auto *overviewBtn = workspaceUI->workspace()->findChild<QWidget *>(
             QStringLiteral("pairOverviewButton"))) {
         overviewBtn->setVisible(isPairMode);
@@ -940,7 +947,7 @@ void MainWindow::setMode(int mode)
             }
         }
     }
-    if (currentMode == kModeAlignment) {
+    if (currentMode == kModePair) {
         if (workspaceUI->rightPanel())
             workspaceUI->rightPanel()->showPairTab();
         refreshPairViews();
