@@ -48,6 +48,8 @@
 #include <QVBoxLayout>
 #include <QFile>
 
+#include <vector>
+
 void MainWindow::showExportDialog()
 {
     if (mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile()) {
@@ -80,7 +82,8 @@ void MainWindow::showExportDialog()
 
     auto *format = new QComboBox(&dialog);
     format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits, perte de précision"),
-                      tr("PSB 16 bits"), tr("JPEG, perte de précision"), tr("PSD 16 bits")});
+                      tr("PSB 16 bits — calques par tuile"), tr("JPEG, perte de précision"),
+                      tr("PSD 16 bits — calques par tuile")});
     constexpr int PSB_FORMAT_INDEX = 2;
     constexpr int JPEG_FORMAT_INDEX = 3;
     constexpr int PSD_FORMAT_INDEX = 4;
@@ -118,7 +121,8 @@ void MainWindow::showExportDialog()
     report->setChecked(true);
     layout.addWidget(new QLabel(tr("Format de sortie"), &dialog));
     layout.addWidget(format);
-    layout.addWidget(new QLabel(tr("Profil ICC des tuiles conservé"), &dialog));
+    layout.addWidget(new QLabel(tr("Profil ICC conservé. En PSD/PSB, un calque par tuile suit les coutures de la mosaïque."),
+                                &dialog));
     layout.addWidget(report);
     layout.addWidget(FrontendUtils::mutedLabel(
         tr("L'export de la mosaïque en pleine résolution sera généré par le backend."),
@@ -239,13 +243,29 @@ void MainWindow::showExportDialog()
         const std::filesystem::path destinationPath = IONs::pathFromUtf8(destination.toStdString());
         std::string writeError;
         if (exportPhotoshop) {
+            std::vector<IONs::PhotoshopLayer> layers;
+            if (projectGrid) {
+                const auto& grid = projectGrid->state();
+                for (int index = 0; index < grid.gridRows * grid.gridColumns &&
+                                     index < grid.gridTiles.size(); ++index) {
+                    const GridTile& tile = grid.gridTiles.at(index);
+                    if (tile.path.isEmpty() || tile.empty) continue;
+                    layers.push_back({static_cast<int>(layers.size()),
+                                      QFileInfo(tile.path).fileName().toUtf8().toStdString()});
+                }
+            }
+            const std::filesystem::path provenancePath = sourcePath.parent_path() / "mosaic_provenance.tif";
+            const std::filesystem::path maskPath = sourcePath.parent_path() / "mosaic_mask.tif";
             const bool exported = exportPsb
-                ? IONs::writePsb(sourcePath, exportRegion, destinationPath, writeError)
-                : IONs::writePsd(sourcePath, exportRegion, destinationPath, writeError);
+                ? IONs::writePsb(sourcePath, exportRegion, provenancePath, maskPath, layers, destinationPath,
+                                 writeError)
+                : IONs::writePsd(sourcePath, exportRegion, provenancePath, maskPath, layers, destinationPath,
+                                 writeError);
             if (!exported) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le document Photoshop : %1")
-                        .arg(QString::fromStdString(writeError)));
+                    tr("Impossible d'enregistrer le %1 : %2")
+                        .arg(exportPsb ? QStringLiteral("PSB") : QStringLiteral("PSD"),
+                             QString::fromStdString(writeError)));
                 return;
             }
         } else if (exportJpeg) {
