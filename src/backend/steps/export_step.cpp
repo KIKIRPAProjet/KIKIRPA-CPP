@@ -12,6 +12,7 @@
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/psd_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -105,16 +106,29 @@ namespace StepsNs {
             return downloadsDirectory();
         }
 
-        std::string sanitizeFilename(const std::string& filename) {
+        std::string configuredFormat(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return "tiff";
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "format" && parameter.contains("value") &&
+                    parameter["value"].is_string())
+                    return parameter["value"].get<std::string>();
+            }
+            return "tiff";
+        }
+
+        std::string sanitizeFilename(const std::string& filename, const std::string& format) {
+            const std::string extension = format == "psb" ? ".psb" : format == "psd" ? ".psd" : ".tif";
             if (filename.empty()) {
-                return "mosaic.tif";
+                return "mosaic" + extension;
             }
             const fs::path filenamePath = IONs::pathFromUtf8(filename).filename();
             std::string cleanName = IONs::pathToUtf8(filenamePath);
-            if (filenamePath.extension().empty()) {
-                cleanName += ".tif";
+            if (format == "psd" || format == "psb") {
+                cleanName = IONs::pathToUtf8(filenamePath.stem()) + extension;
+            } else if (filenamePath.extension().empty()) {
+                cleanName += extension;
             }
-            return cleanName.empty() ? "mosaic.tif" : cleanName;
+            return cleanName.empty() ? "mosaic" + extension : cleanName;
         }
 
         // Lecture défensive, comme les autres paramètres : une configuration incomplète garde le défaut.
@@ -129,16 +143,17 @@ namespace StepsNs {
         }
 
         std::string configuredFilename(const Json& configJson) {
+            const std::string format = configuredFormat(configJson);
             if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
-                return "mosaic.tif";
+                return format == "psb" ? "mosaic.psb" : format == "psd" ? "mosaic.psd" : "mosaic.tif";
             }
             for (const Json& parameter : configJson.at("parameters")) {
                 if (parameter.value("name", "") == "filename" && parameter.contains("value") &&
                     parameter["value"].is_string()) {
-                    return sanitizeFilename(parameter["value"].get<std::string>());
+                    return sanitizeFilename(parameter["value"].get<std::string>(), format);
                 }
             }
-            return "mosaic.tif";
+            return format == "psb" ? "mosaic.psb" : format == "psd" ? "mosaic.psd" : "mosaic.tif";
         }
 
         // Copies numérotées d'un même export : <nom><ext> est le rang 0, « <nom> (1)<ext> » le rang 1, etc. Un nouvel
@@ -552,6 +567,11 @@ namespace StepsNs {
         }
 
         bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
+            const std::string format = configuredFormat(config);
+            if (format != "tiff" && format != "psd" && format != "psb") {
+                result["error"] = "unsupported export format '" + format + "'";
+                return false;
+            }
             TiffHeader header;
             std::string errorMessage;
             if (!validateMosaicImage(mosaic, header, errorMessage)) {
@@ -561,17 +581,30 @@ namespace StepsNs {
             fs::path directory;
             if (!prepareOutputDirectory(config, directory, result)) return false;
             const fs::path imagePath = nextExportPath(directory, configuredFilename(config));
-            const bool isJpeg = hasJpegExtension(imagePath);
-            const bool published = isJpeg ? publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage)
-                                          : IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            const bool isTiff = format == "tiff";
+            const bool isJpeg = isTiff && hasJpegExtension(imagePath);
+            const cv::Rect imageRegion({0, 0}, mosaic.canvasSize);
+            const bool published = isJpeg
+                                       ? publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage)
+                                       : !isTiff
+                                             ? (format == "psb"
+                                                    ? IONs::writePsb(mosaic.imagePath, imageRegion, imagePath,
+                                                                     errorMessage)
+                                                    : IONs::writePsd(mosaic.imagePath, imageRegion, imagePath,
+                                                                     errorMessage))
+                                             : IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
             if (!published) {
                 result["error"] = errorMessage;
                 return false;
             }
-            if (!isJpeg) output = {imagePath, mosaic.canvasSize, header.isBigTiff};
-            result["image"] = {{"path", IONs::pathToUtf8(imagePath)}, {"bigTiff", output.isBigTiff}};
+            if (!isJpeg) output = {imagePath, mosaic.canvasSize, isTiff && header.isBigTiff};
+            result["image"] = {
+                {"path", IONs::pathToUtf8(imagePath)},
+                {"bigTiff", output.isBigTiff},
+                {"format", isJpeg ? "jpeg" : format}
+            };
             result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
-            // Après une copie TIFF seulement : un JPEG 8 bits avec perte ne remplace pas la mosaïque 16 bits.
+            // Un JPEG 8 bits avec perte ne remplace pas la mosaïque 16 bits.
             if (!isJpeg && configuredRemoveMosaicCache(config))
                 result["removedMosaicCacheFiles"] = removeMosaicCacheFiles(mosaic, imagePath);
             return true;
@@ -593,7 +626,8 @@ namespace StepsNs {
         stepConfig.name = "export";
         stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
                                  {"string", "filename", initialInput.filename},
-                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache}};
+                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache},
+                                 {"string", "format", initialInput.format}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}};
         configJson = stepConfig;
     }
