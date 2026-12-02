@@ -210,37 +210,39 @@ QRect ArtworkCanvas::emptyImportCardRect() const
     return QRect((width() - cardW) / 2, (height() - cardH) / 2, cardW, cardH);
 }
 
-ArtworkCanvas::CropHandle ArtworkCanvas::hitTestCropHandle(const QPoint &pos) const
+ArtworkCanvas::CropHandle ArtworkCanvas::hitTestCropHandle(const QPoint &scenePos) const
 {
     if (!m_cropSelectionRect.isValid() || m_cropSelectionRect.isEmpty()) {
         return CropHandle::None;
     }
 
+    // Comparaison à l'écran : la marge de 12 px ne dépend pas du zoom.
     constexpr int margin = 12;
-    const QRect &cropRect = m_cropSelectionRect;
+    const QRect cropRect = viewTransform().mapRect(m_cropSelectionRect);
+    const QPoint screenPos = viewTransform().map(scenePos);
 
     // Coins (prioritaires)
-    if (QRect(cropRect.left() - margin, cropRect.top() - margin, 2 * margin, 2 * margin).contains(pos))
+    if (QRect(cropRect.left() - margin, cropRect.top() - margin, 2 * margin, 2 * margin).contains(screenPos))
         return CropHandle::TopLeft;
-    if (QRect(cropRect.right() - margin, cropRect.top() - margin, 2 * margin, 2 * margin).contains(pos))
+    if (QRect(cropRect.right() - margin, cropRect.top() - margin, 2 * margin, 2 * margin).contains(screenPos))
         return CropHandle::TopRight;
-    if (QRect(cropRect.left() - margin, cropRect.bottom() - margin, 2 * margin, 2 * margin).contains(pos))
+    if (QRect(cropRect.left() - margin, cropRect.bottom() - margin, 2 * margin, 2 * margin).contains(screenPos))
         return CropHandle::BottomLeft;
-    if (QRect(cropRect.right() - margin, cropRect.bottom() - margin, 2 * margin, 2 * margin).contains(pos))
+    if (QRect(cropRect.right() - margin, cropRect.bottom() - margin, 2 * margin, 2 * margin).contains(screenPos))
         return CropHandle::BottomRight;
 
     // Bords
-    if (qAbs(pos.y() - cropRect.top()) <= margin && pos.x() >= cropRect.left() && pos.x() <= cropRect.right())
+    if (qAbs(screenPos.y() - cropRect.top()) <= margin && screenPos.x() >= cropRect.left() && screenPos.x() <= cropRect.right())
         return CropHandle::Top;
-    if (qAbs(pos.y() - cropRect.bottom()) <= margin && pos.x() >= cropRect.left() && pos.x() <= cropRect.right())
+    if (qAbs(screenPos.y() - cropRect.bottom()) <= margin && screenPos.x() >= cropRect.left() && screenPos.x() <= cropRect.right())
         return CropHandle::Bottom;
-    if (qAbs(pos.x() - cropRect.left()) <= margin && pos.y() >= cropRect.top() && pos.y() <= cropRect.bottom())
+    if (qAbs(screenPos.x() - cropRect.left()) <= margin && screenPos.y() >= cropRect.top() && screenPos.y() <= cropRect.bottom())
         return CropHandle::Left;
-    if (qAbs(pos.x() - cropRect.right()) <= margin && pos.y() >= cropRect.top() && pos.y() <= cropRect.bottom())
+    if (qAbs(screenPos.x() - cropRect.right()) <= margin && screenPos.y() >= cropRect.top() && screenPos.y() <= cropRect.bottom())
         return CropHandle::Right;
 
     // Déplacement complet à l'intérieur
-    if (cropRect.contains(pos))
+    if (cropRect.contains(screenPos))
         return CropHandle::Move;
 
     return CropHandle::None;
@@ -667,16 +669,12 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         const bool cropping = m_activeTool == kCropTool || m_isCropped;
         if (!fusedMosaicVisible && !cropping && drawInView([&] { return drawAssemblyLayers(p); }))
             return;
-        const bool mosaicDrawn = drawInView([&] {
-            if (!drawMosaicPreview(p, seamVisible && !cropping))
-                return false;
-            // Surcouche interactive de recadrage si l'outil est sélectionné
+        if (drawInView([&] { return drawMosaicPreview(p, seamVisible && !cropping); })) {
+            // Surcouche de recadrage dessinée à l'écran : poignées et textes gardent leur taille à tout zoom.
             if (m_activeTool == kCropTool)
-                drawCropOverlay(p, mosaicDisplayedRect());
-            return true;
-        });
-        if (mosaicDrawn)
+                drawCropOverlay(p, viewTransform().mapRect(mosaicDisplayedRect()));
             return;
+        }
 
         // Si l'image n'est pas encore prête : message sobre centré
         QFont font = p.font();
@@ -815,6 +813,7 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
 {
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
+        m_pyramidLevels.clear();
         m_failedPreviewKey.clear();
         m_failedViewportKey.clear();
     }
@@ -840,6 +839,7 @@ QRect ArtworkCanvas::mosaicDisplayedRect() const
 
 void ArtworkCanvas::drawCropOverlay(QPainter &painter, const QRect &imageRect)
 {
+    const QRect selection = viewTransform().mapRect(m_cropSelectionRect);   // repère de l'écran, comme imageRect
     if (!m_cropSelectionRect.isValid() || m_cropSelectionRect.isEmpty()) {
         painter.setPen(QColor(240, 240, 240, 180));
         painter.drawText(QRect(imageRect.left(), imageRect.top() + 10, imageRect.width(), 24),
@@ -849,19 +849,18 @@ void ArtworkCanvas::drawCropOverlay(QPainter &painter, const QRect &imageRect)
 
     // Assombrissement semi-transparent de la zone située hors du rectangle de recadrage.
     const QRegion fullRegion(imageRect);
-    const QRegion cropRegion(m_cropSelectionRect);
+    const QRegion cropRegion(selection);
     painter.setClipRegion(fullRegion.subtracted(cropRegion));
     painter.fillRect(imageRect, QColor(0, 0, 0, 150));
     painter.setClipping(false);
 
     // Cadre de découpe en pointillés blancs.
     painter.setPen(QPen(QColor("#ffffff"), 1, Qt::DashLine));
-    painter.drawRect(m_cropSelectionRect);
+    painter.drawRect(selection);
 
     // Poignées d'angle accentuées en jaune doré (cornières).
     painter.setPen(QPen(QColor("#f0cf36"), 3));
     constexpr int handleLength = 12;
-    const auto &selection = m_cropSelectionRect;
     // Coin supérieur gauche
     painter.drawLine(selection.left(), selection.top(), selection.left() + handleLength, selection.top());
     painter.drawLine(selection.left(), selection.top(), selection.left(), selection.top() + handleLength);

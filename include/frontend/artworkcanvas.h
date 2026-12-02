@@ -11,6 +11,8 @@
 #include <QWidget>
 #include <QImage>
 #include <QCache>
+#include <QHash>
+#include <QSize>
 #include <QFutureWatcher>
 #include <QPoint>
 #include <QPointF>
@@ -99,7 +101,12 @@ public:
                           std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
-    void setPyramidLoading(bool loading) { m_pyramidLoading = loading; update(); }
+    void setPyramidLoading(bool loading)
+    {
+        m_pyramidLoading = loading;
+        m_pyramidLevels.clear();   // les pyramides générées depuis remplacent les lectures précédentes
+        update();
+    }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
     // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
@@ -171,6 +178,7 @@ public:
     {
         imagePaths = paths;
         m_imageCache.clear();
+        m_pyramidLevels.clear();
         m_failedPreviewKey.clear();
         m_failedViewportKey.clear();
         update();
@@ -244,7 +252,7 @@ private:
         Move
     };
 
-    CropHandle hitTestCropHandle(const QPoint &pos) const;
+    CropHandle hitTestCropHandle(const QPoint &scenePos) const;
 
     int modeValue = FrontendUtils::kModePair;
     qreal zoomPercent = 100.0;
@@ -294,6 +302,10 @@ private:
     QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
     QString m_pendingViewportKey;
     QString m_failedViewportKey;
+    // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
+    // Résolu une fois, pas à chaque dessin.
+    struct PyramidLevels { QString path; QVector<QSize> sizes; };
+    QHash<QString, PyramidLevels> m_pyramidLevels;
 
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
     QTransform viewTransform() const;

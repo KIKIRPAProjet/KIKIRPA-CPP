@@ -391,16 +391,25 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     if (visible.isEmpty() || target.width() * screenScale <= previewWidth)
         return;   // l'aperçu suffit
 
-    const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
-    const QString pathToRead = pyramidPath.isEmpty() ? path : pyramidPath;
-    std::vector<cv::Size> levels;
-    std::string error;
-    if (!IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(pathToRead.toStdString()))
-             .readPyramidDimensions(levels, error) || levels.front().area() <= 0)
+    auto pyramid = m_pyramidLevels.constFind(path);
+    if (pyramid == m_pyramidLevels.constEnd()) {   // première fois : ouvrir le TIFF une seule fois
+        const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
+        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}};
+        std::vector<cv::Size> sizes;
+        std::string error;
+        if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
+                .readPyramidDimensions(sizes, error))
+            for (const cv::Size &size : sizes)
+                entry.sizes.append(QSize(size.width, size.height));
+        pyramid = m_pyramidLevels.insert(path, entry);
+    }
+    const QString &pathToRead = pyramid->path;
+    const QVector<QSize> &levels = pyramid->sizes;
+    if (levels.isEmpty() || levels.front().isEmpty())
         return;
-    const double toLevel0 = levels.front().width / target.width();   // pixels du niveau 0 par pixel de `target`
+    const double toLevel0 = levels.front().width() / target.width();   // pixels du niveau 0 par pixel de `target`
     // Moins d'un demi-pixel écran par pixel du niveau le plus réduit : la zone lue dépasserait de loin l'écran.
-    const double coarsestScale = static_cast<double>(levels.back().width) / levels.front().width;
+    const double coarsestScale = static_cast<double>(levels.back().width()) / levels.front().width();
     if (screenScale / toLevel0 < coarsestScale / 2.0)
         return;
 
@@ -409,9 +418,9 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     const QRectF visibleInLevel0((visible.topLeft() - target.topLeft()) * toLevel0, visible.size() * toLevel0);
     const double left = std::floor(visibleInLevel0.left() / kBlock) * kBlock;
     const double top = std::floor(visibleInLevel0.top() / kBlock) * kBlock;
-    const double right = std::min<double>(levels.front().width, std::ceil(visibleInLevel0.right() / kBlock) * kBlock);
+    const double right = std::min<double>(levels.front().width(), std::ceil(visibleInLevel0.right() / kBlock) * kBlock);
     const double bottom =
-        std::min<double>(levels.front().height, std::ceil(visibleInLevel0.bottom() / kBlock) * kBlock);
+        std::min<double>(levels.front().height(), std::ceil(visibleInLevel0.bottom() / kBlock) * kBlock);
     const QRectF block(left, top, right - left, bottom - top);
     const QSize screenSize = boundedViewportSize(
         QSize(qRound(block.width() / toLevel0 * screenScale), qRound(block.height() / toLevel0 * screenScale)));
