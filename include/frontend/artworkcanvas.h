@@ -95,6 +95,7 @@ public:
                           std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
+    void setPyramidLoading(bool loading) { m_pyramidLoading = loading; update(); }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
 
@@ -239,6 +240,7 @@ private:
     int dragStartCell = -1;
     int dragTargetCell = -1;
     bool comparison = false;
+    bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     SeamLines m_seamLines;
     QVector<ResultTile> m_resultTiles;
