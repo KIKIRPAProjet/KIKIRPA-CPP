@@ -35,12 +35,13 @@ void MenuBarManager::setLogVisible(bool visible)
     logAction->setChecked(visible);
 }
 
-void MenuBarManager::setParametersVisible(bool visible)
+void MenuBarManager::setParametersState(bool available, bool visible)
 {
     if (!parametersAction)
         return;
 
     const QSignalBlocker blocker(parametersAction);
+    parametersAction->setEnabled(available);
     parametersAction->setChecked(visible);
 }
 
@@ -75,7 +76,7 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
     parametersAction = pannelMenu->addAction(tr("Panneau latéral"));
     parametersAction->setCheckable(true);
-    parametersAction->setChecked(true);
+    setParametersState(false, false);
     connect(parametersAction, &QAction::toggled,
         this, &MenuBarManager::toggleSideBar);
     logAction = pannelMenu->addAction(tr("Journal"));

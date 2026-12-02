@@ -24,7 +24,7 @@ public:
     // Affiche ou masque le bouton d'exportation de la mosaïque finale selon sa disponibilité.
     void setExportVisible(bool visible);
     // Synchronise le bouton avec la visibilité des paramètres.
-    void setParametersVisible(bool visible);
+    void setParametersState(bool available, bool visible);
 
     // Active ou désactive l'accès à un mode donné dans la barre supérieure.
     void setModeEnabled(int modeIndex, bool enabled);

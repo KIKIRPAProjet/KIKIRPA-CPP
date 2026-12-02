@@ -17,7 +17,7 @@ public:
     // Reflète les ouvertures automatiques et la réduction du journal dans le menu.
     void setLogVisible(bool visible);
     // Synchronise la case du menu avec la visibilité des paramètres.
-    void setParametersVisible(bool visible);
+    void setParametersState(bool available, bool visible);
 
 signals:
     void newProjectRequested();

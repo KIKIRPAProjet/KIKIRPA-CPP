@@ -476,6 +476,39 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
 }
 
+TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *parameters = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(parameters, nullptr);
+    auto *tiles = toolbars->findChild<QPushButton *>(QStringLiteral("mode1"));
+    auto *seams = toolbars->findChild<QPushButton *>(QStringLiteral("mode3"));
+    ASSERT_NE(tiles, nullptr);
+    ASSERT_NE(seams, nullptr);
+    toolbars->setModeEnabled(1, true);
+    toolbars->setModeEnabled(3, true);
+
+    tiles->click();   // Tuiles
+    ASSERT_TRUE(parameters->isEnabled());
+    ASSERT_TRUE(parameters->isChecked());
+
+    seams->click();   // Ligne de couture
+    EXPECT_FALSE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+
+    tiles->click();
+    ASSERT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
+
+    parameters->click();
+    EXPECT_FALSE(parameters->isChecked());
+    seams->click();
+    tiles->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+}
+
 TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
     MainWindow window;
     auto *toolbars = window.findChild<TopToolbars *>();

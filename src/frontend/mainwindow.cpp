@@ -336,8 +336,6 @@ void MainWindow::setParametersVisible(bool visible)
 {
     sideBarVisible = visible;
     refreshRightPanelVisibility();
-    workspaceUI->topToolbars()->setParametersVisible(visible);
-    menuBarManager->setParametersVisible(visible);
 }
 
 void MainWindow::setupMenuConnections()
@@ -984,6 +982,8 @@ void MainWindow::refreshRightPanelVisibility()
     for (int index = 0; index < tabs->count(); ++index)
         hasShownTab = hasShownTab || tabs->isTabVisible(index);
     const bool showPanel = sideBarVisible && hasShownTab;
+    workspaceUI->topToolbars()->setParametersState(hasShownTab, showPanel);
+    menuBarManager->setParametersState(hasShownTab, showPanel);
     if (showPanel == !tabs->isHidden())
         return;
 

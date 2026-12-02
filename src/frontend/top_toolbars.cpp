@@ -190,14 +190,17 @@ void TopToolbars::createOptionsBar()
         " background:#414141; color:#ededed;"
         " border-color:#737373;"
         "}"
-        "QPushButton#parametersButton:hover {"
+        "QPushButton#parametersButton:enabled:hover {"
         " background:#494949; color:#ffffff;"
+        "}"
+        "QPushButton#parametersButton:disabled {"
+        " background:#282828; color:#777777; border-color:#383838;"
         "}"
     ));
 
     // Même colonne qu'Enregistrer : largeur et alignement communs.
     m_toolbarLayout->addWidget(m_parametersButton, 1, 1);
-    setParametersVisible(true);
+    setParametersState(false, false);
 
     connect(m_parametersButton, &QPushButton::clicked,
         this, [this](bool checked) {
@@ -237,15 +240,17 @@ void TopToolbars::updateDubiousState(int dubiousCount)
     }
 }
 
-void TopToolbars::setParametersVisible(bool visible)
+void TopToolbars::setParametersState(bool available, bool visible)
 {
     if (!m_parametersButton)
         return;
 
+    m_parametersButton->setEnabled(available);
     m_parametersButton->setChecked(visible);
-    m_parametersButton->setToolTip(
-        visible ? tr("Masquer les paramètres")
-        : tr("Afficher les paramètres"));
+    if (!available)
+        m_parametersButton->setToolTip(tr("Aucun paramètre dans ce mode"));
+    else
+        m_parametersButton->setToolTip(visible ? tr("Masquer les paramètres") : tr("Afficher les paramètres"));
 }
 
 void TopToolbars::setModeEnabled(int modeIndex, bool enabled)
