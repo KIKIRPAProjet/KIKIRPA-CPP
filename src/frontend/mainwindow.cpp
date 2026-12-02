@@ -42,6 +42,7 @@
 #include <nlohmann/json.hpp>
 
 #include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -52,6 +53,7 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
@@ -1402,23 +1404,41 @@ void MainWindow::updateProgress(const QString &stepName, int percentage)
 }
 
 
+bool MainWindow::toggleParametersWithTab()
+{
+    if (!hasVisibleParameterTab(workspaceUI->rightTabs()))
+        return false;
+    setParametersVisible(!sideBarVisible);
+
+    // Tab restaure uniquement un journal qu'il avait lui-même masqué.
+    if (!sideBarVisible) {
+        // Conserver une restauration en attente si le journal
+        // est déjà masqué par un précédent appui sur Tab.
+        if (!workspaceUI->logPanel()->isHidden()) {
+            setLogVisible(false);
+            logHiddenByTab = true;
+        }
+    }
+    else if (logHiddenByTab) {
+        setLogVisible(true);
+    }
+    return true;
+}
+
+bool MainWindow::focusNextPrevChild(bool next)
+{
+    // Les contrôles remontent Tab jusqu'à la fenêtre ; dans un champ de saisie, il passe au champ suivant.
+    QWidget *focused = focusWidget();
+    const bool editing = qobject_cast<QLineEdit *>(focused) || qobject_cast<QAbstractSpinBox *>(focused);
+    if (next && !editing && toggleParametersWithTab())
+        return true;
+    return QMainWindow::focusNextPrevChild(next);
+}
+
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Tab && hasVisibleParameterTab(workspaceUI->rightTabs())) {
-        setParametersVisible(!sideBarVisible);
-
-        // Tab restaure uniquement un journal qu'il avait lui-même masqué.
-        if (!sideBarVisible) {
-            // Conserver une restauration en attente si le journal
-            // est déjà masqué par un précédent appui sur Tab.
-            if (!workspaceUI->logPanel()->isHidden()) {
-                setLogVisible(false);
-                logHiddenByTab = true;
-            }
-        }
-        else if (logHiddenByTab) {
-            setLogVisible(true);
-        }
+    // Tab avec modificateur (Ctrl+Tab) n'est pas détourné par la navigation du focus et arrive ici.
+    if (event->key() == Qt::Key_Tab && toggleParametersWithTab()) {
         event->accept();
         return;
     }

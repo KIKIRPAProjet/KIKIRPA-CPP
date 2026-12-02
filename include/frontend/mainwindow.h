@@ -45,6 +45,10 @@ private:
     QString mosaicFilePath;
 
     void keyPressEvent(QKeyEvent *event) override;
+    // Tab sans modificateur passe par la navigation du focus avant keyPressEvent : il bascule les paramètres ici.
+    bool focusNextPrevChild(bool next) override;
+    // Bascule les paramètres (et le journal) au clavier ; false si le mode courant n'a aucun onglet de paramètres.
+    bool toggleParametersWithTab();
 
     // Intercepte la fermeture de la fenêtre pour interrompre proprement un éventuel calcul en cours.
     void closeEvent(QCloseEvent *event) override;

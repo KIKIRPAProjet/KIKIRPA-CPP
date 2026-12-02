@@ -489,10 +489,10 @@ TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     ASSERT_NE(seams, nullptr);
     toolbars->setModeEnabled(1, true);
     toolbars->setModeEnabled(3, true);
-    const auto pressTab = [&window]() {
-        // Qt intercepte Tab sans modificateur pour déplacer le focus avant keyPressEvent.
-        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::ControlModifier);
-        QApplication::sendEvent(&window, &event);
+    const auto pressTab = [tiles]() {
+        // Tab simple sur un bouton : il passe par la navigation du focus (focusNextPrevChild), pas par keyPressEvent.
+        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+        QApplication::sendEvent(tiles, &event);
     };
 
     tiles->click();   // Tuiles
