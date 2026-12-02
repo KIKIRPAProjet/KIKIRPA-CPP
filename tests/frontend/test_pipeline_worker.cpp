@@ -40,6 +40,7 @@
 #include <QtGui/QAction>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
@@ -474,6 +475,46 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     ASSERT_NE(text, nullptr);
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("avant réduction")));
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
+}
+
+TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *parameters = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(parameters, nullptr);
+    auto *tiles = toolbars->findChild<QPushButton *>(QStringLiteral("mode1"));
+    auto *seams = toolbars->findChild<QPushButton *>(QStringLiteral("mode3"));
+    ASSERT_NE(tiles, nullptr);
+    ASSERT_NE(seams, nullptr);
+    toolbars->setModeEnabled(1, true);
+    toolbars->setModeEnabled(3, true);
+    const auto pressTab = [tiles]() {
+        // Tab simple sur un bouton : il passe par la navigation du focus (focusNextPrevChild), pas par keyPressEvent.
+        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+        QApplication::sendEvent(tiles, &event);
+    };
+
+    tiles->click();   // Tuiles
+    ASSERT_TRUE(parameters->isEnabled());
+    ASSERT_TRUE(parameters->isChecked());
+
+    seams->click();   // Ligne de couture
+    EXPECT_FALSE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+    pressTab();
+
+    tiles->click();
+    ASSERT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
+
+    pressTab();
+    EXPECT_FALSE(parameters->isChecked());
+    seams->click();
+    pressTab();
+    tiles->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
 }
 
 TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {

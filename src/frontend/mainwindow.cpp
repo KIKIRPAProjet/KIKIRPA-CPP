@@ -42,6 +42,7 @@
 #include <nlohmann/json.hpp>
 
 #include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -52,6 +53,7 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
@@ -61,6 +63,7 @@
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QSplitter>
 #include <QTimer>
 #include <QtMath>
 #include <QProgressDialog>
@@ -86,6 +89,18 @@ namespace {
 using FrontendUtils::kModeExport;
 using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
+
+bool hasVisibleParameterTab(const QTabWidget *tabs)
+{
+    if (!tabs)
+        return false;
+    for (int index = 0; index < tabs->count(); ++index) {
+        if (tabs->isTabVisible(index))
+            return true;
+    }
+    return false;
+}
+
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
@@ -259,8 +274,7 @@ void MainWindow::setupPipelineConnections()
         projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
         setLogVisible(true);
-        sideBarVisible = true;
-    });
+        });
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
             workspaceUI->progressBar(), &QProgressBar::setValue);
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
@@ -332,6 +346,12 @@ void MainWindow::setupHomePageConnections()
     });
 }
 
+void MainWindow::setParametersVisible(bool visible)
+{
+    sideBarVisible = visible;
+    refreshRightPanelVisibility();
+}
+
 void MainWindow::setupMenuConnections()
 {
     connect(menuBarManager, &MenuBarManager::newProjectRequested,
@@ -356,8 +376,7 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
-        sideBarVisible = !sideBarVisible;
-        refreshRightPanelVisibility();
+        setParametersVisible(!sideBarVisible);
     });
     connect(menuBarManager, &MenuBarManager::zoomInRequested, this, [this]() {
         auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
@@ -973,10 +992,34 @@ void MainWindow::refreshRightPanelVisibility()
     QTabWidget *tabs = workspaceUI->rightTabs();
     if (!tabs)
         return;
-    bool hasShownTab = false;
-    for (int index = 0; index < tabs->count(); ++index)
-        hasShownTab = hasShownTab || tabs->isTabVisible(index);
-    tabs->setVisible(sideBarVisible && hasShownTab);
+    const bool hasShownTab = hasVisibleParameterTab(tabs);
+    const bool showPanel = sideBarVisible && hasShownTab;
+    workspaceUI->topToolbars()->setParametersState(hasShownTab, showPanel);
+    menuBarManager->setParametersState(hasShownTab, showPanel);
+    if (showPanel == !tabs->isHidden())
+        return;
+
+    if (!showPanel) {
+        m_parametersPanelWidth = tabs->width();
+        tabs->hide();
+        return;
+    }
+
+    tabs->show();
+    auto *splitter = qobject_cast<QSplitter *>(tabs->parentWidget());
+    if (!splitter || m_parametersPanelWidth <= 0)
+        return;
+
+    auto sizes = splitter->sizes();
+    const int panelIndex = splitter->indexOf(tabs);
+    if (panelIndex <= 0 || panelIndex >= sizes.size())
+        return;
+
+    const int centerIndex = panelIndex - 1;
+    const int availableWidth = sizes.at(centerIndex) + sizes.at(panelIndex);
+    sizes[panelIndex] = qMax(tabs->minimumWidth(), m_parametersPanelWidth);
+    sizes[centerIndex] = qMax(0, availableWidth - sizes.at(panelIndex));
+    splitter->setSizes(sizes);
 }
 
 void MainWindow::refreshProjectInfo()
@@ -1361,19 +1404,41 @@ void MainWindow::updateProgress(const QString &stepName, int percentage)
 }
 
 
+bool MainWindow::toggleParametersWithTab()
+{
+    if (!hasVisibleParameterTab(workspaceUI->rightTabs()))
+        return false;
+    setParametersVisible(!sideBarVisible);
+
+    // Tab restaure uniquement un journal qu'il avait lui-même masqué.
+    if (!sideBarVisible) {
+        // Conserver une restauration en attente si le journal
+        // est déjà masqué par un précédent appui sur Tab.
+        if (!workspaceUI->logPanel()->isHidden()) {
+            setLogVisible(false);
+            logHiddenByTab = true;
+        }
+    }
+    else if (logHiddenByTab) {
+        setLogVisible(true);
+    }
+    return true;
+}
+
+bool MainWindow::focusNextPrevChild(bool next)
+{
+    // Les contrôles remontent Tab jusqu'à la fenêtre ; dans un champ de saisie, il passe au champ suivant.
+    QWidget *focused = focusWidget();
+    const bool editing = qobject_cast<QLineEdit *>(focused) || qobject_cast<QAbstractSpinBox *>(focused);
+    if (next && !editing && toggleParametersWithTab())
+        return true;
+    return QMainWindow::focusNextPrevChild(next);
+}
+
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
-    if (event->key() == Qt::Key_Tab) {
-        sideBarVisible = !sideBarVisible;
-        refreshRightPanelVisibility();
-        // Un journal réduit par « − » reste réduit quand Tab réaffiche les panneaux.
-        if (!sideBarVisible) {
-            const bool logWasOpen = !workspaceUI->logPanel()->isHidden();
-            setLogVisible(false);
-            logHiddenByTab = logWasOpen;
-        } else if (logHiddenByTab) {
-            setLogVisible(true);
-        }
+    // Tab avec modificateur (Ctrl+Tab) n'est pas détourné par la navigation du focus et arrive ici.
+    if (event->key() == Qt::Key_Tab && toggleParametersWithTab()) {
         event->accept();
         return;
     }

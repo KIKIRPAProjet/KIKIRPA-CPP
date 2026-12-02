@@ -234,6 +234,7 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
 
     auto *dimensions = new QFormLayout;
+    dimensions->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_gridRowsSpin = new QSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
@@ -257,6 +258,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *captureGroup = new QGroupBox(tr("Prise de vue"), parent);
     auto *groupLayout = new QVBoxLayout(captureGroup);
     auto *captureForm = new QFormLayout;
+    captureForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
     m_horizontalOverlapSpin = new QSpinBox(captureGroup);
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
@@ -285,6 +287,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *advancedWidget = new QWidget(captureGroup);
     advancedWidget->setVisible(false);
     auto *advancedForm = new QFormLayout(advancedWidget);
+    advancedForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
     advancedForm->setContentsMargins(0, 4, 0, 0);
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
