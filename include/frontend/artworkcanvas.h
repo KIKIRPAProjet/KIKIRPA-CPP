@@ -90,7 +90,9 @@ public:
     void setGridState(int rows, int columns, const QVector<GridTile>& tiles,
         int selectedCell);
     void setGridCallbacks(std::function<void(int)> selectionChanged,
-                          std::function<void(int, int)> cellsSwapped);
+                          std::function<void(int, int)> cellsSwapped,
+                          std::function<void(int)> cellDoubleClicked = nullptr,
+                          std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
@@ -229,6 +231,8 @@ private:
     QVector<QRect> gridCellRects;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
+    std::function<void(int)> cellDoubleClickedCallback;
+    std::function<void()> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;
