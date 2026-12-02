@@ -866,7 +866,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     }
     if (image.isNull()) {
         p.fillRect(r, QColor("#262626"));
-        const bool unreadable = key == m_failedPreviewKey;
+        const bool unreadable = key == m_failedPreviewKey && !m_pyramidLoading;
         p.setPen(unreadable ? QColor("#d35b55") : QColor("#b0b0b0"));
         p.drawText(r, Qt::AlignCenter, unreadable ? tr("Image illisible") : tr("Chargement…"));
         return;

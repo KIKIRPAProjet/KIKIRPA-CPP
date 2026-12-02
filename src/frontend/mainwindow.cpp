@@ -188,6 +188,10 @@ void MainWindow::applyStyleSheet()
 
 void MainWindow::setupProjectGridConnections()
 {
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
+        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+            canvas->setPyramidLoading(projectGrid->isGeneratingPyramids());
+    });
     connect(projectGrid, &ProjectGrid::gridUpdated, this, [this]() {
         if (!switchingProject)
             markProjectModified();
