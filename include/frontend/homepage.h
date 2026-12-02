@@ -1,4 +1,7 @@
 // include/frontend/homepage.h
+/**
+ * @brief page d'accueil de l'application, permettant de créer un nouveau projet ou d'ouvrir un projet existant
+ */
 #pragma once
 
 #include <QStringList>

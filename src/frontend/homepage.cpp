@@ -22,7 +22,6 @@
 #include "frontendutils.h"
 
 #include <QDateTime>
-#include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -43,7 +42,6 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
-#include <QSize>
 #include <QStackedLayout>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -267,15 +265,15 @@ void HomePage::loadProjectFromPath(const QString &path)
 
 QWidget* HomePage::createRecentProjectsArea()
 {
-    auto* recentArea = std::make_unique<QWidget>(this).release();
+    auto* recentArea = new QWidget(this);
     auto* recentLayout =
-        std::make_unique<QVBoxLayout>(recentArea).release();
+        new QVBoxLayout(recentArea);
     recentLayout->setContentsMargins(
         RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_TOP_MARGIN,
         RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_BOTTOM_MARGIN);
 
     auto* title =
-        std::make_unique<QLabel>(tr("Projets récents"), recentArea).release();
+        new QLabel(tr("Projets récents"), recentArea);
     recentLayout->addWidget(title);
 
     recentEmptyLabel =
@@ -287,8 +285,8 @@ QWidget* HomePage::createRecentProjectsArea()
 
 QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
 {
-    auto* surface = std::make_unique<QWidget>(parent).release();
-    auto* layers = std::make_unique<QStackedLayout>(surface).release();
+    auto* surface = new QWidget(parent);
+    auto* layers = new QStackedLayout(surface);
     layers->setContentsMargins(0, 0, 0, 0);
     layers->setStackingMode(QStackedLayout::StackAll);
 
@@ -300,12 +298,12 @@ QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
     watermark->setAttribute(Qt::WA_TransparentForMouseEvents);
     watermark->setStyleSheet(QStringLiteral("background:transparent; border:none;"));
     auto* opacity =
-        std::make_unique<QGraphicsOpacityEffect>(watermark).release();
+        new QGraphicsOpacityEffect(watermark);
     opacity->setOpacity(HOME_LOGO_OPACITY);
     watermark->setGraphicsEffect(opacity);
     layers->addWidget(watermark);
 
-    recentCardsScroll = std::make_unique<QScrollArea>(surface).release();
+    recentCardsScroll = new QScrollArea(surface);
     recentCardsScroll->setObjectName(QStringLiteral("recentProjectsScroll"));
     recentCardsScroll->setWidgetResizable(true);
     recentCardsScroll->setFrameShape(QFrame::NoFrame);
@@ -316,10 +314,10 @@ QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
     recentCardsScroll->viewport()->installEventFilter(this);
 
     auto* cardsContainer =
-        std::make_unique<QWidget>(recentCardsScroll).release();
+        new QWidget(recentCardsScroll);
     cardsContainer->setObjectName(QStringLiteral("recentProjectsContainer"));
     recentCardsLayout =
-        std::make_unique<QGridLayout>(cardsContainer).release();
+        new QGridLayout(cardsContainer);
     recentCardsLayout->setContentsMargins(0, 0, 0, 0);
     recentCardsLayout->setSpacing(RECENT_CARD_SPACING);
     recentCardsLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
