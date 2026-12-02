@@ -12,6 +12,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/types.hpp>
 
+#include <QLineF>
 #include <QPointF>
 #include <QPolygonF>
 #include <QRectF>
@@ -57,6 +58,15 @@ DataNs::PairMatches makePair(int idA, int idB, int pointCount) {
 nlohmann::json phaseCorrelationResult(const char *state) {
     return {{"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", state}, {"ncc", 0.9}}}},
             {"failures", {{{"idA", 0}, {"idB", 2}, {"reason", "tiles have different sizes"}}}}};
+}
+
+// Longueur totale des coutures : un tronçon tracé deux fois (aller-retour) la double.
+double seamLength(const SeamLines &seams) {
+    double length = 0.0;
+    for (const QPolygonF &line : seams.lines)
+        for (int index = 1; index < line.size(); ++index)
+            length += QLineF(line.at(index - 1), line.at(index)).length();
+    return length;
 }
 
 TEST(PipelineResultsTest, ReliablePairCarriesPointsSizesAndResidual) {
@@ -176,6 +186,40 @@ TEST(PipelineResultsTest, SeamLinesFollowOnlyTheBoundaryBetweenTiles) {
     }
     EXPECT_LT(extent.top(), 2.0) << "la couture traverse toute la hauteur";
     EXPECT_GT(extent.bottom(), 47.0);
+}
+
+// Jonction en T (0 à gauche, 1 en haut à droite, 2 en bas à droite) : chaque couture est tracée une seule fois,
+// sur la limite entre les pixels (x = 10 ou y = 10), sans le demi-pixel de décalage de l'ancien tracé.
+TEST(PipelineResultsTest, SeamLinesTraceEachBoundaryOnceOnPixelEdges) {
+    constexpr int SIDE = 20;
+    constexpr int HALF = 10;
+    constexpr int LAST = SIDE - 1;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {HALF - 1, 0}, {HALF - 1, LAST}, {0, LAST}}}, {{}}},
+        {1, {{{HALF, 0}, {LAST, 0}, {LAST, HALF - 1}, {HALF, HALF - 1}}}, {{}}},
+        {2, {{{HALF, HALF}, {LAST, HALF}, {LAST, LAST}, {HALF, LAST}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(SIDE, SIDE), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    for (const QPolygonF &line : seams.lines)
+        for (const QPointF &point : line)
+            EXPECT_TRUE(point.x() == HALF || point.y() == HALF) << point.x() << ", " << point.y();
+    // Verticale sur toute la hauteur (20) et horizontale sur la moitié droite (10).
+    EXPECT_DOUBLE_EQ(seamLength(seams), SIDE + HALF);
+}
+
+// Frontière en escalier (diagonale) : l'ancien tracé faisait le tour d'une bande de deux pixels, vue comme une couture
+// double. Tracée une fois, elle mesure entre la diagonale (~1,41 × SIDE) et l'escalier (2 × SIDE).
+TEST(PipelineResultsTest, DiagonalSeamIsNotTracedTwice) {
+    constexpr int SIDE = 100;
+    constexpr int LAST = SIDE - 1;
+    constexpr double STAIRCASE_LENGTH = 2.0 * SIDE;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {LAST, LAST}, {0, LAST}}}, {{}}},
+        {1, {{{1, 0}, {LAST, 0}, {LAST, LAST - 1}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(SIDE, SIDE), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    EXPECT_GT(seamLength(seams), SIDE);
+    EXPECT_LE(seamLength(seams), STAIRCASE_LENGTH);
 }
 
 // Toutes les tuiles, avec leur case de grille : la vue Alignement les place toutes.
