@@ -21,7 +21,6 @@
 #include "frontendutils.h"
 
 #include <QDateTime>
-#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -250,19 +249,8 @@ void HomePage::createProject()
     if (!ok || name.isEmpty())
         return;
 
-    const QString selectedTileDirectory = QFileDialog::getExistingDirectory(
-        this, tr("Choisir le dossier des tuiles"));
-    if (selectedTileDirectory.isEmpty())
-        return;
-
-    const QFileInfoList tileFiles = QDir(selectedTileDirectory).entryInfoList(
-        {QStringLiteral("*.tif"), QStringLiteral("*.tiff")},
-        QDir::Files, QDir::Name);
-    QStringList tilePaths;
-    for (const QFileInfo &tileFile : tileFiles)
-        tilePaths.append(tileFile.absoluteFilePath());
-
-    emit projectCreationRequested(name, selectedTileDirectory, tilePaths);
+    // Le projet est créé vide : les tuiles s'importent ensuite dans le mode Tuiles (#182).
+    emit projectCreationRequested(name, QString(), QStringList());
 }
 
 void HomePage::openProject()
