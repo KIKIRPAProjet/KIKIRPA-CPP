@@ -91,10 +91,13 @@ private:
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
+    // Affiche le panneau de droite seulement s'il est demandé et que le mode courant y montre un onglet.
+    void refreshRightPanelVisibility();
+    // Masque ou affiche le journal et garde son action de menu cohérente.
+    void setLogVisible(bool visible);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
-                              const QString &selectedOutputDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
     void openCurrentProjectFromHome();
@@ -112,15 +115,24 @@ private:
     MenuBarManager *menuBarManager = nullptr;
     QString projectName = QStringLiteral("Polyptik");
     QString projectPath;
-    QString outputDirectory;
+    // Nom du cache du projet sous <travail>/.cache (IONs::newProjectCacheKey), tiré à la création puis enregistré.
+    QString cacheKey;
+    // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
+    QString lastExportDirectory;
     bool projectCreated = false;
-    int currentMode = 4;
+    int currentMode = 3;
     int zoomPercent = 100;
     bool sideBarVisible = true;
-    bool logVisible = false;
-    bool maskVisible = true;
+    // Vrai si Tab a masqué un journal ouvert : seul ce journal-là est rouvert au Tab suivant.
+    bool logHiddenByTab = false;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;
     bool isClosing = false;
     FrontendNs::ProjectSetup buildCurrentProjectSetup() const;
+    // <travail>/.cache/<cacheKey> : tout ce que le calcul du projet écrit (core/io/work_directory.h).
+    std::filesystem::path projectCacheDirectory() const;
+    // Donne au projet ouvert sa clé de cache, et à l'aperçu et à la grille le dossier qui va avec.
+    void useProjectCache(const QString &key);
+    // Dossier proposé par la fenêtre d'export : le dernier choisi, sinon <travail>/<projet>.
+    QString defaultExportDirectory() const;
 };

@@ -7,11 +7,11 @@ target_compile_definitions(cli_tests PRIVATE STITCHING_EXECUTABLE="$<TARGET_FILE
 add_dependencies(cli_tests stitching)
 
 include(GoogleTest)
-gtest_discover_tests(cli_tests PROPERTIES LABELS "unit")
+gtest_discover_tests(cli_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 # Sans argument, `stitching` ouvre l'interface graphique ; la variable d'environnement la referme aussitôt.
 add_test(NAME cli_default_frontend COMMAND $<TARGET_FILE:stitching>)
 set_tests_properties(cli_default_frontend PROPERTIES
     LABELS "unit"
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;KIKIRPA_FRONTEND_STARTUP_TEST=1"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;KIKIRPA_FRONTEND_STARTUP_TEST=1;${KIKIRPA_TEST_ENVIRONMENT}"
 )

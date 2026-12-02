@@ -228,7 +228,13 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
                 ++validFiles;
         }   
     const bool allFilesValid = !folderFiles.isEmpty() && validFiles == folderFiles.size();
-    
+    // Un projet se crée maintenant sans tuiles : rien à juger tant qu'aucune n'est importée.
+    if (gridState.tilePaths.isEmpty()) {
+        m_projectFormatLabel->setText(tr("Format : aucune tuile importée pour le moment."));
+        m_projectFormatLabel->setStyleSheet(QStringLiteral("color:#8a8a8a;"));
+        return;
+    }
+
     m_projectFormatLabel->setText(allFilesValid
             ? tr("Format : tous les éléments sont au format TIFF compatible (%1 fichier(s)).")
                   .arg(validFiles)

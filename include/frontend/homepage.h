@@ -26,7 +26,6 @@ public slots:
 
 signals:
     void projectCreationRequested(const QString &name, const QString &tileDirectory,
-                                  const QString &outputDirectory,
                                   const QStringList &tilePaths);
     void projectLoaded(const QString &path);
     void currentProjectRequested();
