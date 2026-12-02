@@ -932,7 +932,7 @@ void MainWindow::setMode(int mode)
         QStringLiteral("pairOverlayButton"))) {
         overlayBtn->setVisible(isPairMode);
     }
-    const bool isSeamMode = (currentMode == 3);
+    const bool isSeamMode = (currentMode == FrontendUtils::kModeSeam);
     if (auto *provenanceBtn = workspaceUI->workspace()->findChild<QWidget *>(
             QStringLiteral("tileProvenanceButton"))) {
         provenanceBtn->setVisible(isSeamMode);
