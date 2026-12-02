@@ -22,4 +22,9 @@ TEST(FrontendUtilsTestClass, ZoomOutStepProgression) {
     EXPECT_EQ(FrontendUtils::nextZoomOut(1), 1);
 }
 
+TEST(FrontendUtilsTestClass, FormatsFractionalZoomWithoutLosingPrecision) {
+    EXPECT_EQ(FrontendUtils::formatZoomPercent(75.25), QStringLiteral("75,3"));
+    EXPECT_EQ(FrontendUtils::formatZoomPercent(100.0), QStringLiteral("100"));
+}
+
 } // namespace

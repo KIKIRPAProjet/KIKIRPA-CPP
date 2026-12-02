@@ -33,7 +33,6 @@ class PipelineRunnerClass : public QObject {
         void setStartFromStepName(const QString& stepName) { startFromStepName = stepName; }
         const QString& getStartFromStepName() const { return startFromStepName; }
 
-        // Retire les couches lorsque le projet ou ses tuiles changent pendant un calcul.
         void invalidateImageLayers();
 
     public slots:
@@ -64,6 +63,7 @@ class PipelineRunnerClass : public QObject {
         void logMessage(const QString& message);
         void logMessageWithSeverity(const QString& message, const QString& severity);
         void mosaicReady(const QImage& image);
+        void intermediatePreviewReady(const QImage& image);
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void mosaicFileReady(const QString& imagePath);
         void resultsReady(const PipelineResults& results);

@@ -142,8 +142,8 @@ En cas d'échec : `Step 3/7 failed: <raison>`, et le run s'arrête. La sortie d'
 ### Ce que l'on trouve sur le disque
 
 ```
-D:/oeuvre/tuiles/.cache/pyramids/      un TIFF pyramidal par image, écrit par import
-D:/oeuvre/tuiles/.cache/mosaic/        la mosaïque assemblée par fusion (image, provenance, masque)
+<Documents>/KIK-IRPA Assemblage/.cache/script_<id>/pyramids/   un TIFF pyramidal par image, écrit par import
+<Documents>/KIK-IRPA Assemblage/.cache/script_<id>/mosaic/     la mosaïque assemblée par fusion (image, provenance, masque)
 D:/oeuvre/resultat/mosaic.tif          l'image publiée par export
 D:/oeuvre/checkpoints/
 ├── run.json                           le script complet + l'état du run, réécrit après chaque step
@@ -232,7 +232,7 @@ Une fiche par tuile, **sans pixels**. Les pixels restent dans les fichiers. C'es
 
 ```json
 [ { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
-    "tiff": "D:/oeuvre/tuiles/.cache/pyramids/2_no filter_3f1c9a07_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2 } ]
 ```
 
@@ -330,9 +330,9 @@ C++ : `DataNs::Seamlines` = `std::vector<DataNs::Seamline>` (`core/data/algorith
 #### `Mosaic` (clé `mosaic`) : la mosaïque assemblée, sur disque
 
 ```json
-{ "imagePath": "D:/oeuvre/tuiles/.cache/mosaic/mosaic_image.tif",
-  "provenancePath": "D:/oeuvre/tuiles/.cache/mosaic/mosaic_provenance.tif",
-  "maskPath": "D:/oeuvre/tuiles/.cache/mosaic/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 
@@ -462,7 +462,7 @@ La CI tourne sur chaque push et chaque PR (`.github/workflows/ci.yml`) :
 | Build and test (Windows) | compilation et tests sous Windows avec MSVC (preset `windows-aqt`) |
 | clang-tidy | règles de style et de qualité, **seulement sur les fichiers C++ modifiés** par une PR. Sur un push vers `main`, il n'y a rien à comparer : le job passe sans rien analyser |
 
-Les tests sont lancés avec `-L "unit|integration"` : les 8 tests de `tests/frontend/`, qui n'ont pas de label, ne tournent donc pas en CI. `release.yml` produit les archives Linux et Windows quand on pousse un tag `v*`. Il n'y a pas encore de devcontainer (GitHub Codespaces).
+Les tests sont lancés avec `-L "unit|integration"` : dans `tests/frontend/`, trois cibles portent `unit` et tournent en CI (`project_serializer`, `pipeline_results`, `image_conversion`) ; les trois autres n'ont pas de label et restent hors CI (`project_setup`, `pipeline_worker`, `preview_benchmark`), soit 28 tests à lancer en local. `release.yml` produit les archives Linux et Windows quand on pousse un tag `v*`. Il n'y a pas encore de devcontainer (GitHub Codespaces).
 
 ---
 
@@ -484,7 +484,7 @@ Limites connues :
 
 ### Ce qui est en cours
 
-- Plusieurs PR complètent l'interface : état sauvegardé (#124), zoom (#125), contours des tuiles (#107), superposition (#128), ouverture d'un projet et reprise (#105), rapport d'exécution (#115).
+- Plusieurs PR complètent l'interface : état sauvegardé (#124), zoom (#125), contours des tuiles (#107), superposition (#128, fusionnée par erreur puis annulée par #253), ouverture d'un projet et reprise (#105), rapport d'exécution (#115).
 
 ### Comment le brancher au backend
 

@@ -1,3 +1,4 @@
+// src/frontend/logpanel.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : filtrer les niveaux dans l'interface évite de modifier les messages reçus ;
@@ -21,12 +22,14 @@
 #include <QCheckBox>
 #include <QDateTime>
 #include <QHBoxLayout>
+#include <QSizePolicy>
 #include <QTextBrowser>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
-LogPanel::LogPanel(QWidget *parent)
-    : QDockWidget(tr("Journal du backend"), parent)
+LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
+    : QTabWidget(parent), m_mainWindow(mainWindow)
 {
     auto *content = new QWidget(this);
     auto *layout = new QVBoxLayout(content);
@@ -48,7 +51,16 @@ LogPanel::LogPanel(QWidget *parent)
     textBrowser = new QTextBrowser(content);
     textBrowser->setReadOnly(true);
     layout->addWidget(textBrowser);
-    setWidget(content);
+    addTab(content, tr("Journal"));
+    auto *minimizeButton = new QToolButton(this);
+    minimizeButton->setObjectName(QStringLiteral("minimizeLogButton"));
+    minimizeButton->setText(QStringLiteral("−"));
+    minimizeButton->setAccessibleName(tr("Réduire le journal"));
+    minimizeButton->setToolTip(tr("Masquer le journal sans interrompre le calcul"));
+    minimizeButton->setAutoRaise(true);
+    setCornerWidget(minimizeButton, Qt::TopRightCorner);
+    connect(minimizeButton, &QToolButton::clicked, this, &LogPanel::minimizeRequested);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
     connect(infoCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(warningCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);

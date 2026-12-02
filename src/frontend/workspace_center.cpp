@@ -14,6 +14,8 @@
 #include <QMessageBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QSignalBlocker>
+#include <QtMath>
 
 WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
     :QWidget(parent), m_mainWindow(mainWindow)
@@ -110,6 +112,11 @@ void WorkspaceCenter::createCanvasAndControls()
     fit->setToolTip(tr("Ajuster à la fenêtre (Ctrl+0)"));
     auto *oneToOne = FrontendUtils::makeButton(QStringLiteral("100 %"), canvasControls);
     oneToOne->setToolTip(tr("Réinitialiser le zoom à 100 %"));
+    auto *overviewBtn = FrontendUtils::makeButton(tr("Vue d'ensemble"), canvasControls);
+    overviewBtn->setToolTip(tr("Revenir à la vue de toutes les tuiles (Échap)"));
+    overviewBtn->setObjectName(QStringLiteral("pairOverviewButton"));
+    overviewBtn->setVisible(false);
+    overviewBtn->setEnabled(false);
     auto *overlayDiff = FrontendUtils::makeButton(tr("Superposer (différence)"), canvasControls);
     overlayDiff->setCheckable(true);
     overlayDiff->setObjectName(QStringLiteral("pairOverlayButton"));
@@ -120,6 +127,7 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(m_zoomLabel);
     canvasControlsLayout->addWidget(fit);
     canvasControlsLayout->addWidget(oneToOne);
+    canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
     canvasControlsLayout->addStretch();
 
@@ -142,15 +150,16 @@ void WorkspaceCenter::createCanvasAndControls()
 
     auto applyZoom = [this](int targetZoom) {
         m_mainWindow->zoomPercent = qBound(1, targetZoom, 1600);
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(m_mainWindow->zoomPercent));
+        m_zoomLabel->setText(
+            FrontendUtils::formatZoomPercent(m_mainWindow->zoomPercent) + QStringLiteral(" %"));
         m_canvas->setZoom(m_mainWindow->zoomPercent);
     };
 
     connect(minus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(FrontendUtils::nextZoomOut(m_mainWindow->zoomPercent));
+        applyZoom(FrontendUtils::nextZoomOut(qRound(m_mainWindow->zoomPercent)));
     });
     connect(plus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(FrontendUtils::nextZoomIn(m_mainWindow->zoomPercent));
+        applyZoom(FrontendUtils::nextZoomIn(qRound(m_mainWindow->zoomPercent)));
     });
     connect(fit, &QPushButton::clicked, this, [this]() {
         m_canvas->fitToWindow();
@@ -158,9 +167,24 @@ void WorkspaceCenter::createCanvasAndControls()
     connect(oneToOne, &QPushButton::clicked, this, [applyZoom]() {
         applyZoom(100);
     });
-    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](int zoom) {
+    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
         m_mainWindow->zoomPercent = zoom;
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(zoom));
+        m_zoomLabel->setText(
+            FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
+    });
+    connect(overviewBtn, &QPushButton::clicked, this, [this]() {
+        if (m_canvas->isPickingPoints()) {
+            m_canvas->stopPointPicking();
+            emit m_canvas->pointPickingCancelled();
+        }
+        m_canvas->setPairOverlayMode(false);
+        m_canvas->setPairIsolated(false);
+        m_mainWindow->updateStatus(tr("Vue Alignement : toutes les tuiles et leurs paires."));
+    });
+    connect(m_canvas, &ArtworkCanvas::pairViewModeChanged, this, [this, overviewBtn, overlayDiff]() {
+        const QSignalBlocker blocker(overlayDiff);
+        overlayDiff->setChecked(m_canvas->isPairOverlayMode());
+        overviewBtn->setEnabled(m_canvas->isPairIsolated() || m_canvas->isPairOverlayMode());
     });
     connect(overlayDiff, &QPushButton::toggled, this, [this](bool checked) {
         m_canvas->setPairOverlayMode(checked);
@@ -205,7 +229,13 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
                 ++validFiles;
         }   
     const bool allFilesValid = !folderFiles.isEmpty() && validFiles == folderFiles.size();
-    
+    // Un projet se crée maintenant sans tuiles : rien à juger tant qu'aucune n'est importée.
+    if (gridState.tilePaths.isEmpty()) {
+        m_projectFormatLabel->setText(tr("Format : aucune tuile importée pour le moment."));
+        m_projectFormatLabel->setStyleSheet(QStringLiteral("color:#8a8a8a;"));
+        return;
+    }
+
     m_projectFormatLabel->setText(allFilesValid
             ? tr("Format : tous les éléments sont au format TIFF compatible (%1 fichier(s)).")
                   .arg(validFiles)

@@ -4,17 +4,19 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "frontendutils.h"
+#include "left_toolbar.h"
+
+#include <QApplication>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QtConcurrent>
-
 #include <QEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -28,18 +30,16 @@ constexpr double kSingleAspect = 0.70;
 constexpr int kMinZoomPercent = 1;
 constexpr int kMaxZoomPercent = 1600;
 constexpr double kZoomWheelFactor = 1.15;
-constexpr qsizetype kImageCacheMaxBytes = 256 * 1024 * 1024; // 256 Mo max pour le cache d'aperçus
+constexpr qsizetype kImageCacheMaxBytes = 64 * 1024 * 1024; // 64 Mio max pour le cache d'aperçus
 
 // Modes de l'espace de travail (voir FrontendUtils::MODE_NAMES).
 constexpr int kModeGrid = 1;
-constexpr int kModeMasks = 2;
-constexpr int kModePair = 3;
-constexpr int MODE_SEAM = 4;
-constexpr int kModeAssembly = 5;
-constexpr int kModeExport = 6;   // Image finale
+constexpr int kModePair = 2;
+constexpr int MODE_SEAM = 3;
+constexpr int kModeExport = 4;   // Image finale
 
 // Index de l'outil de recadrage dans la barre latérale gauche.
-constexpr int kCropTool = 9;
+constexpr int kCropTool = LeftToolbar::kCropToolIndex;
 }
 
 ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
@@ -48,17 +48,80 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     m_imageCache.setMaxCost(kImageCacheMaxBytes);
+    m_previewWatcher = new QFutureWatcher<QImage>(this);
+    connect(m_previewWatcher, &QFutureWatcher<QImage>::finished, this, [this]() {
+        const QImage image = m_previewWatcher->result();
+        const QString key = m_pendingPreviewKey;
+        m_pendingPreviewKey.clear();
+        if (!image.isNull() && !key.isEmpty()) {
+            const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
+            m_imageCache.insert(key, new QImage(image), cost);
+            m_failedPreviewKey.clear();
+        } else {
+            m_failedPreviewKey = key;
+        }
+        update();
+    });
+    m_viewportWatcher = new QFutureWatcher<FrontendUtils::PyramidalViewport>(this);
+    connect(m_viewportWatcher, &QFutureWatcher<FrontendUtils::PyramidalViewport>::finished,
+            this, [this]() {
+        const FrontendUtils::PyramidalViewport viewport = m_viewportWatcher->result();
+        const QString key = m_pendingViewportKey;
+        m_pendingViewportKey.clear();
+        if (viewport.isValid && !viewport.image.isNull() && !key.isEmpty()) {
+            const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
+            m_imageCache.insert(key, new QImage(viewport.image), cost);
+            m_failedViewportKey.clear();
+        } else {
+            m_failedViewportKey = key;
+        }
+        update();
+    });
+}
+
+void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
+{
+    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
+        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
+        || m_viewportWatcher->isRunning()) {
+        return;
+    }
+
+    m_pendingPreviewKey = cacheKey;
+    m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
+        return readPreviewImage(path, size);
+    }));
+}
+
+void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
+                                   qreal zoom, const QString &cacheKey)
+{
+    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
+        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
+        || m_previewWatcher->isRunning()) {
+        return;
+    }
+
+    m_pendingViewportKey = cacheKey;
+    m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() {
+        return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
+    }));
 }
 
 //enregistrement de la nouvelle paire choisie + envoie l'update pour afficher les bonnes paires à l'écran
 void ArtworkCanvas::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 {
     currentPair = pair;
+    if (pair.pairIndex >= 0 && pair.pairIndex < m_allPairs.size()
+        && m_allPairs.at(pair.pairIndex).pairIndex == pair.pairIndex) {
+        m_allPairs[pair.pairIndex] = pair;
+    }
     if (modeValue == kModePair && pairOverlayMode)
         fitToWindow();
     else
         update();
 }
+
 void ArtworkCanvas::setMode(int mode)
 {
     if (modeValue != mode) {
@@ -68,9 +131,9 @@ void ArtworkCanvas::setMode(int mode)
     }
 }
 
-void ArtworkCanvas::setZoom(int zoom)
+void ArtworkCanvas::setZoom(qreal zoom)
 {
-    const int newZoom = qBound(kMinZoomPercent, zoom, kMaxZoomPercent);
+    const qreal newZoom = qBound(qreal(kMinZoomPercent), zoom, qreal(kMaxZoomPercent));
     if (newZoom != zoomPercent) {
         if (zoomPercent > 0) {
             const qreal oldScale = zoomPercent / 100.0;
@@ -83,6 +146,13 @@ void ArtworkCanvas::setZoom(int zoom)
         update();
     }
 }
+
+// Vue d'ensemble de l'alignement (toutes les tuiles et leurs paires), ni paire isolée ni superposée.
+bool ArtworkCanvas::isPairOverviewShown() const
+{
+    return modeValue == kModePair && !pairOverlayMode && !m_pairIsolated && !m_resultTiles.isEmpty();
+}
+
 QTransform ArtworkCanvas::viewTransform() const
 {
     const qreal scale = zoomPercent / 100.0;
@@ -97,7 +167,7 @@ QTransform ArtworkCanvas::viewTransform() const
 
 QSize ArtworkCanvas::contentSize() const
 {
-    if (modeValue == kModeExport || modeValue == kModeAssembly || modeValue == MODE_SEAM) {
+    if (modeValue == kModeExport || modeValue == MODE_SEAM) {
         if (!m_mosaicFullDimensions.isEmpty())
             return m_mosaicFullDimensions;
         if (!m_mosaicPreview.isNull())
@@ -126,33 +196,6 @@ QSize ArtworkCanvas::contentSize() const
             if (totalW > 0 && totalH > 0)
                 return QSize(totalW, totalH);
         }
-    } else if (modeValue == kModeMasks) {
-        QString firstPath;
-        if (!imagePaths.isEmpty()) {
-            firstPath = imagePaths.first();
-        } else {
-            for (const auto &tile : gridTiles) {
-                if (!tile.path.isEmpty() && !tile.empty) {
-                    firstPath = tile.path;
-                    break;
-                }
-            }
-        }
-        if (!firstPath.isEmpty()) {
-            const QString pyr = FrontendUtils::findPyramidPathForSource(firstPath);
-            const QString pathToRead = !pyr.isEmpty() ? pyr : firstPath;
-            if (QFileInfo::exists(pathToRead)) {
-                IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(pathToRead.toStdString()));
-                int w = 0, h = 0;
-                std::string err;
-                if (reader.getLevelDimensions(0, w, h, err) && w > 0 && h > 0)
-                    return QSize(w, h);
-            }
-            QImageReader qreader(firstPath);
-            const QSize sz = qreader.size();
-            if (sz.isValid() && sz.width() > 0 && sz.height() > 0)
-                return sz;
-        }
     }
 
     if (!imagePaths.isEmpty()) {
@@ -177,7 +220,7 @@ QSize ArtworkCanvas::contentSize() const
 void ArtworkCanvas::fitToWindow()
 {
     m_panOffset = QPointF(0.0, 0.0);
-    int fitZoom = 100;
+    qreal fitZoom = 100.0;
 
     if (modeValue != kModeGrid) {
         const QSize displaySize = contentSize();
@@ -186,7 +229,7 @@ void ArtworkCanvas::fitToWindow()
             const double scaleX = static_cast<double>(target.width()) / displaySize.width();
             const double scaleY = static_cast<double>(target.height()) / displaySize.height();
             const double fitScale = std::min(scaleX, scaleY);
-            fitZoom = qBound(kMinZoomPercent, qRound(fitScale * 100.0), kMaxZoomPercent);
+            fitZoom = qBound(qreal(kMinZoomPercent), fitScale * 100.0, qreal(kMaxZoomPercent));
         }
     } else {
         fitZoom = 100;
@@ -213,10 +256,14 @@ void ArtworkCanvas::setGridState(int rows, int columns,
 }
 
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
-                                     std::function<void(int, int)> cellsSwapped)
+                                     std::function<void(int, int)> cellsSwapped,
+                                     std::function<void(int)> cellDoubleClicked,
+                                     std::function<void()> cellDeleteRequested)
 {
     selectionChangedCallback = std::move(selectionChanged);
     cellsSwappedCallback = std::move(cellsSwapped);
+    cellDoubleClickedCallback = std::move(cellDoubleClicked);
+    cellDeleteRequestedCallback = std::move(cellDeleteRequested);
 }
 
 bool ArtworkCanvas::hasActiveImages() const
@@ -327,9 +374,16 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
 
+    if (modeValue == kModePair && m_pickingPoints && event->button() == Qt::RightButton) {
+        undoLastPickedPoint();
+        event->accept();
+        return;
+    }
+
     if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
         m_panning = true;
         m_lastPanPos = event->pos();
+        m_pressPos = event->pos();
         setCursor(Qt::ClosedHandCursor);
         event->accept();
         return;
@@ -339,6 +393,18 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
 
 void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
+    // Grille : double-clic sur une case pour y mettre (ou remplacer) une tuile.
+    if (modeValue == kModeGrid && event->button() == Qt::LeftButton && cellDoubleClickedCallback) {
+        const int cell = gridCellAt(event->pos());
+        if (cell >= 0) {
+            selectedGridCell = cell;
+            if (selectionChangedCallback)
+                selectionChangedCallback(cell);
+            cellDoubleClickedCallback(cell);
+            event->accept();
+            return;
+        }
+    }
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
         const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
         if (m_cropSelectionRect.isValid() && m_cropSelectionRect.contains(scenePos)) {
@@ -384,6 +450,23 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
         m_panOffset += event->pos() - m_lastPanPos;
         m_lastPanPos = event->pos();
         update();
+        event->accept();
+        return;
+    }
+    if (modeValue == kModePair && m_pickingPoints) {
+        m_hoverScenePos = viewTransform().inverted().map(QPointF(event->pos()));
+        setCursor(Qt::CrossCursor);
+        if (m_pendingPointInA.has_value())
+            update();
+        event->accept();
+        return;
+    }
+    if (isPairOverviewShown()) {   // main au survol d'une paire : on peut la choisir d'un clic
+        const bool overPair = pairAt(viewTransform().inverted().map(QPointF(event->pos()))) >= 0;
+        if (overPair)
+            setCursor(Qt::PointingHandCursor);
+        else
+            unsetCursor();
         event->accept();
         return;
     }
@@ -523,6 +606,20 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
         m_panning = false;
         unsetCursor();
         update();
+        // Clic sans glisser dans la vue Alignement : place un point manuel ou isole la paire cliquée.
+        const bool isClick = (event->pos() - m_pressPos).manhattanLength() < QApplication::startDragDistance();
+        if (isClick && event->button() == Qt::LeftButton) {
+            const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
+            if (modeValue == kModePair && m_pickingPoints) {
+                handlePointPickingClick(scenePos);
+            } else if (isPairOverviewShown()) {
+                const int pairIndex = pairAt(scenePos);
+                if (pairIndex >= 0) {
+                    setPairIsolated(true);
+                    emit pairClicked(pairIndex);
+                }
+            }
+        }
         event->accept();
         return;
     }
@@ -550,7 +647,7 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
     }
 
     const qreal factor = (delta > 0) ? kZoomWheelFactor : (1.0 / kZoomWheelFactor);
-    const int newZoom = qBound(kMinZoomPercent, qRound(zoomPercent * factor), kMaxZoomPercent);
+    const qreal newZoom = qBound(qreal(kMinZoomPercent), zoomPercent * factor, qreal(kMaxZoomPercent));
     if (newZoom != zoomPercent) {
         const qreal oldScale = zoomPercent / 100.0;
         const qreal newScale = newZoom / 100.0;
@@ -566,6 +663,27 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 
 void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
 {
+    // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
+    if (modeValue == kModeGrid && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
+            && cellDeleteRequestedCallback) {
+        cellDeleteRequestedCallback();
+        event->accept();
+        return;
+    }
+    if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
+        if (m_pickingPoints) {
+            stopPointPicking();
+            emit pointPickingCancelled();
+            event->accept();
+            return;
+        }
+        if (pairOverlayMode || m_pairIsolated) {
+            setPairOverlayMode(false);
+            setPairIsolated(false);
+            event->accept();
+            return;
+        }
+    }
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
         if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
             applyCrop();
@@ -609,10 +727,24 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     };
 
     if (modeValue == kModeExport) {
+        // Calques superposés (onglet Calques), sauf si la mosaïque fusionnée est demandée ou pendant un recadrage,
+        // qui s'applique toujours à la mosaïque fusionnée.
+        const bool cropping = m_activeTool == kCropTool || m_isCropped;
+        if (!fusedMosaicVisible && !cropping) {
+            beginViewTransform();
+            const bool layersDrawn = drawAssemblyLayers(p);
+            p.restore();
+            if (layersDrawn) {
+                p.setPen(QColor("#dddddd"));
+                p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
+                           FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
+                return;
+            }
+        }
         if (!m_mosaicPreview.isNull() || !m_mosaicFilePath.isEmpty()) {
             const QRect displayedRect = mosaicDisplayedRect();
             beginViewTransform();
-            drawMosaicPreview(p, false);
+            drawMosaicPreview(p, seamVisible && !cropping);
 
             // Surcouche interactive de recadrage si l'outil est sélectionné
             if (m_activeTool == kCropTool) {
@@ -622,7 +754,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
             p.setPen(QColor("#dddddd"));
             p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                       QString::number(zoomPercent) + QStringLiteral(" %"));
+                       FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
             return;
         }
 
@@ -636,24 +768,23 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         return;
     }
 
-    // Assemblage et Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
-    if (modeValue == kModeAssembly || modeValue == MODE_SEAM) {
-        beginViewTransform();
-        const bool layersDrawn = modeValue == kModeAssembly && !fusedMosaicVisible && drawAssemblyLayers(p);
-        const bool drawn = layersDrawn || drawMosaicPreview(p, modeValue == MODE_SEAM || seamVisible);
-        p.restore();
-        if (drawn) {
-            p.setPen(QColor("#dddddd"));
-            p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                       QString::number(zoomPercent) + QStringLiteral(" %"));
-            return;
-        }
-    }
     if (!hasActiveImages()) {
         drawEmptyState(p);
         return;
     }
 
+    // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
+    if (modeValue == MODE_SEAM) {
+        beginViewTransform();
+        const bool drawn = drawMosaicPreview(p, true);
+        p.restore();
+        if (drawn) {
+            p.setPen(QColor("#dddddd"));
+            p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
+                       FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
+            return;
+        }
+    }
     if (modeValue == MODE_SEAM) {
         drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
@@ -665,7 +796,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         p.restore();
         p.setPen(QColor("#dddddd"));
         p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                   QString::number(zoomPercent) + QStringLiteral(" %"));
+                   FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
         return;
     }
 
@@ -675,7 +806,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         p.restore();
         p.setPen(QColor("#dddddd"));
         p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                   QString::number(zoomPercent) + QStringLiteral(" %"));
+                   FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
         return;
     }
 
@@ -693,38 +824,10 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     else
         drawPainting(p, firstImageRect);
 
-    if (modeValue == kModeMasks && maskVisible) {
-        QPainterPath maskPath;
-        maskPath.moveTo(x0 + imageW * 0.10, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0);
-        maskPath.lineTo(x0 + imageW * 0.98, y0 + imageH * 0.06);
-        maskPath.lineTo(x0 + imageW * 0.12, y0 + imageH * 0.10);
-        maskPath.closeSubpath();
-        p.fillPath(maskPath, QColor(185, 39, 36, 150));
-        p.setPen(QPen(QColor("#ef5149"), 2));
-        p.drawPath(maskPath);
-        p.setPen(QColor("#eeeeee"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("Masque d'exclusion : proposition"));
-    } else if (modeValue == kModeAssembly) {
-        // Pas encore de mosaïque calculée : la première tuile, sans couture ni erreur simulées.
-        if (comparison) {
-            p.setPen(QPen(QColor("#f0cf36"), 2));
-            p.drawLine(x0 + imageW / 2, y0, x0 + imageW / 2, y0 + imageH);
-            p.fillRect(QRect(x0, y0, imageW / 2, imageH), QColor(225, 188, 40, 30));
-        }
-        p.setPen(QPen(QColor("#e4ca37"), 1));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(QRect(x0, y0, imageW, imageH));
-        p.setPen(QColor("#dddddd"));
-        p.drawText(QRect(x0, y0 - 24, imageW, 20), Qt::AlignLeft,
-                   tr("La mosaïque s'affichera ici après l'assemblage."));
-    }
-
     p.restore();
     p.setPen(QColor("#dddddd"));
     p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-               QString::number(zoomPercent) + QStringLiteral(" %"));
+               FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
 }
 
 void ArtworkCanvas::setSeamVisible(bool visible)
@@ -749,9 +852,66 @@ void ArtworkCanvas::setPairOverlayMode(bool enabled)
         pairOverlayMode = enabled;
         if (modeValue == kModePair)
             fitToWindow();
-        else
+        else {
+            zoomPercent = 100;
+            m_panOffset = QPointF(0.0, 0.0);
+            emit zoomChanged(100);
             update();
+        }
+        emit pairViewModeChanged();
     }
+}
+
+void ArtworkCanvas::setPairIsolated(bool isolated)
+{
+    if (m_pairIsolated != isolated) {
+        m_pairIsolated = isolated;
+        zoomPercent = 100;
+        m_panOffset = QPointF(0.0, 0.0);
+        emit zoomChanged(100);
+        emit pairViewModeChanged();
+        update();
+    }
+}
+
+void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
+                                      const QVector<QPointF> &initialPointsB)
+{
+    m_pickingPoints = true;
+    m_pendingPointInA.reset();
+    const int count = static_cast<int>(qMin(initialPointsA.size(), initialPointsB.size()));
+    m_manualPointsA = initialPointsA.mid(0, count);
+    m_manualPointsB = initialPointsB.mid(0, count);
+    setPairOverlayMode(false);
+    setPairIsolated(true);
+    emit manualPointsChanged();
+    update();
+}
+
+void ArtworkCanvas::undoLastPickedPoint()
+{
+    if (m_pendingPointInA.has_value()) {
+        m_pendingPointInA.reset();
+    } else if (!m_manualPointsA.isEmpty() && !m_manualPointsB.isEmpty()) {
+        m_manualPointsA.removeLast();
+        m_manualPointsB.removeLast();
+    }
+    emit manualPointsChanged();
+    update();
+}
+
+void ArtworkCanvas::stopPointPicking()
+{
+    if (!m_pickingPoints && !m_pendingPointInA.has_value()
+        && m_manualPointsA.isEmpty() && m_manualPointsB.isEmpty()) {
+        return;
+    }
+    m_pickingPoints = false;
+    m_pendingPointInA.reset();
+    m_manualPointsA.clear();
+    m_manualPointsB.clear();
+    unsetCursor();
+    update();
 }
 
 void ArtworkCanvas::setMosaicPreview(const QImage &image) {
@@ -760,9 +920,10 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
     m_isCropped = false;
     m_cropNormalizedRect = QRectF(0, 0, 1, 1);
     m_cropSelectionRect = QRect();
-    if (m_mosaicFullDimensions.isEmpty() && !image.isNull()) {
+    if (!image.isNull() && m_mosaicFullDimensions.isEmpty())
         m_mosaicFullDimensions = image.size();
-    }
+    else if (image.isNull() && m_mosaicFilePath.isEmpty())
+        m_mosaicFullDimensions = QSize();
     if (!image.isNull()) {
         fitToWindow();
     } else {
@@ -772,7 +933,13 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
 
 void ArtworkCanvas::setMosaicFilePath(const QString &path)
 {
+    if (m_mosaicFilePath != path) {
+        m_imageCache.clear();
+        m_failedPreviewKey.clear();
+        m_failedViewportKey.clear();
+    }
     m_mosaicFilePath = path;
+    m_mosaicFullDimensions = m_originalMosaicPreview.size();
     if (!path.isEmpty() && QFileInfo::exists(path)) {
         IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(path.toStdString()));
         int w = 0;
@@ -785,16 +952,19 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
         const QString pyr = FrontendUtils::findPyramidPathForSource(path);
         if (pyr.isEmpty() || pyr == path) {
             if (reader.getLevelCount() <= 1) {
-                (void)QtConcurrent::run([path, this]() {
+                auto *watcher = new QFutureWatcher<bool>(this);
+                connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher]() {
+                    if (watcher->result())
+                        update();
+                    watcher->deleteLater();
+                });
+                watcher->setFuture(QtConcurrent::run([path]() {
                     const std::filesystem::path src = IONs::pathFromUtf8(path.toStdString());
                     const std::filesystem::path cacheDir = IONs::pyramidCacheDirectory(src.parent_path());
                     IONs::PyramidCacheEntry entry;
                     std::string prepErr;
-                    if (IONs::preparePyramidCache(src, cacheDir, entry, prepErr)) {
-                        // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
-                        QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
-                    }
-                });
+                    return IONs::preparePyramidCache(src, cacheDir, entry, prepErr);
+                }));
             }
         }
     } else if (m_mosaicPreview.isNull()) {

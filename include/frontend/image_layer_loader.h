@@ -6,25 +6,24 @@
 
 #include <QVector>
 
+#include <functional>
 #include <vector>
 
 namespace DataNs {
-    struct TilePositionData;
+struct TilePositionData;
 }
 
-// Charge un niveau TIFF. La position, en pixels pleine résolution, doit avoir le même identifiant que la tuile.
-// Renvoie une couche vide avec un avertissement si la rotation est non nulle.
-// Lève une exception si le niveau, l'association, la lecture ou la conversion est invalide.
-ImageLayer loadLowResolutionLayer(
-    const DataNs::TileClass& tile,
-    const DataNs::TilePositionData& position,
-    int level = 3);
+// shrink, dans ]0, 1] : réduction des pixels lus, appliquée avant leur conversion en QImage pour ne jamais garder en
+// mémoire l'image à la taille du niveau. worldRect, lui, ne dépend pas de shrink.
+ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
+                                  const DataNs::TilePositionData& position,
+                                  int level = 3,
+                                  double shrink = 1.0);
 
-// Associe les tuiles et positions par identifiant, puis charge les couches dans l'ordre des tuiles.
-// Lève une exception si les identifiants ne correspondent pas un à un ou si une lecture échoue.
-// Les tuiles en rotation sont omises du rendu mais comptent dans les limites de la mosaïque.
-QVector<ImageLayer> buildImageLayers(
-    const DataNs::TileList& tiles,
-    const std::vector<DataNs::TilePositionData>& positions,
-    int level = 3,
-    QRectF* bounds = nullptr);
+// stopRequested, s'il est donné, est consulté avant chaque tuile : dès qu'il renvoie vrai, le chargement s'arrête et
+// aucun calque n'est rendu (bounds vide).
+QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
+                                     const std::vector<DataNs::TilePositionData>& positions,
+                                     int level = 3,
+                                     QRectF* bounds = nullptr,
+                                     const std::function<bool()>& stopRequested = {});

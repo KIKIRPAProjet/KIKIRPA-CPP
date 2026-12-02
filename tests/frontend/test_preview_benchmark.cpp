@@ -3,6 +3,7 @@
 #include "artworkcanvas.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include <opencv2/imgproc.hpp>
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -14,6 +15,7 @@
 #include <QDir>
 #include <QApplication>
 #include <QMouseEvent>
+#include <QPointingDevice>
 
 #include <chrono>
 #include <filesystem>
@@ -50,7 +52,14 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
         }
     }
 
-    ASSERT_TRUE(IONs::writeImage(rawTiffPath, testImage));
+    // Les deux écritures n'ont pas la même convention : writeImage passe par cv::imwrite, qui échange les
+    // canaux (il attend du BGR et écrit du RGB), tandis que createPyramidalTiledTiff écrit la matrice telle
+    // quelle et la déclare RGB. Sans cette conversion, les deux fichiers portaient des pixels différents et
+    // les deux aperçus n'étaient pas comparables — ce qui ôte son sens à un banc d'essai « même image, deux
+    // méthodes ».
+    cv::Mat bgrForImwrite;
+    cv::cvtColor(testImage, bgrForImwrite, cv::COLOR_RGB2BGR);
+    ASSERT_TRUE(IONs::writeImage(rawTiffPath, bgrForImwrite));
 
     std::string errorMessage;
     ASSERT_TRUE(IONs::createPyramidalTiledTiff(testImage, pyramidTiffPath, errorMessage)) << errorMessage;
@@ -81,7 +90,9 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
     for (int i = 0; i < ITERATIONS; ++i) {
         QElapsedTimer timer;
         timer.start();
-        pyramidPreview = FrontendUtils::readPyramidalPreview(pyramidPathQt, PREVIEW_SIZE);
+        // Le chemin de la source est passé aussi : le lecteur de tuile y cherche le niveau 0 quand le cache ne
+        // le contient pas. Ici la pyramide est écrite en entier, donc tout vient d'elle.
+        pyramidPreview = FrontendUtils::readPyramidalPreview(rawPathQt, pyramidPathQt, PREVIEW_SIZE);
         totalPyramidTimeMs += timer.elapsed();
     }
     const double avgPyramidMs = static_cast<double>(totalPyramidTimeMs) / ITERATIONS;
@@ -107,8 +118,9 @@ TEST(PreviewBenchmark, CompareRawTiffVsPyramidalTiff) {
     fs::remove_all(tempDir, ec);
 }
 
-// L'aperçu retrouve la pyramide d'une image par le cache partagé avec l'import (core/io/pyramid_cache.h) :
-// photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus l'ancienne.
+// L'aperçu retrouve la pyramide d'une image par le cache du projet ouvert, partagé avec l'import
+// (core/io/pyramid_cache.h) : photo.tif et photo.tiff ont chacune la leur, et une source remplacée n'utilise plus
+// l'ancienne.
 TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     const fs::path tempDir = fs::temp_directory_path() / "kikirpa_find_pyramid_test";
     std::error_code ec;
@@ -116,7 +128,8 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::create_directories(tempDir);
     const fs::path sourceTif = tempDir / "photo.tif";
     const fs::path sourceTiff = tempDir / "photo.tiff";
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir);
+    FrontendUtils::setProjectCacheDirectory(tempDir / "cache");
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(tempDir / "cache");
 
     const cv::Mat dummy(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
     ASSERT_TRUE(IONs::writeImage(sourceTif, dummy));
@@ -141,17 +154,28 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::last_write_time(sourceTif, fs::last_write_time(tifEntry.pyramidPath) - std::chrono::hours(24));
     EXPECT_TRUE(FrontendUtils::findPyramidPathForSource(toQt(sourceTif)).isEmpty());
 
+    FrontendUtils::setProjectCacheDirectory({});
     fs::remove_all(tempDir, ec);
 }
 
 void ensureQApplication() {
+    static QApplication *app = nullptr;
     if (!QApplication::instance()) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
         static int argc = 1;
         static char appName[] = "test_preview_benchmark";
         static char* argv[] = {appName, nullptr};
-        static QApplication app(argc, argv);
+        // Keep Qt's offscreen platform alive until process exit after synthetic widget events.
+        app = new QApplication(argc, argv);
     }
+}
+
+void sendMouseEvent(QWidget &widget, QEvent::Type type, const QPointF &position,
+                    Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, position, position, widget.mapToGlobal(position.toPoint()),
+                      button, buttons, Qt::NoModifier, QPointingDevice::primaryPointingDevice());
+    QApplication::sendEvent(&widget, &event);
 }
 
 TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
@@ -164,6 +188,8 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     EXPECT_EQ(canvas.zoom(), 100);
     canvas.setZoom(250);
     EXPECT_EQ(canvas.zoom(), 250);
+    canvas.setZoom(33.25);
+    EXPECT_DOUBLE_EQ(canvas.zoom(), 33.25);
     // Dézoom minimal (1%)
     canvas.setZoom(1);
     EXPECT_EQ(canvas.zoom(), 1);
@@ -173,9 +199,10 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     // 2. Mode Image finale : vérification du zoom 100% = 1 pixel image pour 1 pixel écran
     const QImage testMosaic(2000, 1000, QImage::Format_RGB888);
     canvas.setMosaicPreview(testMosaic);
-    canvas.setMode(6); // kModeExport
+    canvas.setMode(FrontendUtils::kModeExport);
 
     // Après fitToWindow(), le zoom s'adapte pour tenir dans la fenêtre de 800x600
+    EXPECT_NEAR(canvas.zoom(), 37.6, 1e-10);
     EXPECT_LT(canvas.zoom(), 100);
 
     // Au zoom 100%, la taille de l'image correspond exactement à la taille réelle de l'image (1:1)
@@ -198,7 +225,6 @@ TEST(ArtworkCanvasZoomTest, GridPanOnLeftClickHoldAndRelease) {
     tiles[0].path = QStringLiteral("dummy1.tif");
     tiles[1].path = QStringLiteral("dummy2.tif");
     canvas.setGridState(2, 2, tiles, 0);
-
     // Vérification du glisser-déposer de tuiles (survol et échange)
     int swappedFrom = -1;
     int swappedTo = -1;
@@ -208,28 +234,21 @@ TEST(ArtworkCanvasZoomTest, GridPanOnLeftClickHoldAndRelease) {
     });
 
     // Clic et glisser sur une tuile
-    QMouseEvent pressTile(QEvent::MouseButtonPress, QPointF(200, 200), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &pressTile);
-    QMouseEvent moveTile(QEvent::MouseMove, QPointF(400, 200), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &moveTile);
-    QMouseEvent releaseTile(QEvent::MouseButtonRelease, QPointF(400, 200), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &releaseTile);
+    sendMouseEvent(canvas, QEvent::MouseButtonPress, QPointF(200, 200), Qt::LeftButton, Qt::LeftButton);
+    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(400, 200), Qt::NoButton, Qt::LeftButton);
+    sendMouseEvent(canvas, QEvent::MouseButtonRelease, QPointF(400, 200), Qt::LeftButton, Qt::NoButton);
 
     // 1. Clic gauche enfoncé sur le fond hors tuile (par ex. (10, 10) dans la marge)
-    QMouseEvent press(QEvent::MouseButtonPress, QPointF(10, 10), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &press);
+    sendMouseEvent(canvas, QEvent::MouseButtonPress, QPointF(10, 10), Qt::LeftButton, Qt::LeftButton);
 
     // 2. Déplacement avec clic gauche maintenu sur le fond
-    QMouseEvent moveWhileHeld(QEvent::MouseMove, QPointF(50, 30), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &moveWhileHeld);
+    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(50, 30), Qt::NoButton, Qt::LeftButton);
 
     // 3. Relâchement du clic gauche (MouseButtonRelease) : doit quitter immédiatement le panning
-    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(50, 30), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &release);
+    sendMouseEvent(canvas, QEvent::MouseButtonRelease, QPointF(50, 30), Qt::LeftButton, Qt::NoButton);
 
     // 4. Déplacement de la souris sans bouton enfoncé : ne doit PLUS modifier la vue
-    QMouseEvent moveAfterRelease(QEvent::MouseMove, QPointF(80, 80), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(&canvas, &moveAfterRelease);
+    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(80, 80), Qt::NoButton, Qt::NoButton);
 }
 
 TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
@@ -247,12 +266,12 @@ TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
     const QString pyramidPathQt = QString::fromStdString(IONs::pathToUtf8(pyramidPath));
 
     // Dézoom : vignette petite (128x96)
-    const QImage lowRes = FrontendUtils::readPyramidalPreview(pyramidPathQt, QSize(128, 128));
+    const QImage lowRes = FrontendUtils::readPyramidalPreview(QString(), pyramidPathQt, QSize(128, 128));
     EXPECT_FALSE(lowRes.isNull());
     EXPECT_LE(lowRes.width(), 128);
 
     // Zoom avant : grande vignette (2000x1500)
-    const QImage highRes = FrontendUtils::readPyramidalPreview(pyramidPathQt, QSize(2000, 2000));
+    const QImage highRes = FrontendUtils::readPyramidalPreview(QString(), pyramidPathQt, QSize(2000, 2000));
     EXPECT_FALSE(highRes.isNull());
     EXPECT_EQ(highRes.width(), 2000);
     EXPECT_EQ(highRes.height(), 1500);

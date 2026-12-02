@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QVBoxLayout>
+#include <QFrame>
 
 TopToolbars::TopToolbars(MainWindow *mainWindow, ProjectGrid * /*projectGrid*/, PipelineRunnerClass *pipelineRunner, QWidget *parent)
     : QWidget(parent), m_mainWindow(mainWindow), m_pipelineRunner(pipelineRunner)
@@ -29,11 +30,8 @@ TopToolbars::TopToolbars(MainWindow *mainWindow, ProjectGrid * /*projectGrid*/, 
         connect(m_pipelineRunner, &PipelineRunnerClass::runCancelled, this, &TopToolbars::updateRunButtonState);
         connect(m_pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this, &TopToolbars::updateRunButtonState);
 
-        // Affiche le bouton d'export dès que la mosaïque finale est prête.
-        connect(m_pipelineRunner, &PipelineRunnerClass::mosaicReady, this, [this]() {
-            setExportVisible(true);
-        });
         // Masque le bouton dès le démarrage d'un nouveau calcul pour éviter d'exporter un résultat obsolète.
+        // L'affichage du bouton à l'arrivée de mosaicReady est géré par MainWindow après vérification de péremption.
         connect(m_pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
             setExportVisible(false);
         });
@@ -42,15 +40,19 @@ TopToolbars::TopToolbars(MainWindow *mainWindow, ProjectGrid * /*projectGrid*/, 
 
 void TopToolbars::createModeButtons(QWidget *stages, QHBoxLayout *stageLayout)
 {
-    auto *modeGroup = new QButtonGroup(stages);
-    modeGroup->setExclusive(true);
+    m_modeGroup = new QButtonGroup(stages);
+    m_modeGroup->setExclusive(true);
 
     for (int i = 0; i < FrontendUtils::MODE_NAMES.size(); ++i) {
         const QString label = QStringLiteral("%1   %2").arg(i + 1).arg(FrontendUtils::MODE_NAMES.at(i));
         auto *button = FrontendUtils::makeButton(label, stages);
         button->setCheckable(true);
         button->setObjectName(QStringLiteral("mode%1").arg(i));
-        modeGroup->addButton(button, i);
+
+        // Seul le mode 0 (1 Projet) est actif au démarrage
+        button->setEnabled(i == 0);
+
+        m_modeGroup->addButton(button, i);
         stageLayout->addWidget(button);
         connect(button, &QPushButton::clicked, this, [this, i]() { m_mainWindow->setMode(i); });
     }
@@ -72,7 +74,7 @@ void TopToolbars::createActionButtons(QWidget *stages, QHBoxLayout *stageLayout)
         if (m_pipelineRunner) m_pipelineRunner->cancelRun();
     });
 
-    auto* saveButton = FrontendUtils::makeButton(tr("Enregistrer"), stages);
+    auto *saveButton = FrontendUtils::makeButton(tr("Enregistrer"), stages);
     saveButton->setObjectName(QStringLiteral("saveProjectButton"));
     saveButton->setToolTip(tr("Enregistrer le projet (Ctrl+S)"));
     stageLayout->addWidget(saveButton);
@@ -95,18 +97,6 @@ void TopToolbars::createModesBar()
     stageLayout->setSpacing(4);
 
     createModeButtons(stages, stageLayout);
-
-    auto *prevPairBtn = FrontendUtils::makeButton(tr("Précédente"), stages);
-    prevPairBtn->setObjectName(QStringLiteral("prevPairButton"));
-    prevPairBtn->setVisible(false);
-    stageLayout->addWidget(prevPairBtn);
-    connect(prevPairBtn, &QPushButton::clicked, this, &TopToolbars::previousPairRequested);
-
-    auto *nextDubiousBtn = FrontendUtils::makeButton(tr("Douteuse suivante"), stages);
-    nextDubiousBtn->setObjectName(QStringLiteral("nextDubiousButton"));
-    nextDubiousBtn->setVisible(false);
-    stageLayout->addWidget(nextDubiousBtn);
-    connect(nextDubiousBtn, &QPushButton::clicked, this, &TopToolbars::nextDubiousPairRequested);
 
     stageLayout->addStretch();
     createActionButtons(stages, stageLayout);
@@ -155,17 +145,25 @@ void TopToolbars::createOptionsBar()
 {
     QWidget *modeOptions = new QWidget(this);
     auto *optionsLayout = new QHBoxLayout(modeOptions);
-    optionsLayout->setContentsMargins(10, 3, 10, 3);
+    optionsLayout->setContentsMargins(12, 5, 12, 5);
 
     auto *modeLabel = new QLabel(tr("Calques : mosaïque, tuiles, coutures, erreur d'alignement"));
     modeLabel->setObjectName(QStringLiteral("modeDescription"));
+    modeLabel->setStyleSheet(QStringLiteral("font-size:13px; font-weight:500; color:#e0e0e0;"));
     optionsLayout->addWidget(modeLabel);
     optionsLayout->addStretch();
 
     static_cast<QVBoxLayout *>(layout())->addWidget(modeOptions);
+
+    auto *separator = new QFrame(this);
+    separator->setFrameShape(QFrame::HLine);
+    separator->setFrameShadow(QFrame::Plain);
+    separator->setFixedHeight(3);
+    separator->setStyleSheet(QStringLiteral("background-color:#202020; border:none;"));
+    static_cast<QVBoxLayout *>(layout())->addWidget(separator);
 }
 
-void TopToolbars::updateTitle(const QString &/*projectName*/, const QString &/*modality*/)
+void TopToolbars::updateTitle(const QString &/*projectName*/)
 {
     // Conservé vide : le nom du projet est directement affiché dans la barre de titre de la fenêtre.
 }
@@ -179,14 +177,49 @@ void TopToolbars::setExportVisible(bool visible)
 
 void TopToolbars::updateDubiousState(int dubiousCount)
 {
-    if (auto *alignBtn = findChild<QPushButton *>(QStringLiteral("mode3"))) {
+    if (auto *alignBtn = findChild<QPushButton *>(QStringLiteral("mode2"))) {
         if (dubiousCount > 0) {
-            alignBtn->setText(QStringLiteral("4   %1 (! %2)").arg(FrontendUtils::MODE_NAMES.at(3)).arg(dubiousCount));
+            alignBtn->setText(QStringLiteral("3   %1 (! %2)").arg(FrontendUtils::MODE_NAMES.at(2)).arg(dubiousCount));
         } else {
-            alignBtn->setText(QStringLiteral("4   %1").arg(FrontendUtils::MODE_NAMES.at(3)));
+            alignBtn->setText(QStringLiteral("3   %1").arg(FrontendUtils::MODE_NAMES.at(2)));
         }
     }
-    if (auto *nextDubiousBtn = findChild<QPushButton *>(QStringLiteral("nextDubiousButton"))) {
-        nextDubiousBtn->setEnabled(dubiousCount > 0);
+}
+
+void TopToolbars::setModeEnabled(int modeIndex, bool enabled)
+{
+    if (!m_modeGroup) {
+        return;
+    }
+    if (QAbstractButton *button = m_modeGroup->button(modeIndex)) {
+        button->setEnabled(enabled);
+        if (enabled) {
+            button->setToolTip(tr("Afficher la vue %1").arg(FrontendUtils::MODE_NAMES.at(modeIndex)));
+        } else {
+            button->setToolTip(QString());
+        }
+    }
+}
+
+bool TopToolbars::isModeEnabled(int modeIndex) const
+{
+    if (!m_modeGroup) {
+        return false;
+    }
+    if (QAbstractButton *button = m_modeGroup->button(modeIndex)) {
+        return button->isEnabled();
+    }
+    return false;
+}
+
+void TopToolbars::resetModesAvailability()
+{
+    if (!m_modeGroup) {
+        return;
+    }
+    for (QAbstractButton *button : m_modeGroup->buttons()) {
+        const int modeIndex = m_modeGroup->id(button);
+        button->setEnabled(modeIndex == 0);
+        button->setToolTip(QString());
     }
 }

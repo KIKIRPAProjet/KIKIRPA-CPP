@@ -120,6 +120,7 @@ namespace PipelineNs {
 
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
+    // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
     bool PipelineClass::run(const Logger& log) {
         const size_t stepCount = steps.size();
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
@@ -143,6 +144,8 @@ namespace PipelineNs {
             for (const ConfigNs::DataSlot& outputSlot : steps[stepIndex]->getConfigJson().get<ConfigNs::StepConfig>().outputs)
                 latestOutputByKey[outputSlot.key] = {stepIndex, outputSlot.dataType};
         try {
+            for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex)
+                checkpoint.loadResult(stepIndex, *steps[stepIndex]);
             for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
@@ -182,8 +185,11 @@ namespace PipelineNs {
 
             // Step réussi : on sauvegarde ses sorties PUIS on le déclare fait, jamais l'inverse.
             std::string failureReason;
-            if (checkpoint.enabled() && !checkpoint.save(stepIndex, *step, dataStore, failureReason))
-                report(log, messagePrefix + " warning: checkpoint incomplete (" + failureReason + "), this step will be redone on resume", false);
+            if (checkpoint.enabled() && !checkpoint.save(stepIndex, *step, dataStore, failureReason)) {
+                std::string warning = messagePrefix;
+                warning.append(" warning: checkpoint incomplete (").append(failureReason).append("), this step will be redone on resume");
+                report(log, warning, false);
+            }
             runState.completedSteps.push_back(stepName(*step));
             saveScript(log);
             report(log, messagePrefix + " OK " + step->getResult().dump(), false);

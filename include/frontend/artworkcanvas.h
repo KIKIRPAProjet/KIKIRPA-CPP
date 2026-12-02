@@ -11,12 +11,14 @@
 #include <QWidget>
 #include <QImage>
 #include <QCache>
+#include <QFutureWatcher>
 #include <QPoint>
 #include <QPointF>
 #include <QTransform>
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 class QKeyEvent;
 class QMouseEvent;
@@ -25,7 +27,7 @@ class QPainter;
 class QWheelEvent;
 
 /**
- * Zone d'affichage centrale : œuvre, grille de tuiles, paire, masque et couture.
+ * Zone d'affichage centrale : œuvre, grille de tuiles, paire, couture et image finale.
  * L'implémentation est répartie entre artworkcanvas.cpp (événements, paintEvent)
  * et artworkcanvas_draw.cpp (fonctions de dessin).
  */
@@ -37,8 +39,8 @@ public:
     explicit ArtworkCanvas(QWidget *parent = nullptr);
 
     void setMode(int mode);
-    void setZoom(int zoom);
-    int zoom() const { return zoomPercent; }
+    void setZoom(qreal zoom);
+    qreal zoom() const { return zoomPercent; }
     void fitToWindow();
     void resetView();
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
@@ -49,7 +51,7 @@ public:
         update();
     }
 
-    // Facteur de rendu commun aux couches TIFF en mode Assemblage.
+    // Facteur de rendu commun aux couches TIFF en mode Image finale.
     void setGlobalImageLayerOpacity(qreal opacity)
     {
         globalImageLayerOpacity = qBound(qreal(0), opacity, qreal(1));
@@ -92,11 +94,11 @@ public:
     void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
                       int selectedCell);
     void setGridCallbacks(std::function<void(int)> selectionChanged,
-                          std::function<void(int, int)> cellsSwapped);
+                          std::function<void(int, int)> cellsSwapped,
+                          std::function<void(int)> cellDoubleClicked = nullptr,
+                          std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
-    void toggleMask() { maskVisible = !maskVisible; update(); }
-    void setMaskVisible(bool visible) { maskVisible = visible; update(); }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
     void setMosaicFilePath(const QString &path);
@@ -106,21 +108,37 @@ public:
     // Retourne l'aperçu actuel de la mosaïque (recadré ou original).
     const QImage &mosaicPreview() const { return m_mosaicPreview; }
     QRect mosaicDisplayedRect() const;
-    // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Assemblage et Ligne de couture.
+    // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Ligne de couture et Image finale.
     void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
-    void setAlignmentOverview(const QVector<ResultTile> &tiles, const QVector<FrontendUtils::PairAlignmentInfo> &pairs)
+    void setAlignmentOverview(const QVector<ResultTile> &tiles, const QVector<FrontendUtils::PairAlignmentInfo> &pairs,
+                              bool preserveViewState = false)
     {
+        if (!preserveViewState) {
+            stopPointPicking();
+            setPairOverlayMode(false);
+            setPairIsolated(false);
+        }
         m_resultTiles = tiles;
         m_allPairs = pairs;
-        if (modeValue == 3)
+        if (modeValue == FrontendUtils::kModePair)
             fitToWindow();
         else
             update();
     }
-    void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture dans les modes Assemblage et Export
+    void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
     void setPairOverlayMode(bool enabled); //superposer les deux tuiles (différence) en vue Paire
+    void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
+    bool isPairIsolated() const { return m_pairIsolated; }
+    bool isPairOverlayMode() const { return pairOverlayMode; }
+    void startPointPicking(const QVector<QPointF> &initialPointsA = {}, const QVector<QPointF> &initialPointsB = {});
+    void undoLastPickedPoint();
+    void stopPointPicking();
+    bool isPickingPoints() const { return m_pickingPoints; }
+    const QVector<QPointF> &pickedPointsInA() const { return m_manualPointsA; }
+    const QVector<QPointF> &pickedPointsInB() const { return m_manualPointsB; }
+    bool hasPendingPointInA() const { return m_pendingPointInA.has_value(); }
     void setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair);
 
     // Active un outil de dessin ou d'édition (par exemple l'outil de recadrage).
@@ -149,11 +167,23 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
-    void setImagePaths(const QStringList &paths) { imagePaths = paths; m_imageCache.clear(); update(); }
+    void setImagePaths(const QStringList &paths)
+    {
+        imagePaths = paths;
+        m_imageCache.clear();
+        m_failedPreviewKey.clear();
+        m_failedViewportKey.clear();
+        update();
+    }
 
     signals:
-        void zoomChanged(int zoomPercent);
+        void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
+        // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
+        void pairClicked(int pairIndex);
+        void pairViewModeChanged();
+        void manualPointsChanged();
+        void pointPickingCancelled();
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -170,22 +200,30 @@ private:
     void drawEmptyState(QPainter &p);
     void drawGrid(QPainter &p);
     void drawPainting(QPainter &p, const QRect &r);
-    void drawPhoto(QPainter &p, const QRect &r, const QString &path,
-                   int rotation = 0, bool flipped = false);
+    void drawPhoto(QPainter &p, const QRect &r, const QString &path);
     bool drawAssemblyLayers(QPainter &p);
+    // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
+    void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
     // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
     void drawTilesOverview(QPainter &p);
+    void drawFocusedPair(QPainter &p);
     void drawSuperposedPair(QPainter &p);
+    void drawManualPickingOverlay(QPainter &p, const QRectF &rectA, double scaleA,
+                                  const QRectF &rectB, double scaleB);
+    bool handlePointPickingClick(const QPointF &scenePos);
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
     QSize contentSize() const;
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
+    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
+    void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
+                         qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
 
     enum class CropHandle : std::uint8_t {
@@ -203,8 +241,8 @@ private:
 
     CropHandle hitTestCropHandle(const QPoint &pos) const;
 
-    int modeValue = 4;
-    int zoomPercent = 100;
+    int modeValue = FrontendUtils::kModePair;
+    qreal zoomPercent = 100.0;
     QStringList imagePaths;
     QVector<ImageLayer> imageLayers;
     QRectF imageLayerBounds;
@@ -214,12 +252,13 @@ private:
     QVector<QRect> gridCellRects;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
+    std::function<void(int)> cellDoubleClickedCallback;
+    std::function<void()> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;
     int dragStartCell = -1;
     int dragTargetCell = -1;
-    bool maskVisible = true;
     bool comparison = false;
     QImage m_mosaicPreview;
     QString m_mosaicFilePath;
@@ -230,6 +269,12 @@ private:
     bool seamVisible = true;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
+    bool m_pairIsolated = false;
+    bool m_pickingPoints = false;
+    std::optional<QPointF> m_pendingPointInA;
+    QPointF m_hoverScenePos;
+    QVector<QPointF> m_manualPointsA;
+    QVector<QPointF> m_manualPointsB;
     FrontendUtils::PairAlignmentInfo currentPair;
 
     QPointF m_panOffset;
@@ -239,9 +284,19 @@ private:
     int m_clickedGridCell = -1;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
+    QFutureWatcher<QImage> *m_previewWatcher = nullptr;
+    QString m_pendingPreviewKey;
+    QString m_failedPreviewKey;
+    QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
+    QString m_pendingViewportKey;
+    QString m_failedViewportKey;
 
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
     QTransform viewTransform() const;
+    // Paire de la vue d'ensemble sous ce point du repère non zoomé, -1 si aucune (artworkcanvas_draw.cpp).
+    int pairAt(const QPointF &scenePos) const;
+    bool isPairOverviewShown() const;
+    QPoint m_pressPos;   // pour distinguer un clic d'un glisser (déplacement de la vue)
     int m_activeTool = -1;
     QImage m_originalMosaicPreview;
     bool m_isCropping = false;
