@@ -188,6 +188,8 @@ void MainWindow::setupProjectGridConnections()
             markProjectModified();
         refreshProjectInfo();
     });
+    connect(projectGrid, &ProjectGrid::pyramidCacheUpdated,
+            this, &MainWindow::refreshProjectInfo);
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
         if (!switchingProject)
             invalidatePipelineResults();

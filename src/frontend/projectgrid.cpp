@@ -632,7 +632,7 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
-        emit gridUpdated();
+        emit pyramidCacheUpdated();
     }
     else {
         ++pyramidFailures;

@@ -199,8 +199,14 @@ TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
     QStringList messages;
     QList<int> percentages;
     int generationChanges = 0;
+    int gridUpdatedCount = 0;
+    int cacheUpdatedCount = 0;
     QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
                      [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, &grid,
+                     [&gridUpdatedCount] { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::pyramidCacheUpdated, &grid,
+                     [&cacheUpdatedCount] { ++cacheUpdatedCount; });
     QObject::connect(&grid, &ProjectGrid::pyramidProgressChanged, &grid,
                      [&messages, &percentages](const QString& message, int percentage) {
                          messages.append(message);
@@ -208,6 +214,9 @@ TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
                      });
 
     grid.setState(state);
+    // setState() émet gridUpdated() pendant switchingProject = true ; on vérifie ensuite
+    // que la préparation asynchrone du cache n'émet que pyramidCacheUpdated().
+    gridUpdatedCount = 0;
     grid.startBackgroundPyramidGeneration();
 
     constexpr int WAIT_MILLISECONDS = 10000;
@@ -220,6 +229,8 @@ TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
     FrontendUtils::setProjectCacheDirectory(previousCache);
 
     EXPECT_FALSE(grid.isGeneratingPyramids());
+    EXPECT_EQ(gridUpdatedCount, 0);
+    EXPECT_EQ(cacheUpdatedCount, 2);
     ASSERT_GE(messages.size(), 3);
     EXPECT_EQ(messages.first(), QStringLiteral("Préparation des TIFF pyramidaux : 0/2"));
     EXPECT_EQ(percentages.first(), 0);

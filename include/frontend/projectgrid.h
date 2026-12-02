@@ -86,6 +86,9 @@ public:
 
 signals:
     void gridUpdated();
+    // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
+    // sans marquer le document comme modifié.
+    void pyramidCacheUpdated();
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.
     void pyramidGenerationChanged();
