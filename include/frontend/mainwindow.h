@@ -120,8 +120,7 @@ private:
     // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
     QString lastExportDirectory;
     bool projectCreated = false;
-    int currentMode = 3;
-    int zoomPercent = 100;
+    int currentMode = 0;
     bool sideBarVisible = true;
     // Vrai si Tab a masqué un journal ouvert : seul ce journal-là est rouvert au Tab suivant.
     bool logHiddenByTab = false;

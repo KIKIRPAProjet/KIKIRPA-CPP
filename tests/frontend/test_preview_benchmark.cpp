@@ -1,5 +1,6 @@
 // tests/frontend/test_preview_benchmark.cpp
 #include "frontendutils.h"
+#include "artworkcanvas.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include <opencv2/imgproc.hpp>
@@ -12,6 +13,10 @@
 #include <QElapsedTimer>
 #include <QImageReader>
 #include <QDir>
+#include <QApplication>
+#include <QMouseEvent>
+#include <QPointingDevice>
+#include <QThreadPool>
 
 #include <chrono>
 #include <filesystem>
@@ -151,6 +156,147 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     EXPECT_TRUE(FrontendUtils::findPyramidPathForSource(toQt(sourceTif)).isEmpty());
 
     FrontendUtils::setProjectCacheDirectory({});
+    fs::remove_all(tempDir, ec);
+}
+
+void ensureQApplication() {
+    static QApplication *app = nullptr;
+    if (!QApplication::instance()) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        static int argc = 1;
+        static char appName[] = "test_preview_benchmark";
+        static char* argv[] = {appName, nullptr};
+        // Keep Qt's offscreen platform alive until process exit after synthetic widget events.
+        app = new QApplication(argc, argv);
+    }
+}
+
+void sendMouseEvent(QWidget &widget, QEvent::Type type, const QPointF &position,
+                    Qt::MouseButton button, Qt::MouseButtons buttons)
+{
+    QMouseEvent event(type, position, position, widget.mapToGlobal(position.toPoint()),
+                      button, buttons, Qt::NoModifier, QPointingDevice::primaryPointingDevice());
+    QApplication::sendEvent(&widget, &event);
+}
+
+TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
+    ensureQApplication();
+    ArtworkCanvas canvas;
+    canvas.resize(800, 600);
+
+    // 1. Mode Tuiles (Grid) : le zoom peut être modifié et lu
+    canvas.setMode(FrontendUtils::kModeGrid);
+    EXPECT_EQ(canvas.zoom(), 100);
+    canvas.setZoom(250);
+    EXPECT_EQ(canvas.zoom(), 250);
+    canvas.setZoom(33.25);
+    EXPECT_DOUBLE_EQ(canvas.zoom(), 33.25);
+    // Dézoom minimal (1%)
+    canvas.setZoom(1);
+    EXPECT_EQ(canvas.zoom(), 1);
+    canvas.setZoom(0);
+    EXPECT_EQ(canvas.zoom(), 1);
+
+    // 2. Mode Image finale : vérification du zoom 100% = 1 pixel image pour 1 pixel écran
+    const QImage testMosaic(2000, 1000, QImage::Format_RGB888);
+    canvas.setMosaicPreview(testMosaic);
+    canvas.setMode(FrontendUtils::kModeExport);
+
+    // Après fitToWindow(), le zoom s'adapte pour tenir dans la fenêtre de 800x600
+    EXPECT_NEAR(canvas.zoom(), 37.6, 1e-10);
+    EXPECT_LT(canvas.zoom(), 100);
+
+    // Au zoom 100%, la taille de l'image correspond exactement à la taille réelle de l'image (1:1)
+    canvas.setZoom(100);
+    EXPECT_EQ(canvas.zoom(), 100);
+    const QRect displayedRect = canvas.mosaicDisplayedRect();
+    EXPECT_EQ(displayedRect.width(), testMosaic.width());
+    EXPECT_EQ(displayedRect.height(), testMosaic.height());
+}
+
+TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
+    ensureQApplication();
+    ArtworkCanvas canvas;
+    canvas.resize(800, 600);
+    canvas.setMode(FrontendUtils::kModeGrid);
+
+    QVector<GridTile> tiles(4);
+    tiles[0].path = QStringLiteral("dummy1.tif");
+    tiles[1].path = QStringLiteral("dummy2.tif");
+    canvas.setGridState(2, 2, tiles, 0);
+    int swappedFrom = -1;
+    int swappedTo = -1;
+    canvas.setGridCallbacks([](int) {}, [&](int a, int b) {
+        swappedFrom = a;
+        swappedTo = b;
+    });
+    canvas.grab();   // le dessin place les cases (drawGrid)
+
+    // 2x2 cases de 367x254 px à partir de (24, 48), 18 px entre colonnes et 20 px entre lignes, zoom 100 %.
+    const auto drag = [&](const QPointF &from, const QPointF &to) {
+        sendMouseEvent(canvas, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
+        sendMouseEvent(canvas, QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton);
+        sendMouseEvent(canvas, QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton);
+    };
+
+    // Glisser une tuile sur la case voisine les échange.
+    drag(QPointF(207, 175), QPointF(592, 175));
+    EXPECT_EQ(swappedFrom, 0);
+    EXPECT_EQ(swappedTo, 1);
+
+    // Glisser le fond déplace la vue de (40, 20) ; bouger ensuite sans bouton ne la déplace plus.
+    swappedFrom = swappedTo = -1;
+    drag(QPointF(10, 10), QPointF(50, 30));
+    sendMouseEvent(canvas, QEvent::MouseMove, QPointF(80, 80), Qt::NoButton, Qt::NoButton);
+    EXPECT_EQ(swappedFrom, -1);
+
+    // (70, 315) n'est dans la case 0 qu'avec ce déplacement exact : sans lui, c'est l'espace entre deux lignes.
+    drag(QPointF(70, 315), QPointF(600, 200));
+    EXPECT_EQ(swappedFrom, 0);
+    EXPECT_EQ(swappedTo, 1);
+
+    // Le dessin a lancé la lecture des aperçus : la finir avant la sortie, que la QApplication laissée ouverte
+    // ne bloquerait pas sinon.
+    QThreadPool::globalInstance()->waitForDone();
+}
+
+TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
+    const fs::path tempDir = fs::temp_directory_path() / "kikirpa_pyramid_quality_test";
+    std::error_code ec;
+    fs::remove_all(tempDir, ec);
+    fs::create_directories(tempDir);
+    const fs::path pyramidPath = tempDir / "test_pyramid.tif";
+
+    // Crée une image source de 2000x1500
+    cv::Mat testImage(1500, 2000, CV_8UC3, cv::Scalar(100, 150, 200));
+    std::string err;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(testImage, pyramidPath, err)) << err;
+
+    const QString pyramidPathQt = QString::fromStdString(IONs::pathToUtf8(pyramidPath));
+
+    // Dézoom : vignette petite (128x96)
+    const QImage lowRes = FrontendUtils::readPyramidalPreview(QString(), pyramidPathQt, QSize(128, 128));
+    EXPECT_FALSE(lowRes.isNull());
+    EXPECT_LE(lowRes.width(), 128);
+
+    // Zoom avant : grande vignette (2000x1500)
+    const QImage highRes = FrontendUtils::readPyramidalPreview(QString(), pyramidPathQt, QSize(2000, 2000));
+    EXPECT_FALSE(highRes.isNull());
+    EXPECT_EQ(highRes.width(), 2000);
+    EXPECT_EQ(highRes.height(), 1500);
+
+    // Lecture par viewport : à 100% de zoom, lit au niveau 0 pleine résolution
+    const auto vp100 = FrontendUtils::readPyramidalViewport(pyramidPathQt, QPointF(100, 100), QSize(300, 200), 100.0);
+    EXPECT_EQ(vp100.level, 0);
+    EXPECT_FALSE(vp100.image.isNull());
+    EXPECT_EQ(vp100.image.width(), 300);
+    EXPECT_EQ(vp100.image.height(), 200);
+
+    // Lecture par viewport : à 25% de zoom, choisit un niveau réduit
+    const auto vp25 = FrontendUtils::readPyramidalViewport(pyramidPathQt, QPointF(0, 0), QSize(100, 75), 25.0);
+    EXPECT_EQ(vp25.level, 2);
+    EXPECT_FALSE(vp25.image.isNull());
+
     fs::remove_all(tempDir, ec);
 }
 
