@@ -90,10 +90,14 @@ void ArtworkCanvas::setGridState(int rows, int columns,
 }
 
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
-                                     std::function<void(int, int)> cellsSwapped)
+                                     std::function<void(int, int)> cellsSwapped,
+                                     std::function<void(int)> cellDoubleClicked,
+                                     std::function<void()> cellDeleteRequested)
 {
     selectionChangedCallback = std::move(selectionChanged);
     cellsSwappedCallback = std::move(cellsSwapped);
+    cellDoubleClickedCallback = std::move(cellDoubleClicked);
+    cellDeleteRequestedCallback = std::move(cellDeleteRequested);
 }
 
 bool ArtworkCanvas::hasActiveImages() const
@@ -213,6 +217,18 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
 
 void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 {
+    // Grille : double-clic sur une case pour y mettre (ou remplacer) une tuile.
+    if (modeValue == kModeGrid && event->button() == Qt::LeftButton && cellDoubleClickedCallback) {
+        const int cell = gridCellAt(event->pos());
+        if (cell >= 0) {
+            selectedGridCell = cell;
+            if (selectionChangedCallback)
+                selectionChangedCallback(cell);
+            cellDoubleClickedCallback(cell);
+            event->accept();
+            return;
+        }
+    }
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
         const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
         if (m_cropSelectionRect.isValid() && m_cropSelectionRect.contains(scenePos)) {
@@ -453,6 +469,13 @@ void ArtworkCanvas::wheelEvent(QWheelEvent *event)
 
 void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
 {
+    // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
+    if (modeValue == kModeGrid && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
+            && cellDeleteRequestedCallback) {
+        cellDeleteRequestedCallback();
+        event->accept();
+        return;
+    }
     if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
         if (m_pickingPoints) {
             stopPointPicking();
