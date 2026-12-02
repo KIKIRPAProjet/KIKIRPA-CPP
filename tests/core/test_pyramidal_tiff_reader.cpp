@@ -283,6 +283,11 @@ namespace {
     constexpr int STRIP_REGION_HEIGHT = 93;
     constexpr uint32_t SHORT_STRIP_ROWS = 7;
 
+    struct StripTiffOptions {
+        uint16_t compression;
+        uint32_t rowsPerStrip;
+    };
+
     cv::Mat makeCoordinateImage(int width, int height) {
         cv::Mat image(height, width, CV_16UC3);
         for (int y = 0; y < height; ++y)
@@ -293,8 +298,7 @@ namespace {
     }
 
     // Écrit une image à bandes, avec la compression et la hauteur de bande demandées.
-    void writeStripTiff(const std::filesystem::path& path, const cv::Mat& image, uint16_t compression,
-                        uint32_t rowsPerStrip) {
+    void writeStripTiff(const std::filesystem::path& path, const cv::Mat& image, StripTiffOptions options) {
         TIFF* file = IONs::openTiff(path, "w");
         ASSERT_NE(file, nullptr);
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(image.cols)));
@@ -305,8 +309,8 @@ namespace {
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB));
-        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, compression));
-        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, rowsPerStrip));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, options.compression));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, options.rowsPerStrip));
         for (int row = 0; row < image.rows; ++row) {
             void* rowData = const_cast<void*>(static_cast<const void*>(image.ptr(row)));
             ASSERT_NE(TIFFWriteScanline(file, rowData, static_cast<uint32_t>(row), 0), -1);
@@ -330,7 +334,7 @@ namespace {
     TEST(PyramidalTiffReaderClass, ReadsARegionOfAnUncompressedSingleStripSource) {
         const auto path = std::filesystem::temp_directory_path() / "kikirpa_reader_uncompressed_strip.tif";
         const cv::Mat source = makeCoordinateImage(STRIP_SOURCE_WIDTH, STRIP_SOURCE_HEIGHT);
-        writeStripTiff(path, source, COMPRESSION_NONE, static_cast<uint32_t>(STRIP_SOURCE_HEIGHT));
+        writeStripTiff(path, source, {COMPRESSION_NONE, static_cast<uint32_t>(STRIP_SOURCE_HEIGHT)});
         expectReadsTheSameRegion(path, source);
         std::filesystem::remove(path);
     }
@@ -340,7 +344,7 @@ namespace {
     TEST(PyramidalTiffReaderClass, ReadsARegionOfACompressedShortStripSource) {
         const auto path = std::filesystem::temp_directory_path() / "kikirpa_reader_compressed_strips.tif";
         const cv::Mat source = makeCoordinateImage(STRIP_SOURCE_WIDTH, STRIP_SOURCE_HEIGHT);
-        writeStripTiff(path, source, COMPRESSION_ADOBE_DEFLATE, SHORT_STRIP_ROWS);
+        writeStripTiff(path, source, {COMPRESSION_ADOBE_DEFLATE, SHORT_STRIP_ROWS});
         expectReadsTheSameRegion(path, source);
         std::filesystem::remove(path);
     }
@@ -354,12 +358,12 @@ namespace {
         const cv::Mat source = makeCoordinateImage(STRIP_SOURCE_WIDTH, STRIP_SOURCE_HEIGHT);
 
         const auto uncompressed = std::filesystem::temp_directory_path() / "kikirpa_reader_whole_strip_raw.tif";
-        writeStripTiff(uncompressed, source, COMPRESSION_NONE, WHOLE_IMAGE_IN_ONE_STRIP);
+        writeStripTiff(uncompressed, source, {COMPRESSION_NONE, WHOLE_IMAGE_IN_ONE_STRIP});
         expectReadsTheSameRegion(uncompressed, source);
         std::filesystem::remove(uncompressed);
 
         const auto compressed = std::filesystem::temp_directory_path() / "kikirpa_reader_whole_strip_zip.tif";
-        writeStripTiff(compressed, source, COMPRESSION_ADOBE_DEFLATE, WHOLE_IMAGE_IN_ONE_STRIP);
+        writeStripTiff(compressed, source, {COMPRESSION_ADOBE_DEFLATE, WHOLE_IMAGE_IN_ONE_STRIP});
         expectReadsTheSameRegion(compressed, source);
         std::filesystem::remove(compressed);
     }
@@ -368,7 +372,7 @@ namespace {
     TEST(PyramidalTiffReaderClass, AStripSourceHasASingleLevel) {
         const auto path = std::filesystem::temp_directory_path() / "kikirpa_reader_strip_levels.tif";
         const cv::Mat source = makeCoordinateImage(STRIP_SOURCE_WIDTH, STRIP_SOURCE_HEIGHT);
-        writeStripTiff(path, source, COMPRESSION_NONE, SHORT_STRIP_ROWS);
+        writeStripTiff(path, source, {COMPRESSION_NONE, SHORT_STRIP_ROWS});
 
         const IONs::PyramidalTiffReaderClass reader(path);
         EXPECT_EQ(reader.getLevelCount(), 1);
