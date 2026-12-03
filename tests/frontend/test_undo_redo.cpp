@@ -517,9 +517,19 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
 
     setMode(FrontendUtils::kModeGrid);
     EXPECT_FALSE(canvas()->isPickingPoints());
+    // Simule une correction auto-enregistrée sur une autre paire sans commande dans l'historique du projet.
+    const FrontendNs::ManualCorrection otherPair{1, 2, {{12.0, 20.0}}, {{5.0, 18.0}}};
+    auto choices = grid()->state().pipelineChoices;
+    choices.manualCorrections.push_back(otherPair);
+    grid()->setPipelineChoices(choices);
     triggerRedo();
-    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    const auto &remaining = grid()->state().pipelineChoices.manualCorrections;
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining.front(), otherPair);
 
+    choices = grid()->state().pipelineChoices;
+    choices.manualCorrections.clear();
+    grid()->setPipelineChoices(choices);
     triggerUndo();
     ASSERT_TRUE(canvas()->isPickingPoints());
     ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);

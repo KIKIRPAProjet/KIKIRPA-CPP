@@ -692,6 +692,25 @@ FrontendNs::ManualCorrection manualCorrectionFromPoints(int tileIdA, int tileIdB
     return correction;
 }
 
+std::vector<FrontendNs::ManualCorrection> restorePairCorrection(
+    std::vector<FrontendNs::ManualCorrection> current,
+    const std::vector<FrontendNs::ManualCorrection> &saved,
+    const FrontendUtils::PairAlignmentInfo &pair)
+{
+    const auto matchesPair = [&pair](const FrontendNs::ManualCorrection &entry) {
+        return (entry.tileIdA == pair.tileIndexA && entry.tileIdB == pair.tileIndexB)
+            || (entry.tileIdA == pair.tileIndexB && entry.tileIdB == pair.tileIndexA);
+    };
+    const auto savedEntry = std::find_if(saved.cbegin(), saved.cend(), matchesPair);
+    if (savedEntry == saved.cend())
+        return FrontendNs::withoutCorrection(std::move(current), pair.tileIndexA, pair.tileIndexB);
+
+    const auto currentEntry = std::find_if(current.cbegin(), current.cend(), matchesPair);
+    if (currentEntry != current.cend() && *currentEntry == *savedEntry)
+        return current;
+    return FrontendNs::withCorrection(std::move(current), *savedEntry);
+}
+
 double medianValue(std::vector<double> values)
 {
     const std::size_t mid = values.size() / 2;
@@ -821,7 +840,7 @@ void MainWindow::revertManualPairEdit(int pairIndex, const FrontendUtils::PairAl
         return;
     m_pairs[pairIndex] = backupPair;
     auto choices = projectGrid->state().pipelineChoices;
-    choices.manualCorrections = correctionsBefore;
+    choices.manualCorrections = restorePairCorrection(std::move(choices.manualCorrections), correctionsBefore, backupPair);
     projectGrid->setPipelineChoices(choices);
     refreshEditedPairViews(pairIndex);
     updateStatus(tr("Modifications sur %1 annulées.").arg(backupPair.pairLabel()));
@@ -2326,7 +2345,7 @@ void MainWindow::recordCompletedPointPicking(int pairIndex, const FrontendUtils:
             || m_pairs.at(pairIndex).tileIndexB != pair.tileIndexB)
             return;
         auto choices = projectGrid->state().pipelineChoices;
-        choices.manualCorrections = corrections;
+        choices.manualCorrections = restorePairCorrection(std::move(choices.manualCorrections), corrections, pair);
         m_pairs[pairIndex] = pair;
         projectGrid->setPipelineChoices(choices);
         refreshEditedPairViews(pairIndex);
