@@ -101,7 +101,7 @@ class PipelineRunnerClass : public QObject {
         bool comparisonVisible = false;
         bool imageLayersInvalidated = false;
         int pausedStepNumber = 0;
-        
+
         struct PendingFailure {
             bool hasError = false;
             int stepNumber = 0;

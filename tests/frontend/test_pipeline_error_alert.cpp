@@ -202,6 +202,8 @@ TEST_F(PipelineErrorAlertTestClass, WorkerEmitsPipelineFailedWithStepAndExplanat
     EXPECT_FALSE(explanation.isEmpty());
     EXPECT_FALSE(explanation.contains(QLatin1Char('{')));
     EXPECT_FALSE(explanation.contains(QStringLiteral("no pair could be measured"), Qt::CaseInsensitive));
+    // La traduction reconnaît le message anglais du backend : s'il change, ce test le signale au lieu d'un repli silencieux sur l'explication générique.
+    EXPECT_TRUE(explanation.startsWith(QStringLiteral("Aucune correspondance fiable")));
 }
 
 TEST_F(PipelineErrorAlertTestClass, WorkerEmitsPipelineFailedAtStepZeroWhenScriptIsInvalid) {
@@ -413,7 +415,10 @@ TEST_F(PipelineErrorAlertTestClass, WorkerReportsStepZeroWhenCheckpointRestoreFa
                          failedStepName = stepTechnicalName;
                          explanation = reason;
                      });
-    resumeWorker.runPipeline(scriptText, QString(), true, true);
+    // Le script annonce l'import terminé : run() doit relire sa sortie, et échoue. (La reprise relirait d'abord
+    // les checkpoints et recalculerait l'import : #260.)
+    script["run"]["completedSteps"] = Json::array({"import"});
+    resumeWorker.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
     EXPECT_EQ(failedStepNumber, 0);
     EXPECT_TRUE(failedStepName.isEmpty());
     EXPECT_TRUE(explanation.contains(QStringLiteral("première étape"), Qt::CaseInsensitive));
@@ -447,7 +452,10 @@ TEST_F(PipelineErrorAlertTestClass, WorkerReportsStepZeroWhenCheckpointPathConta
                          failedStepName = stepTechnicalName;
                          explanation = reason;
                      });
-    resumeWorker.runPipeline(scriptText, QString(), true, true);
+    // Le script annonce l'import terminé : run() doit relire sa sortie, et échoue. (La reprise relirait d'abord
+    // les checkpoints et recalculerait l'import : #260.)
+    script["run"]["completedSteps"] = Json::array({"import"});
+    resumeWorker.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
     EXPECT_EQ(restoreLogSeverity, QStringLiteral("error"));
     EXPECT_EQ(failedStepNumber, 0);
     EXPECT_TRUE(failedStepName.isEmpty());

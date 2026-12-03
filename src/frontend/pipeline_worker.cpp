@@ -478,7 +478,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
     lastErrorLog.clear();
-    
+
     pauseRequested.store(false);
     cancelRequested.store(false);
 

@@ -437,7 +437,7 @@ void DialogHelpers::showCreditsDialog(QWidget *parent)
 }
 
 // Garde DialogHelpers découplé de MainWindow en retournant l'action choisie (Close par défaut si annulé/fermé).
-// Affiche une fenêtre d'alerte modale quand la pipeline échoue et retourne à l'appelant l'action choisie 
+// Affiche une fenêtre d'alerte modale quand la pipeline échoue et retourne à l'appelant l'action choisie
 DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
     QWidget *parent, const PipelineErrorInfo &info)
 {
@@ -476,5 +476,5 @@ DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
     QObject::connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::reject);
 
     dialog.exec();
-    return chosenAction; 
+    return chosenAction;
 }

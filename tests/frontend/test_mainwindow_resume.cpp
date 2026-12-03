@@ -8,6 +8,7 @@
 #include <QMetaObject>
 #include <QProgressBar>
 #include <QTimer>
+#include <QWidget>
 
 TEST(MainWindowResumeTest, SavedResumeWaitsForGridValidation)
 {
@@ -44,6 +45,13 @@ TEST(MainWindowResumeTest, ValidatedCheckpointStartsWithSavedScript)
     EXPECT_TRUE(runner->isRunning());
     EXPECT_EQ(runner->getScriptJson(), script);
     QTimer::singleShot(5000, &completion, &QEventLoop::quit);
+    // Le step inconnu fait échouer le calcul, ce qui ouvre l'alerte modale (#306) : on la ferme pour ne pas bloquer.
+    QTimer closeAlert;
+    QObject::connect(&closeAlert, &QTimer::timeout, [] {
+        if (QWidget *modal = QApplication::activeModalWidget())
+            modal->close();
+    });
+    closeAlert.start(50);
     completion.exec();
     EXPECT_FALSE(runner->isRunning());
 }
