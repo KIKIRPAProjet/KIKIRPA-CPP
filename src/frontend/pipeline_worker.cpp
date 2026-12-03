@@ -255,7 +255,7 @@ namespace {
             return QObject::tr("Aucune paire de tuiles voisines n'a été détectée dans la configuration de la grille.");
         }
         if (rawError.contains(QLatin1String("disconnected from the reference"), Qt::CaseInsensitive)) {
-            return QObject::tr("Impossible de positionner toutes les tuiles ensemble : au moins une tuile n'est reliée à aucune autre par un appariement valide.");
+            return QObject::tr("Impossible de positionner toutes les tuiles ensemble : au moins une tuile ou un groupe de tuiles n'est relié à la tuile de référence par aucune chaîne d'appariements valides.");
         }
         if (stepTechnicalName == QLatin1String("lightglue") &&
             (rawError.contains(QLatin1String("model"), Qt::CaseInsensitive) ||
