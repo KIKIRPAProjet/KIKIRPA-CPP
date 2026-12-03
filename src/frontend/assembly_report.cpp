@@ -15,7 +15,7 @@
 #include <QStringList>
 
 #include <QtCore/qcontainerfwd.h>
-#include <QtCore/qtypes.h>
+#include <QtCore/qglobal.h>
 #include <tiff.h>
 #include <tiffio.h>
 

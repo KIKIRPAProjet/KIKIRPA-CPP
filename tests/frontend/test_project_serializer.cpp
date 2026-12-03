@@ -248,11 +248,33 @@ TEST_F(ProjectSerializerTestClass, InvalidHistoryDoesNotOverwriteAnExistingProje
     EXPECT_EQ(loaded.projectName, QStringLiteral("Original"));
 }
 
-TEST_F(ProjectSerializerTestClass, UnknownHistoryVersionDoesNotPreventOpeningProject) {
-    writeJson(projectPath(), {{"projectName", "Future"}, {"assemblyReport", {{"schemaVersion", 999}}}});
+TEST_F(ProjectSerializerTestClass, UnknownHistoryVersionSurvivesSaveAndReload) {
+    const nlohmann::json history = {
+        {"schemaVersion", 999},
+        {"futureData", {{"message", "À conserver"}}}
+    };
+    writeJson(projectPath(), {
+        {"projectName", "Future"},
+        {"assemblyReport", history}
+        });
+
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
-    EXPECT_TRUE(loaded.assemblyReportJson.isEmpty());
+    ASSERT_FALSE(loaded.assemblyReportJson.isEmpty());
+    EXPECT_EQ(
+        nlohmann::json::parse(loaded.assemblyReportJson.toStdString()),
+        history);
+
+    ASSERT_TRUE(ProjectSerializer::saveToFile(
+        projectPath(), loaded.projectName, {}, {}, 0,
+        state, nullptr, script(), loaded.assemblyReportJson));
+
+    ProjectData reloaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &reloaded));
+    ASSERT_FALSE(reloaded.assemblyReportJson.isEmpty());
+    EXPECT_EQ(
+        nlohmann::json::parse(reloaded.assemblyReportJson.toStdString()),
+        history);
 }
 
 TEST(AssemblyReportTest, EscapesHtmlAndDoesNotInventMissingMeasurements) {

@@ -177,17 +177,14 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
                                     .toString(QFileInfo(path).completeBaseName());
     loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
     loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
-    // Champ facultatif : les anciens projets n'ont pas d'historique.
-    // Une version inconnue n'empêche pas l'ouverture du projet.
+    // Conserver aussi les versions inconnues pour éviter de perdre
+    // l'historique lors d'un nouvel enregistrement du projet.
     const QJsonValue reportValue =
         project.value(QStringLiteral("assemblyReport"));
 
     if (reportValue.isObject()) {
-        const QJsonObject reportObject = reportValue.toObject();
-        if (reportObject.value(QStringLiteral("schemaVersion")).toInt() == 1) {
-            loadedProject.assemblyReportJson = QString::fromUtf8(
-                QJsonDocument(reportObject).toJson(QJsonDocument::Compact));
-        }
+        loadedProject.assemblyReportJson = QString::fromUtf8(
+            QJsonDocument(reportValue.toObject()).toJson(QJsonDocument::Compact));
     }
     if (!readResumeData(project, loadedProject, errorMessage)) return false;
 
@@ -289,9 +286,7 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
             assemblyReportJson.toUtf8(), &reportError);
 
         if (reportError.error != QJsonParseError::NoError ||
-            !reportDocument.isObject() ||
-            reportDocument.object()
-            .value(QStringLiteral("schemaVersion")).toInt() != 1) {
+            !reportDocument.isObject()) {
             if (errorMessage) {
                 *errorMessage = QStringLiteral(
                     "Les données du rapport d'assemblage sont invalides.");
