@@ -29,8 +29,8 @@
 
 namespace {
 
-    // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
-    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
+    // Expression régulière pour décoder les messages backend : "Step X/Y OK", "Step X/Y failed" ou "Step X/Y warning".
+    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(^Step\s+(\d+)/(\d+)\s+([A-Za-z]+)\b)"));
 
     // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
@@ -41,17 +41,35 @@ namespace {
         if (message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
         }
-        if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive)) {
+        // Priorité au statut explicite d'étape : un JSON de résultat réussi (ex. SIFT) peut contenir "failed".
+        const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
+        if (stepMatch.hasMatch()) {
+            const QString status = stepMatch.captured(3);
+            if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("success");
+            }
+            if (status.compare(QLatin1String("warning"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("warning");
+            }
+            if (status.compare(QLatin1String("failed"), Qt::CaseInsensitive) == 0) {
+                return QStringLiteral("error");
+            }
+            return QStringLiteral("info");
+        }
+        if (message.contains(QStringLiteral("warning"), Qt::CaseInsensitive) ||
+            message.contains(QStringLiteral("avertissement"), Qt::CaseInsensitive)) {
             return QStringLiteral("warning");
         }
         if (message.contains(QStringLiteral("failed"), Qt::CaseInsensitive) ||
             message.startsWith(QStringLiteral("error"), Qt::CaseInsensitive) ||
-            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive)) {
+            message.startsWith(QStringLiteral("erreur"), Qt::CaseInsensitive) ||
+            message.startsWith(QStringLiteral("Pipeline error"), Qt::CaseInsensitive) ||
+            message.startsWith(QStringLiteral("cannot "), Qt::CaseInsensitive)) {
             return QStringLiteral("error");
         }
         return QStringLiteral("info");
     }
-
+    
     // Boîte englobante de l'ensemble des tuiles repositionnées dans le repère absolu.
     struct BoundingBox {
         double minX = std::numeric_limits<double>::max();
@@ -270,6 +288,10 @@ PipelineWorkerClass::PipelineWorkerClass(QObject* parent)
 
 PipelineWorkerClass::~PipelineWorkerClass() {
     requestCancel();
+}
+
+QString PipelineWorkerClass::classifyLogSeverity(const QString& message) {
+    return extractSeverity(message);
 }
 
 void PipelineWorkerClass::requestPause() {

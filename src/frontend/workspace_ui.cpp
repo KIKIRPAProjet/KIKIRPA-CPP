@@ -26,6 +26,7 @@
 #include "left_toolbar.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
+
 #include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QChar>
@@ -55,13 +56,13 @@
 #include <QString>
 #include <QStackedWidget>
 #include <QStatusBar>
-#include <QString>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <Qt>
+
 #include <algorithm>
 
 namespace {
@@ -248,11 +249,11 @@ void WorkspaceUI::createWorkspace()
     m_pages->addWidget(m_workspace);
 }
 
-void WorkspaceUI::appendLog(const QString &message)
+void WorkspaceUI::appendLog(const QString &message, const QString &level)
 {
-    if (m_logPanel) {
-        m_logPanel->appendLog(message, "info");
-    }
+    if (!m_logPanel) return;
+    // Transmet le niveau tel quel afin que LogPanel applique la couleur et les filtres adaptés.
+    m_logPanel->appendLog(message, level);
 }
 
 void WorkspaceUI::setActiveStep(int stepNumber)
