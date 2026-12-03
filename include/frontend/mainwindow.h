@@ -121,6 +121,8 @@ private:
         QString mosaicFilePath;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
+        bool resultsNeedRecalculation = false;
+        std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     };
 
     PipelineViewSnapshot capturePipelineViewSnapshot() const;
@@ -140,6 +142,8 @@ private:
                             const QVector<QPointF> &pointsInB,
                             const std::optional<QPointF> &pendingPointInA);
     void updateActiveUndoStack();
+    void updateRedoAction();
+    QUndoStack *redoStack() const;
     void clearUndoHistory();
     void setupUndoConnections();
 
@@ -203,6 +207,7 @@ private:
     QUndoStack *m_pickingUndoStack = nullptr;
     QAction *m_undoAction = nullptr;
     QAction *m_redoAction = nullptr;
+    bool m_redoPickingCancellation = false;
     QString projectName = QStringLiteral("Polyptik");
     QString projectPath;
     // Nom du cache du projet sous <travail>/.cache (IONs::newProjectCacheKey), tiré à la création puis enregistré.

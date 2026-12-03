@@ -683,8 +683,8 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     }
     if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
         if (m_pickingPoints) {
-            stopPointPicking();
             emit pointPickingCancelled();
+            stopPointPicking();
             event->accept();
             return;
         }

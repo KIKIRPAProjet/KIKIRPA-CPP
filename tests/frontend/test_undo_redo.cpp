@@ -6,6 +6,7 @@
 #include "assembly_tab.h"
 #include "grid_tab.h"
 #include "mainwindow.h"
+#include "pipeline_runner.h"
 #include "masks_tab.h"
 #include "pipeline_results.h"
 #include "projectgrid.h"
@@ -461,6 +462,7 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerUndo();
     EXPECT_TRUE(canvas()->pickedPointsInA().isEmpty());
     EXPECT_TRUE(canvas()->hasPendingPointInA());
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
 
     // Ctrl+Z retire le point A en attente
     triggerUndo();
@@ -481,6 +483,12 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerUndo();
     EXPECT_EQ(canvas()->pickedPointsInA().size(), 1);
 
+    auto movedPoint = canvas()->pointPickingState();
+    movedPoint.pointsInA[0] = QPointF(12.0, 20.0);
+    canvas()->setPointPickingState(movedPoint);
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(grid()->state().pipelineChoices.manualCorrections.front().pointsInA.front()[0], 12.0);
+
     // Cliquer sur « Annuler » puis Ctrl+Z doit rouvrir la saisie avec le point conservé
     cancelPickingBtn->click();
     QApplication::processEvents();
@@ -490,6 +498,16 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerUndo();
     EXPECT_TRUE(canvas()->isPickingPoints());
     EXPECT_EQ(canvas()->pickedPointsInA().size(), 1);
+
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+
+    triggerRedo();
+    EXPECT_FALSE(canvas()->isPickingPoints());
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+
+    triggerUndo();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 
     // Termine la saisie auto-enregistrée et vérifie son annulation dans l'historique du projet.
     applyPointsBtn->click();
@@ -581,6 +599,21 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
     triggerRedo();
     EXPECT_FALSE(canvas()->isSeamVisible());
     EXPECT_FALSE(seamCheck->isChecked());
+}
+
+TEST_F(UndoRedoTestFixture, SchedulingNewCalculationClearsPreviousResultsHistory)
+{
+    setupSampleResults();
+    applyGridChange(QStringLiteral("Recouvrement"), [this]() { grid()->setHorizontalOverlap(25); });
+    ASSERT_TRUE(m_window->undoAction()->isEnabled());
+
+    auto *runner = m_window->findChild<PipelineRunnerClass *>();
+    ASSERT_NE(runner, nullptr);
+    emit runner->runScheduled();
+
+    EXPECT_EQ(projectUndoStack()->count(), 0);
+    EXPECT_FALSE(m_window->undoAction()->isEnabled());
+    EXPECT_FALSE(m_window->redoAction()->isEnabled());
 }
 
 TEST_F(UndoRedoTestFixture, NewProjectClearsUndoHistory)

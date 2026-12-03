@@ -33,6 +33,7 @@ public:
     void updatePair(const FrontendUtils::PairAlignmentInfo &pair);
     void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges);
     void cancelPointPickingUi();
+    void revertCurrentPickingSession();
     void resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
                                      const QVector<QPointF> &pointsInB,
                                      const std::optional<QPointF> &pendingPointInA);
@@ -61,7 +62,6 @@ private:
     void selectCurrentRow();
     void startInteractiveCorrection();
     void cancelPointPickingByUser();
-    void revertCurrentPickingSession();
     void refreshPickingUi();
     void showManualAdjustmentDialog();
     QString shortPairLabel(const FrontendUtils::PairAlignmentInfo &pair) const;
@@ -98,5 +98,6 @@ private:
     std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
     bool m_hadManualCorrectionBefore = false;
     bool m_modifiedDuringSession = false;
-    int m_lastSyncedPointCount = 0;
+    QVector<QPointF> m_syncedPointsInA;
+    QVector<QPointF> m_syncedPointsInB;
 };

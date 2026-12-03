@@ -155,7 +155,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_pickingUndoStack = new QUndoStack(m_undoGroup);
     m_undoAction = m_undoGroup->createUndoAction(this, tr("Annuler"));
     m_undoAction->setShortcut(QKeySequence::Undo);
-    m_redoAction = m_undoGroup->createRedoAction(this, tr("Rétablir"));
+    m_redoAction = new QAction(tr("Rétablir"), this);
+    connect(m_redoAction, &QAction::triggered, this, [this]() {
+        if (auto *stack = redoStack())
+            stack->redo();
+    });
+    connect(m_undoGroup, &QUndoGroup::canRedoChanged, this, &MainWindow::updateRedoAction);
+    connect(m_undoGroup, &QUndoGroup::redoTextChanged, this, &MainWindow::updateRedoAction);
+    connect(m_projectUndoStack, &QUndoStack::indexChanged, this, &MainWindow::updateRedoAction);
     QList<QKeySequence> redoShortcuts = QKeySequence::keyBindings(QKeySequence::Redo);
     const QKeySequence ctrlShiftZ(QStringLiteral("Ctrl+Shift+Z"));
     if (!redoShortcuts.contains(ctrlShiftZ))
@@ -301,6 +308,8 @@ void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
     connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+        // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
+        clearUndoHistory();
         pipelineResultsStale = false;
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
@@ -1066,6 +1075,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     }
 
     projectName = name;
+    workspaceUI->centerArea()->setProjectNameText(projectName);
     // Avant createNewProject, qui lance la préparation des pyramides : elles doivent aller dans ce cache-là.
     useProjectCache(QString::fromStdString(IONs::newProjectCacheKey(name.toStdString())));
     lastExportDirectory.clear();
@@ -1207,6 +1217,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         top->resetModesAvailability();
     }
     projectName = projectData.projectName;
+    workspaceUI->centerArea()->setProjectNameText(projectName);
     // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
     useProjectCache(projectData.cacheKey);
     if (newCacheKey)
@@ -2048,11 +2059,13 @@ void MainWindow::setupUndoConnections()
 {
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         connect(canvasView, &ArtworkCanvas::pointPickingStarted, this, [this]() {
+            m_redoPickingCancellation = false;
             if (m_pickingUndoStack)
                 m_pickingUndoStack->clear();
             updateActiveUndoStack();
         });
         connect(canvasView, &ArtworkCanvas::pointPickingStopped, this, [this]() {
+            m_redoPickingCancellation = false;
             if (m_pickingUndoStack)
                 m_pickingUndoStack->clear();
             updateActiveUndoStack();
@@ -2063,6 +2076,7 @@ void MainWindow::setupUndoConnections()
                                    const ArtworkCanvas::PointPickingState &after) {
                     if (m_restoringUndoState || !m_pickingUndoStack)
                         return;
+                    m_redoPickingCancellation = false;
                     m_pickingUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
                         description,
                         [this, canvasView, before, description]() {
@@ -2106,6 +2120,7 @@ void MainWindow::updateActiveUndoStack()
     const bool pipelineRunning = pipelineRunner && pipelineRunner->isRunning();
     if (!inWorkspace || pipelineRunning) {
         m_undoGroup->setActiveStack(nullptr);
+        updateRedoAction();
         return;
     }
     auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
@@ -2114,10 +2129,28 @@ void MainWindow::updateActiveUndoStack()
     } else {
         m_undoGroup->setActiveStack(m_projectUndoStack);
     }
+    updateRedoAction();
+}
+
+QUndoStack *MainWindow::redoStack() const
+{
+    auto *activeStack = m_undoGroup->activeStack();
+    if (activeStack == m_pickingUndoStack && m_redoPickingCancellation)
+        return m_projectUndoStack;
+    return activeStack;
+}
+
+void MainWindow::updateRedoAction()
+{
+    const auto *stack = redoStack();
+    const QString text = stack ? stack->redoText() : QString();
+    m_redoAction->setEnabled(stack && stack->canRedo());
+    m_redoAction->setText(text.isEmpty() ? tr("Rétablir") : tr("Rétablir %1").arg(text));
 }
 
 void MainWindow::clearUndoHistory()
 {
+    m_redoPickingCancellation = false;
     if (m_pickingUndoStack)
         m_pickingUndoStack->clear();
     if (m_projectUndoStack)
@@ -2132,6 +2165,8 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.currentPairIndex = m_currentPairIndex;
     snapshot.mosaicFilePath = mosaicFilePath;
     snapshot.pipelineResultsStale = pipelineResultsStale;
+    snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
+    snapshot.appliedManualCorrections = appliedManualCorrections;
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         snapshot.seams = canvasView->seamLines();
         snapshot.resultTiles = canvasView->resultTiles();
@@ -2153,6 +2188,8 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     m_pairs = results.pairs;
     m_currentPairIndex = results.currentPairIndex;
     pipelineResultsStale = results.pipelineResultsStale;
+    resultsNeedRecalculation = results.resultsNeedRecalculation;
+    appliedManualCorrections = results.appliedManualCorrections;
     hasResultTiles = !results.resultTiles.isEmpty();
     hasSeamResults = !results.seams.isEmpty();
     hasFinalMosaic = !results.originalMosaicPreview.isNull();
@@ -2310,12 +2347,14 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
         label,
         [this, pairIndex, pointsInA, pointsInB, pendingPointInA, label]() {
             resumePointPicking(pairIndex, pointsInA, pointsInB, pendingPointInA);
+            m_redoPickingCancellation = m_undoGroup->activeStack() == m_pickingUndoStack;
+            updateRedoAction();
             updateStatus(tr("Annulé : %1").arg(label));
         },
         [this, label]() {
             if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
                 if (AlignmentTab *alignTab = right->alignmentTab()) {
-                    alignTab->cancelPointPickingUi();
+                    alignTab->revertCurrentPickingSession();
                 }
             }
             updateStatus(tr("Rétabli : %1").arg(label));
