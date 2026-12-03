@@ -202,10 +202,10 @@ void ProjectGrid::importReferenceImage(const QString &path)
         return;
     }
 
+    // La référence sert à la comparaison : son import ne modifie
+    // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
-    gridState.gridValidated = false;
     emit referenceImageLoaded(gridState.referenceImagePath);
-    emit gridChanged();
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
 
@@ -232,7 +232,7 @@ void ProjectGrid::compareReferenceImage()
             tr("L'image de référence ou la tuile sélectionnée ne peut pas être lue."), true);
         return;
     }
-    
+
     emit comparisonReady(gridState.referenceImagePath, tilePath, reference, tile);
 }
 
@@ -276,10 +276,25 @@ void ProjectGrid::validateGrid()
     }
     if (activeTiles == 0)
         errors.append(tr("La grille doit contenir au moins une tuile active."));
+    else if (activeTiles < cellCount)
+        errors.append(emptyCellsMessage(cellCount - activeTiles));
 
     gridState.gridValidated = errors.isEmpty();
     emit gridValidated(gridState.gridValidated);
     emit gridValidationCompleted(gridState.gridValidated, activeTiles, errors);
+}
+
+void ProjectGrid::invalidateGrid()
+{
+    gridState.gridValidated = false;
+    emit gridValidated(false);
+}
+
+QString ProjectGrid::emptyCellsMessage(int emptyCells)
+{
+    return tr("%1 case(s) vide(s) : le calcul exige une tuile par case. "
+              "Ajoutez les photos manquantes ou réduisez le nombre de lignes ou de colonnes.")
+        .arg(emptyCells);
 }
 
 void ProjectGrid::swapGridTiles(int first, int second)
@@ -368,14 +383,14 @@ void ProjectGrid::setOverlapsLinked(bool linked)
     emit gridChanged();
 }
 
-// Les méthodes ne touchent pas à la grille : elle reste validée.
+// Les méthodes ne touchent pas à la grille : elle reste validée et les résultats d'alignement restent affichés.
 void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
 {
     if (gridState.pipelineChoices == choices)
         return;
     gridState.pipelineChoices = choices;
+    emit pipelineChoicesChanged();
     emit gridUpdated();
-    emit gridChanged();
 }
 
 void ProjectGrid::setAutomaticUncertainty(bool automatic)
@@ -401,9 +416,12 @@ void ProjectGrid::toggleSelectedCellEmpty()
         emit statusRequested(tr("Sélectionnez une case de la grille."));
         return;
     }
-    while (gridState.gridTiles.size() <= cell)
-        gridState.gridTiles.append(GridTile{});
-    gridState.gridTiles[cell].empty = !gridState.gridTiles.at(cell).empty;
+    if (cell >= gridState.gridTiles.size() || !gridState.gridTiles.at(cell).empty ||
+        gridState.gridTiles.at(cell).path.isEmpty()) {
+        emit statusRequested(tr("Le calcul exige une tuile dans chaque case."));
+        return;
+    }
+    gridState.gridTiles[cell].empty = false;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
@@ -531,11 +549,19 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     // Le dossier est lu une fois, au lancement : la tâche de fond écrit là, même si un autre projet est ouvert
     // entre-temps (ouvrir un projet annule de toute façon la tâche après l'image en cours).
     const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
+    const int activeCellLimit = qMin(gridState.gridRows * gridState.gridColumns,
+                                     static_cast<int>(gridState.gridTiles.size()));
+    QSet<QString> seenPaths;
     QVector<PyramidTask> tasks;
     int reusedCount = 0;
-    for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
+    for (int index = 0; index < activeCellLimit; ++index) {
+        const GridTile &tile = gridState.gridTiles.at(index);
         if (tile.path.isEmpty() || tile.empty)
             continue;
+        const QString absolutePath = QFileInfo(tile.path).absoluteFilePath();
+        if (seenPaths.contains(absolutePath))
+            continue;
+        seenPaths.insert(absolutePath);
         const std::filesystem::path source = IONs::pathFromUtf8(tile.path.toStdString());
         if (IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             ++reusedCount;
@@ -624,7 +650,7 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
-        emit gridUpdated();
+        emit pyramidCacheUpdated();
     } else {
         ++pyramidFailures;
         emit logRequested(

@@ -7,6 +7,7 @@
 #include "projectgrid.h"
 
 #include <QButtonGroup>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -48,7 +49,7 @@ void TopToolbars::createModeButtons(QWidget *stages, QHBoxLayout *stageLayout)
         auto *button = FrontendUtils::makeButton(label, stages);
         button->setCheckable(true);
         button->setObjectName(QStringLiteral("mode%1").arg(i));
-        
+
         // Seul le mode 0 (1 Projet) est actif au démarrage
         button->setEnabled(i == 0);
 
@@ -58,50 +59,69 @@ void TopToolbars::createModeButtons(QWidget *stages, QHBoxLayout *stageLayout)
     }
 }
 
-void TopToolbars::createActionButtons(QWidget *stages, QHBoxLayout *stageLayout)
+void TopToolbars::createActionButtons(
+    QWidget* stages, QHBoxLayout* stageLayout)
 {
-    // Bouton polymorphe d'exécution du calcul (Lancer / Pause / Reprendre).
-    m_runButton = FrontendUtils::makeButton(tr("Tout lancer"), stages, true);
+    m_runButton =
+        FrontendUtils::makeButton(tr("Tout lancer"), stages, true);
     m_runButton->setObjectName(QStringLiteral("runPipelineButton"));
     stageLayout->addWidget(m_runButton);
-    connect(m_runButton, &QPushButton::clicked, this, &TopToolbars::handleRunButtonClicked);
+
+    connect(m_runButton, &QPushButton::clicked,
+        this, &TopToolbars::handleRunButtonClicked);
 
     m_stopButton = FrontendUtils::makeButton(tr("Arrêter"), stages);
     m_stopButton->setObjectName(QStringLiteral("stopPipelineButton"));
     m_stopButton->setVisible(false);
     stageLayout->addWidget(m_stopButton);
+
     connect(m_stopButton, &QPushButton::clicked, this, [this]() {
-        if (m_pipelineRunner) m_pipelineRunner->cancelRun();
+        if (m_pipelineRunner)
+            m_pipelineRunner->cancelRun();
     });
 
-    auto *saveButton = FrontendUtils::makeButton(tr("Enregistrer"), stages);
+    auto* toolbar = m_toolbarLayout->parentWidget();
+
+    auto* saveButton =
+        FrontendUtils::makeButton(tr("Enregistrer"), toolbar);
     saveButton->setObjectName(QStringLiteral("saveProjectButton"));
     saveButton->setToolTip(tr("Enregistrer le projet (Ctrl+S)"));
-    stageLayout->addWidget(saveButton);
+    m_toolbarLayout->addWidget(saveButton, 0, 1);
+
     connect(saveButton, &QPushButton::clicked,
         m_mainWindow, &MainWindow::saveProject);
 
-    m_exportButton = FrontendUtils::makeButton(tr("Exporter…"), stages);
+    m_exportButton =
+        FrontendUtils::makeButton(tr("Exporter…"), toolbar);
     m_exportButton->setObjectName(QStringLiteral("exportPipelineButton"));
     m_exportButton->setVisible(false);
-    stageLayout->addWidget(m_exportButton);
+    m_toolbarLayout->addWidget(m_exportButton, 0, 2);
+
     connect(m_exportButton, &QPushButton::clicked,
         m_mainWindow, &MainWindow::showExportDialog);
 }
 
 void TopToolbars::createModesBar()
 {
-    QWidget *stages = new QWidget(this);
-    auto *stageLayout = new QHBoxLayout(stages);
-    stageLayout->setContentsMargins(8, 10, 8, 4);
+    auto* toolbar = new QWidget(this);
+    m_toolbarLayout = new QGridLayout(toolbar);
+    m_toolbarLayout->setContentsMargins(8, 10, 8, 5);
+    m_toolbarLayout->setHorizontalSpacing(4);
+    m_toolbarLayout->setVerticalSpacing(6);
+    m_toolbarLayout->setColumnStretch(0, 1);
+
+    auto* stages = new QWidget(toolbar);
+    auto* stageLayout = new QHBoxLayout(stages);
+    stageLayout->setContentsMargins(0, 0, 0, 0);
     stageLayout->setSpacing(4);
 
     createModeButtons(stages, stageLayout);
-
     stageLayout->addStretch();
     createActionButtons(stages, stageLayout);
 
-    static_cast<QVBoxLayout *>(layout())->addWidget(stages);
+    m_toolbarLayout->addWidget(stages, 0, 0);
+
+    static_cast<QVBoxLayout*>(layout())->addWidget(toolbar);
 }
 
 void TopToolbars::handleRunButtonClicked()
@@ -116,9 +136,7 @@ void TopToolbars::handleRunButtonClicked()
     if (m_pipelineRunner->isRunning()) {
         m_pipelineRunner->pauseRun();
     } else if (m_pipelineRunner->isPaused()) {
-        const int nextStep = m_pipelineRunner->pausedStep() + 1;
-        m_pipelineRunner->resetPausedState();
-        m_mainWindow->requestRun(nextStep);   
+        m_mainWindow->requestPausedRunContinuation();
     } else {
         m_mainWindow->requestRun(1);
     }
@@ -143,24 +161,58 @@ void TopToolbars::updateRunButtonState()
 
 void TopToolbars::createOptionsBar()
 {
-    QWidget *modeOptions = new QWidget(this);
-    auto *optionsLayout = new QHBoxLayout(modeOptions);
-    optionsLayout->setContentsMargins(12, 5, 12, 5);
+    auto* toolbar = m_toolbarLayout->parentWidget();
 
-    auto *modeLabel = new QLabel(tr("Calques : mosaïque, tuiles, coutures, erreur d'alignement"));
+    auto* modeLabel = new QLabel(
+        tr("Calques : mosaïque, tuiles, coutures, erreur d'alignement"),
+        toolbar);
     modeLabel->setObjectName(QStringLiteral("modeDescription"));
-    modeLabel->setStyleSheet(QStringLiteral("font-size:13px; font-weight:500; color:#e0e0e0;"));
-    optionsLayout->addWidget(modeLabel);
-    optionsLayout->addStretch();
+    modeLabel->setWordWrap(true);
+    modeLabel->setStyleSheet(QStringLiteral(
+        "font-size:13px; font-weight:500; color:#e0e0e0;"));
+    m_toolbarLayout->addWidget(modeLabel, 1, 0);
 
-    static_cast<QVBoxLayout *>(layout())->addWidget(modeOptions);
+    m_parametersButton =
+        FrontendUtils::makeButton(tr("Paramètres"), toolbar);
+    m_parametersButton->setObjectName(QStringLiteral("parametersButton"));
+    m_parametersButton->setCheckable(true);
 
-    auto *separator = new QFrame(this);
+    // Style discret, distinct des actions principales.
+    m_parametersButton->setStyleSheet(QStringLiteral(
+        "QPushButton#parametersButton {"
+        " background:#303030; color:#bdbdbd;"
+        " border:1px solid #505050; border-radius:3px;"
+        " padding:5px 8px;"
+        "}"
+        "QPushButton#parametersButton:checked {"
+        " background:#414141; color:#ededed;"
+        " border-color:#737373;"
+        "}"
+        "QPushButton#parametersButton:enabled:hover {"
+        " background:#494949; color:#ffffff;"
+        "}"
+        "QPushButton#parametersButton:disabled {"
+        " background:#282828; color:#777777; border-color:#383838;"
+        "}"
+    ));
+
+    // Même colonne qu'Enregistrer : largeur et alignement communs.
+    m_toolbarLayout->addWidget(m_parametersButton, 1, 1);
+    setParametersState(false, false);
+
+    connect(m_parametersButton, &QPushButton::clicked,
+        this, [this](bool checked) {
+            m_mainWindow->setParametersVisible(checked);
+        });
+
+    auto* separator = new QFrame(this);
     separator->setFrameShape(QFrame::HLine);
     separator->setFrameShadow(QFrame::Plain);
     separator->setFixedHeight(3);
-    separator->setStyleSheet(QStringLiteral("background-color:#202020; border:none;"));
-    static_cast<QVBoxLayout *>(layout())->addWidget(separator);
+    separator->setStyleSheet(QStringLiteral(
+        "background-color:#202020; border:none;"));
+
+    static_cast<QVBoxLayout*>(layout())->addWidget(separator);
 }
 
 void TopToolbars::updateTitle(const QString &/*projectName*/)
@@ -184,6 +236,19 @@ void TopToolbars::updateDubiousState(int dubiousCount)
             alignBtn->setText(QStringLiteral("3   %1").arg(FrontendUtils::MODE_NAMES.at(2)));
         }
     }
+}
+
+void TopToolbars::setParametersState(bool available, bool visible)
+{
+    if (!m_parametersButton)
+        return;
+
+    m_parametersButton->setEnabled(available);
+    m_parametersButton->setChecked(visible);
+    if (!available)
+        m_parametersButton->setToolTip(tr("Aucun paramètre dans ce mode"));
+    else
+        m_parametersButton->setToolTip(visible ? tr("Masquer les paramètres") : tr("Afficher les paramètres"));
 }
 
 void TopToolbars::setModeEnabled(int modeIndex, bool enabled)

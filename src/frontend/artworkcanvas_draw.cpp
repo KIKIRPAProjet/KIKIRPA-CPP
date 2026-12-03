@@ -1,10 +1,15 @@
+// src/frontend/artworkcanvas_draw.cpp
+
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/unicode_path.h"
 
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
 #include <QImage>
+#include <QImageReader>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
@@ -17,15 +22,13 @@
 #include <utility>
 
 namespace {
-constexpr int kGridGapX = 18;
-constexpr int kGridGapY = 20;
-constexpr int kLabelBarHeight = 21;
-constexpr int kMinCellWidthForFileName = 145;
-
+constexpr int GRID_TEXT_PADDING = 6;
+constexpr int GRID_MIN_LABEL_SCREEN_WIDTH = 140;
+constexpr int GRID_MIN_LABEL_SCREEN_HEIGHT = 90;
 // Côté des aperçus mis en cache : la taille affichée (zoom compris), arrondie à la puissance de deux supérieure,
 // entre ces deux bornes. Une grille de 50 tuiles tient alors en quelques dizaines de Mo, et zoomer de 10 % ne
 // relit pas l'image.
-constexpr int kPreviewMinDimension = 256;
+constexpr int kPreviewMinDimension = 128;
 constexpr int kPreviewMaxDimension = 2048;
 constexpr int PREVIEW_MARGIN = 24;
 constexpr int MAX_DRAWN_POINTS = 500;   // par paire ; au-delà (SIFT, LightGlue), un point sur N pour rester lisible
@@ -34,6 +37,19 @@ constexpr int LABEL_PADDING = 4;
 constexpr double TILE_GAP_FRACTION = 0.04;   // espace entre deux tuiles voisines, en fraction de la plus grande tuile
 constexpr double MIN_SCALE = 1e-3;
 constexpr qreal OVERLAY_OPACITY = 0.65;
+constexpr qreal kMaxViewportPixels = 4'194'304.0;
+
+QSize boundedViewportSize(const QSize &requested)
+{
+    if (requested.width() <= 0 || requested.height() <= 0)
+        return QSize(1, 1);
+    const qreal pixels = static_cast<qreal>(requested.width()) * requested.height();
+    if (pixels <= kMaxViewportPixels)
+        return requested;
+    const qreal scale = std::sqrt(kMaxViewportPixels / pixels);
+    return QSize(qMax(1, qRound(requested.width() * scale)),
+                 qMax(1, qRound(requested.height() * scale)));
+}
 
 // Langage visuel commun aux vues Alignement et Ligne de couture : des traits fins, une couleur par information, choisie
 // pour ressortir sur des images en niveaux de gris sans crier. Les limites (coutures, jonction en échec) sont un peu
@@ -55,6 +71,25 @@ const QColor OVERLAP_FILL(251, 191, 36, 22);
 const QColor POINT_RING(0, 0, 0, 110);               // fin cerne sombre : le point reste visible sur fond clair
 const QColor LABEL_COLOR(168, 168, 168);
 const QColor SELECTED_LABEL_COLOR(255, 255, 255);
+constexpr int PROVENANCE_HUE_START = 25;
+constexpr int PROVENANCE_HUE_STEP = 115;
+constexpr int PROVENANCE_HUE_RANGE = 295;   // évite le rouge/rose (320°-20°) réservé à la seamline
+constexpr int PROVENANCE_SATURATION = 205;
+constexpr int PROVENANCE_VALUE = 235;
+constexpr int PROVENANCE_ALPHA = 90;
+
+QColor tileProvenanceColor(int index)
+{
+    const int hue = PROVENANCE_HUE_START + ((index * PROVENANCE_HUE_STEP) % PROVENANCE_HUE_RANGE);
+    return QColor::fromHsv(hue, PROVENANCE_SATURATION, PROVENANCE_VALUE, PROVENANCE_ALPHA);
+}
+
+void fillTileProvenance(QPainter &p, const QPainterPath &clip, const QRectF &tileRect, int index)
+{
+    const QColor tint = tileProvenanceColor(index);
+    if (!clip.isEmpty()) p.fillPath(clip, tint);
+    else p.fillRect(tileRect, tint);
+}
 
 void strokePath(QPainter &p, const QPainterPath &path, const QColor &color, qreal width,
                 Qt::PenStyle style = Qt::SolidLine)
@@ -111,20 +146,34 @@ bool hasBackendData(const FrontendUtils::PairAlignmentInfo &pair)
            !pair.tileSizeB.isEmpty();
 }
 
+// Grille des tuiles du calcul à l'échelle 1 : une case de la taille de la plus grande tuile, un espace entre deux cases.
+struct TileGrid {
+    int rows = 1;
+    int columns = 1;
+    QSize cell{1, 1};
+    double gap = 0.0;
+    QSizeF total;   // sans les bandes des noms
+};
+
+TileGrid tileGrid(const QVector<ResultTile> &tiles)
+{
+    TileGrid grid;
+    for (const ResultTile &tile : tiles) {
+        grid.rows = qMax(grid.rows, tile.row + 1);
+        grid.columns = qMax(grid.columns, tile.column + 1);
+        grid.cell = grid.cell.expandedTo(tile.size);
+    }
+    grid.gap = TILE_GAP_FRACTION * qMax(grid.cell.width(), grid.cell.height());
+    grid.total = QSizeF(grid.columns * grid.cell.width() + (grid.columns - 1) * grid.gap,
+                        grid.rows * grid.cell.height() + (grid.rows - 1) * grid.gap);
+    return grid;
+}
+
 // Vue d'ensemble : une case par (ligne, colonne), toutes de la taille de la plus grande tuile, avec la bande du nom
 // au-dessus de chaque ligne.
 std::map<int, TilePlacement> layoutTiles(const QVector<ResultTile> &tiles, const QRectF &area)
 {
-    int rows = 1;
-    int columns = 1;
-    QSize cell(1, 1);
-    for (const ResultTile &tile : tiles) {
-        rows = qMax(rows, tile.row + 1);
-        columns = qMax(columns, tile.column + 1);
-        cell = cell.expandedTo(tile.size);
-    }
-    const double gap = TILE_GAP_FRACTION * qMax(cell.width(), cell.height());
-    const QSizeF total(columns * cell.width() + (columns - 1) * gap, rows * cell.height() + (rows - 1) * gap);
+    const auto [rows, columns, cell, gap, total] = tileGrid(tiles);
     const double scale =
         qMax(MIN_SCALE, qMin(area.width() / total.width(), (area.height() - rows * LABEL_BAND) / total.height()));
     const QSizeF drawn(total.width() * scale, total.height() * scale + rows * LABEL_BAND);
@@ -163,7 +212,7 @@ void drawPairOverlap(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, 
 }
 
 // Rayon dans le repère scène : diminue doucement à l'écran quand on zoome (plancher 4 px).
-qreal scaledPointRadius(qreal baseRadius, int zoomPercent)
+qreal scaledPointRadius(qreal baseRadius, qreal zoomPercent)
 {
     const qreal zoomScale = qMax(1.0, zoomPercent / 100.0);
     const qreal screenRadius = qMax(4.0, baseRadius / std::pow(zoomScale, 0.25));
@@ -172,7 +221,7 @@ qreal scaledPointRadius(qreal baseRadius, int zoomPercent)
 
 // Tous les points appariés de la paire (bleu : retenus, rose : rejetés), reliés d'une tuile à l'autre.
 void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, const TilePlacement &placementA,
-                    const TilePlacement &placementB, bool overlay, int zoomPercent)
+                    const TilePlacement &placementB, bool overlay, qreal zoomPercent)
 {
     const int count = static_cast<int>(qMin(pair.pointsInA.size(), pair.pointsInB.size()));
     const int stride = qMax(1, count / MAX_DRAWN_POINTS);
@@ -277,16 +326,27 @@ std::pair<TilePlacement, TilePlacement> focusedPairPlacements(const FrontendUtil
     return {placements.at(0), placements.at(1)};
 }
 
+// Position de B dans le repère de A en vue superposée : la translation mesurée, ou B à côté de A sans mesure.
+QPointF superposedOffset(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    if (pair.totalMatches == 0 && pair.overlapInA.isEmpty() && qFuzzyIsNull(pair.dx) && qFuzzyIsNull(pair.dy)) {
+        return (pair.direction == QObject::tr("vertical"))
+                   ? QPointF(0.0, pair.tileSizeA.height() * 0.8)
+                   : QPointF(pair.tileSizeA.width() * 0.8, 0.0);
+    }
+    return {pair.dx, pair.dy};
+}
+
+QRectF superposedBounds(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    return QRectF(QPointF(0, 0), QSizeF(pair.tileSizeA)) | QRectF(superposedOffset(pair), QSizeF(pair.tileSizeB));
+}
+
 std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendUtils::PairAlignmentInfo &pair,
                                                                  const QRectF &area)
 {
-    QPointF offset(pair.dx, pair.dy);
-    if (pair.totalMatches == 0 && pair.overlapInA.isEmpty() && qFuzzyIsNull(pair.dx) && qFuzzyIsNull(pair.dy)) {
-        offset = (pair.direction == QObject::tr("vertical"))
-                     ? QPointF(0.0, pair.tileSizeA.height() * 0.8)
-                     : QPointF(pair.tileSizeA.width() * 0.8, 0.0);
-    }
-    const QRectF bounds = QRectF(QPointF(0, 0), QSizeF(pair.tileSizeA)) | QRectF(offset, QSizeF(pair.tileSizeB));
+    const QPointF offset = superposedOffset(pair);
+    const QRectF bounds = superposedBounds(pair);
     const double scale = qMax(MIN_SCALE, qMin(area.width() / bounds.width(), area.height() / bounds.height()));
     const QPointF topLeftA =
         area.center() - QPointF(bounds.width(), bounds.height()) * scale / 2.0 - bounds.topLeft() * scale;
@@ -296,21 +356,124 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+// Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
+void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
+{
+    if (!tileProvenanceVisible || modeValue != FrontendUtils::kModeSeam || m_resultTiles.isEmpty() ||
+        imageRect.isEmpty()) return;
+    const QTransform world = p.worldTransform();
+    const QRectF viewport(rect());
+    for (int index = 0; index < m_resultTiles.size(); ++index) {
+        const ResultTile &tile = m_resultTiles.at(index);
+        if (tile.mosaicRect.isEmpty()) continue;
+        if (tile.hasTerritory && tile.territoryClip.isEmpty()) continue;
+        const QRectF tileRect = toScreen.mapRect(tile.mosaicRect);
+        if (!world.mapRect(tileRect).intersects(viewport)) continue;
+        const QPainterPath clip = tile.territoryClip.isEmpty() ? QPainterPath() : toScreen.map(tile.territoryClip);
+        fillTileProvenance(p, clip, tileRect, index);
+    }
+}
+
+QRect ArtworkCanvas::contentRect() const
+{
+    QSize size;
+    if (modeValue == FrontendUtils::kModeExport || modeValue == FrontendUtils::kModeSeam)
+        return mosaicDisplayedRect();
+    if (modeValue == FrontendUtils::kModePair) {
+        // Mêmes cas que drawPairView ; la paire isolée est déjà ajustée au widget.
+        if (pairOverlayMode && hasBackendData(currentPair)) {
+            size = superposedBounds(currentPair).size().toSize();
+        } else if (!(m_pairIsolated && hasBackendData(currentPair)) && !m_resultTiles.isEmpty()) {
+            const TileGrid grid = tileGrid(m_resultTiles);
+            size = (grid.total + QSizeF(0.0, grid.rows * LABEL_BAND)).toSize();
+        }
+    } else if (!imagePaths.isEmpty()) {
+        size = QImageReader(imagePaths.first()).size();
+    }
+    if (size.isEmpty())
+        return {};
+    return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
+}
+
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
     // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
     // recadrage ne concerne que l'export.
-    if (m_originalMosaicPreview.isNull())
+    const QRectF imageRect(mosaicDisplayedRect());
+    if (imageRect.isEmpty())
         return false;
-    const QRect target = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    // Réduction en conservant le ratio, puis dessin centré à la taille obtenue.
-    // (drawImage(target, ...) ré-étirerait l'image pour remplir tout le rectangle.)
-    const QImage fitted = m_originalMosaicPreview.scaled(target.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    const QPoint topLeft(target.left() + (target.width() - fitted.width()) / 2,
-                         target.top() + (target.height() - fitted.height()) / 2);
-    p.drawImage(topLeft, fitted);
-    if (withSeams) drawSeamLines(p, QRectF(topLeft, fitted.size()), m_seamLines);
+
+    QImage preview = m_originalMosaicPreview;
+    if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
+        const QString previewKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
+        if (const QImage *cached = m_imageCache.object(previewKey))
+            preview = *cached;
+        else if (!m_panning)
+            requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey);
+    }
+    if (!preview.isNull())
+        p.drawImage(imageRect, preview);
+    if (!m_mosaicFilePath.isEmpty())
+        drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
+
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
+    toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
+    drawMosaicTiles(p, imageRect, toScreen);
+    if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
     return true;
+}
+
+void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
+{
+    const QTransform &world = p.worldTransform();
+    const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
+    const QRectF visible = world.inverted().mapRect(QRectF(rect())).intersected(target);
+    if (visible.isEmpty() || target.width() * screenScale <= previewWidth)
+        return;   // l'aperçu suffit
+
+    auto pyramid = m_pyramidLevels.constFind(path);
+    if (pyramid == m_pyramidLevels.constEnd()) {   // première fois : ouvrir le TIFF une seule fois
+        const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
+        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}};
+        std::vector<cv::Size> sizes;
+        std::string error;
+        if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
+                .readPyramidDimensions(sizes, error))
+            for (const cv::Size &size : sizes)
+                entry.sizes.append(QSize(size.width, size.height));
+        pyramid = m_pyramidLevels.insert(path, entry);
+    }
+    const QString &pathToRead = pyramid->path;
+    const QVector<QSize> &levels = pyramid->sizes;
+    if (levels.isEmpty() || levels.front().isEmpty())
+        return;
+    const double toLevel0 = levels.front().width() / target.width();   // pixels du niveau 0 par pixel de `target`
+    // Moins d'un demi-pixel écran par pixel du niveau le plus réduit : la zone lue dépasserait de loin l'écran.
+    const double coarsestScale = static_cast<double>(levels.back().width()) / levels.front().width();
+    if (screenScale / toLevel0 < coarsestScale / 2.0)
+        return;
+
+    // Zone visible dans le niveau 0, alignée sur des blocs de 256 px : un petit déplacement retrouve le bloc en cache.
+    constexpr double kBlock = 256.0;
+    const QRectF visibleInLevel0((visible.topLeft() - target.topLeft()) * toLevel0, visible.size() * toLevel0);
+    const double left = std::floor(visibleInLevel0.left() / kBlock) * kBlock;
+    const double top = std::floor(visibleInLevel0.top() / kBlock) * kBlock;
+    const double right = std::min<double>(levels.front().width(), std::ceil(visibleInLevel0.right() / kBlock) * kBlock);
+    const double bottom =
+        std::min<double>(levels.front().height(), std::ceil(visibleInLevel0.bottom() / kBlock) * kBlock);
+    const QRectF block(left, top, right - left, bottom - top);
+    const QSize screenSize = boundedViewportSize(
+        QSize(qRound(block.width() / toLevel0 * screenScale), qRound(block.height() / toLevel0 * screenScale)));
+    // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
+    const qreal readZoom = 100.0 * screenSize.width() / block.width();
+
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width());
+    if (const QImage *cached = m_imageCache.object(key))
+        p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
+    else if (!m_panning)
+        requestViewport(pathToRead, block.topLeft(), screenSize, readZoom, key);
 }
 
 void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
@@ -328,7 +491,10 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
     }
     if (bounds.isEmpty()) return false;
 
-    const QRectF area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    // Dans le cadre de la mosaïque, à sa taille réelle : le zoom et « Ajuster » valent pour les deux vues.
+    QRectF area(mosaicDisplayedRect());
+    if (area.isEmpty())
+        area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     const qreal scale = qMin(area.width() / bounds.width(), area.height() / bounds.height());
     const QSizeF size = bounds.size() * scale;
     const QRectF frame(area.center() - QPointF(size.width(), size.height()) / 2, size);
@@ -372,8 +538,7 @@ void ArtworkCanvas::drawPairView(QPainter &p)
 
 void ArtworkCanvas::drawTilesOverview(QPainter &p)
 {
-    const QRectF area = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, area);
+    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());
     const bool hasSelection = !m_allPairs.isEmpty();
     for (const ResultTile &tile : m_resultTiles) {
         drawPhoto(p, placements.at(tile.id).rect.toRect(), tile.imagePath);
@@ -397,9 +562,9 @@ void ArtworkCanvas::drawTilesOverview(QPainter &p)
 // recouvrement qui le contient (deux zones se chevauchent dans les coins). -1 si aucune.
 int ArtworkCanvas::pairAt(const QPointF &scenePos) const
 {
-    const QRectF area = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, area);
-    const qreal tolerance = PAIR_HIT_TOLERANCE_PX * 100.0 / qMax(1, zoomPercent);   // px d'écran, quel que soit le zoom
+    const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());   // comme le dessin
+    const qreal tolerance = PAIR_HIT_TOLERANCE_PX * 100.0
+        / qMax(qreal(1), zoomPercent);   // px d'écran, quel que soit le zoom
     int smallestZonePair = -1;
     qreal smallestZoneArea = std::numeric_limits<qreal>::max();
     for (const FrontendUtils::PairAlignmentInfo &pair : m_allPairs) {
@@ -437,12 +602,10 @@ void ArtworkCanvas::drawFocusedPair(QPainter &p)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
 }
 
-// B posée sur A à sa translation mesurée, le tout agrandi à la taille de la vue, le nom de la paire au-dessus.
+// B posée sur A à sa translation mesurée, à l'échelle native, le nom de la paire au-dessus.
 void ArtworkCanvas::drawSuperposedPair(QPainter &p)
 {
-    const QRectF area =
-        QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN + LABEL_BAND, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
-    const auto [placementA, placementB] = superposedPairPlacements(currentPair, area);
+    const auto [placementA, placementB] = superposedPairPlacements(currentPair, contentRect());
     drawPhoto(p, placementA.rect.toRect(), currentPair.imagePathA);
     p.setOpacity(OVERLAY_OPACITY);
     drawPhoto(p, placementB.rect.toRect(), currentPair.imagePathB);
@@ -507,12 +670,11 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
 {
     if (!hasBackendData(currentPair))
         return false;
-    const QRectF area = pairOverlayMode
-        ? QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN + LABEL_BAND, -PREVIEW_MARGIN, -PREVIEW_MARGIN)
-        : QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    // Mêmes placements que drawSuperposedPair et drawFocusedPair.
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     const auto [placementA, placementB] = pairOverlayMode
-        ? superposedPairPlacements(currentPair, area)
-        : focusedPairPlacements(currentPair, area);
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
     const auto clampToTile = [](const QPointF &point, const QSize &size) {
         return QPointF(qBound(0.0, point.x(), static_cast<double>(size.width())),
                        qBound(0.0, point.y(), static_cast<double>(size.height())));
@@ -586,94 +748,118 @@ void ArtworkCanvas::drawEmptyState(QPainter &p)
     p.restore();
 }
 
-void ArtworkCanvas::drawGrid(QPainter &p)
+void ArtworkCanvas::drawGrid(QPainter& painter)
 {
-    const int rows = qMax(1, gridRows);
-    const int columns = qMax(1, gridColumns);
-    const int cellCount = rows * columns;
-    const int gapX = kGridGapX;
-    const int gapY = kGridGapY;
-    const QRect area = rect().adjusted(24, 48, -24, -24);
-    const int cellW = qMax(1, (area.width() - (columns - 1) * gapX) / columns);
-    const int cellH = qMax(1, (area.height() - (rows - 1) * gapY) / rows);
-    const int gridW = columns * cellW + (columns - 1) * gapX;
-    const int gridH = rows * cellH + (rows - 1) * gapY;
-    const int left = area.left() + (area.width() - gridW) / 2;
-    const int top = area.top() + (area.height() - gridH) / 2;
-    gridCellRects.clear();
-    gridCellRects.reserve(cellCount);
-
+    const int cellCount = qMax(1, gridRows) * qMax(1, gridColumns);
+    const QTransform transform = getGridTransform();
     int activeTileCount = 0;
-    for (int index = 0; index < qMin(cellCount, static_cast<int>(gridTiles.size())); ++index) {
-        const GridTile &tile = gridTiles.at(index);
-        if (!tile.path.isEmpty() && !tile.empty)
+
+    painter.save();
+    painter.setClipRect(gridViewportRect, Qt::IntersectClip);
+    painter.setWorldTransform(transform, true);
+
+    for (int cellIndex = 0; cellIndex < cellCount; ++cellIndex) {
+        if (cellIndex < gridTiles.size() &&
+            !gridTiles.at(cellIndex).path.isEmpty() &&
+            !gridTiles.at(cellIndex).empty)
             ++activeTileCount;
+
+        // Les images hors écran ne sont ni lues ni redessinées.
+        const QRectF screenRect =
+            transform.mapRect(QRectF(getGridCellRect(cellIndex)));
+        if (screenRect.intersects(QRectF(gridViewportRect)))
+            drawGridCell(painter, cellIndex);
     }
 
-    for (int index = 0; index < cellCount; ++index) {
-        const int row = index / columns;
-        const int column = index % columns;
-        const QRect cell(left + column * (cellW + gapX),
-                         top + row * (cellH + gapY), cellW, cellH);
-        gridCellRects.append(cell);
-        const GridTile tile = index < gridTiles.size() ? gridTiles.at(index) : GridTile{};
+    painter.restore();
+    painter.setPen(QColor("#eeeeee"));
+    const QRect summaryRect(
+        GRID_TEXT_PADDING, gridViewportRect.top() - GRID_SUMMARY_HEIGHT,
+        width() - 2 * GRID_TEXT_PADDING, GRID_SUMMARY_HEIGHT);
+    painter.drawText(summaryRect, Qt::AlignLeft | Qt::AlignVCenter,
+        tr("Grille %1 × %2 : %3 tuile(s)")
+        .arg(gridRows).arg(gridColumns).arg(activeTileCount));
+}
 
-        if (tile.path.isEmpty() && !tile.empty) {
-            if (index == selectedGridCell) {
-                p.setPen(QPen(QColor("#4b9bea"), 2, Qt::DashLine));
-                p.setBrush(Qt::NoBrush);
-                p.drawRect(cell.adjusted(1, 1, -2, -2));
-                p.setPen(QColor("#4b9bea"));
-                p.drawText(cell, Qt::AlignCenter, tr("+ Ajouter une tuile"));
-            } else {
-                p.setPen(QPen(QColor("#555555"), 1, Qt::DashLine));
-                p.setBrush(Qt::NoBrush);
-                p.drawRect(cell.adjusted(1, 1, -2, -2));
-            }
-            continue;
-        }
+void ArtworkCanvas::drawGridCell(QPainter& painter, int cellIndex)
+{
+    const QRect cellRect = getGridCellRect(cellIndex);
+    const GridTile fallbackTile;
+    const GridTile& tile = cellIndex < gridTiles.size()
+        ? gridTiles.at(cellIndex) : fallbackTile;
+    painter.fillRect(cellRect, QColor("#282828"));
 
-        if (!tile.path.isEmpty()) {
-            drawPhoto(p, cell, tile.path);
-            if (tile.empty)
-                p.fillRect(cell, QColor(20, 20, 20, 170));
-        } else {
-            p.fillRect(cell, QColor("#282828"));
-        }
+    if (!tile.path.isEmpty()) {
+        const QRect imageRect =
+            cellRect.adjusted(0, 0, 0, -GRID_LABEL_HEIGHT);
+        drawPhoto(painter, imageRect, tile.path);
+    }
+    if (tile.empty)
+        painter.fillRect(cellRect, QColor(20, 20, 20, 170));
 
-        p.fillRect(QRect(cell.left(), cell.bottom() - kLabelBarHeight, cell.width(), kLabelBarHeight),
-                   QColor(0, 0, 0, 170));
-        p.setPen(QColor("#ffffff"));
-        const QString cellLabel = QStringLiteral("r%1_c%2")
-            .arg(row, 2, 10, QLatin1Char('0')).arg(column, 2, 10, QLatin1Char('0'));
-        p.drawText(QRect(cell.left() + 6, cell.bottom() - 20, cell.width() - 12, 19),
-                   Qt::AlignLeft | Qt::AlignVCenter, cellLabel);
-        if (!tile.path.isEmpty() && !tile.empty && cell.width() > kMinCellWidthForFileName) {
-            const QString fileName = QFontMetrics(p.font()).elidedText(
-                QFileInfo(tile.path).fileName(), Qt::ElideRight, cell.width() / 2);
-            p.drawText(QRect(cell.left() + cell.width() / 2, cell.bottom() - 20,
-                             cell.width() / 2 - 5, 19),
-                       Qt::AlignRight | Qt::AlignVCenter, fileName);
-        } else if (tile.path.isEmpty() || tile.empty) {
-            p.setPen(tile.empty ? QColor("#e8c638") : QColor("#aaaaaa"));
-            p.drawText(cell.adjusted(5, 4, -5, -24), Qt::AlignCenter,
-                       tile.empty ? tr("CASE VIDE") : tr("Déposer une tuile ici"));
-        }
+    drawGridCellLabel(painter, cellRect, cellIndex);
 
-        const bool isDragTarget = (dragStartCell >= 0 && index == dragTargetCell && index != dragStartCell);
-        if (isDragTarget)
-            p.fillRect(cell, QColor(75, 155, 234, 55));
+    const bool isDragTarget =
+        gridDragActive && cellIndex == dragTargetCell &&
+        cellIndex != dragStartCell;
+    if (isDragTarget)
+        painter.fillRect(cellRect, QColor(75, 155, 234, 55));
 
-        p.setPen(QPen((index == selectedGridCell || isDragTarget) ? QColor("#4b9bea") : QColor("#e8c638"),
-                      (index == selectedGridCell || isDragTarget) ? 3 : 1, Qt::DashLine));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(cell.adjusted(1, 1, -2, -2));
+    const bool selected = cellIndex == selectedGridCell;
+    const bool highlighted = selected || isDragTarget;
+    const bool unassigned = tile.path.isEmpty() && !tile.empty;
+    const QColor normalBorder(unassigned ? "#555555" : "#e8c638");
+
+    if (selected && unassigned &&
+        cellRect.width() * gridDisplayScale >= GRID_MIN_LABEL_SCREEN_WIDTH &&
+        cellRect.height() * gridDisplayScale >= GRID_MIN_LABEL_SCREEN_HEIGHT) {
+        painter.setPen(QColor("#4b9bea"));
+        painter.drawText(cellRect.adjusted(0, 0, 0, -GRID_LABEL_HEIGHT),
+                         Qt::AlignCenter, tr("+ Ajouter une tuile"));
     }
 
-    p.setPen(QColor("#eeeeee"));
-    p.drawText(QRect(18, 12, width() - 36, 24), Qt::AlignLeft,
-               tr("Grille %1 × %2 : %3 tuile(s), glisser pour permuter")
-                   .arg(rows).arg(columns).arg(activeTileCount));
+    QPen border(highlighted ? QColor("#4b9bea") : normalBorder,
+        highlighted ? 3 : 1, Qt::DashLine);
+    border.setCosmetic(true);
+    painter.setPen(border);
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRect(cellRect.adjusted(1, 1, -2, -2));
+}
+
+void ArtworkCanvas::drawGridCellLabel(QPainter& painter,
+    const QRect& cellRect,
+    int cellIndex)
+{
+    // En vue d'ensemble, masquer le texte devenu illisible.
+    if (cellRect.width() * gridDisplayScale < GRID_MIN_LABEL_SCREEN_WIDTH ||
+        cellRect.height() * gridDisplayScale < GRID_MIN_LABEL_SCREEN_HEIGHT)
+        return;
+
+    const GridTile fallbackTile;
+    const GridTile& tile = cellIndex < gridTiles.size()
+        ? gridTiles.at(cellIndex) : fallbackTile;
+    const int columnCount = qMax(1, gridColumns);
+    QString label = QStringLiteral("r%1_c%2")
+        .arg(cellIndex / columnCount, 2, 10, QLatin1Char('0'))
+        .arg(cellIndex % columnCount, 2, 10, QLatin1Char('0'));
+
+    if (tile.empty)
+        label += tr(" — CASE VIDE");
+    else if (tile.path.isEmpty())
+        label += tr(" — Déposer une tuile ici");
+    else
+        label += QStringLiteral(" — ") + QFileInfo(tile.path).fileName();
+
+    const QRect labelRect(
+        cellRect.left(), cellRect.bottom() - GRID_LABEL_HEIGHT + 1,
+        cellRect.width(), GRID_LABEL_HEIGHT);
+    painter.fillRect(labelRect, QColor(0, 0, 0, 170));
+    painter.setPen(Qt::white);
+    painter.drawText(
+        labelRect.adjusted(GRID_TEXT_PADDING, 0, -GRID_TEXT_PADDING, 0),
+        Qt::AlignLeft | Qt::AlignVCenter,
+        QFontMetrics(painter.font()).elidedText(
+            label, Qt::ElideRight, labelRect.width() - 2 * GRID_TEXT_PADDING));
 }
 
 void ArtworkCanvas::drawPainting(QPainter &p, const QRect &r)
@@ -745,16 +931,14 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     if (const QImage *cached = m_imageCache.object(key)) {
         image = *cached;
     } else {
-        image = readPreviewImage(path, QSize(bucket, bucket));
-        if (!image.isNull()) {
-            const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
-            m_imageCache.insert(key, new QImage(image), cost);
-        }
+        if (!m_panning)
+            requestPreview(path, QSize(bucket, bucket), key);
     }
     if (image.isNull()) {
         p.fillRect(r, QColor("#262626"));
-        p.setPen(QColor("#d35b55"));
-        p.drawText(r, Qt::AlignCenter, tr("Image illisible"));
+        const bool unreadable = key == m_failedPreviewKey && !m_pyramidLoading;
+        p.setPen(unreadable ? QColor("#d35b55") : QColor("#b0b0b0"));
+        p.drawText(r, Qt::AlignCenter, unreadable ? tr("Image illisible") : tr("Chargement…"));
         return;
     }
 
@@ -764,7 +948,11 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
                            targetSize.width(), targetSize.height());
 
     p.save();
-    p.setClipRect(r);
+    p.setClipRect(r, Qt::IntersectClip);
     p.drawImage(targetRect, image);
+
+    // Hors grille, la zone visible est relue plus finement dans la pyramide quand on zoome.
+    if (modeValue != FrontendUtils::kModeGrid)
+        drawVisibleRegion(p, path, QRectF(targetRect), image.width());
     p.restore();
 }
