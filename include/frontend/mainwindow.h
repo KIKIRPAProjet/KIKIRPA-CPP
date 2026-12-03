@@ -92,9 +92,12 @@ private:
     bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    QString pendingResumeScriptJson;
+    bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
     void requestRun(int firstStep);
+    void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
@@ -107,6 +110,7 @@ private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
+    void resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);

@@ -86,6 +86,12 @@
 #endif
 
 namespace {
+
+bool samePipelineConfiguration(const nlohmann::json &current, const nlohmann::json &saved)
+{
+    return PipelineNs::buildPipeline(current).exportConfig()
+        == PipelineNs::buildPipeline(saved).exportConfig();
+}
 using FrontendUtils::kModeExport;
 using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
@@ -210,8 +216,14 @@ void MainWindow::setupProjectGridConnections()
         refreshProjectInfo();
     });
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
-        if (!switchingProject)
+        if (!switchingProject) {
             invalidatePipelineResults();
+            if (!pendingResumeScriptJson.isEmpty()) {
+                pendingResumeScriptJson.clear();
+                updateStatus(tr("La grille a changé : la reprise sauvegardée est annulée. "
+                                "Validez la grille avant de lancer un nouveau calcul."));
+            }
+        }
     });
     connect(projectGrid, &ProjectGrid::gridValidated,
             this, [this](bool) {
@@ -289,7 +301,11 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::removeCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
-            this, &MainWindow::removeCancelRunButton);
+            this, [this]() {
+                pendingResumeScriptJson.clear();
+                continuingFromValidatedCheckpoint = false;
+                removeCancelRunButton();
+            });
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
             this, &MainWindow::showComparisonDialog);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
@@ -666,6 +682,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 void MainWindow::invalidatePipelineResults()
 {
     pipelineResultsStale = true;
+    continuingFromValidatedCheckpoint = false;
     pipelineRunner->invalidateImageLayers();
     m_pairs.clear();
     m_currentPairIndex = 0;
@@ -698,7 +715,14 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
 {
     if (!confirmDiscardUnsavedChanges())
         return;
+    if (pipelineRunner->isRunning()) {
+        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
+        return;
+    }
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
     switchingProject = true;
+    pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -827,7 +851,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (dialog.exec() != QDialog::Accepted || !accepted)
         return;
 
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
     switchingProject = true;
+    pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -867,13 +894,36 @@ void MainWindow::applyLoadedProject(const QString &path)
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
     if (resume) {
-        pipelineRunner->setScriptJson(QString::fromStdString(projectData.backendScript.dump()));
-        pipelineRunner->setStartFromStepName(QString());
-        pipelineRunner->startRun(1, true);
+        bool hasValidatedCheckpoint = false;
+        if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
+            try {
+                const auto currentScript = nlohmann::json::parse(generatePipelineScript(1).toStdString());
+                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, projectData.backendScript);
+            } catch (const std::exception &exception) {
+                workspaceUI->appendLog(tr("Validation préalable du calcul sauvegardé impossible : %1")
+                    .arg(QString::fromUtf8(exception.what())));
+            }
+        }
+        resumeLoadedProject(QString::fromStdString(projectData.backendScript.dump()), hasValidatedCheckpoint);
     }
     switchingProject = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     refreshWindowTitle();
+}
+
+void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint)
+{
+    if (!projectGrid->state().gridValidated && !hasValidatedCheckpoint) {
+        pendingResumeScriptJson = scriptJson;
+        updateStatus(tr("Projet ouvert. Validez la grille pour reprendre le calcul sauvegardé."));
+        return;
+    }
+
+    pendingResumeScriptJson.clear();
+    continuingFromValidatedCheckpoint = hasValidatedCheckpoint;
+    pipelineRunner->setScriptJson(scriptJson);
+    pipelineRunner->setStartFromStepName(QString());
+    pipelineRunner->startRun(1, true);
 }
 
 void MainWindow::openCurrentProjectFromHome()
@@ -1096,18 +1146,32 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         return;
     }
 
-    FrontendNs::ProjectSetup setup = buildCurrentProjectSetup();
-
-    std::filesystem::path scriptPath;
+    FrontendNs::ProjectSetupModelClass model;
+    nlohmann::json currentScript;
     try {
-        FrontendNs::ProjectSetupModelClass model;
-        model.setSetup(std::move(setup));
-        scriptPath = model.writeBackendScript();
+        model.setSetup(buildCurrentProjectSetup());
+        currentScript = model.createBackendScript();
     } catch (const std::exception &exception) {
-        QMessageBox::warning(this, tr("JSON non généré"),
-            tr("La grille est valide, mais le JSON backend n'a pas pu être généré :\n%1")
+        projectGrid->invalidateGrid();
+        QMessageBox::warning(this, tr("Configuration invalide"),
+            tr("La configuration du pipeline est invalide : %1")
                 .arg(QString::fromUtf8(exception.what())));
-        updateStatus(tr("La génération du JSON backend a échoué."));
+        updateStatus(tr("La validation de la configuration du pipeline a échoué."));
+        return;
+    }
+
+    QString validationMessage = tr("La grille et ses paramètres sont valides.");
+    try {
+        const auto scriptPath = model.writeBackendScript(currentScript);
+        validationMessage += tr("\n\nJSON backend généré :\n%1")
+            .arg(QString::fromStdString(IONs::pathToUtf8(scriptPath)));
+    } catch (const std::exception &exception) {
+        const QString message = tr("Écriture du JSON backend impossible : %1")
+            .arg(QString::fromUtf8(exception.what()));
+        workspaceUI->appendLog(message);
+        projectGrid->invalidateGrid();
+        updateStatus(message);
+        QMessageBox::warning(this, tr("Validation de la grille impossible"), message);
         return;
     }
 
@@ -1115,9 +1179,25 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         .arg(activeTileCount)
         .arg(gridState.gridRows)
         .arg(gridState.gridColumns));
-    QMessageBox::information(this, tr("Grille validée"),
-        tr("La grille et ses paramètres sont valides.\n\nJSON backend généré :\n%1")
-            .arg(QString::fromStdString(IONs::pathToUtf8(scriptPath))));
+    QMessageBox::information(this, tr("Grille validée"), validationMessage);
+
+    const QString savedScript = std::exchange(pendingResumeScriptJson, QString{});
+    if (savedScript.isEmpty())
+        return;
+
+    try {
+        if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
+            resumeLoadedProject(savedScript, false);
+            return;
+        }
+    } catch (const std::exception &exception) {
+        workspaceUI->appendLog(tr("Vérification du calcul sauvegardé impossible : %1")
+            .arg(QString::fromUtf8(exception.what())));
+    }
+    const QString message = tr("La reprise sauvegardée est annulée : sa configuration ne correspond pas "
+                               "à la grille validée. Vous pouvez lancer un nouveau calcul.");
+    workspaceUI->appendLog(message);
+    updateStatus(message);
 }
 
 void MainWindow::handleTilesImported(const QString &directory, int importedCount)
@@ -1296,6 +1376,18 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     return QString::fromStdString(script.dump(2));
 }
 
+void MainWindow::requestPausedRunContinuation()
+{
+    if (!pipelineRunner->isPaused())
+        return;
+
+    if (continuingFromValidatedCheckpoint) {
+        pipelineRunner->resumeRun();
+        return;
+    }
+    requestRun(pipelineRunner->pausedStep() + 1);
+}
+
 void MainWindow::requestRun(int firstStep)
 {
     if (pipelineRunner->isRunning()) {
@@ -1306,6 +1398,12 @@ void MainWindow::requestRun(int firstStep)
     if (projectGrid->state().tilePaths.isEmpty()) {
         QMessageBox::warning(this, tr("Aucune tuile importée"),
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
+        return;
+    }
+    // Toute modification de la grille invalide sa configuration vérifiée.
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de lancer le calcul."));
         return;
     }
 
@@ -1357,6 +1455,7 @@ void MainWindow::requestRun(int firstStep)
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
+    continuingFromValidatedCheckpoint = false;
     pipelineRunner->startRun(firstStep);
 }
 

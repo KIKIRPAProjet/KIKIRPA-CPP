@@ -172,4 +172,72 @@ TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
     EXPECT_EQ(gridChangedCount, 0);
 }
 
+class ProjectGridValidationTest : public ProjectGridTest
+{
+protected:
+    void SetUp() override
+    {
+        ProjectGridTest::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        QString path;
+        createCachedTiff(path);
+        ASSERT_FALSE(HasFatalFailure());
+
+        GridTile tile;
+        tile.path = path;
+        ProjectGrid::State state;
+        state.gridRows = 1;
+        state.gridColumns = 1;
+        state.tilePaths = {path};
+        state.gridTiles = {tile};
+        grid.setState(state);
+        ASSERT_FALSE(grid.state().gridValidated);
+        grid.validateGrid();
+        ASSERT_TRUE(grid.state().gridValidated);
+    }
+
+    ProjectGrid grid;
+};
+
+TEST_F(ProjectGridValidationTest, EditingTheGridCancelsValidation) {
+    grid.setHorizontalOverlap(30);
+    EXPECT_FALSE(grid.state().gridValidated);
+}
+
+TEST_F(ProjectGridValidationTest, InvalidateGridCancelsValidationAndNotifies) {
+    int notifications = 0;
+    QObject::connect(&grid, &ProjectGrid::gridValidated, &grid, [&notifications](bool valid) {
+        EXPECT_FALSE(valid);
+        ++notifications;
+    });
+    grid.invalidateGrid();
+    EXPECT_FALSE(grid.state().gridValidated);
+    EXPECT_EQ(notifications, 1);
+}
+
+TEST_F(ProjectGridValidationTest, EmptyActionOnlyRestoresAnExistingTile)
+{
+    grid.toggleSelectedCellEmpty();
+    EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+    EXPECT_TRUE(grid.state().gridValidated);
+
+    auto savedGrid = grid.state();
+    savedGrid.gridTiles[0].empty = true;
+    savedGrid.gridValidated = false;
+    grid.setState(savedGrid);
+    grid.toggleSelectedCellEmpty();
+    EXPECT_FALSE(grid.state().gridTiles.at(0).empty);
+    grid.validateGrid();
+    EXPECT_TRUE(grid.state().gridValidated);
+}
+
+TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
+    grid.setGridColumns(2);   // deuxième case sans photo
+    grid.validateGrid();
+    EXPECT_FALSE(grid.state().gridValidated);
+    grid.setGridColumns(1);
+    grid.validateGrid();
+    EXPECT_TRUE(grid.state().gridValidated);
+}
+
 }

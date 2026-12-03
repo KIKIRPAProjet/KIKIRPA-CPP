@@ -276,10 +276,25 @@ void ProjectGrid::validateGrid()
     }
     if (activeTiles == 0)
         errors.append(tr("La grille doit contenir au moins une tuile active."));
+    else if (activeTiles < cellCount)
+        errors.append(emptyCellsMessage(cellCount - activeTiles));
 
     gridState.gridValidated = errors.isEmpty();
     emit gridValidated(gridState.gridValidated);
     emit gridValidationCompleted(gridState.gridValidated, activeTiles, errors);
+}
+
+void ProjectGrid::invalidateGrid()
+{
+    gridState.gridValidated = false;
+    emit gridValidated(false);
+}
+
+QString ProjectGrid::emptyCellsMessage(int emptyCells)
+{
+    return tr("%1 case(s) vide(s) : le calcul exige une tuile par case. "
+              "Ajoutez les photos manquantes ou réduisez le nombre de lignes ou de colonnes.")
+        .arg(emptyCells);
 }
 
 void ProjectGrid::swapGridTiles(int first, int second)
@@ -401,9 +416,12 @@ void ProjectGrid::toggleSelectedCellEmpty()
         emit statusRequested(tr("Sélectionnez une case de la grille."));
         return;
     }
-    while (gridState.gridTiles.size() <= cell)
-        gridState.gridTiles.append(GridTile{});
-    gridState.gridTiles[cell].empty = !gridState.gridTiles.at(cell).empty;
+    if (cell >= gridState.gridTiles.size() || !gridState.gridTiles.at(cell).empty ||
+        gridState.gridTiles.at(cell).path.isEmpty()) {
+        emit statusRequested(tr("Le calcul exige une tuile dans chaque case."));
+        return;
+    }
+    gridState.gridTiles[cell].empty = false;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();

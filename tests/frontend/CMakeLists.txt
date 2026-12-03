@@ -54,3 +54,10 @@ kikirpa_copy_onnxruntime_dlls(test_frontend_project_cache)
 target_link_libraries(test_frontend_project_cache PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_project_cache PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_project_cache PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+
+add_executable(test_frontend_mainwindow_resume test_mainwindow_resume.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_mainwindow_resume)
+target_link_libraries(test_frontend_mainwindow_resume PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_mainwindow_resume PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_mainwindow_resume PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")

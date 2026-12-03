@@ -98,7 +98,9 @@ void GridTab::createTileActions(QVBoxLayout *layout)
     tileEditLayout->addWidget(m_addTileButton);
     tileEditLayout->addWidget(m_removeTileButton);
     layout->addLayout(tileEditLayout);
-    m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
+    m_emptyCellButton = FrontendUtils::makeButton(tr("Cases vides non prises en charge"), m_gridTabPage);
+    m_emptyCellButton->setEnabled(false);
+    m_emptyCellButton->setToolTip(tr("Le calcul exige une tuile dans chaque case."));
     layout->addWidget(m_emptyCellButton);
 }
 
@@ -117,6 +119,11 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
+
+    m_emptyCellsLabel = new QLabel(m_gridTabPage);
+    m_emptyCellsLabel->setWordWrap(true);
+    m_emptyCellsLabel->setStyleSheet(QStringLiteral("color:#e0a850;"));
+    layout->addWidget(m_emptyCellsLabel);
     layout->addWidget(m_validateGridButton);
 }
 
@@ -425,6 +432,12 @@ void GridTab::updateSummary(const ProjectGrid::State &gridState)
     m_gridSummaryLabel->setText(tr("%1 tuile(s) active(s) · %2 lignes × %3 colonnes%4")
                 .arg(activeTiles).arg(gridState.gridRows).arg(gridState.gridColumns).arg(validationStatus));
 
+    // Le backend exige une tuile par case : validation bloquée tant qu'il reste des cases vides.
+    const int emptyCells = gridState.gridRows * gridState.gridColumns - activeTiles;
+    m_validateGridButton->setEnabled(emptyCells == 0);
+    m_emptyCellsLabel->setVisible(emptyCells > 0);
+    m_emptyCellsLabel->setText(ProjectGrid::emptyCellsMessage(emptyCells));
+
     updateSelectionLabel(gridState);
     updateReferenceLabel(gridState);
 }
@@ -453,8 +466,11 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
             :tr("Sélection : %1 · %2").arg(label, fileName));
     }
 
-    const bool canRestore = hasSelection && tile.empty;
-    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Marquer une case vide"));
+    const bool canRestore = hasSelection && tile.empty && !tile.path.isEmpty();
+    m_emptyCellButton->setEnabled(canRestore);
+    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Cases vides non prises en charge"));
+    m_emptyCellButton->setToolTip(canRestore ? tr("Restaurer cette tuile dans la grille.")
+                                             : tr("Le calcul exige une tuile dans chaque case."));
     m_addTileButton->setEnabled(selected >= 0 && selected < gridState.gridRows * gridState.gridColumns);
     m_removeTileButton->setEnabled(hasSelection && (!tile.path.isEmpty() || tile.empty));
 }
