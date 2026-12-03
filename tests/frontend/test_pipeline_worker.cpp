@@ -3,6 +3,9 @@
 // Couvre l'exécution complète, la pause puis la reprise, l'arrêt (annulation),
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
 #include "artworkcanvas.h"
+#include "dialog_helpers.h"
+#include "frontendutils.h"
+#include "homepage.h"
 #include "image_layer.h"
 #include "image_layer_loader.h"
 #include "left_toolbar.h"
@@ -14,6 +17,7 @@
 #include "logpanel.h"
 #include "top_toolbars.h"
 #include "projectgrid.h"
+#include "project_setup_model.h"
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
@@ -35,20 +39,28 @@
 #include <QtCore/QObject>
 #include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
+#include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
+#include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
 #include <QDialog>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
+#include <QtWidgets/QDialog>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QListWidget>
+#include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
+#include <QtWidgets/QStackedWidget>
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
@@ -689,6 +701,46 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
 }
 
+TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *parameters = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(parameters, nullptr);
+    auto *tiles = toolbars->findChild<QPushButton *>(QStringLiteral("mode1"));
+    auto *seams = toolbars->findChild<QPushButton *>(QStringLiteral("mode3"));
+    ASSERT_NE(tiles, nullptr);
+    ASSERT_NE(seams, nullptr);
+    toolbars->setModeEnabled(1, true);
+    toolbars->setModeEnabled(3, true);
+    const auto pressTab = [tiles]() {
+        // Tab simple sur un bouton : il passe par la navigation du focus (focusNextPrevChild), pas par keyPressEvent.
+        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+        QApplication::sendEvent(tiles, &event);
+    };
+
+    tiles->click();   // Tuiles
+    ASSERT_TRUE(parameters->isEnabled());
+    ASSERT_TRUE(parameters->isChecked());
+
+    seams->click();   // Ligne de couture
+    EXPECT_FALSE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+    pressTab();
+
+    tiles->click();
+    ASSERT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
+
+    pressTab();
+    EXPECT_FALSE(parameters->isChecked());
+    seams->click();
+    pressTab();
+    tiles->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+}
+
 TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
     MainWindow window;
     auto *toolbars = window.findChild<TopToolbars *>();
@@ -710,6 +762,185 @@ TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
     EXPECT_TRUE(projectMode->isEnabled());
     EXPECT_FALSE(alignmentMode->isEnabled());
     EXPECT_TRUE(alignmentMode->toolTip().isEmpty());
+}
+
+namespace {
+
+// Fenêtre ouverte sur l'espace de travail, avec l'action « Retour à l'accueil » du menu Fichier (#301).
+class HomeNavigationTestClass : public ::testing::Test {
+protected:
+    void SetUp() override {
+        pages = qobject_cast<QStackedWidget *>(window.centralWidget());
+        home = window.findChild<HomePage *>();
+        homeAction = window.findChild<QAction *>(QStringLiteral("homeAction"));
+        ASSERT_NE(pages, nullptr);
+        ASSERT_NE(home, nullptr);
+        ASSERT_NE(homeAction, nullptr);
+        workspace = pages->widget(1);
+        ASSERT_NE(workspace, nullptr);
+        ASSERT_NE(workspace, home);
+        pages->setCurrentWidget(workspace);
+    }
+
+    bool markProjectModified() {
+        auto *projectGrid = window.findChild<ProjectGrid *>();
+        if (projectGrid == nullptr)
+            return false;
+        emit projectGrid->gridUpdated();
+        return window.isWindowModified();
+    }
+
+    // Répond à la prochaine boîte modale avec le bouton du rôle donné, et dit si elle s'est ouverte.
+    // Le minuteur part dans la boucle de exec() ; sans boîte, il part au processEvents() du test.
+    void answerNextQuestion(QMessageBox::ButtonRole role) {
+        questionShown = false;
+        QTimer::singleShot(0, &window, [this, role]() {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (dialog == nullptr)
+                return;
+            questionShown = true;
+            for (QAbstractButton *button : dialog->buttons()) {
+                if (dialog->buttonRole(button) == role) {
+                    button->click();
+                    return;
+                }
+            }
+            dialog->reject();
+        });
+    }
+
+    void goHome(QMessageBox::ButtonRole answer) {
+        answerNextQuestion(answer);
+        homeAction->trigger();
+        QApplication::processEvents();
+    }
+
+    MainWindow window;
+    QStackedWidget *pages = nullptr;
+    HomePage *home = nullptr;
+    QAction *homeAction = nullptr;
+    QWidget *workspace = nullptr;
+    bool questionShown = false;
+};
+
+} // namespace
+
+TEST_F(HomeNavigationTestClass, UnmodifiedProjectReturnsHomeWithoutQuestion) {
+    ASSERT_FALSE(window.isWindowModified());
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+TEST_F(HomeNavigationTestClass, AlreadyOnHomeAsksNothing) {
+    ASSERT_TRUE(markProjectModified());
+    pages->setCurrentWidget(home);
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+TEST_F(HomeNavigationTestClass, CancelKeepsTheWorkspaceOpen) {
+    ASSERT_TRUE(markProjectModified());
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Le projet reste ouvert derrière l'accueil : l'action suivante (ici quitter) ne repose pas la question.
+TEST_F(HomeNavigationTestClass, DiscardReturnsHomeAndIsNotAskedAgain) {
+    ASSERT_TRUE(markProjectModified());
+
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+
+    answerNextQuestion(QMessageBox::RejectRole);
+    EXPECT_TRUE(window.close());
+    QApplication::processEvents();
+    EXPECT_FALSE(questionShown);
+}
+
+// Revenu au projet par la carte « Projet courant », l'utilisateur doit de nouveau être prévenu.
+TEST_F(HomeNavigationTestClass, ResumingTheProjectAsksAgain) {
+    ASSERT_TRUE(markProjectModified());
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+
+    emit home->currentProjectRequested();
+    ASSERT_EQ(pages->currentWidget(), workspace);
+
+    goHome(QMessageBox::RejectRole);
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// setMode sans changement de mode (comme à la fin d'un calcul déjà en mode Export) ramène l'espace de travail
+// sans marquer le projet modifié : quitter doit quand même reposer la question.
+TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
+    auto *currentModeButton = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(currentModeButton, nullptr);
+    ASSERT_TRUE(markProjectModified());
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+
+    currentModeButton->click();
+    ASSERT_EQ(pages->currentWidget(), workspace);
+
+    answerNextQuestion(QMessageBox::RejectRole);
+    EXPECT_FALSE(window.close());
+    QApplication::processEvents();
+    EXPECT_TRUE(questionShown);
+}
+
+// La confirmation « Relancer à partir de… » nomme les vraies étapes de la chaîne, sans numéro ni mention de maquette
+// (#208).
+TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
+    constexpr int FIRST_STEP = 3;
+    const auto steps = FrontendUtils::pipelineSteps(FrontendNs::PipelineChoices{});
+    ASSERT_GT(steps.size(), static_cast<std::size_t>(FIRST_STEP));
+    QWidget parent;
+    QString title;
+    QStringList kept;
+    QStringList recalculated;
+    QStringList labels;
+    QTimer::singleShot(0, &parent, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        title = dialog->windowTitle();
+        const auto lists = dialog->findChildren<QListWidget *>();
+        if (lists.size() == 2) {
+            for (int row = 0; row < lists[0]->count(); ++row)
+                kept.append(lists[0]->item(row)->text());
+            for (int row = 0; row < lists[1]->count(); ++row)
+                recalculated.append(lists[1]->item(row)->text());
+        }
+        for (const QLabel *label : dialog->findChildren<QLabel *>())
+            labels.append(label->text());
+        dialog->reject();
+    });
+
+    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, steps));
+
+    EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »").arg(steps[FIRST_STEP - 1].displayName));
+    ASSERT_EQ(kept.size(), FIRST_STEP - 1);
+    ASSERT_EQ(recalculated.size(), static_cast<int>(steps.size()) - FIRST_STEP + 1);
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        const bool isKept = static_cast<int>(index) < FIRST_STEP - 1;
+        const QString expected = isKept ? QStringLiteral("%1 : résultat conservé").arg(steps[index].displayName)
+                                        : QStringLiteral("%1 : résultat recalculé").arg(steps[index].displayName);
+        const QString actual = isKept ? kept[static_cast<int>(index)]
+                                      : recalculated[static_cast<int>(index) - FIRST_STEP + 1];
+        EXPECT_EQ(actual, expected);
+    }
+    EXPECT_FALSE(labels.join(QStringLiteral(" ")).contains(QStringLiteral("maquette")));
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
@@ -986,7 +1217,7 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
     canvas->setFixedSize(768, 400);
-    canvas->resetView();
+    canvas->fitToWindow();
     window.show();
     QApplication::processEvents();
 
@@ -1018,7 +1249,7 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
     EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
 
-    canvas->resetView();
+    canvas->fitToWindow();
     const QImage beforeGridChange = canvas->grab().toImage();
     EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
     auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
@@ -1055,7 +1286,7 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     ASSERT_FALSE(canvas->mosaicPreview().isNull());
 
     canvas->setFixedSize(768, 400);
-    canvas->resetView();
+    canvas->fitToWindow();
     window.show();
     QApplication::processEvents();
     const QImage originalMosaic = canvas->mosaicPreview();
@@ -1107,7 +1338,7 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
     // concerne que l'export.
     selectMode("mode3");
-    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (resetView)
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (fitToWindow)
     EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
     selectMode("mode4");
     ASSERT_TRUE(canvas->isCropped());

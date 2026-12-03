@@ -32,7 +32,7 @@ namespace {
     // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
     const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
 
-    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI.
+    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
@@ -515,12 +515,19 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
             if (dataStore.has("overlapEstimates"))
                 FrontendNs::attachOverlapEstimates(results.pairs, dataStore.get<DataNs::OverlapEstimates>("overlapEstimates"));
         }
-        // Même réduction que l'aperçu : les coutures tombent sur l'image affichée.
+        // Même réduction que l'aperçu : les coutures et les tuiles tombent sur l'image affichée.
         const double mosaicWidth = previewReferenceWidth(dataStore);
-        if (!previewSize.isEmpty() && dataStore.has("territories") && mosaicWidth > 0.0)
-            results.seams = FrontendNs::buildSeamLines(
-                dataStore.get<std::vector<DataNs::TileTerritory>>("territories"), previewSize,
-                static_cast<double>(previewSize.width()) / mosaicWidth);
+        if (!previewSize.isEmpty() && mosaicWidth > 0.0) {
+            const double previewScale = static_cast<double>(previewSize.width()) / mosaicWidth;
+            if (dataStore.has("positions"))
+                FrontendNs::attachMosaicPositions(
+                    results.tiles, dataStore.get<std::vector<DataNs::TilePositionData>>("positions"), previewScale);
+            if (dataStore.has("territories")) {
+                const auto& territories = dataStore.get<std::vector<DataNs::TileTerritory>>("territories");
+                FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
+                results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
+            }
+        }
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));
     }
