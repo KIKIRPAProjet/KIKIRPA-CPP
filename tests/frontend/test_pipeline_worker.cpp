@@ -314,7 +314,7 @@ TEST_F(PipelineWorkerTestClass, ReopenCompletedProjectRestoresResultsWithoutRunn
         loop.quit();
     });
     QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
-    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()), true);
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
     EXPECT_TRUE(reopened.isBusy());
     loop.exec();
     EXPECT_TRUE(loaded);
@@ -359,16 +359,19 @@ TEST_F(PipelineWorkerTestClass, MissingCheckpointOutputRestoresPrefixAndRecalcul
     initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
     ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
     const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
-    ASSERT_FALSE(summary.isComplete);
-    ASSERT_TRUE(summary.canResume);
-    EXPECT_EQ(summary.restoredStepCount, 1);
+    // Le résumé ne lit que les manifestes : la sortie manquante n'apparaît qu'au chargement, dans le worker.
+    EXPECT_EQ(summary.restoredStepCount, static_cast<int>(TOTAL_PIPELINE_STEPS));
     PipelineWorkerClass reopened;
     bool loadedPrefix = false;
+    bool loadedComplete = true;
     QObject::connect(&reopened, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
         loadedPrefix = loadedPrefix || (results.tiles.size() == 2 && results.pairs.isEmpty());
     });
+    QObject::connect(&reopened, &PipelineWorkerClass::savedResultsLoaded,
+                     [&](bool, bool complete, const QString&) { loadedComplete = complete; });
     reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
     EXPECT_TRUE(loadedPrefix);
+    EXPECT_FALSE(loadedComplete);
     std::vector<int> executed;
     QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
                      [&](int step, int, const QString&) { executed.push_back(step); });
@@ -376,6 +379,26 @@ TEST_F(PipelineWorkerTestClass, MissingCheckpointOutputRestoresPrefixAndRecalcul
     EXPECT_EQ(executed, (std::vector<int>{2, 3, 4, 5, 6}));
 }
 
+// Supprimer l'image fusionnée change l'empreinte du step fusion : le projet n'est plus terminé et la reprise
+// recalcule fusion et export.
+TEST_F(PipelineWorkerTestClass, MissingFusedMosaicMakesProjectResumableFromFusion) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(cacheFor(tilesDirectory) / "mosaic" / "mosaic_image.tif"));
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    EXPECT_FALSE(summary.isComplete);
+    EXPECT_TRUE(summary.canResume) << summary.text().toStdString();
+    EXPECT_EQ(summary.restoredStepCount, 4);
+    PipelineWorkerClass reopened;
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{5, 6}));
+}
+
+// MainWindow lance la reprise depuis savedResultsLoaded (resumeLoadedProject) : le runner doit l'accepter.
 TEST_F(PipelineWorkerTestClass, AsyncReopenPublishesPartialResultsBeforeStartingRequestedResume) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
     PipelineWorkerClass initial;
@@ -389,15 +412,20 @@ TEST_F(PipelineWorkerTestClass, AsyncReopenPublishesPartialResultsBeforeStarting
     bool started = false;
     bool finished = false;
     QEventLoop loop;
+    const QString savedScript = QString::fromStdString(summary.backendScript.dump());
     QObject::connect(&reopened, &PipelineRunnerClass::savedResultsLoaded,
-                     [&](bool success, bool complete, const QString&) { loaded = success && !complete; });
+                     [&](bool success, bool complete, const QString&) {
+        loaded = success && !complete;
+        reopened.setScriptJson(savedScript);
+        reopened.startRun(1, true);
+    });
     QObject::connect(&reopened, &PipelineRunnerClass::runStarted, [&]() {
         EXPECT_TRUE(loaded);
         started = true;
     });
     QObject::connect(&reopened, &PipelineRunnerClass::runFinished, [&]() { finished = true; loop.quit(); });
     QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
-    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()), true);
+    reopened.loadSavedResults(savedScript);
     loop.exec();
     EXPECT_TRUE(loaded && started && finished);
     EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));

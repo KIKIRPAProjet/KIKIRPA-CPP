@@ -179,7 +179,7 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     workerThread->start();
 }
 
-void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText, bool resumeAfterLoad) {
+void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
     if (isBusy()) return;
     cleanUpThread();
     scriptJson = scriptJsonText;
@@ -194,11 +194,10 @@ void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText, bool r
     setupProgressConnections();
     setupStateConnections();
     connect(worker, &PipelineWorkerClass::savedResultsLoaded, this,
-            [this, resumeAfterLoad](bool success, bool complete, const QString& error) {
+            [this](bool success, bool complete, const QString& error) {
         loadingSavedResults = false;
         cleanUpThread();
         emit savedResultsLoaded(success, complete, error);
-        if (success && resumeAfterLoad && !complete) startRun(1, true);
     });
     connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
         worker->loadSavedResults(scriptJsonText);
@@ -224,8 +223,8 @@ void PipelineRunnerClass::resumeRun() {
 
 void PipelineRunnerClass::cancelRun() {
     // Interrompt d'urgence le calcul en cours.
-    if (!running && !paused) return;
-    if (worker && running) {
+    if (!running && !paused && !loadingSavedResults) return;
+    if (worker && (running || loadingSavedResults)) {
         emit statusChanged(tr("Interruption du calcul en cours..."));
         worker->requestCancel();
     } else if (paused) {

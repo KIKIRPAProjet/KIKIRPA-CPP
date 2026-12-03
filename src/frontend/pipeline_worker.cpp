@@ -406,7 +406,8 @@ std::size_t PipelineWorkerClass::restoreResults() {
         const QString text = QString::fromStdString(message);
         emit logMessageReceived(text, extractSeverity(text));
     });
-    publishRestoredResults();
+    // Fermeture pendant le chargement : l'aperçu et les calques, les plus longs à construire, ne servent plus.
+    if (!cancelRequested.load()) publishRestoredResults();
     const auto total = static_cast<int>(pipeline->getSteps().size());
     emit progressChanged(static_cast<int>(count) * 100 / qMax(1, total));
     return count;

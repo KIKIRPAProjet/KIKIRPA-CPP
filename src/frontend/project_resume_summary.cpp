@@ -1,6 +1,8 @@
 // src/frontend/project_resume_summary.cpp
 #include "project_serializer.h"
 
+#include "core/checkpoint/checkpoint.h"
+#include "core/io/unicode_path.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 
@@ -31,28 +33,36 @@ nlohmann::json latestScript(const ProjectData &project)
     if (savedPipeline.at("pipeline") != expectedPipeline.at("pipeline"))
         throw std::runtime_error("run.json belongs to a different pipeline configuration");
     script["run"] = saved.at("run");
+    // Le dossier reste celui que bindToProjectCache a validé, quel que soit celui inscrit dans run.json.
+    script["run"]["checkpointDirectory"] = directory;
     return script;
 }
 
-void inspectSteps(PipelineNs::PipelineClass &pipeline, ProjectResumeSummary &summary)
+// Manifestes seulement : appelé sur le thread de l'interface, avant le dialogue. Les sorties sont lues ensuite par
+// PipelineWorkerClass::loadSavedResults, dans un thread.
+void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummary &summary)
 {
     const auto &state = pipeline.getRunState();
     summary.runStatus = QString::fromStdString(nlohmann::json(state.status).get<std::string>());
+    CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(state.checkpointDirectory));
+    bool invalidPrefix = false;
     const auto &steps = pipeline.getSteps();
-    summary.restoredStepCount = static_cast<int>(pipeline.restoreCompletedCheckpoints([](const std::string&) {}));
-    summary.totalStepCount = static_cast<int>(steps.size());
-    summary.isComplete = !steps.empty() && summary.restoredStepCount == summary.totalStepCount;
     for (std::size_t index = 0; index < steps.size(); ++index) {
         const std::string name = steps[index]->getConfigJson().at("name");
         const QString label = QString::fromStdString(name);
-        if (index < static_cast<std::size_t>(summary.restoredStepCount)) {
-            summary.upToDateSteps.append(label);
-        } else if (index >= state.completedSteps.size() || state.completedSteps[index] != name) {
+        if (index >= state.completedSteps.size() || state.completedSteps[index] != name) {
             summary.neverRunSteps.append(label);
+            invalidPrefix = true;
+        } else if (!invalidPrefix && checkpoint.valid(index, *steps[index])) {
+            summary.upToDateSteps.append(label);
         } else {
             summary.stepsToVerify.append(label);
+            invalidPrefix = true;
         }
     }
+    summary.restoredStepCount = static_cast<int>(summary.upToDateSteps.size());
+    summary.totalStepCount = static_cast<int>(steps.size());
+    summary.isComplete = !steps.empty() && summary.restoredStepCount == summary.totalStepCount;
 }
 
 }
@@ -69,7 +79,7 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
             summary.issues.append(QStringLiteral("Image absente : %1").arg(path));
     try {
         summary.backendScript = latestScript(projectData);
-        auto pipeline = PipelineNs::buildPipeline(summary.backendScript);
+        const auto pipeline = PipelineNs::buildPipeline(summary.backendScript);
         inspectSteps(pipeline, summary);
         summary.canResume = summary.issues.isEmpty() && !summary.isComplete;
     } catch (const std::exception &exception) {

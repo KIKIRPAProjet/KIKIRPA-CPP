@@ -130,12 +130,12 @@ namespace PipelineNs {
                 step->setDataStore(dataStore);
                 if (!checkpoint.valid(restoredCount, *step)) break;
                 // Le step entier doit être lisible avant de remplacer une clé produite plus tôt.
-                StepNs::DataStoreClass restored = dataStore;
+                StepNs::DataStoreClass loaded;
                 const auto config = step->getConfigJson().get<ConfigNs::StepConfig>();
                 for (const auto& output : config.outputs)
-                    checkpoint.load(restoredCount, *step, output.key, output.dataType, restored);
+                    checkpoint.load(restoredCount, *step, output.key, output.dataType, loaded);
                 checkpoint.loadResult(restoredCount, *step);
-                dataStore = std::move(restored);
+                dataStore.replaceAll(std::move(loaded));
             } catch (const std::exception& exception) {
                 report(log, "cannot restore checkpoint of step '" + stepName(*step) + "': " + exception.what(), false);
                 break;

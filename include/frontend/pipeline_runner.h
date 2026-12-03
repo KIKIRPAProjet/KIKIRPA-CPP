@@ -39,8 +39,8 @@ class PipelineRunnerClass : public QObject {
     public slots:
         // Démarre l'exécution asynchrone du pipeline backend dans un QThread dédié.
         void startRun(int firstStep = 1, bool isResume = false);
-        // Restaure les vues dans un thread ; ne reprend le calcul que si l'utilisateur l'a demandé.
-        void loadSavedResults(const QString& scriptJsonText, bool resumeAfterLoad = false);
+        // Restaure les vues dans un thread, sans recalcul ; la reprise éventuelle est décidée par l'interface.
+        void loadSavedResults(const QString& scriptJsonText);
         // Ordonne une mise en pause propre entre deux étapes du pipeline.
         void pauseRun();
         // Reprend l'exécution là où elle a été interrompue en réutilisant les checkpoints.
