@@ -22,6 +22,7 @@ class PipelineRunnerClass : public QObject {
         ~PipelineRunnerClass() override;
 
         bool isRunning() const { return running; }
+        bool isBusy() const { return running || loadingSavedResults; }
         bool isPaused() const { return paused; }
         int firstStep() const { return firstStepNumber; }
         int pausedStep() const { return pausedStepNumber; }
@@ -38,6 +39,8 @@ class PipelineRunnerClass : public QObject {
     public slots:
         // Démarre l'exécution asynchrone du pipeline backend dans un QThread dédié.
         void startRun(int firstStep = 1, bool isResume = false);
+        // Restaure les vues dans un thread, sans recalcul ; la reprise éventuelle est décidée par l'interface.
+        void loadSavedResults(const QString& scriptJsonText);
         // Ordonne une mise en pause propre entre deux étapes du pipeline.
         void pauseRun();
         // Reprend l'exécution là où elle a été interrompue en réutilisant les checkpoints.
@@ -67,6 +70,8 @@ class PipelineRunnerClass : public QObject {
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void mosaicFileReady(const QString& imagePath);
         void resultsReady(const PipelineResults& results);
+        void savedPreviewReady(const QImage& image);
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
         void pausedStateChanged(bool isPaused);
 
     private:
@@ -87,6 +92,7 @@ class PipelineRunnerClass : public QObject {
         int firstStepNumber = 1;
         int progress = 0;
         bool running = false;
+        bool loadingSavedResults = false;
         bool paused = false;
         bool comparisonVisible = false;
         bool imageLayersInvalidated = false;

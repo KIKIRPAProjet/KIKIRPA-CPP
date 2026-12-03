@@ -57,6 +57,7 @@ private:
     void applyStyleSheet();
     void setupProjectGridConnections();
     void setupPipelineConnections();
+    void setupSavedResultsConnections();
     void setupHomePageConnections();
     void setupMenuConnections();
     void setupPageConnections();
@@ -80,6 +81,7 @@ private:
                                  const QImage &referenceImage, const QImage &tileImage);
     void setMode(int mode);
     void refreshProjectInfo();
+    void refreshResultNavigation();
     void invalidatePipelineResults();
     void saveProject();
     void setParametersVisible(bool visible);// Affiche ou masque les paramètres et synchronise leur bouton.
@@ -92,7 +94,19 @@ private:
     bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    bool hasResultTiles = false;
+    bool hasSeamResults = false;
+    bool hasFinalMosaic = false;
     QString pendingResumeScriptJson;
+    // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
+    struct SavedResultsLoad {
+        QString scriptJson;
+        int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
+        int expectedSteps = 0;         // steps à jour d'après les manifestes
+        bool resume = false;           // « Ouvrir et reprendre »
+        bool resumeValidated = false;  // reprise permise sans valider la grille (#287)
+    };
+    SavedResultsLoad savedLoad;
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;

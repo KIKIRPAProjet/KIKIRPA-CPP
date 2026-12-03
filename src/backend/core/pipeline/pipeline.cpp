@@ -118,6 +118,33 @@ namespace PipelineNs {
         }
     }
 
+    size_t PipelineClass::restoreCompletedCheckpoints(const Logger& log) {
+        const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
+        dataStore = StepNs::DataStoreClass();
+        for (const auto& step : steps) step->restoreResult(Json::object());
+        size_t restoredCount = 0;
+        while (restoredCount < steps.size() && restoredCount < runState.completedSteps.size()) {
+            const auto& step = steps[restoredCount];
+            if (runState.completedSteps[restoredCount] != stepName(*step)) break;
+            try {
+                step->setDataStore(dataStore);
+                if (!checkpoint.valid(restoredCount, *step)) break;
+                // Le step entier doit être lisible avant de remplacer une clé produite plus tôt.
+                StepNs::DataStoreClass loaded;
+                const auto config = step->getConfigJson().get<ConfigNs::StepConfig>();
+                for (const auto& output : config.outputs)
+                    checkpoint.load(restoredCount, *step, output.key, output.dataType, loaded);
+                checkpoint.loadResult(restoredCount, *step);
+                dataStore.replaceAll(std::move(loaded));
+            } catch (const std::exception& exception) {
+                report(log, "cannot restore checkpoint of step '" + stepName(*step) + "': " + exception.what(), false);
+                break;
+            }
+            ++restoredCount;
+        }
+        return restoredCount;
+    }
+
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
