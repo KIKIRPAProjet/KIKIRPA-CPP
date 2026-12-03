@@ -5,6 +5,7 @@
 #include "core/data/tile.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
+#include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 
 #include <gtest/gtest.h>
@@ -13,13 +14,19 @@
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -32,8 +39,26 @@ namespace {
     // Deux blocs : un complet et un bloc de bord.
     constexpr int CANVAS_WIDTH = DataNs::BLOCK_SIZE + 88;
     constexpr int CANVAS_HEIGHT = 300;
+    constexpr int PIXEL_TOLERANCE = 5;
+    constexpr int SAMPLE_OFFSET = 10;
+    constexpr int RIGHT_BLOCK_OFFSET = 20;
+    constexpr int CROP_X = 100;
+    constexpr int CROP_Y = 30;
+    constexpr int CROP_WIDTH = 450;
+    constexpr int CROP_HEIGHT = 200;
+    constexpr double SIXTEEN_TO_EIGHT_BIT_DIVISOR = 257.0;
     constexpr double LEFT_VALUE = 100.0;
     constexpr double RIGHT_VALUE = 3000.0;
+    constexpr int WIDE_CANVAS_WIDTH = 66000;
+    constexpr int WIDE_CANVAS_HEIGHT = 16;
+    constexpr int JPEG_MAX_SIDE = 65500;
+    constexpr int WIDE_SPLIT_BLOCK_INDEX = 64;
+    constexpr int WIDE_JUNCTION_MARGIN = 100;
+    constexpr int ICC_HEADER_BYTES = 14;
+    constexpr std::uint8_t ICC_TAG_BYTE_0 = 0x4B;
+    constexpr std::uint8_t ICC_TAG_BYTE_1 = 0x49;
+    constexpr std::uint8_t ICC_TAG_BYTE_2 = 0x4B;
+    constexpr std::uint8_t ICC_TAG_BYTE_3 = 0x31;
 
     cv::Size testCanvasSize() { return {CANVAS_WIDTH, CANVAS_HEIGHT}; }
 
@@ -141,6 +166,16 @@ namespace {
             step.setDataStore(dataStore);
         }
     };
+
+    void expectNearRgbFrom16Bit(const cv::Vec3b& bgrPixel, double baseValue16) {
+        // Le TIFF est en RGB et IONs::readImage (OpenCV) décode le JPEG en BGR.
+        EXPECT_NEAR(bgrPixel[0], static_cast<int>(std::round((3 * baseValue16) / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
+                    PIXEL_TOLERANCE);
+        EXPECT_NEAR(bgrPixel[1], static_cast<int>(std::round((2 * baseValue16) / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
+                    PIXEL_TOLERANCE);
+        EXPECT_NEAR(bgrPixel[2], static_cast<int>(std::round(baseValue16 / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
+                    PIXEL_TOLERANCE);
+    }
 
 }
 
@@ -282,6 +317,157 @@ TEST(ExportStepTest, FingerprintFollowsThePublishedFile) {
     const auto fingerprint = fixture.step.externalInputsFingerprint();
     ASSERT_TRUE(fingerprint.is_object());
     EXPECT_TRUE(fingerprint.at("exists").get<bool>());
+}
+
+TEST(ExportStepTest, PublishesBaselineJpegWhenFilenameIsJpg) {
+    ExportFixture fixture(CV_16UC3);
+    configureOutput(fixture.step, fixture.outputDirectory, "mosaic.jpg");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const StepsNs::ExportOutput& output = fixture.step.getOutput();
+    EXPECT_EQ(output.imagePath, fixture.outputDirectory / "mosaic.jpg");
+    EXPECT_EQ(output.canvasSize, testCanvasSize());
+    EXPECT_FALSE(output.isBigTiff);
+
+    const cv::Mat published = IONs::readImage(output.imagePath, cv::IMREAD_COLOR);
+    ASSERT_FALSE(published.empty());
+    EXPECT_EQ(published.type(), CV_8UC3);
+    EXPECT_EQ(published.size(), testCanvasSize());
+
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, SAMPLE_OFFSET), LEFT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, DataNs::BLOCK_SIZE + RIGHT_BLOCK_OFFSET),
+                           RIGHT_VALUE);
+}
+
+namespace {
+
+    void configureJpegCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory,
+                                   const std::string& filename, bool remove) {
+        const Json config = {{"name", "export"},
+                             {"parameters", Json::array({Json{{"valueType", "string"},
+                                                               {"name", "outputDirectory"},
+                                                               {"value", directory.u8string()}},
+                                                          Json{{"valueType", "string"},
+                                                               {"name", "filename"},
+                                                               {"value", filename}},
+                                                          Json{{"valueType", "bool"},
+                                                               {"name", "removeMosaicCache"},
+                                                               {"value", remove}}})}};
+        step.importConfig(config);
+    }
+
+    std::vector<std::uint8_t> makeTestIccProfile() {
+        return {ICC_TAG_BYTE_0, ICC_TAG_BYTE_1, ICC_TAG_BYTE_2, ICC_TAG_BYTE_3};
+    }
+
+    std::vector<std::uint8_t> readFileBytes(const fs::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    }
+
+    void writeWideSplitTiff(const fs::path& path, const cv::Size& canvasSize, int splitX) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, canvasSize, CV_16UC3, errorMessage)) << errorMessage;
+        const cv::Mat leftBlock(canvasSize.height, DataNs::BLOCK_SIZE, CV_16UC3,
+                                cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
+        const cv::Mat rightBlock(canvasSize.height, DataNs::BLOCK_SIZE, CV_16UC3,
+                                 cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
+        for (int blockX = 0; blockX < canvasSize.width; blockX += DataNs::BLOCK_SIZE) {
+            const int width = std::min(DataNs::BLOCK_SIZE, canvasSize.width - blockX);
+            const cv::Mat& source = blockX < splitX ? leftBlock : rightBlock;
+            ASSERT_TRUE(writer.writeBlock({blockX, 0}, source.colRange(0, width), errorMessage)) << errorMessage;
+        }
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
+}
+
+TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
+    ExportFixture fixture(CV_16UC3);
+    const fs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const fs::path jpegPath = fixture.outputDirectory / "cropped_region.jpg";
+    const cv::Rect cropRegion(CROP_X, CROP_Y, CROP_WIDTH, CROP_HEIGHT);
+    std::string errorMessage;
+
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, cropRegion, jpegPath, errorMessage))
+        << errorMessage;
+
+    const cv::Mat published = IONs::readImage(jpegPath, cv::IMREAD_COLOR);
+    ASSERT_FALSE(published.empty());
+    EXPECT_EQ(published.type(), CV_8UC3);
+    EXPECT_EQ(published.size(), cropRegion.size());
+
+    const cv::Vec3b& leftCropPixel = published.at<cv::Vec3b>(SAMPLE_OFFSET, SAMPLE_OFFSET);
+    EXPECT_NEAR(leftCropPixel[2], static_cast<int>(std::round(LEFT_VALUE / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
+                PIXEL_TOLERANCE);
+
+    const cv::Vec3b& rightCropPixel = published.at<cv::Vec3b>(SAMPLE_OFFSET, cropRegion.width - SAMPLE_OFFSET);
+    EXPECT_NEAR(rightCropPixel[2], static_cast<int>(std::round(RIGHT_VALUE / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
+                PIXEL_TOLERANCE);
+}
+
+TEST(ExportStepTest, KeepsTheMosaicCacheWhenExportingJpeg) {
+    ExportFixture fixture(CV_16UC3);
+    configureJpegCacheRemoval(fixture.step, fixture.outputDirectory, "mosaic.jpg", true);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic.jpg"));
+}
+
+TEST(ExportStepTest, PreservesIccProfileInBaselineJpeg) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "with_icc.tif";
+    const fs::path jpegPath = temporaryDirectory.path / "with_icc.jpg";
+    const std::vector<std::uint8_t> iccProfile = makeTestIccProfile();
+
+    IONs::TiledTiffWriterClass writer;
+    writer.setIccProfile(iccProfile);
+    std::string errorMessage;
+    ASSERT_TRUE(writer.open(sourceTiff, testCanvasSize(), CV_16UC3, errorMessage)) << errorMessage;
+    const cv::Mat reference = makeReferenceImage(CV_16UC3);
+    for (int blockX = 0; blockX < CANVAS_WIDTH; blockX += DataNs::BLOCK_SIZE) {
+        const cv::Rect rect(blockX, 0, std::min(DataNs::BLOCK_SIZE, CANVAS_WIDTH - blockX), CANVAS_HEIGHT);
+        ASSERT_TRUE(writer.writeBlock(rect.tl(), reference(rect), errorMessage)) << errorMessage;
+    }
+    ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage)) << errorMessage;
+
+    const std::vector<std::uint8_t> bytes = readFileBytes(jpegPath);
+    const std::vector<std::uint8_t> expectedMarker = {'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0, 1, 1};
+    ASSERT_EQ(expectedMarker.size(), static_cast<std::size_t>(ICC_HEADER_BYTES));
+    const auto headerPos = std::search(bytes.begin(), bytes.end(), expectedMarker.begin(), expectedMarker.end());
+    ASSERT_NE(headerPos, bytes.end());
+    const auto payloadStart = headerPos + ICC_HEADER_BYTES;
+    ASSERT_GE(std::distance(payloadStart, bytes.end()), static_cast<std::ptrdiff_t>(iccProfile.size()));
+    EXPECT_TRUE(std::equal(iccProfile.begin(), iccProfile.end(), payloadStart));
+}
+
+TEST(ExportStepTest, DownscalesBaselineJpegAboveMaxSide) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "wide.tif";
+    const fs::path jpegPath = temporaryDirectory.path / "wide.jpg";
+    const int splitX = DataNs::BLOCK_SIZE * WIDE_SPLIT_BLOCK_INDEX;
+    writeWideSplitTiff(sourceTiff, {WIDE_CANVAS_WIDTH, WIDE_CANVAS_HEIGHT}, splitX);
+
+    std::string errorMessage;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage)) << errorMessage;
+
+    const cv::Mat published = IONs::readImage(jpegPath, cv::IMREAD_COLOR);
+    ASSERT_FALSE(published.empty());
+    EXPECT_EQ(published.cols, JPEG_MAX_SIDE);
+    EXPECT_EQ(published.rows, WIDE_CANVAS_HEIGHT);
+
+    const int scaledSplitX =
+        static_cast<int>(std::round(splitX * (static_cast<double>(JPEG_MAX_SIDE) / WIDE_CANVAS_WIDTH)));
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, SAMPLE_OFFSET), LEFT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, scaledSplitX - WIDE_JUNCTION_MARGIN), LEFT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, scaledSplitX + WIDE_JUNCTION_MARGIN), RIGHT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, JPEG_MAX_SIDE - SAMPLE_OFFSET), RIGHT_VALUE);
 }
 
 // Avec removeMosaicCache, le cache de la mosaïque part après la copie : l'image publiée en est une copie exacte, et
