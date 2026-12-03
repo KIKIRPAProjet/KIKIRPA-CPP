@@ -45,6 +45,10 @@ private:
     QString mosaicFilePath;
 
     void keyPressEvent(QKeyEvent *event) override;
+    // Tab sans modificateur passe par la navigation du focus avant keyPressEvent : il bascule les paramètres ici.
+    bool focusNextPrevChild(bool next) override;
+    // Bascule les paramètres (et le journal) au clavier ; false si le mode courant n'a aucun onglet de paramètres.
+    bool toggleParametersWithTab();
 
     // Intercepte la fermeture de la fenêtre pour interrompre proprement un éventuel calcul en cours.
     void closeEvent(QCloseEvent *event) override;
@@ -53,6 +57,7 @@ private:
     void applyStyleSheet();
     void setupProjectGridConnections();
     void setupPipelineConnections();
+    void setupSavedResultsConnections();
     void setupHomePageConnections();
     void setupMenuConnections();
     void setupPageConnections();
@@ -62,9 +67,16 @@ private:
     void selectNextDubiousPair();
     void validatePair(int pairIndex);
     void applyManualPairOffset(int pairIndex, double dx, double dy);
-    void applyManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void updateManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void clearManualPairPoints(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, bool hadManualBefore);
+    void revertManualPairEdit(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, const std::vector<FrontendNs::ManualCorrection> &correctionsBefore);
     void submitManualCorrection(const QString &pairLabel, const FrontendNs::ManualCorrection &correction);
+    void removeManualCorrection(const QString &pairLabel, int tileIdA, int tileIdB);
+    void relaunchFromManualCorrections();
     void refreshPairViews();
+    void refreshCurrentPairSelection();
+    void refreshEditedPairViews(int pairIndex);
+    void refreshManualCorrectionState();
     // Remplace les paires et les lignes de couture affichées par celles du dernier calcul (vides : tout est effacé).
     void applyPipelineResults(const PipelineResults &results);
 
@@ -76,18 +88,41 @@ private:
                                  const QImage &referenceImage, const QImage &tileImage);
     void setMode(int mode);
     void refreshProjectInfo();
+    void refreshResultNavigation();
     void invalidatePipelineResults();
+    void markPipelineResultsStale();
     void saveProject();
+    void setParametersVisible(bool visible);// Affiche ou masque les paramètres et synchronise leur bouton.
     bool saveProjectToFile();
     bool confirmDiscardUnsavedChanges();
     void markProjectModified();
     void refreshWindowTitle();
     bool projectModified = false;
+    // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
+    bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
+    bool resultsNeedRecalculation = false;
+    std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
+    bool hasResultTiles = false;
+    bool hasSeamResults = false;
+    bool hasFinalMosaic = false;
+    QString pendingResumeScriptJson;
+    // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
+    struct SavedResultsLoad {
+        QString scriptJson;
+        int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
+        int expectedSteps = 0;         // steps à jour d'après les manifestes
+        bool resume = false;           // « Ouvrir et reprendre »
+        bool resumeValidated = false;  // reprise permise sans valider la grille (#287)
+    };
+    SavedResultsLoad savedLoad;
+    bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
     void requestRun(int firstStep);
+    void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
@@ -100,6 +135,7 @@ private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
                               const QStringList &tilePaths);
     void applyLoadedProject(const QString &path);
+    void resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
@@ -122,10 +158,12 @@ private:
     // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
     QString lastExportDirectory;
     bool projectCreated = false;
-    int currentMode = 3;
-    int zoomPercent = 100;
+    int currentMode = 0;
     bool sideBarVisible = true;
-    // Vrai si Tab a masqué un journal ouvert : seul ce journal-là est rouvert au Tab suivant.
+    // Largeur conservée lors du masquage, pour cette session.
+    int m_parametersPanelWidth = 0;
+
+    // Vrai si Tab a masqué un journal ouvert.
     bool logHiddenByTab = false;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;

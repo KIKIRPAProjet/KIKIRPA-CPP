@@ -6,17 +6,29 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
+#include <functional>
 #include <string>
+#include <utility>
 
 namespace StepNs {
 
     using Json = nlohmann::json;
+
+    // Avancement interne d'un step (éléments traités, total et nom de phase en anglais).
+    struct Progress {
+        int completedCount = 0;
+        int totalCount = 0;
+        std::string phase;
+    };
 
     // Étape d'un pipeline (classe abstraite). Un step lit ses entrées dans le DataStoreClass, s'exécute,
     // puis y écrit ses sorties. Son constructeur par défaut fixe sa configuration par défaut (voir ConfigNs::StepConfig).
     class StepClass {
 
         public:
+            // Reçoit l'avancement interne d'un step.
+            using ProgressCallback = std::function<void(const Progress&)>;
+
             explicit StepClass(const Json& initialConfig = {}) : configJson(initialConfig) {}
             virtual ~StepClass() = default;
 
@@ -43,13 +55,22 @@ namespace StepNs {
             // Posé par le pipeline avant execute().
             void setDataStore(DataStoreClass& store) { dataStore = &store; }
 
+            // Posé par le pipeline avant execute() pour suivre l'avancement interne du step.
+            void setProgressCallback(ProgressCallback callback) { progressCallback = std::move(callback); }
+
         protected:
             Json configJson;   // { name, parameters, inputs, outputs }, voir ConfigNs::StepConfig
             Json result;
             DataStoreClass* dataStore = nullptr;   // non propriétaire : appartient au pipeline
+            ProgressCallback progressCallback;
 
             // Valeur du paramètre `name`. Lève std::out_of_range s'il n'existe pas.
             Json getParameter(const std::string& name) const;
+
+            // Signale l'avancement interne au pipeline si un observateur est branché.
+            void reportProgress(const Progress& progress) const {
+                if (progressCallback) progressCallback(progress);
+            }
 
     };
 

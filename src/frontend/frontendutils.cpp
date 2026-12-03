@@ -17,6 +17,7 @@
 #include "frontendutils.h"
 
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
@@ -26,9 +27,11 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <vector>
@@ -202,6 +205,14 @@ QString formatMeasure(const std::optional<double> &value, int decimals, const QS
     return QString::number(*value, 'f', decimals).replace('.', ',') + suffix;
 }
 
+QString formatZoomPercent(double zoomPercent)
+{
+    QString formatted = QString::number(zoomPercent, 'f', 1);
+    if (formatted.endsWith(QStringLiteral(".0")))
+        formatted.chop(2);
+    return formatted.replace('.', ',');
+}
+
 QImage matToQImage(const cv::Mat &mat)
 {
     if (mat.empty())
@@ -373,6 +384,45 @@ QImage readPyramidalPreview(const QString &sourcePath, const QString &pyramidPat
         image = image.scaled(maximumSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
     return image;
+}
+
+PyramidalViewport readPyramidalViewport(
+    const QString &path,
+    const QPointF &originInFullResolution,
+    const QSize &viewportScreenSize,
+    double zoomPercent)
+{
+    IONs::PyramidViewportRegion output;
+    std::string errorMessage;
+    const IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(path.toStdString()));
+    if (path.isEmpty() ||
+        !reader.readViewport(cv::Point2d(originInFullResolution.x(), originInFullResolution.y()),
+                             cv::Size(viewportScreenSize.width(), viewportScreenSize.height()),
+                             zoomPercent, output, errorMessage))
+        return {};
+
+    PyramidalViewport result;
+    result.image = matToQImage(output.pixels);
+    result.level = output.level;
+    return result;
+}
+
+namespace {
+// NOLINTNEXTLINE(readability-magic-numbers)
+constexpr std::array<int, 26> ZOOM_STEPS{1, 2, 5, 10, 15, 20, 25, 33, 50, 67, 75, 100, 125,
+                                         150, 175, 200, 250, 300, 400, 500, 600, 800, 1000, 1200, 1400, 1600};
+}
+
+int nextZoomIn(double currentZoom)
+{
+    const auto next = std::upper_bound(ZOOM_STEPS.begin(), ZOOM_STEPS.end(), currentZoom);
+    return next == ZOOM_STEPS.end() ? ZOOM_STEPS.back() : *next;
+}
+
+int nextZoomOut(double currentZoom)
+{
+    const auto next = std::lower_bound(ZOOM_STEPS.begin(), ZOOM_STEPS.end(), currentZoom);
+    return next == ZOOM_STEPS.begin() ? ZOOM_STEPS.front() : *std::prev(next);
 }
 
 }

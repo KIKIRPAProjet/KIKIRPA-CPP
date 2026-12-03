@@ -11,11 +11,13 @@
 #include <QVector>
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <string>
 
 namespace PipelineNs {
     class PipelineClass;
+    struct StepProgress;
 }
 
 // Exécuteur asynchrone du pipeline backend, destiné à vivre dans un QThread dédié.
@@ -32,6 +34,8 @@ class PipelineWorkerClass : public QObject {
     public slots:
         // Construit et lance le pipeline à partir du script JSON fourni.
         void runPipeline(const QString& scriptJsonText, const QString& startFromStep = QString(), bool skipCompletedSteps = true, bool isResume = false);
+        // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
+        void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
         // Demande l'arrêt d'urgence du pipeline en cours.
         void requestCancel();
@@ -40,6 +44,8 @@ class PipelineWorkerClass : public QObject {
         void started();
         void stepStarted(int stepIndex, int totalSteps, const QString& stepName);
         void stepCompleted(int stepIndex, int totalSteps, const QString& stepName);
+        // Progression interne d'un step (ex. préparation des TIFF pyramidaux tuile par tuile).
+        void stepProgressChanged(int stepIndex, const QString& label, int percentage);
         void progressChanged(int percentage);
         void logMessageReceived(const QString& message, const QString& severity);
         void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
@@ -52,11 +58,17 @@ class PipelineWorkerClass : public QObject {
         void mosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
         void resultsReady(const PipelineResults& results);
+        void savedPreviewReady(const QImage& image);
+        // restoredSteps : longueur du préfixe de checkpoints relu sans erreur.
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
 
     private:
         // Parse et valide la configuration avant exécution.
-        bool initializePipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume);        // Traite chaque ligne émise par le Logger backend et émet les signaux de progression.
+        bool initializePipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume);
+        // Traite chaque ligne émise par le Logger backend et émet les signaux de progression.
         void handleLogMessage(const QString& message, int totalSteps);
+        // Traduit l'avancement interne d'un step backend en libellé et pourcentage global pour l'UI.
+        void handleStepProgress(const PipelineNs::StepProgress& progress);
         // Analyse l'état de sortie de run() et émet le signal approprié.
         void processExecutionResult(bool success, const std::string& executionError);
         // Identifie l'étape en échec et émet pipelineFailed avec une explication lisible.
@@ -66,6 +78,8 @@ class PipelineWorkerClass : public QObject {
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        std::size_t restoreResults();
+        void publishRestoredResults();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;

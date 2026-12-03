@@ -60,6 +60,10 @@ public:
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
     void validateGrid();
+    // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
+    void invalidateGrid();
+    // Explique pourquoi une grille avec des cases vides ne peut pas être validée.
+    static QString emptyCellsMessage(int emptyCells);
     void swapGridTiles(int first, int second);
     void setSelectedGridCell(int cell);
     void setGridRows(int rows);
@@ -74,6 +78,8 @@ public:
     void toggleSelectedCellEmpty();
     void addTileToSelectedCell(const QString &path);
     void removeSelectedTile();
+    // Prépare en arrière-plan les TIFF pyramidaux manquants des tuiles actives de la grille, ou annonce la réutilisation des caches déjà valides.
+    void startBackgroundPyramidGeneration();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
@@ -83,7 +89,11 @@ public:
     bool isGeneratingPyramids() const;
 
 signals:
+    void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
+    // sans marquer le document comme modifié.
+    void pyramidCacheUpdated();
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.
     void pyramidGenerationChanged();
@@ -103,7 +113,6 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
-    void startBackgroundPyramidGeneration();
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();

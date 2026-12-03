@@ -17,6 +17,7 @@
 #include <QtCore/QDeadlineTimer>
 #include <QtCore/QEventLoop>
 #include <QtCore/QFuture>
+#include <QtCore/QList>
 #include <QtCore/QObject>
 #include <QtCore/QSemaphore>
 #include <QtCore/QString>
@@ -171,6 +172,138 @@ TEST(ProjectCacheTest, ACanceledPyramidTaskIsWatchedUntilItReallyEnds) {
     EXPECT_EQ(generationChanges, 4);
 
     pool->setMaxThreadCount(previousMaximum);
+}
+
+// À l'ouverture d'un projet avec une grille sauvegardée, lancer startBackgroundPyramidGeneration() après setState()
+// prépare les pyramides manquantes et émet les progrès de 0 % à 100 %.
+TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {
+    const TestDirectory work("saved_grid_progress");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tileA = writeTile(photos, "a.tif");
+    const fs::path tileB = writeTile(photos, "b.tif");
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.tileDirectory = toQString(photos);
+    state.tilePaths = {toQString(tileA), toQString(tileB)};
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    state.gridTiles = {{toQString(tileA), false}, {toQString(tileB), false}};
+
+    QStringList messages;
+    QList<int> percentages;
+    int generationChanges = 0;
+    int gridUpdatedCount = 0;
+    int cacheUpdatedCount = 0;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, &grid,
+                     [&gridUpdatedCount] { ++gridUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::pyramidCacheUpdated, &grid,
+                     [&cacheUpdatedCount] { ++cacheUpdatedCount; });
+    QObject::connect(&grid, &ProjectGrid::pyramidProgressChanged, &grid,
+                     [&messages, &percentages](const QString& message, int percentage) {
+                         messages.append(message);
+                         percentages.append(percentage);
+                     });
+
+    grid.setState(state);
+    // setState() émet gridUpdated() pendant switchingProject = true ; on vérifie ensuite
+    // que la préparation asynchrone du cache n'émet que pyramidCacheUpdated().
+    gridUpdatedCount = 0;
+    grid.startBackgroundPyramidGeneration();
+
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    EXPECT_EQ(gridUpdatedCount, 0);
+    EXPECT_EQ(cacheUpdatedCount, 2);
+    ASSERT_GE(messages.size(), 3);
+    EXPECT_EQ(messages.first(), QStringLiteral("Préparation des TIFF pyramidaux : 0/2"));
+    EXPECT_EQ(percentages.first(), 0);
+    EXPECT_TRUE(messages.last().startsWith(QStringLiteral("TIFF pyramidaux prêts : 2 tuile(s)")));
+    EXPECT_EQ(percentages.last(), 100);
+}
+
+// Les entrées dupliquées ou situées hors des bornes (gridRows * gridColumns) d'une grille sauvegardée ne sont
+// pas préparées ni décodées inutilement à l'ouverture.
+TEST(ProjectCacheTest, SavedGridIgnoresDuplicatesAndOutOfGridTiles) {
+    const TestDirectory work("saved_grid_bounds");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tileA = writeTile(photos, "a.tif");
+    const fs::path tileOutOfGrid = writeTile(photos, "extra.tif");
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.tileDirectory = toQString(photos);
+    state.tilePaths = {toQString(tileA), toQString(tileOutOfGrid)};
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    // Deux fois tileA dans la grille 1x2, plus une 3e entrée hors grille.
+    state.gridTiles = {{toQString(tileA), false}, {toQString(tileA), false}, {toQString(tileOutOfGrid), false}};
+
+    QStringList messages;
+    int generationChanges = 0;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::pyramidProgressChanged, &grid,
+                     [&messages](const QString& message, int /*percentage*/) { messages.append(message); });
+
+    grid.setState(state);
+    grid.startBackgroundPyramidGeneration();
+
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    ASSERT_FALSE(messages.isEmpty());
+    EXPECT_EQ(messages.first(), QStringLiteral("Préparation des TIFF pyramidaux : 0/1"));
+    EXPECT_TRUE(messages.last().startsWith(QStringLiteral("TIFF pyramidaux prêts : 1 tuile(s)")));
+    const fs::path pyramidDir = IONs::pyramidCacheDirectory(cache);
+    EXPECT_TRUE(fs::exists(IONs::pyramidCachePath(pyramidDir, tileA)));
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(pyramidDir, tileOutOfGrid)));
+}
+
+// Changer les méthodes ou les corrections manuelles ne modifie pas la grille : les paires affichées doivent rester en place.
+TEST(ProjectGridTest, SetPipelineChoicesDoesNotEmitGridChanged) {
+    ProjectGrid grid;
+    int updatedCount = 0;
+    int changedCount = 0;
+    QObject::connect(&grid, &ProjectGrid::gridUpdated, &grid, [&updatedCount] { ++updatedCount; });
+    QObject::connect(&grid, &ProjectGrid::gridChanged, &grid, [&changedCount] { ++changedCount; });
+
+    FrontendNs::PipelineChoices choices = grid.state().pipelineChoices;
+    choices.manualCorrections.push_back({0, 1, {{10.0, 20.0}}, {{1.0, 2.0}}});
+    grid.setPipelineChoices(choices);
+
+    EXPECT_EQ(updatedCount, 1);
+    EXPECT_EQ(changedCount, 0);
+    ASSERT_EQ(grid.state().pipelineChoices.manualCorrections.size(), 1U);
 }
 
 int main(int argc, char** argv) {

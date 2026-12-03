@@ -35,6 +35,16 @@ void MenuBarManager::setLogVisible(bool visible)
     logAction->setChecked(visible);
 }
 
+void MenuBarManager::setParametersState(bool available, bool visible)
+{
+    if (!parametersAction)
+        return;
+
+    const QSignalBlocker blocker(parametersAction);
+    parametersAction->setEnabled(available);
+    parametersAction->setChecked(visible);
+}
+
 void MenuBarManager::setupMenus(QMenuBar *menuBar)
 {
     auto *fileMenu = menuBar->addMenu(tr("Fichier"));
@@ -55,18 +65,20 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     exportAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
     connect(exportAction, &QAction::triggered, this, &MenuBarManager::exportRequested);
     fileMenu->addSeparator();
-    connect(fileMenu->addAction(tr("Retour à l’accueil")),
-            &QAction::triggered, this, &MenuBarManager::homeRequested);
+    auto *homeAction = fileMenu->addAction(tr("Retour à l’accueil"));
+    homeAction->setObjectName(QStringLiteral("homeAction"));
+    connect(homeAction, &QAction::triggered, this, &MenuBarManager::homeRequested);
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
-	toggleSideBar->setCheckable(true);
-	toggleSideBar->setChecked(true);
-    connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
+    auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+    parametersAction = pannelMenu->addAction(tr("Panneau latéral"));
+    parametersAction->setCheckable(true);
+    setParametersState(false, false);
+    connect(parametersAction, &QAction::toggled,
+        this, &MenuBarManager::toggleSideBar);
     logAction = pannelMenu->addAction(tr("Journal"));
     logAction->setObjectName(QStringLiteral("toggleLogAction"));
     logAction->setCheckable(true);

@@ -71,6 +71,14 @@ void PipelineRunnerClass::setupProgressConnections() {
         emit stepChanged(stepIdx, title);
     });
 
+    // Avancement interne d'une étape (ex. création des TIFF pyramidaux à l'étape import).
+    connect(worker, &PipelineWorkerClass::stepProgressChanged, this,
+            [this](int stepIdx, const QString& label, int percentage) {
+                progress = percentage;
+                emit stepChanged(stepIdx, label);
+                emit progressAdvanced(percentage);
+            });
+
     // Progression globale transmise à la barre d'avancement de WorkspaceUI.
     connect(worker, &PipelineWorkerClass::progressChanged, this, [this](int percentage) {
         progress = percentage;
@@ -95,6 +103,7 @@ void PipelineRunnerClass::setupStateConnections() {
                     emit imageLayersReady(layers, bounds);
             }, Qt::QueuedConnection);
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
+    connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
     // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
     connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name) {
         running = false;
@@ -136,6 +145,7 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
         emit statusChanged(tr("Calcul du pipeline terminé avec succès."));
         // Émission de l'image finale pour basculer automatiquement en mode Export sur le canevas.
         if (!previewImage.isNull()) emit mosaicReady(previewImage);
+        emit runSucceeded();
         emit runFinished();
     } else {
         emit imageLayersReady({}, {});
@@ -158,7 +168,7 @@ void PipelineRunnerClass::invalidateImageLayers() {
 }
 
 void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
-    if (running) {
+    if (isBusy()) {
         emit statusChanged(tr("Une exécution du pipeline est déjà en cours."));
         return;
     }
@@ -188,6 +198,34 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
         worker->runPipeline(script, startStep, true, isResume);
     });
 
+    emit runScheduled();
+    workerThread->start();
+}
+
+void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
+    if (isBusy()) return;
+    cleanUpThread();
+    scriptJson = scriptJsonText;
+    startFromStepName.clear();
+    loadingSavedResults = true;
+    imageLayersInvalidated = false;
+    paused = false;
+    emit pausedStateChanged(false);
+    workerThread = new QThread(this);
+    worker = new PipelineWorkerClass();
+    worker->moveToThread(workerThread);
+    setupProgressConnections();
+    setupStateConnections();
+    connect(worker, &PipelineWorkerClass::savedResultsLoaded, this,
+            [this](bool success, bool complete, const QString& error, int restoredSteps) {
+        loadingSavedResults = false;
+        cleanUpThread();
+        emit savedResultsLoaded(success, complete, error, restoredSteps);
+    });
+    connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
+        worker->loadSavedResults(scriptJsonText);
+    });
+    emit statusChanged(tr("Chargement des résultats enregistrés sans recalcul…"));
     workerThread->start();
 }
 
@@ -208,8 +246,8 @@ void PipelineRunnerClass::resumeRun() {
 
 void PipelineRunnerClass::cancelRun() {
     // Interrompt d'urgence le calcul en cours.
-    if (!running && !paused) return;
-    if (worker && running) {
+    if (!running && !paused && !loadingSavedResults) return;
+    if (worker && (running || loadingSavedResults)) {
         emit statusChanged(tr("Interruption du calcul en cours..."));
         worker->requestCancel();
     } else if (paused) {
