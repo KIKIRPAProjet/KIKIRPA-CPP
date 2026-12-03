@@ -3,6 +3,8 @@
 // Couvre l'exécution complète, la pause puis la reprise, l'arrêt (annulation),
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
 #include "artworkcanvas.h"
+#include "dialog_helpers.h"
+#include "frontendutils.h"
 #include "homepage.h"
 #include "image_layer.h"
 #include "image_layer_loader.h"
@@ -15,6 +17,7 @@
 #include "logpanel.h"
 #include "top_toolbars.h"
 #include "projectgrid.h"
+#include "project_setup_model.h"
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
@@ -35,6 +38,7 @@
 #include <QtCore/QObject>
 #include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
@@ -46,6 +50,9 @@
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
+#include <QtWidgets/QDialog>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QListWidget>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
@@ -673,6 +680,50 @@ TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
     EXPECT_FALSE(window.close());
     QApplication::processEvents();
     EXPECT_TRUE(questionShown);
+}
+
+// La confirmation « Relancer à partir de… » nomme les vraies étapes de la chaîne, sans numéro ni mention de maquette
+// (#208).
+TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
+    constexpr int FIRST_STEP = 3;
+    const auto steps = FrontendUtils::pipelineSteps(FrontendNs::PipelineChoices{});
+    ASSERT_GT(steps.size(), static_cast<std::size_t>(FIRST_STEP));
+    QWidget parent;
+    QString title;
+    QStringList kept;
+    QStringList recalculated;
+    QStringList labels;
+    QTimer::singleShot(0, &parent, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        title = dialog->windowTitle();
+        const auto lists = dialog->findChildren<QListWidget *>();
+        if (lists.size() == 2) {
+            for (int row = 0; row < lists[0]->count(); ++row)
+                kept.append(lists[0]->item(row)->text());
+            for (int row = 0; row < lists[1]->count(); ++row)
+                recalculated.append(lists[1]->item(row)->text());
+        }
+        for (const QLabel *label : dialog->findChildren<QLabel *>())
+            labels.append(label->text());
+        dialog->reject();
+    });
+
+    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, steps));
+
+    EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »").arg(steps[FIRST_STEP - 1].displayName));
+    ASSERT_EQ(kept.size(), FIRST_STEP - 1);
+    ASSERT_EQ(recalculated.size(), static_cast<int>(steps.size()) - FIRST_STEP + 1);
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        const bool isKept = static_cast<int>(index) < FIRST_STEP - 1;
+        const QString expected = isKept ? QStringLiteral("%1 : résultat conservé").arg(steps[index].displayName)
+                                        : QStringLiteral("%1 : résultat recalculé").arg(steps[index].displayName);
+        const QString actual = isKept ? kept[static_cast<int>(index)]
+                                      : recalculated[static_cast<int>(index) - FIRST_STEP + 1];
+        EXPECT_EQ(actual, expected);
+    }
+    EXPECT_FALSE(labels.join(QStringLiteral(" ")).contains(QStringLiteral("maquette")));
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {

@@ -115,6 +115,7 @@ public:
   // du backend.
   Json createBackendScript() const;
   std::filesystem::path writeBackendScript() const;
+  std::filesystem::path writeBackendScript(const Json &script) const;
 
 private:
   ProjectSetup setup;
