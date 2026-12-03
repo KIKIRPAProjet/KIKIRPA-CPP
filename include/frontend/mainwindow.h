@@ -93,9 +93,11 @@ private:
     bool switchingProject = false;
     bool pipelineResultsStale = false;
     QString pendingResumeScriptJson;
+    bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
     void requestRun(int firstStep);
+    void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();

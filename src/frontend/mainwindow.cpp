@@ -303,6 +303,7 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
                 pendingResumeScriptJson.clear();
+                continuingFromValidatedCheckpoint = false;
                 removeCancelRunButton();
             });
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
@@ -681,6 +682,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 void MainWindow::invalidatePipelineResults()
 {
     pipelineResultsStale = true;
+    continuingFromValidatedCheckpoint = false;
     pipelineRunner->invalidateImageLayers();
     m_pairs.clear();
     m_currentPairIndex = 0;
@@ -918,6 +920,7 @@ void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidate
     }
 
     pendingResumeScriptJson.clear();
+    continuingFromValidatedCheckpoint = hasValidatedCheckpoint;
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(QString());
     pipelineRunner->startRun(1, true);
@@ -1166,7 +1169,10 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         const QString message = tr("Écriture du JSON backend impossible : %1")
             .arg(QString::fromUtf8(exception.what()));
         workspaceUI->appendLog(message);
-        validationMessage += QStringLiteral("\n\n") + message;
+        projectGrid->invalidateGrid();
+        updateStatus(message);
+        QMessageBox::warning(this, tr("Validation de la grille impossible"), message);
+        return;
     }
 
     updateStatus(tr("Grille validée : %1 tuile(s), %2 × %3.")
@@ -1370,6 +1376,18 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     return QString::fromStdString(script.dump(2));
 }
 
+void MainWindow::requestPausedRunContinuation()
+{
+    if (!pipelineRunner->isPaused())
+        return;
+
+    if (continuingFromValidatedCheckpoint) {
+        pipelineRunner->resumeRun();
+        return;
+    }
+    requestRun(pipelineRunner->pausedStep() + 1);
+}
+
 void MainWindow::requestRun(int firstStep)
 {
     if (pipelineRunner->isRunning()) {
@@ -1437,6 +1455,7 @@ void MainWindow::requestRun(int firstStep)
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
+    continuingFromValidatedCheckpoint = false;
     pipelineRunner->startRun(firstStep);
 }
 
