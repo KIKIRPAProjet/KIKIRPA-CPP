@@ -576,19 +576,19 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     if (tasks.isEmpty()) {
         const QString cachedMessage = reusedCount > 0
             ? tr("TIFF pyramidaux prêts : %1 tuile(s) réutilisée(s).")
-            .arg(reusedCount)
+                  .arg(reusedCount)
             : tr("Aucune tuile à préparer.");
 
         reportPyramidProgress(cachedMessage);
         emit statusRequested(cachedMessage);
-        emit logRequested(cachedMessage);
+        emit logRequested(cachedMessage, QStringLiteral("info"));
         return;
     }
 
     const QString startMessage = tr("Préparation des TIFF pyramidaux : %1/%2").arg(pyramidReusedCount).arg(pyramidReusedCount + pyramidTotal);
     reportPyramidProgress(startMessage);
     emit statusRequested(startMessage);
-    emit logRequested(startMessage);
+    emit logRequested(startMessage, QStringLiteral("info"));
     retireCurrentPyramidTask();
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
     pyramidTaskStarted = true;
@@ -651,12 +651,12 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
         emit pyramidCacheUpdated();
-    }
-    else {
+    } else {
         ++pyramidFailures;
         emit logRequested(
             tr("Erreur vignette (%1) : %2")
-            .arg(result.fileName, result.errorMessage));
+                .arg(result.fileName, result.errorMessage),
+            QStringLiteral("error"));
     }
 
     const int processedCount =
@@ -681,17 +681,19 @@ void ProjectGrid::handlePyramidGenerationFinished()
     if (pyramidWatcher.isCanceled()) {
         if (pyramidCancelRequested)
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
-                                  .arg(processed).arg(pyramidTotal));
+                                .arg(processed).arg(pyramidTotal),
+                                QStringLiteral("warning"));
         return;
     }
+    const bool hasFailures = pyramidFailures > 0;
     const int readyCount = pyramidReusedCount + pyramidSuccesses;
-    const QString finalMessage = pyramidFailures == 0
+    const QString finalMessage = !hasFailures
         ? tr("TIFF pyramidaux prêts : %1 tuile(s), dont %2 réutilisée(s).")
-        .arg(readyCount).arg(pyramidReusedCount)
+              .arg(readyCount).arg(pyramidReusedCount)
         : tr("Préparation terminée : %1 tuile(s) prête(s), %2 échec(s).")
-        .arg(readyCount).arg(pyramidFailures);
+              .arg(readyCount).arg(pyramidFailures);
 
     reportPyramidProgress(finalMessage);
     emit statusRequested(finalMessage);
-    emit logRequested(finalMessage);
+    emit logRequested(finalMessage, hasFailures ? QStringLiteral("warning") : QStringLiteral("success"));
 }

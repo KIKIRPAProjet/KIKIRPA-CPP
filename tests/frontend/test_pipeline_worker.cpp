@@ -42,6 +42,7 @@
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
 #include <QtGui/QColor>
@@ -1327,6 +1328,31 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_GT(mosaic.rows, TILE_HEIGHT);
 }
 
+// 8. La gravité d'un log de step dépend d'abord du statut ("Step X/Y OK/warning/failed") et non du JSON en suffixe.
+TEST(PipelineWorkerSeverityTest, ClassifiesStepStatusBeforeJsonPayload) {
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 OK {"failures":[{"idA":0,"idB":1,"reason":"overlap estimation failed: not enough texture"}],"pairs":3})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 1/6 OK {"file":"tile_warning_failed.tif"})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 warning: checkpoint incomplete (overlap estimation failed), this step will be redone on resume")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 failed: {"error":"no pair could be measured"})")),
+              QStringLiteral("error"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 paused")),
+              QStringLiteral("info"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("warning: cannot write run.json: permission denied")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("cannot restore checkpoint: missing file")),
+              QStringLiteral("error"));
+}
+
 TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     constexpr int firstPatchLeft = 124;
     constexpr int secondPatchLeft = 164;
@@ -1549,6 +1575,78 @@ TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConver
     EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
     EXPECT_EQ(half.worldRect, full.worldRect);
     EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
+}
+
+TEST(LogPanelJsonTest, RecognizesObjectAndArraySuffixesAndFallsBackOnInvalidJson) {
+    LogPanel panel(nullptr);
+    auto *browser = panel.findChild<QTextBrowser *>();
+    ASSERT_NE(browser, nullptr);
+
+    panel.appendLog(QStringLiteral(R"(Résultats [{"ok":true}])"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("each point must be [x, y], got [1, 2]"), QStringLiteral("error"));
+    panel.appendLog(QStringLiteral(R"(Step 1/6 [tag] {"ok":true})"), QStringLiteral("success"));
+    panel.appendLog(QStringLiteral("Résultats [invalide]"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("Résultats [1, 2] suite"), QStringLiteral("info"));
+
+    const QString collapsedHtml = browser->toHtml();
+    const QString collapsedText = browser->toPlainText();
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:0")));
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:1")));
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:2")));
+    EXPECT_FALSE(collapsedHtml.contains(QStringLiteral("toggle:3")));
+    EXPECT_FALSE(collapsedHtml.contains(QStringLiteral("toggle:4")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("[\u2026]")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("{\u2026}")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("Résultats [invalide]")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("Résultats [1, 2] suite")));
+
+    emit browser->anchorClicked(QUrl(QStringLiteral("toggle:0")));
+    const QString expandedHtml = browser->toHtml();
+    const QString expandedText = browser->toPlainText();
+    EXPECT_TRUE(expandedHtml.contains(QStringLiteral("copy:0")));
+    EXPECT_TRUE(expandedText.contains(QStringLiteral("Masquer JSON")));
+    EXPECT_TRUE(expandedText.contains(QStringLiteral("\"ok\": true")));
+}
+
+TEST(LogPanelCountsTest, UpdatesSeverityCountsIncrementallyIncludingFilteredAndClearLog) {
+    LogPanel panel(nullptr);
+    const auto checkBoxes = panel.findChildren<QCheckBox *>();
+    ASSERT_EQ(checkBoxes.size(), 4);
+    auto *clearButton = panel.findChild<QPushButton *>();
+    ASSERT_NE(clearButton, nullptr);
+
+    QCheckBox *infoBox = checkBoxes.at(0);
+    QCheckBox *successBox = checkBoxes.at(1);
+    QCheckBox *warningBox = checkBoxes.at(2);
+    QCheckBox *errorBox = checkBoxes.at(3);
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (0)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (0)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (0)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (0)"));
+    EXPECT_FALSE(clearButton->isEnabled());
+
+    // Masque certains filtres pour vérifier que les compteurs incluent quand même les entrées reçues.
+    infoBox->setChecked(false);
+    warningBox->setChecked(false);
+
+    panel.appendLog(QStringLiteral("détail info"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("étape réussie"), QStringLiteral("success"));
+    panel.appendLog(QStringLiteral("premier avertissement"), QStringLiteral("warning"));
+    panel.appendLog(QStringLiteral("second avertissement"), QStringLiteral("avertissement"));
+    panel.appendLog(QStringLiteral("échec critique"), QStringLiteral("error"));
+
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (1)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (1)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (2)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (1)"));
+    EXPECT_TRUE(clearButton->isEnabled());
+
+    panel.clearLog();
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (0)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (0)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (0)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (0)"));
+    EXPECT_FALSE(clearButton->isEnabled());
 }
 
 TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
