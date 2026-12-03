@@ -67,9 +67,16 @@ private:
     void selectNextDubiousPair();
     void validatePair(int pairIndex);
     void applyManualPairOffset(int pairIndex, double dx, double dy);
-    void applyManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void updateManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void clearManualPairPoints(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, bool hadManualBefore);
+    void revertManualPairEdit(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, const std::vector<FrontendNs::ManualCorrection> &correctionsBefore);
     void submitManualCorrection(const QString &pairLabel, const FrontendNs::ManualCorrection &correction);
+    void removeManualCorrection(const QString &pairLabel, int tileIdA, int tileIdB);
+    void relaunchFromManualCorrections();
     void refreshPairViews();
+    void refreshCurrentPairSelection();
+    void refreshEditedPairViews(int pairIndex);
+    void refreshManualCorrectionState();
     // Remplace les paires et les lignes de couture affichées par celles du dernier calcul (vides : tout est effacé).
     void applyPipelineResults(const PipelineResults &results);
 
@@ -83,6 +90,7 @@ private:
     void refreshProjectInfo();
     void refreshResultNavigation();
     void invalidatePipelineResults();
+    void markPipelineResultsStale();
     void saveProject();
     void setParametersVisible(bool visible);// Affiche ou masque les paramètres et synchronise leur bouton.
     bool saveProjectToFile();
@@ -94,6 +102,9 @@ private:
     bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
+    bool resultsNeedRecalculation = false;
+    std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
     bool hasFinalMosaic = false;

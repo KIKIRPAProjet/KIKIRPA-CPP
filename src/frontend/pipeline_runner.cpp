@@ -132,6 +132,7 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
         emit statusChanged(tr("Calcul du pipeline terminé avec succès."));
         // Émission de l'image finale pour basculer automatiquement en mode Export sur le canevas.
         if (!previewImage.isNull()) emit mosaicReady(previewImage);
+        emit runSucceeded();
         emit runFinished();
     } else {
         emit imageLayersReady({}, {});
@@ -176,6 +177,7 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
         worker->runPipeline(script, startStep, true, isResume);
     });
 
+    emit runScheduled();
     workerThread->start();
 }
 

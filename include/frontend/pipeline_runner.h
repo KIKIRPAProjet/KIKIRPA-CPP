@@ -54,9 +54,11 @@ class PipelineRunnerClass : public QObject {
         void keepComparisonB();
 
     signals:
+        void runScheduled();
         void runStarted();
         void progressAdvanced(int percentage);
         void stepChanged(int stepNumber, const QString& stepName);
+        void runSucceeded();
         void runFinished();
         void runCancelled();
         void cancellationAvailable();

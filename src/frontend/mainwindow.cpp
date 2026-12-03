@@ -227,6 +227,12 @@ void MainWindow::setupProjectGridConnections()
             }
         }
     });
+    connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
+        markPipelineResultsStale();
+        pendingResumeScriptJson.clear();
+        savedLoad.resume = false;
+        refreshManualCorrectionState();
+    });
     connect(projectGrid, &ProjectGrid::gridValidated,
             this, [this](bool) {
                 if (!switchingProject)
@@ -268,6 +274,15 @@ void MainWindow::setupProjectGridConnections()
 void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
+    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+        pipelineResultsStale = false;
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::runStarted,
+            this, [this]() {
+                if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
+                    workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
+                refreshManualCorrectionState();
+            });
     connect(pipelineRunner, &PipelineRunnerClass::mosaicFileReady,
         this, [this](const QString& imagePath) {
             if (pipelineResultsStale)
@@ -281,7 +296,6 @@ void MainWindow::setupPipelineConnections()
     // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
     // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-        pipelineResultsStale = false;
         mosaicFilePath.clear();
         hasFinalMosaic = false;
         refreshResultNavigation();
@@ -303,6 +317,21 @@ void MainWindow::setupPipelineConnections()
             this, &MainWindow::updateStatus);
     connect(pipelineRunner, &PipelineRunnerClass::cancellationAvailable,
             this, &MainWindow::showCancelRunButton);
+    connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
+        if (pipelineResultsStale)
+            return;
+        const auto &choices = projectGrid->state().pipelineChoices;
+        const auto steps = FrontendUtils::pipelineSteps(choices);
+        const auto correctionStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
+            return step.technicalName == (choices.manualCorrections.empty() ? "absolute-pos" : "manual-matches");
+        });
+        if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
+            appliedManualCorrections = choices.manualCorrections;
+        }
+        if (hasFinalMosaic)
+            resultsNeedRecalculation = false;
+        refreshManualCorrectionState();
+    });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::removeCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
@@ -328,20 +357,18 @@ void MainWindow::setupPipelineConnections()
                 }
             });
     connect(pipelineRunner, &PipelineRunnerClass::imageLayersReady,
-            workspaceUI, &WorkspaceUI::setImageLayers);
+            this, [this](const QVector<ImageLayer> &layers, const QRectF &bounds) {
+        if (!pipelineResultsStale || layers.isEmpty())
+            workspaceUI->setImageLayers(layers, bounds);
+    });
     connect(pipelineRunner, &PipelineRunnerClass::resultsReady,
             this, &MainWindow::applyPipelineResults);
     connect(pipelineRunner, &PipelineRunnerClass::mosaicReady,
             this, [this](const QImage &image) {
                 if (pipelineResultsStale || image.isNull())
                     return;
-
-                // Débloque les modes finaux et l'export :
-                if (auto *top = workspaceUI->topToolbars()) {
-                    top->setModeEnabled(kModeExport, true);
-                    top->setExportVisible(true);
-                }
-
+                if (auto *top = workspaceUI->topToolbars())
+                    top->setExportVisible(!mosaicFilePath.isEmpty());
                 if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
                     canvas->setMosaicPreview(image);
                     hasFinalMosaic = !image.isNull();
@@ -507,8 +534,14 @@ void MainWindow::setupPairAlignmentConnections()
                     this, &MainWindow::validatePair);
             connect(alignTab, &AlignmentTab::manualOffsetApplied,
                     this, &MainWindow::applyManualPairOffset);
-            connect(alignTab, &AlignmentTab::manualPointsApplied,
-                    this, &MainWindow::applyManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPointsUpdated,
+                    this, &MainWindow::updateManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPointsCleared,
+                    this, &MainWindow::clearManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPairEditReverted,
+                    this, &MainWindow::revertManualPairEdit);
+            connect(alignTab, &AlignmentTab::relaunchWithCorrectionsRequested,
+                    this, &MainWindow::relaunchFromManualCorrections);
         }
     }
 
@@ -521,7 +554,7 @@ void MainWindow::selectPair(int pairIndex)
     if (m_pairs.isEmpty())
         return;
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
-    refreshPairViews();
+    refreshCurrentPairSelection();
 
     if (currentMode == kModePair && workspaceUI->rightPanel()) {
         workspaceUI->rightPanel()->showPairTab();
@@ -536,11 +569,12 @@ void MainWindow::selectNextDubiousPair()
 {
     if (m_pairs.isEmpty())
         return;
-    setMode(kModePair);
+    if (currentMode != kModePair)
+        setMode(kModePair);
     for (int offset = 1; offset <= m_pairs.size(); ++offset) {
         const int idx = (m_currentPairIndex + offset) % m_pairs.size();
-        // Paires à vérifier et paires en échec, comme le filtre « À vérifier seulement » de l'onglet Paire.
-        if (m_pairs.at(idx).isDubious() || m_pairs.at(idx).status == FrontendUtils::PairStatus::Failed) {
+        // Seules les paires avec 0 point trouvé nécessitent une vérification manuelle.
+        if (m_pairs.at(idx).totalMatches == 0) {
             selectPair(idx);
             return;
         }
@@ -561,9 +595,49 @@ void MainWindow::validatePair(int pairIndex)
                      .arg(pair.pairLabel()));
 }
 
+namespace {
+
+FrontendNs::ManualCorrection manualCorrectionFromPoints(int tileIdA, int tileIdB,
+                                                        const QVector<QPointF> &pointsInA,
+                                                        const QVector<QPointF> &pointsInB)
+{
+    FrontendNs::ManualCorrection correction;
+    correction.tileIdA = tileIdA;
+    correction.tileIdB = tileIdB;
+    const int count = static_cast<int>(qMin(pointsInA.size(), pointsInB.size()));
+    correction.pointsInA.reserve(static_cast<std::size_t>(count));
+    correction.pointsInB.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const QPointF &ptA = pointsInA.at(i);
+        const QPointF &ptB = pointsInB.at(i);
+        correction.pointsInA.push_back({ptA.x(), ptA.y()});
+        correction.pointsInB.push_back({ptB.x(), ptB.y()});
+    }
+    return correction;
+}
+
+double medianValue(std::vector<double> values)
+{
+    const std::size_t mid = values.size() / 2;
+    std::sort(values.begin(), values.end());
+    return (values.size() % 2 == 1) ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
+}
+
+std::pair<int, int> pairIssueCounts(const QVector<FrontendUtils::PairAlignmentInfo> &pairs)
+{
+    int failedCount = 0;
+    for (const auto &p : pairs) {
+        if (p.totalMatches == 0)
+            ++failedCount;
+    }
+    return {0, failedCount};
+}
+
+} // namespace
+
 //met à jours les variables après modification manuelle
-// La correction devient une donnée du projet : le step manual-matches remplace les points de la paire, puis le calcul
-// repart de ce step (l'import et l'appariement sont repris de leurs checkpoints).
+// La correction devient une donnée du projet : elle est enregistrée tout de suite pour pouvoir corriger plusieurs
+// paires d'affilée avant de relancer le calcul à partir de manual-matches.
 void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
 {
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
@@ -576,12 +650,12 @@ void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
                                  QString::number(dy, 'f', 1).replace('.', ','));
     const FrontendNs::ManualCorrection correction = FrontendNs::manualCorrectionFor(pair, dx, dy);
     const QString pairLabel = pair.pairLabel();
-    refreshPairViews();
     submitManualCorrection(pairLabel, correction);
+    refreshEditedPairViews(pairIndex);
 }
 
-void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA,
-                                       const QVector<QPointF> &pointsInB)
+void MainWindow::updateManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA,
+                                          const QVector<QPointF> &pointsInB)
 {
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
@@ -589,30 +663,20 @@ void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &po
         return;
 
     auto &pair = m_pairs[pairIndex];
-    FrontendNs::ManualCorrection correction;
-    correction.tileIdA = pair.tileIndexA;
-    correction.tileIdB = pair.tileIndexB;
+    const FrontendNs::ManualCorrection correction =
+        manualCorrectionFromPoints(pair.tileIndexA, pair.tileIndexB, pointsInA, pointsInB);
+    const int count = static_cast<int>(pointsInA.size());
     std::vector<double> offsetsX;
     std::vector<double> offsetsY;
-    const int count = static_cast<int>(pointsInA.size());
-    offsetsX.reserve(count);
-    offsetsY.reserve(count);
+    offsetsX.reserve(static_cast<std::size_t>(count));
+    offsetsY.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
-        const QPointF &ptA = pointsInA.at(i);
-        const QPointF &ptB = pointsInB.at(i);
-        correction.pointsInA.push_back({ptA.x(), ptA.y()});
-        correction.pointsInB.push_back({ptB.x(), ptB.y()});
-        offsetsX.push_back(ptA.x() - ptB.x());
-        offsetsY.push_back(ptA.y() - ptB.y());
+        offsetsX.push_back(pointsInA.at(i).x() - pointsInB.at(i).x());
+        offsetsY.push_back(pointsInA.at(i).y() - pointsInB.at(i).y());
     }
-    const auto medianOf = [](std::vector<double> values) {
-        const std::size_t mid = values.size() / 2;
-        std::sort(values.begin(), values.end());
-        return (values.size() % 2 == 1) ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
-    };
 
-    pair.dx = medianOf(std::move(offsetsX));
-    pair.dy = medianOf(std::move(offsetsY));
+    pair.dx = medianValue(std::move(offsetsX));
+    pair.dy = medianValue(std::move(offsetsY));
     pair.pointsInA = pointsInA;
     pair.pointsInB = pointsInB;
     pair.isInlier = QVector<bool>(count, true);
@@ -620,12 +684,54 @@ void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &po
     pair.inlierCount = count;
     pair.shownInliers = count;
     pair.shownOutliers = 0;
+    pair.optimizationErrorPx.reset();
     pair.status = FrontendUtils::PairStatus::Validated;
     pair.statusReason = tr("corrigée à la main");
     pair.intervention = tr("manuelle (%1 point(s))").arg(count);
     const QString pairLabel = pair.pairLabel();
-    refreshPairViews();
     submitManualCorrection(pairLabel, correction);
+    refreshEditedPairViews(pairIndex);
+}
+
+void MainWindow::clearManualPairPoints(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                         bool hadManualBefore)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    auto &pair = m_pairs[pairIndex];
+    const int tileIdA = pair.tileIndexA;
+    const int tileIdB = pair.tileIndexB;
+    const QString pairLabel = pair.pairLabel();
+    if (!hadManualBefore) {
+        pair = backupPair;
+    } else {
+        pair.pointsInA.clear();
+        pair.pointsInB.clear();
+        pair.isInlier.clear();
+        pair.totalMatches = 0;
+        pair.inlierCount = 0;
+        pair.shownInliers = 0;
+        pair.shownOutliers = 0;
+        pair.optimizationErrorPx.reset();
+        pair.status = FrontendUtils::PairStatus::Failed;
+        pair.statusReason = tr("points manuels retirés");
+        pair.intervention = tr("aucune");
+    }
+    removeManualCorrection(pairLabel, tileIdA, tileIdB);
+    refreshEditedPairViews(pairIndex);
+}
+
+void MainWindow::revertManualPairEdit(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                   const std::vector<FrontendNs::ManualCorrection> &correctionsBefore)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    m_pairs[pairIndex] = backupPair;
+    auto choices = projectGrid->state().pipelineChoices;
+    choices.manualCorrections = correctionsBefore;
+    projectGrid->setPipelineChoices(choices);
+    refreshEditedPairViews(pairIndex);
+    updateStatus(tr("Modifications sur %1 annulées.").arg(backupPair.pairLabel()));
 }
 
 void MainWindow::submitManualCorrection(const QString &pairLabel, const FrontendNs::ManualCorrection &correction)
@@ -633,44 +739,54 @@ void MainWindow::submitManualCorrection(const QString &pairLabel, const Frontend
     FrontendNs::PipelineChoices choices = projectGrid->state().pipelineChoices;
     choices.manualCorrections = FrontendNs::withCorrection(choices.manualCorrections, correction);
     projectGrid->setPipelineChoices(choices);
+    updateStatus(tr("Correction de %1 enregistrée (%2 paire(s) corrigée(s)).")
+                     .arg(pairLabel)
+                     .arg(choices.manualCorrections.size()));
+}
+
+void MainWindow::removeManualCorrection(const QString &pairLabel, int tileIdA, int tileIdB)
+{
+    FrontendNs::PipelineChoices choices = projectGrid->state().pipelineChoices;
+    const std::size_t before = choices.manualCorrections.size();
+    choices.manualCorrections = FrontendNs::withoutCorrection(choices.manualCorrections, tileIdA, tileIdB);
+    if (choices.manualCorrections.size() == before)
+        return;
+    projectGrid->setPipelineChoices(choices);
+    updateStatus(tr("Correction de %1 retirée.").arg(pairLabel));
+}
+
+void MainWindow::relaunchFromManualCorrections()
+{
+    const FrontendNs::PipelineChoices &choices = projectGrid->state().pipelineChoices;
+    if (choices.manualCorrections.empty()) {
+        if (resultsNeedRecalculation || !appliedManualCorrections.empty())
+            requestRun(1);
+        return;
+    }
     const auto steps = FrontendUtils::pipelineSteps(choices);
     const auto manualStep = std::find_if(steps.begin(), steps.end(), [](const FrontendUtils::PipelineStepInfo &step) {
         return step.technicalName == "manual-matches";
     });
-    updateStatus(tr("Correction de %1 ajoutée au calcul : relancez-le pour l'appliquer.").arg(pairLabel));
     if (manualStep != steps.end())
         requestRun(static_cast<int>(manualStep - steps.begin()) + 1);
 }
 
-//comptage du nombre de paire douteuse et en échec, mise à jour des tables 
-void MainWindow::refreshPairViews()
+void MainWindow::refreshCurrentPairSelection()
 {
-    // Sans paire (aucun calcul fait), les vues sont vidées : le canevas invite à lancer l'assemblage.
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
         m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
 
-    int dubiousCount = 0;
-    int failedCount = 0;
-    for (const auto &p : m_pairs) {
-        if (p.status == FrontendUtils::PairStatus::Dubious)
-            ++dubiousCount;
-        else if (p.status == FrontendUtils::PairStatus::Failed)
-            ++failedCount;
-    }
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
 
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (AlignmentTab *alignTab = right->alignmentTab()) {
-            alignTab->setPairs(m_pairs, m_currentPairIndex);
+            alignTab->setCurrentPair(currentPair);
         }
     }
 
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setCurrentPair(currentPair);
-    }
-
-    if (TopToolbars *top = workspaceUI->topToolbars()) {
-        top->updateDubiousState(dubiousCount);
     }
 
     if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
@@ -683,6 +799,83 @@ void MainWindow::refreshPairViews()
                                .arg(currentPair.tileA, currentPair.tileB));
         }
     }
+}
+
+void MainWindow::refreshEditedPairViews(int pairIndex)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            alignTab->updatePair(m_pairs.at(pairIndex));
+        }
+    }
+
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setCurrentPair(m_pairs.at(m_currentPairIndex));
+    }
+
+    if (TopToolbars *top = workspaceUI->topToolbars()) {
+        top->updateDubiousState(dubiousCount + failedCount);
+    }
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    refreshManualCorrectionState();
+}
+
+void MainWindow::refreshManualCorrectionState()
+{
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
+            alignTab->setManualCorrectionState(static_cast<int>(corrections.size()),
+                                               resultsNeedRecalculation || corrections != appliedManualCorrections);
+        }
+    }
+}
+
+//comptage du nombre de paire douteuse et en échec, mise à jour des tables 
+void MainWindow::refreshPairViews()
+{
+    // Sans paire (aucun calcul fait), les vues sont vidées : le canevas invite à lancer l'assemblage.
+    m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
+    const FrontendUtils::PairAlignmentInfo currentPair =
+        m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
+
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            alignTab->setPairs(m_pairs, m_currentPairIndex);
+        }
+    }
+
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setCurrentPair(currentPair);
+    }
+
+    if (TopToolbars *top = workspaceUI->topToolbars()) {
+        top->updateDubiousState(dubiousCount + failedCount);
+    }
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
+        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
+            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
+                               .arg(currentPair.tileA, currentPair.tileB));
+        }
+    }
+
+    refreshManualCorrectionState();
 }
 
 void MainWindow::applyPipelineResults(const PipelineResults &results)
@@ -714,27 +907,36 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
     refreshResultNavigation();
 }
 
-void MainWindow::invalidatePipelineResults()
+void MainWindow::markPipelineResultsStale()
 {
     pipelineResultsStale = true;
-    hasResultTiles = false;
+    resultsNeedRecalculation = true;
     hasSeamResults = false;
     hasFinalMosaic = false;
     continuingFromValidatedCheckpoint = false;
     pipelineRunner->invalidateImageLayers();
+    mosaicFilePath.clear();
+    if (auto *top = workspaceUI->topToolbars())
+        top->setExportVisible(false);
+    if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvas->setSeamLines(SeamLines());
+        canvas->setMosaicPreview(QImage());
+        canvas->setMosaicFilePath(QString());
+    }
+    refreshResultNavigation();
+}
+
+void MainWindow::invalidatePipelineResults()
+{
+    markPipelineResultsStale();
+    appliedManualCorrections.clear();
+    hasResultTiles = false;
     m_pairs.clear();
     refreshResultNavigation();
     m_currentPairIndex = 0;
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
-        canvasView->setSeamLines(SeamLines());
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setAlignmentOverview({}, {});
-    }
     refreshPairViews();
-    mosaicFilePath.clear();
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
-        canvasView->setMosaicPreview(QImage());
-        canvasView->setMosaicFilePath(QString());
-    }
     if (auto *top = workspaceUI->topToolbars()) {
         top->setExportVisible(false);
         top->resetModesAvailability();
@@ -761,7 +963,9 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
+    appliedManualCorrections.clear();
     pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
@@ -896,7 +1100,9 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
+    appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();

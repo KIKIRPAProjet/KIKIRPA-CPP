@@ -14,6 +14,7 @@
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
+#include "alignment_tab.h"
 #include "logpanel.h"
 #include "top_toolbars.h"
 #include "projectgrid.h"
@@ -49,7 +50,6 @@
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
-#include <QDialog>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QtWidgets/QCheckBox>
@@ -58,6 +58,7 @@
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QListWidget>
 #include <QtWidgets/QMessageBox>
+#include <QtWidgets/QTableWidget>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
 #include <QtWidgets/QStackedWidget>
@@ -491,6 +492,74 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
         EXPECT_TRUE(button->isEnabled());
     }
     EXPECT_TRUE(window.findChild<QPushButton*>(QStringLiteral("mode4"))->isChecked());
+
+    auto *alignment = window.findChild<AlignmentTab *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *table = window.findChild<QTableWidget *>(QStringLiteral("pairTable"));
+    auto *pairMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    auto *finalMode = window.findChild<QPushButton *>(QStringLiteral("mode4"));
+    ASSERT_NE(alignment, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(table, nullptr);
+    ASSERT_NE(pairMode, nullptr);
+    ASSERT_NE(finalMode, nullptr);
+    const int pairCount = table->rowCount();
+    ASSERT_GT(pairCount, 0);
+
+    pairMode->click();
+    emit alignment->manualOffsetApplied(0, 318.0, 1.0);
+
+    EXPECT_EQ(grid->state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(table->rowCount(), pairCount);
+    EXPECT_TRUE(pairMode->isChecked());
+    EXPECT_FALSE(finalMode->isEnabled());
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+
+    auto *recalculate = alignment->findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(recalculate, nullptr);
+    FrontendUtils::PairAlignmentInfo originalPair;
+    originalPair.pairIndex = 0;
+    emit alignment->manualPairEditReverted(0, originalPair, {});
+    EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+
+    const auto recalculateRequestsValidation = [&]() {
+        bool validationRequested = false;
+        QTimer::singleShot(0, &window, [&validationRequested]() {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
+                dialog->reject();
+            }
+        });
+        recalculate->click();
+        QApplication::processEvents();
+        return validationRequested;
+    };
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    ASSERT_NE(runner, nullptr);
+    // Un échec émet runFinished sans runSucceeded ; un arrêt émet runCancelled.
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runFinished();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runCancelled();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    QImage newPreview(8, 8, QImage::Format_RGB32);
+    newPreview.fill(Qt::black);
+    emit runner->mosaicReady(newPreview);
+    emit runner->runSucceeded();
+    emit runner->runFinished();
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
 }
 
 // Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.
@@ -1445,6 +1514,46 @@ TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConver
     EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
     EXPECT_EQ(half.worldRect, full.worldRect);
     EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
+}
+
+TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
+{
+    AlignmentTab tab(nullptr, nullptr);
+    auto *table = tab.findChild<QTableWidget *>(QStringLiteral("pairTable"));
+    auto *filter = tab.findChild<QCheckBox *>();
+    ASSERT_NE(table, nullptr);
+    ASSERT_NE(filter, nullptr);
+
+    FrontendUtils::PairAlignmentInfo first;
+    first.pairIndex = 0;
+    FrontendUtils::PairAlignmentInfo second;
+    second.pairIndex = 1;
+    second.totalMatches = 2;
+    second.optimizationErrorPx = 15.0;
+    tab.setPairs({first, second}, 0);
+
+    filter->setChecked(true);
+    ASSERT_EQ(table->rowCount(), 1);
+    first.totalMatches = 3;
+    first.optimizationErrorPx = 10.0;
+    tab.updatePair(first);
+    EXPECT_EQ(table->rowCount(), 0);
+    first.totalMatches = 0;
+    tab.updatePair(first);
+    ASSERT_EQ(table->rowCount(), 1);
+    EXPECT_EQ(table->item(0, 0)->data(Qt::UserRole).toInt(), 0);
+
+    filter->setChecked(false);
+    table->sortByColumn(1, Qt::AscendingOrder);
+    const QString firstError = table->item(0, 2)->text();
+    const QString secondError = table->item(1, 2)->text();
+    ASSERT_NE(firstError, secondError);
+    first.totalMatches = 4;
+    tab.updatePair(first);
+    EXPECT_EQ(table->item(0, 0)->data(Qt::UserRole).toInt(), 1);
+    EXPECT_EQ(table->item(0, 2)->text(), secondError);
+    EXPECT_EQ(table->item(1, 0)->data(Qt::UserRole).toInt(), 0);
+    EXPECT_EQ(table->item(1, 2)->text(), firstError);
 }
 
 int main(int argc, char** argv) {

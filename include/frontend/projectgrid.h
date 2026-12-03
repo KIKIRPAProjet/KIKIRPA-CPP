@@ -87,6 +87,7 @@ public:
     bool isGeneratingPyramids() const;
 
 signals:
+    void pipelineChoicesChanged();
     void gridUpdated();
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.

@@ -383,14 +383,14 @@ void ProjectGrid::setOverlapsLinked(bool linked)
     emit gridChanged();
 }
 
-// Les méthodes ne touchent pas à la grille : elle reste validée.
+// Les méthodes ne touchent pas à la grille : elle reste validée et les résultats d'alignement restent affichés.
 void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
 {
     if (gridState.pipelineChoices == choices)
         return;
     gridState.pipelineChoices = choices;
+    emit pipelineChoicesChanged();
     emit gridUpdated();
-    emit gridChanged();
 }
 
 void ProjectGrid::setAutomaticUncertainty(bool automatic)
