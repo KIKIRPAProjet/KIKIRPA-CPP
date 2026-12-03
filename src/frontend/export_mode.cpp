@@ -14,6 +14,7 @@
  * - quand ça lève une exception : si la boîte de dialogue ou l'enregistrement du fichier échoue.
  */
 //  gere l'export du projet et la creation du rapport
+#include "assembly_report.h"
 #include "mainwindow.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
@@ -43,6 +44,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QRect>
 #include <QVBoxLayout>
 #include <QFile>
 
@@ -161,6 +163,7 @@ void MainWindow::showExportDialog()
 
         auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
         const bool isCropped = canvas && canvas->isCropped();
+        QRect exportedCrop;
 
         if (isCropped) {
             const QRectF normalizedCropRect = canvas->cropNormalizedRect();
@@ -181,6 +184,7 @@ void MainWindow::showExportDialog()
             const int cropHeight = qBound(1, static_cast<int>(normalizedCropRect.height() * fullHeight), fullHeight - cropY);
 
             const cv::Rect cropRegion(cropX, cropY, cropWidth, cropHeight);
+            exportedCrop = QRect(cropX, cropY, cropWidth, cropHeight);
 
             // Recopie bloc par bloc (IONs::copyRegionToTiledTiff) : lire la zone recadrée d'un seul coup
             // demanderait des dizaines de Go sur une grande mosaïque, alors qu'un bloc suffit. Le fichier
@@ -215,16 +219,22 @@ void MainWindow::showExportDialog()
                 defaultPath, tr("Rapport HTML (*.html)"));
             if (!path.isEmpty()) {
                 QSaveFile file(path);
-                const QString html = QStringLiteral(
-                    "<!doctype html><meta charset=\"utf-8\"><title>Rapport KIK-IRPA</title>"
-                    "<h1>Rapport d'assemblage : %1</h1><p>Généré le %2.</p><p>Format demandé : %3</p>"
-                    "<p>Fichier image : %4</p><p>Tuiles référencées : %5</p><p>Les mesures présentées sont celles de la maquette.</p>")
-                    .arg(projectName.toHtmlEscaped(),
-                         QDateTime::currentDateTime().toString(Qt::ISODate).toHtmlEscaped(),
-                         format->currentText().toHtmlEscaped(),
-                         fileInfo.fileName().toHtmlEscaped())
-                    .arg(projectGrid ? projectGrid->state().tilePaths.size() : 0);
-                if (!file.open(QIODevice::WriteOnly) || file.write(html.toUtf8()) < 0 || !file.commit()) {
+                FrontendNs::AssemblyReportExport reportExport;
+                reportExport.projectName = projectName;
+                reportExport.imageFile = fileInfo.absoluteFilePath();
+                reportExport.format = format->currentText();
+                reportExport.crop = exportedCrop;
+                reportExport.tiffMetadata =
+                    FrontendNs::readReportTiffMetadata(fileInfo.absoluteFilePath());
+
+                const QString html = FrontendNs::buildAssemblyReportHtml(
+                    m_assemblyReportJson, reportExport);
+
+                const QByteArray reportBytes = html.toUtf8();
+
+                if (!file.open(QIODevice::WriteOnly) ||
+                    file.write(reportBytes) != reportBytes.size() ||
+                    !file.commit()) {
                     QMessageBox::warning(&dialog, tr("Export impossible"),
                         tr("Le rapport n'a pas pu être enregistré."));
                     return;

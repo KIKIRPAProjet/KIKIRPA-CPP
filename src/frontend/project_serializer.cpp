@@ -177,6 +177,15 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
                                     .toString(QFileInfo(path).completeBaseName());
     loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
     loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
+    // Conserver aussi les versions inconnues pour éviter de perdre
+    // l'historique lors d'un nouvel enregistrement du projet.
+    const QJsonValue reportValue =
+        project.value(QStringLiteral("assemblyReport"));
+
+    if (reportValue.isObject()) {
+        loadedProject.assemblyReportJson = QString::fromUtf8(
+            QJsonDocument(reportValue.toObject()).toJson(QJsonDocument::Compact));
+    }
     if (!readResumeData(project, loadedProject, errorMessage)) return false;
 
     ProjectGrid::State &gridState = loadedProject.gridState;
@@ -263,13 +272,31 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
                                    const QString &cacheKey, const QString &lastExportDirectory, int mode,
                                    const ProjectGrid::State &gridState,
                                    QString *errorMessage,
-                                   const nlohmann::json &backendScript)
+                                   const nlohmann::json& backendScript,
+                                   const QString& assemblyReportJson)
 {
     if (mode < 0 || mode > LAST_PROJECT_MODE) {
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
         return false;
     }
     QJsonObject project;
+    if (!assemblyReportJson.isEmpty()) {
+        QJsonParseError reportError;
+        const QJsonDocument reportDocument = QJsonDocument::fromJson(
+            assemblyReportJson.toUtf8(), &reportError);
+
+        if (reportError.error != QJsonParseError::NoError ||
+            !reportDocument.isObject()) {
+            if (errorMessage) {
+                *errorMessage = QStringLiteral(
+                    "Les données du rapport d'assemblage sont invalides.");
+            }
+            return false;
+        }
+
+        project.insert(QStringLiteral("assemblyReport"),
+            reportDocument.object());
+    }
     project.insert(QStringLiteral("formatVersion"), QStringLiteral("1.0"));
     project.insert(QStringLiteral("projectName"), projectName);
     project.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODate));

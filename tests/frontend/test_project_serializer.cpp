@@ -1,5 +1,8 @@
 // tests/frontend/test_project_serializer.cpp
 #include "project_serializer.h"
+#include "assembly_report.h"
+#include <QJsonArray>
+#include <QtCore/qstringliteral.h>
 
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
@@ -205,4 +208,126 @@ TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWithMalformedRunMetadata) 
     }
 }
 
+}
+
+
+namespace {
+QString renderReport(const nlohmann::json& report, const QRect& crop = {}) {
+    FrontendNs::AssemblyReportExport info;
+    info.projectName = QStringLiteral("<Projet & étude>");
+    info.imageFile = QStringLiteral("sortie.tif");
+    info.crop = crop;
+    return FrontendNs::buildAssemblyReportHtml(QString::fromStdString(report.dump()), info);
+}
+
+nlohmann::json reportTile() {
+    return {{"id", 0}, {"source", "image.tif"}, {"width", 100}, {"height", 100}, {"row", 0}, {"column", 0}};
+}
+}
+
+TEST_F(ProjectSerializerTestClass, RoundTripsAssemblyHistoryWithoutChangingIt) {
+    const nlohmann::json history = {{"schemaVersion", 1}, {"capturedAtUtc", "2026-01-01T10:00:00Z"},
+        {"tiles", {reportTile()}}, {"softwareBuild", "test revision"},
+        {"mosaicPlacements", {{{"tileId", 0}, {"x", 0}, {"y", 11}}}}};
+    const QString snapshot = QString::fromStdString(history.dump());
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"), {}, {}, 0,
+        state, nullptr, script(), snapshot));
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(nlohmann::json::parse(loaded.assemblyReportJson.toStdString()), history);
+}
+
+TEST_F(ProjectSerializerTestClass, InvalidHistoryDoesNotOverwriteAnExistingProject) {
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Original"), {}, {}, 0, state));
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Changed"), {}, {}, 0,
+        state, &error, script(), QStringLiteral("{invalid}")));
+    EXPECT_FALSE(error.isEmpty());
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.projectName, QStringLiteral("Original"));
+}
+
+TEST_F(ProjectSerializerTestClass, UnknownHistoryVersionSurvivesSaveAndReload) {
+    const nlohmann::json history = {
+        {"schemaVersion", 999},
+        {"futureData", {{"message", "À conserver"}}}
+    };
+    writeJson(projectPath(), {
+        {"projectName", "Future"},
+        {"assemblyReport", history}
+        });
+
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    ASSERT_FALSE(loaded.assemblyReportJson.isEmpty());
+    EXPECT_EQ(
+        nlohmann::json::parse(loaded.assemblyReportJson.toStdString()),
+        history);
+
+    ASSERT_TRUE(ProjectSerializer::saveToFile(
+        projectPath(), loaded.projectName, {}, {}, 0,
+        state, nullptr, script(), loaded.assemblyReportJson));
+
+    ProjectData reloaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &reloaded));
+    ASSERT_FALSE(reloaded.assemblyReportJson.isEmpty());
+    EXPECT_EQ(
+        nlohmann::json::parse(reloaded.assemblyReportJson.toStdString()),
+        history);
+}
+
+TEST(AssemblyReportTest, EscapesHtmlAndDoesNotInventMissingMeasurements) {
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}},
+        {"softwareBuild", "<script>alert(1)</script>"}});
+    EXPECT_TRUE(html.contains(QStringLiteral("&lt;Projet &amp; étude&gt;")));
+    EXPECT_FALSE(html.contains(QStringLiteral("<script>")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Non disponible")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Mesures non disponibles")));
+}
+
+TEST(AssemblyReportTest, ExportCoordinatesUseRecordedPlacementAndCrop) {
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}},
+        {"positions", {{{"tileId", 0}, {"x", 0.0}, {"y", 0.0}, {"rotationRadians", 0.0}}}},
+        {"mosaicPlacements", {{{"tileId", 0}, {"x", 0}, {"y", 11}}}}}, QRect(3, 5, 80, 90));
+    EXPECT_TRUE(html.contains(QStringLiteral("<td>0</td><td>11</td><td>-3</td><td>6</td>")));
+    EXPECT_TRUE(html.contains(QStringLiteral("80 × 90 pixels")));
+}
+
+TEST(AssemblyReportTest, EmptyTileParameterDoesNotClaimZeroImportedTiles) {
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}}, {"steps", {
+        {{"configuration", {{"name", "import"}, {"parameters", {{{"name", "tiles"}, {"value", nlohmann::json::array()}}}}}},
+         {"result", {{"tiles", 1}}}}}}});
+    EXPECT_TRUE(html.contains(QStringLiteral("Liste explicite non fournie")));
+    EXPECT_FALSE(html.contains(QStringLiteral("0 tuiles —")));
+}
+
+TEST(AssemblyReportTest, ManualCorrectionIsDistinctFromInitialAutomaticConfidence) {
+    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
+        {{"configuration", {{"name", "phase-correlation"}}}, {"result", {{"confidence", {
+            {{"idA", 0}, {"idB", 1}, {"etat", "rejete"}, {"ncc", 0.1}}}}}}},
+        {{"configuration", {{"name", "manual-matches"}}}, {"result", {{"correctedPairs", {
+            {{"idA", 1}, {"idB", 0}, {"added", false}}}}}}}}}});
+    EXPECT_TRUE(html.contains(QStringLiteral("appariement automatique initial")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Rejetée")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Corrigée manuellement")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Modification d’une liaison")));
+}
+
+TEST(AssemblyReportTest, CacheParametersAppearOnlyInAppendix) {
+    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
+        {{"configuration", {{"name", "fusion"}, {"parameters", {{{"name", "cacheDirectory"}, {"value", "private-cache"}}}}}},
+         {"result", nlohmann::json::object()}}}}});
+    const auto appendix = html.indexOf(QStringLiteral("<h2>Annexe technique</h2>"));
+    ASSERT_GE(appendix, 0);
+    EXPECT_FALSE(html.left(appendix).contains(QStringLiteral("private-cache")));
+    EXPECT_TRUE(html.mid(appendix).contains(QStringLiteral("private-cache")));
+    EXPECT_FALSE(html.contains(QStringLiteral("<tbody></tbody>")));
+}
+
+TEST(AssemblyReportTest, InvalidSnapshotProducesUnavailableNotice) {
+    FrontendNs::AssemblyReportExport info;
+    const auto html = FrontendNs::buildAssemblyReportHtml(QStringLiteral("broken"), info);
+    EXPECT_TRUE(html.contains(QStringLiteral("Données de traitement non disponibles")));
+    EXPECT_FALSE(html.contains(QStringLiteral("<h2>Synthèse du calcul</h2>")));
 }
