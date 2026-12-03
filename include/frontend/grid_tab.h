@@ -65,6 +65,7 @@ private:
     QLabel *m_referencePathLabel = nullptr;
     QPushButton *m_importReferenceButton = nullptr;
     QPushButton *m_compareReferenceButton = nullptr;
+    QLabel *m_emptyCellsLabel = nullptr;
     QPushButton *m_validateGridButton = nullptr;
     QPushButton *m_freeCacheButton = nullptr;
 };

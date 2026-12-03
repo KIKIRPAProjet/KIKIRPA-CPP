@@ -1,6 +1,7 @@
 // src/frontend/pipeline_results.cpp
 #include "pipeline_results.h"
 
+#include "core/data/mosaic_corners.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -19,7 +20,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -193,20 +193,42 @@ namespace FrontendNs {
             return norms;
         }
 
-        // Pixels dont un voisin (droite ou dessous) appartient au territoire d'une autre tuile.
-        cv::Mat seamMask(const cv::Mat &labels) {
-            cv::Mat mask = cv::Mat::zeros(labels.size(), CV_8UC1);
+        struct SeamEdge {
+            int first = 0;
+            int second = 0;
+            bool used = false;
+        };
+
+        struct SeamGraph {
+            int stride = 0;
+            std::vector<SeamEdge> edges;
+            std::map<int, std::vector<std::size_t>> incident;
+
+            void addEdge(int first, int second) {
+                const std::size_t index = edges.size();
+                edges.push_back({first, second, false});
+                incident[first].push_back(index);
+                incident[second].push_back(index);
+            }
+        };
+
+        // Arêtes entre deux pixels voisins appartenant à des tuiles différentes (sommets de la grille).
+        SeamGraph buildSeamGraph(const cv::Mat &labels) {
+            SeamGraph graph{labels.cols + 1, {}, {}};
             for (int row = 0; row < labels.rows; ++row) {
                 for (int column = 0; column < labels.cols; ++column) {
                     const int label = labels.at<int>(row, column);
-                    const bool rightSeam = column + 1 < labels.cols && label >= 0 && labels.at<int>(row, column + 1) >= 0 &&
-                                           labels.at<int>(row, column + 1) != label;
-                    const bool bottomSeam = row + 1 < labels.rows && label >= 0 && labels.at<int>(row + 1, column) >= 0 &&
-                                            labels.at<int>(row + 1, column) != label;
-                    if (rightSeam || bottomSeam) mask.at<std::uint8_t>(row, column) = 1;
+                    if (label < 0) continue;
+                    const int bottomRight = (row + 1) * graph.stride + (column + 1);
+                    if (column + 1 < labels.cols && labels.at<int>(row, column + 1) >= 0 &&
+                        labels.at<int>(row, column + 1) != label)
+                        graph.addEdge(row * graph.stride + (column + 1), bottomRight);
+                    if (row + 1 < labels.rows && labels.at<int>(row + 1, column) >= 0 &&
+                        labels.at<int>(row + 1, column) != label)
+                        graph.addEdge((row + 1) * graph.stride + column, bottomRight);
                 }
             }
-            return mask;
+            return graph;
         }
 
         // Contour extérieur et trous ensemble : fillPoly remplit en pair-impair, les trous restent vides.
@@ -218,6 +240,41 @@ namespace FrontendNs {
             for (auto &contour : contours)
                 for (cv::Point &point : contour) point = cv::Point(cvRound(point.x * scale), cvRound(point.y * scale));
             return contours;
+        }
+
+        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, int startVertex, std::size_t firstEdge) {
+            std::vector<cv::Point> chain{{startVertex % graph.stride, startVertex / graph.stride}};
+            int current = startVertex;
+            std::size_t edgeIndex = firstEdge;
+            while (true) {
+                SeamEdge &edge = graph.edges[edgeIndex];
+                edge.used = true;
+                current = (edge.first == current) ? edge.second : edge.first;
+                chain.emplace_back(current % graph.stride, current / graph.stride);
+                const auto &neighbours = graph.incident[current];
+                if (neighbours.size() != 2) break;
+                const std::size_t nextEdge = (neighbours[0] == edgeIndex) ? neighbours[1] : neighbours[0];
+                if (graph.edges[nextEdge].used) break;
+                edgeIndex = nextEdge;
+            }
+            return chain;
+        }
+
+        void appendSeamLine(const std::vector<cv::Point> &chain, QVector<QPolygonF> &lines) {
+            if (chain.size() < 2) return;
+            std::vector<cv::Point> simplified;
+            cv::approxPolyDP(chain, simplified, SEAM_SIMPLIFICATION_PX, false);
+            QPolygonF line;
+            for (const cv::Point &point : simplified) line << QPointF(point.x, point.y);
+            lines.append(line);
+        }
+
+        void addScaledPolygon(QPainterPath &path, const std::vector<cv::Point> &contour, double scale) {
+            if (contour.size() < 2) return;
+            QPolygonF polygon;
+            for (const cv::Point &point : contour) polygon << QPointF(point.x * scale, point.y * scale);
+            if (polygon.front() != polygon.back()) polygon << polygon.front();
+            path.addPolygon(polygon);
         }
 
     }
@@ -354,17 +411,31 @@ namespace FrontendNs {
         return {pair.tileIndexA, pair.tileIndexB, {{pointInA.x(), pointInA.y()}}, {{pointInB.x(), pointInB.y()}}};
     }
 
+    namespace {
+
+        bool isSamePair(const ManualCorrection &existing, int tileIdA, int tileIdB) {
+            return (existing.tileIdA == tileIdA && existing.tileIdB == tileIdB) ||
+                   (existing.tileIdA == tileIdB && existing.tileIdB == tileIdA);
+        }
+
+    }
+
+    std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB) {
+        corrections.erase(
+            std::remove_if(corrections.begin(), corrections.end(), [tileIdA, tileIdB](const ManualCorrection &existing) {
+                return isSamePair(existing, tileIdA, tileIdB);
+            }),
+            corrections.end());
+        return corrections;
+    }
+
     std::vector<ManualCorrection> withCorrection(std::vector<ManualCorrection> corrections, const ManualCorrection &correction) {
-        const auto samePair = [&correction](const ManualCorrection &existing) {
-            return (existing.tileIdA == correction.tileIdA && existing.tileIdB == correction.tileIdB) ||
-                   (existing.tileIdA == correction.tileIdB && existing.tileIdB == correction.tileIdA);
-        };
-        corrections.erase(std::remove_if(corrections.begin(), corrections.end(), samePair), corrections.end());
+        corrections = withoutCorrection(std::move(corrections), correction.tileIdA, correction.tileIdB);
         corrections.push_back(correction);
         return corrections;
     }
 
-    // Le masque des coutures fait un pixel de large : son contour en fait l'aller-retour, qui se trace comme une ligne.
+    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, de jonction en jonction (sans aller-retour).
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale) {
         if (territories.empty() || previewSize.isEmpty() || !(previewScale > 0.0)) return {};
@@ -372,17 +443,57 @@ namespace FrontendNs {
         for (const DataNs::TileTerritory &territory : territories)
             for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex)
                 cv::fillPoly(labels, scaledContours(territory, polygonIndex, previewScale), cv::Scalar(territory.tileIndex));
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(seamMask(labels), contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+        SeamGraph graph = buildSeamGraph(labels);
         SeamLines seams{previewSize, {}};
-        for (const std::vector<cv::Point> &contour : contours) {
-            std::vector<cv::Point> simplified;
-            cv::approxPolyDP(contour, simplified, SEAM_SIMPLIFICATION_PX, false);
-            QPolygonF line;
-            for (const cv::Point &point : simplified) line << QPointF(point.x + 0.5, point.y + 0.5);   // centre du pixel
-            seams.lines.append(line);
+        for (const auto &[vertex, edges] : graph.incident) {
+            if (edges.size() == 2) continue;
+            for (std::size_t edgeIndex : edges)
+                if (!graph.edges[edgeIndex].used) appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), seams.lines);
         }
+        for (std::size_t edgeIndex = 0; edgeIndex < graph.edges.size(); ++edgeIndex)
+            if (!graph.edges[edgeIndex].used)
+                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), seams.lines);
         return seams;
+    }
+
+    void attachMosaicPositions(QVector<ResultTile> &tiles, const std::vector<DataNs::TilePositionData> &positions,
+                               double previewScale) {
+        if (tiles.isEmpty() || positions.empty() || !(previewScale > 0.0)) return;
+        std::map<int, cv::Point2d> positionById;
+        for (const DataNs::TilePositionData &entry : positions) positionById[entry.tileId] = entry.position;
+        std::vector<cv::Point2d> rawPositions;
+        std::vector<int> tileIndices;
+        for (int i = 0; i < tiles.size(); ++i) {
+            const auto found = positionById.find(tiles[i].id);
+            if (found == positionById.end()) continue;
+            rawPositions.push_back(found->second);
+            tileIndices.push_back(i);
+        }
+        if (rawPositions.empty()) return;
+        const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(rawPositions);
+        for (std::size_t k = 0; k < tileIndices.size(); ++k) {
+            ResultTile &tile = tiles[tileIndices[k]];
+            tile.mosaicRect = QRectF(corners[k].x * previewScale, corners[k].y * previewScale,
+                                     tile.size.width() * previewScale, tile.size.height() * previewScale);
+        }
+    }
+
+    void attachTileTerritories(QVector<ResultTile> &tiles, const std::vector<DataNs::TileTerritory> &territories,
+                               double previewScale) {
+        if (tiles.isEmpty() || territories.empty() || !(previewScale > 0.0)) return;
+        for (ResultTile &tile : tiles) {
+            tile.hasTerritory = true;
+            tile.territoryClip = QPainterPath();
+        }
+        for (const DataNs::TileTerritory &territory : territories) {
+            if (territory.tileIndex < 0 || territory.tileIndex >= tiles.size()) continue;
+            QPainterPath clip;
+            clip.setFillRule(Qt::OddEvenFill);
+            for (const auto &polygon : territory.polygons) addScaledPolygon(clip, polygon, previewScale);
+            for (const auto &polygonHoles : territory.holes)
+                for (const auto &hole : polygonHoles) addScaledPolygon(clip, hole, previewScale);
+            tiles[territory.tileIndex].territoryClip = std::move(clip);
+        }
     }
 
 }

@@ -32,7 +32,7 @@ namespace {
     // Expression régulière pour décoder les messages backend : "Step X/Y OK" ou "Step X/Y failed".
     const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(Step\s+(\d+)/(\d+)\s+([A-Za-z]+))"));
 
-    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI.
+    // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
     constexpr int COMPLETE_PERCENTAGE = 100;
 
@@ -64,7 +64,8 @@ namespace {
     BoundingBox computeBoundingBox(const std::vector<DataNs::TilePositionData>& positions,
                                    const DataNs::TileList& tiles) {
         BoundingBox box;
-        for (std::size_t i = 0; i < positions.size(); ++i) {
+        // Un checkpoint incohérent peut avoir plus de positions que de tuiles : ne jamais lire au-delà des tuiles.
+        for (std::size_t i = 0; i < std::min(positions.size(), tiles.size()); ++i) {
             const auto& pos = positions[i].position;
             const int width = tiles[i]->getLevel(0).width;
             const int height = tiles[i]->getLevel(0).height;
@@ -402,12 +403,63 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     bool success = false;
     std::string executionError;
     try {
+        if (isResume) {
+            // Vérification seule : l'aperçu et les calques ont été publiés au chargement, run() les republiera.
+            const std::size_t restoredCount = pipeline->restoreCompletedCheckpoints(logger);
+            auto state = pipeline->getRunState();
+            // Un fichier supprimé après le dernier run doit faire recalculer son step, pas bloquer la reprise.
+            state.completedSteps.resize(restoredCount);
+            pipeline->setRunState(state);
+        }
         success = pipeline->run(logger, stepProgress);
     } catch (const std::exception& exception) {
         executionError = exception.what();
     }
 
     processExecutionResult(success, executionError);
+}
+
+void PipelineWorkerClass::publishRestoredResults() {
+    const QImage preview = generatePreviewImage();
+    QRectF layerBounds;
+    const auto layers = collectImageLayers(layerBounds);
+    const auto& dataStore = pipeline->getDataStore();
+    if (dataStore.has("mosaic")) {
+        const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+        if (std::filesystem::is_regular_file(mosaic.imagePath))
+            emit mosaicFileReady(QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
+    }
+    emit resultsReady(collectResults(preview.size()));
+    emit imageLayersReady(layers, layerBounds);
+    emit savedPreviewReady(preview);
+}
+
+std::size_t PipelineWorkerClass::restoreResults() {
+    const std::size_t count = pipeline->restoreCompletedCheckpoints([this](const std::string& message) {
+        const QString text = QString::fromStdString(message);
+        emit logMessageReceived(text, extractSeverity(text));
+    });
+    // Fermeture pendant le chargement : l'aperçu et les calques, les plus longs à construire, ne servent plus.
+    if (!cancelRequested.load()) publishRestoredResults();
+    const auto total = static_cast<int>(pipeline->getSteps().size());
+    emit progressChanged(static_cast<int>(count) * 100 / qMax(1, total));
+    return count;
+}
+
+void PipelineWorkerClass::loadSavedResults(const QString& scriptJsonText) {
+    try {
+        auto restored = std::make_unique<PipelineNs::PipelineClass>(
+            PipelineNs::buildPipeline(nlohmann::json::parse(scriptJsonText.toStdString())));
+        {
+            QMutexLocker locker(&pipelineMutex);
+            pipeline = std::move(restored);
+        }
+        const std::size_t count = restoreResults();
+        emit savedResultsLoaded(true, count > 0 && count == pipeline->getSteps().size(), QString(),
+                                static_cast<int>(count));
+    } catch (const std::exception& exception) {
+        emit savedResultsLoaded(false, false, QString::fromUtf8(exception.what()), 0);
+    }
 }
 
 QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
@@ -498,12 +550,19 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
             if (dataStore.has("overlapEstimates"))
                 FrontendNs::attachOverlapEstimates(results.pairs, dataStore.get<DataNs::OverlapEstimates>("overlapEstimates"));
         }
-        // Même réduction que l'aperçu : les coutures tombent sur l'image affichée.
+        // Même réduction que l'aperçu : les coutures et les tuiles tombent sur l'image affichée.
         const double mosaicWidth = previewReferenceWidth(dataStore);
-        if (!previewSize.isEmpty() && dataStore.has("territories") && mosaicWidth > 0.0)
-            results.seams = FrontendNs::buildSeamLines(
-                dataStore.get<std::vector<DataNs::TileTerritory>>("territories"), previewSize,
-                static_cast<double>(previewSize.width()) / mosaicWidth);
+        if (!previewSize.isEmpty() && mosaicWidth > 0.0) {
+            const double previewScale = static_cast<double>(previewSize.width()) / mosaicWidth;
+            if (dataStore.has("positions"))
+                FrontendNs::attachMosaicPositions(
+                    results.tiles, dataStore.get<std::vector<DataNs::TilePositionData>>("positions"), previewScale);
+            if (dataStore.has("territories")) {
+                const auto& territories = dataStore.get<std::vector<DataNs::TileTerritory>>("territories");
+                FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
+                results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
+            }
+        }
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));
     }

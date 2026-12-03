@@ -26,6 +26,9 @@ public:
 
     void setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pairs, int currentPairIndex);
     void setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair);
+    // Met à jour une paire dans le tableau et la fiche sans reconstruire la liste ni interrompre la saisie en cours.
+    void updatePair(const FrontendUtils::PairAlignmentInfo &pair);
+    void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges);
     void cancelPointPickingUi();
 
 signals:
@@ -34,7 +37,11 @@ signals:
     void nextDubiousRequested();
     void pairValidated(int pairIndex);
     void manualOffsetApplied(int pairIndex, double dx, double dy);
-    void manualPointsApplied(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void manualPointsUpdated(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
+    void manualPointsCleared(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, bool hadManualBefore);
+    void manualPairEditReverted(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                const std::vector<FrontendNs::ManualCorrection> &correctionsBefore);
+    void relaunchWithCorrectionsRequested();
 
 private:
     void createSummary(QVBoxLayout *layout);
@@ -42,8 +49,12 @@ private:
     void createDetails(QVBoxLayout *layout);
     void rebuildTable();
     void fillRow(int row, const FrontendUtils::PairAlignmentInfo &pair);
+    void updateRowInPlace(const FrontendUtils::PairAlignmentInfo &pair);
+    void refreshSummaryLabels();
+    void updateDetails(const FrontendUtils::PairAlignmentInfo &pair);
     void selectCurrentRow();
     void startInteractiveCorrection();
+    void revertCurrentPickingSession();
     void refreshPickingUi();
     void showManualAdjustmentDialog();
     QString shortPairLabel(const FrontendUtils::PairAlignmentInfo &pair) const;
@@ -64,17 +75,21 @@ private:
     QLabel *m_pairTitleLabel = nullptr;
     QLabel *m_stateLabel = nullptr;
     QLabel *m_explanationLabel = nullptr;
-    QLabel *m_offsetValueLabel = nullptr;
-    QLabel *m_pointsValueLabel = nullptr;
-    QLabel *m_errorValueLabel = nullptr;
-    QLabel *m_correctionTitleLabel = nullptr;
-    QLabel *m_correctionValueLabel = nullptr;
     QPushButton *m_correctButton = nullptr;
     QPushButton *m_validateButton = nullptr;
     QWidget *m_actionsBar = nullptr;
     QWidget *m_pickingBar = nullptr;
     QLabel *m_pickingHintLabel = nullptr;
-    QPushButton *m_applyPointsButton = nullptr;
+    QPushButton *m_finishPickingButton = nullptr;
     QPushButton *m_undoPointButton = nullptr;
     QPushButton *m_cancelPickingButton = nullptr;
+    QWidget *m_relaunchBar = nullptr;
+    QLabel *m_relaunchLabel = nullptr;
+    QPushButton *m_relaunchButton = nullptr;
+
+    FrontendUtils::PairAlignmentInfo m_editingBackupPair;
+    std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
+    bool m_hadManualCorrectionBefore = false;
+    bool m_modifiedDuringSession = false;
+    int m_lastSyncedPointCount = 0;
 };

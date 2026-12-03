@@ -8,6 +8,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -58,6 +59,9 @@ namespace PipelineNs {
             // step à refaire. Les messages vont à `log` ; sans `log`, seuls les échecs vont sur std::cerr.
             // Si `progressCallback` est fourni, il reçoit l'avancement interne des steps qui en émettent.
             bool run(const Logger& log = {}, const StepProgressCallback& progressCallback = {});
+            // Recharge le préfixe terminé et lisible sans exécuter de step ni modifier les fichiers du run.
+            // Une sortie illisible arrête la lecture ; les résultats des steps précédents restent consultables.
+            std::size_t restoreCompletedCheckpoints(const Logger& log = {});
 
             // Demande une pause, prise en compte entre deux steps (le step en cours va jusqu'au bout). Thread-safe.
             void requestPause() { pauseRequested->store(true); }

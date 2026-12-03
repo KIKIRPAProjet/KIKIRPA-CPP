@@ -60,6 +60,10 @@ public:
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
     void validateGrid();
+    // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
+    void invalidateGrid();
+    // Explique pourquoi une grille avec des cases vides ne peut pas être validée.
+    static QString emptyCellsMessage(int emptyCells);
     void swapGridTiles(int first, int second);
     void setSelectedGridCell(int cell);
     void setGridRows(int rows);
@@ -85,6 +89,7 @@ public:
     bool isGeneratingPyramids() const;
 
 signals:
+    void pipelineChoicesChanged();
     void gridUpdated();
     // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
     // sans marquer le document comme modifié.

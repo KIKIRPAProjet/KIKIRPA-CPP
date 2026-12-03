@@ -33,9 +33,13 @@ nlohmann::json latestScript(const ProjectData &project)
     if (savedPipeline.at("pipeline") != expectedPipeline.at("pipeline"))
         throw std::runtime_error("run.json belongs to a different pipeline configuration");
     script["run"] = saved.at("run");
+    // Le dossier reste celui que bindToProjectCache a validé, quel que soit celui inscrit dans run.json.
+    script["run"]["checkpointDirectory"] = directory;
     return script;
 }
 
+// Manifestes seulement : appelé sur le thread de l'interface, avant le dialogue. Les sorties sont lues ensuite par
+// PipelineWorkerClass::loadSavedResults, dans un thread.
 void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummary &summary)
 {
     const auto &state = pipeline.getRunState();
@@ -56,6 +60,9 @@ void inspectSteps(const PipelineNs::PipelineClass &pipeline, ProjectResumeSummar
             invalidPrefix = true;
         }
     }
+    summary.restoredStepCount = static_cast<int>(summary.upToDateSteps.size());
+    summary.totalStepCount = static_cast<int>(steps.size());
+    summary.isComplete = !steps.empty() && summary.restoredStepCount == summary.totalStepCount;
 }
 
 }
@@ -71,9 +78,10 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
         if (!QFileInfo(path).isFile())
             summary.issues.append(QStringLiteral("Image absente : %1").arg(path));
     try {
-        const auto pipeline = PipelineNs::buildPipeline(latestScript(projectData));
+        summary.backendScript = latestScript(projectData);
+        const auto pipeline = PipelineNs::buildPipeline(summary.backendScript);
         inspectSteps(pipeline, summary);
-        summary.canResume = summary.issues.isEmpty();
+        summary.canResume = summary.issues.isEmpty() && !summary.isComplete;
     } catch (const std::exception &exception) {
         summary.issues.append(QString::fromUtf8(exception.what()));
     }
@@ -82,8 +90,10 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
 
 QString ProjectResumeSummary::text() const
 {
-    return QStringLiteral("État : %1\nÀ jour : %2\nÀ recalculer : %3\nNon terminées : %4\n%5")
-        .arg(runStatus, upToDateSteps.join(QStringLiteral(", ")),
+    return QStringLiteral("État : %1\nRésultats disponibles : %2/%3\nÀ jour : %4\nÀ recalculer : %5\nNon terminées : %6\n%7")
+        .arg(isComplete ? QStringLiteral("Terminé — ouverture sans recalcul") : runStatus)
+        .arg(restoredStepCount).arg(totalStepCount)
+        .arg(upToDateSteps.join(QStringLiteral(", ")),
              stepsToVerify.join(QStringLiteral(", ")), neverRunSteps.join(QStringLiteral(", ")),
              issues.join(QLatin1Char('\n')));
 }

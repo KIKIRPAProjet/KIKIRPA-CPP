@@ -121,6 +121,12 @@ void WorkspaceCenter::createCanvasAndControls()
     overlayDiff->setObjectName(QStringLiteral("pairOverlayButton"));
     overlayDiff->setVisible(false);
 
+    auto *provenanceBtn = FrontendUtils::makeButton(tr("Provenance des tuiles"), canvasControls);
+    provenanceBtn->setCheckable(true);
+    provenanceBtn->setToolTip(tr("Colorer chaque zone selon la tuile d'origine des pixels"));
+    provenanceBtn->setObjectName(QStringLiteral("tileProvenanceButton"));
+    provenanceBtn->setVisible(false);
+
     canvasControlsLayout->addWidget(minus);
     canvasControlsLayout->addWidget(plus);
     canvasControlsLayout->addWidget(m_zoomLabel);
@@ -128,6 +134,7 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(oneToOne);
     canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
+    canvasControlsLayout->addWidget(provenanceBtn);
     canvasControlsLayout->addStretch();
 
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
@@ -147,29 +154,17 @@ void WorkspaceCenter::createCanvasAndControls()
 
     static_cast<QVBoxLayout *>(layout())->addWidget(canvasControls);
 
-    auto applyZoom = [this](int targetZoom) {
-        m_mainWindow->zoomPercent = qBound(5, targetZoom, 1600);
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(m_mainWindow->zoomPercent));
-        m_canvas->setZoom(m_mainWindow->zoomPercent);
-    };
-
-    connect(minus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(m_mainWindow->zoomPercent - 10);
+    connect(minus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomOut(m_canvas->zoom()));
     });
-    connect(plus, &QPushButton::clicked, this, [this, applyZoom]() {
-        applyZoom(m_mainWindow->zoomPercent + 10);
+    connect(plus, &QPushButton::clicked, this, [this]() {
+        m_canvas->setZoom(FrontendUtils::nextZoomIn(m_canvas->zoom()));
     });
-    connect(fit, &QPushButton::clicked, this, [this]() {
-        m_mainWindow->zoomPercent = 100;
-        m_zoomLabel->setText(QStringLiteral("100 %"));
-        m_canvas->resetView();
-    });
-    connect(oneToOne, &QPushButton::clicked, this, [applyZoom]() {
-        applyZoom(100);
-    });
-    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](int zoom) {
-        m_mainWindow->zoomPercent = zoom;
-        m_zoomLabel->setText(QStringLiteral("%1 %").arg(zoom));
+    connect(fit, &QPushButton::clicked, m_canvas, &ArtworkCanvas::fitToWindow);
+    connect(oneToOne, &QPushButton::clicked, this, [this]() { m_canvas->setZoom(100); });
+    // Le zoom est celui du canevas : boutons, menu, molette et « Ajuster » passent tous par ce signal.
+    connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
+        m_zoomLabel->setText(FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
     });
     connect(overviewBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvas->isPickingPoints()) {
@@ -190,6 +185,12 @@ void WorkspaceCenter::createCanvasAndControls()
         m_mainWindow->updateStatus(checked
             ? tr("Vue Paire : superposition (différence) activée.")
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
+    });
+    connect(provenanceBtn, &QPushButton::toggled, this, [this](bool checked) {
+        m_canvas->setTileProvenanceVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Provenance des tuiles affichée (une couleur par tuile).")
+            : tr("Provenance des tuiles masquée."));
     });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
         if (m_canvas->hasActiveCropSelection()) {

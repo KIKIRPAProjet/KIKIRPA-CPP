@@ -390,7 +390,10 @@ Json ProjectSetupModelClass::createBackendScript() const {
 }
 
 fs::path ProjectSetupModelClass::writeBackendScript() const {
-  const Json script = createBackendScript();
+  return writeBackendScript(createBackendScript());
+}
+
+fs::path ProjectSetupModelClass::writeBackendScript(const Json &script) const {
   const fs::path cacheDirectory =
       fs::absolute(setup.cacheDirectory).lexically_normal();
   fs::create_directories(cacheDirectory);
