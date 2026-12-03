@@ -216,6 +216,8 @@ void MainWindow::setupProjectGridConnections()
             markProjectModified();
         refreshProjectInfo();
     });
+    connect(projectGrid, &ProjectGrid::pyramidCacheUpdated,
+            this, &MainWindow::refreshProjectInfo);
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
         if (!switchingProject) {
             invalidatePipelineResults();
@@ -306,8 +308,12 @@ void MainWindow::setupPipelineConnections()
         updateProgress(tr("Démarrage du calcul…"), 0);
         setLogVisible(true);
         });
-    connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
-            workspaceUI->progressBar(), &QProgressBar::setValue);
+    connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced, this, [this](int percentage) {
+        // Seul un calcul pilote la barre commune. Le chargement des résultats enregistrés ne change pas le libellé :
+        // son pourcentage écraserait celui de la préparation des pyramides affichée à côté (ex. « prêts » à 0 %).
+        if (pipelineRunner->isRunning())
+            workspaceUI->progressBar()->setValue(percentage);
+    });
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
             this, [this](int stepNumber, const QString &stepName) {
                 workspaceUI->currentStepLabel()->setText(stepName);
@@ -1126,8 +1132,14 @@ void MainWindow::applyLoadedProject(const QString &path)
     lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
-    if (!hasSavedGrid)
+    if (!hasSavedGrid) {
         projectGrid->initializeGridFromPaths();
+    } else if (!resume) {
+        // Une grille sauvegardée peut avoir un cache absent ou purgé : on lance la même préparation
+        // en tâche de fond qu'à la création. Pas en reprise : une pyramide manquante invalide le checkpoint
+        // d'import (son empreinte en tient compte), et l'import refait du calcul affiche lui-même l'avancement.
+        projectGrid->startBackgroundPyramidGeneration();
+    }
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();

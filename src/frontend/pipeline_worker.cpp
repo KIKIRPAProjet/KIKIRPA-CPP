@@ -34,6 +34,7 @@ namespace {
 
     // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
+    constexpr int COMPLETE_PERCENTAGE = 100;
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
     QString extractSeverity(const QString& message) {
@@ -273,6 +274,32 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
     return true;
 }
 
+void PipelineWorkerClass::handleStepProgress(const PipelineNs::StepProgress& progress) {
+    if (progress.totalCount <= 0 || progress.stepCount <= 0 || progress.stepIndex <= 0) {
+        return;
+    }
+
+    const int stepStartPercent = ((progress.stepIndex - 1) * COMPLETE_PERCENTAGE) / progress.stepCount;
+    const int stepEndPercent = (progress.stepIndex * COMPLETE_PERCENTAGE) / progress.stepCount;
+    const int stepSpan = stepEndPercent - stepStartPercent;
+    const int percentage = qBound(
+        0,
+        stepStartPercent + (progress.completedCount * stepSpan) / progress.totalCount,
+        COMPLETE_PERCENTAGE);
+
+    const QString label = progress.phase == "pyramids"
+        ? tr("Préparation des TIFF pyramidaux : %1/%2")
+              .arg(progress.completedCount)
+              .arg(progress.totalCount)
+        : tr("Étape %1/%2 (%3/%4)")
+              .arg(progress.stepIndex)
+              .arg(progress.stepCount)
+              .arg(progress.completedCount)
+              .arg(progress.totalCount);
+
+    emit stepProgressChanged(progress.stepIndex, label, percentage);
+}
+
 void PipelineWorkerClass::handleLogMessage(const QString& message, int totalSteps) {
     emit logMessageReceived(message, extractSeverity(message));
 
@@ -368,6 +395,10 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     auto logger = [this, totalSteps](const std::string& raw) {
         handleLogMessage(QString::fromStdString(raw), totalSteps);
     };
+    // Relaye l'avancement interne d'un step (ex. préparation des pyramides) sans polluer le journal.
+    auto stepProgress = [this](const PipelineNs::StepProgress& progress) {
+        handleStepProgress(progress);
+    };
 
     bool success = false;
     std::string executionError;
@@ -380,7 +411,7 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
             state.completedSteps.resize(restoredCount);
             pipeline->setRunState(state);
         }
-        success = pipeline->run(logger);
+        success = pipeline->run(logger, stepProgress);
     } catch (const std::exception& exception) {
         executionError = exception.what();
     }

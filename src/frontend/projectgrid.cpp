@@ -549,11 +549,19 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     // Le dossier est lu une fois, au lancement : la tâche de fond écrit là, même si un autre projet est ouvert
     // entre-temps (ouvrir un projet annule de toute façon la tâche après l'image en cours).
     const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
+    const int activeCellLimit = qMin(gridState.gridRows * gridState.gridColumns,
+                                     static_cast<int>(gridState.gridTiles.size()));
+    QSet<QString> seenPaths;
     QVector<PyramidTask> tasks;
     int reusedCount = 0;
-    for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
+    for (int index = 0; index < activeCellLimit; ++index) {
+        const GridTile &tile = gridState.gridTiles.at(index);
         if (tile.path.isEmpty() || tile.empty)
             continue;
+        const QString absolutePath = QFileInfo(tile.path).absoluteFilePath();
+        if (seenPaths.contains(absolutePath))
+            continue;
+        seenPaths.insert(absolutePath);
         const std::filesystem::path source = IONs::pathFromUtf8(tile.path.toStdString());
         if (IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             ++reusedCount;
@@ -642,7 +650,7 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
-        emit gridUpdated();
+        emit pyramidCacheUpdated();
     }
     else {
         ++pyramidFailures;

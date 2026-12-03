@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QEventLoop>
 #include <QMetaObject>
+#include <QProgressBar>
 #include <QTimer>
 
 TEST(MainWindowResumeTest, SavedResumeWaitsForGridValidation)
@@ -45,6 +46,24 @@ TEST(MainWindowResumeTest, ValidatedCheckpointStartsWithSavedScript)
     QTimer::singleShot(5000, &completion, &QEventLoop::quit);
     completion.exec();
     EXPECT_FALSE(runner->isRunning());
+}
+
+// Le chargement des résultats enregistrés émet sa progression sans calcul en cours : la barre commune garde celle
+// de la préparation des pyramides, dont le libellé est affiché à côté.
+TEST(MainWindowResumeTest, SavedResultsProgressDoesNotOverwritePyramidProgress)
+{
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *progressBar = window.findChild<QProgressBar *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(progressBar, nullptr);
+    ASSERT_FALSE(runner->isRunning());
+
+    constexpr int PYRAMIDS_READY = 100;
+    progressBar->setValue(PYRAMIDS_READY);
+    emit runner->progressAdvanced(0);
+
+    EXPECT_EQ(progressBar->value(), PYRAMIDS_READY);
 }
 
 int main(int argc, char **argv)

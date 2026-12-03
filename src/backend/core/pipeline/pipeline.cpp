@@ -64,6 +64,15 @@ namespace PipelineNs {
             throw std::invalid_argument("run.startFromStep: unknown step '" + runState.startFromStep + "'");
         }
 
+        // Garantit la remise à zéro du callback de progression même en cas de sortie anormale.
+        struct ScopedProgressCallback {
+            StepNs::StepClass& step;
+            explicit ScopedProgressCallback(StepNs::StepClass& targetStep) : step(targetStep) {}
+            ScopedProgressCallback(const ScopedProgressCallback&) = delete;
+            ScopedProgressCallback& operator=(const ScopedProgressCallback&) = delete;
+            ~ScopedProgressCallback() { step.setProgressCallback({}); }
+        };
+
     }
 
     void PipelineClass::configure(const Json& scriptJson) {
@@ -148,7 +157,7 @@ namespace PipelineNs {
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
-    bool PipelineClass::run(const Logger& log) {
+    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
         const size_t stepCount = steps.size();
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
 
@@ -196,6 +205,15 @@ namespace PipelineNs {
             }
 
             step->setDataStore(dataStore);
+            if (progressCallback) {
+                // On passe le rang 1-based du step et le total pour que l'interface situe l'étape dans le pipeline.
+                step->setProgressCallback(
+                    [&progressCallback, stepIndex, stepCount](const StepNs::Progress& progress) {
+                        progressCallback({static_cast<int>(stepIndex + 1), static_cast<int>(stepCount),
+                                          progress.completedCount, progress.totalCount, progress.phase});
+                    });
+            }
+            const ScopedProgressCallback progressGuard{*step};
             bool succeeded = false;
             std::string errorMessage;
             try {
