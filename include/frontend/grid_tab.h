@@ -28,7 +28,14 @@ private:
     QWidget *createGridCaptureGroup(QWidget *parent);
     void createTileActions(QVBoxLayout *layout);
     void createReferenceActions(QVBoxLayout *layout);
+    void createCacheActions(QVBoxLayout *layout);
     void setupConnections();
+    // Demande confirmation, en annonçant la place récupérée, puis vide le cache des pyramides du projet.
+    void freePyramidCache();
+    // Vrai, et le dit à l'utilisateur, si quelque chose se sert du cache : le pipeline, qui lit ces fichiers,
+    // ou la préparation des pyramides en arrière-plan, qui les écrit.
+    bool warnIfCacheIsInUse();
+    void updateCacheButtonState();
 
     // Les sous-fonctions de mise à jour
     void updateParameters(const ProjectGrid::State &gridState);
@@ -46,8 +53,6 @@ private:
     QSpinBox *m_gridRowsSpin = nullptr;
     QSpinBox *m_gridColumnsSpin = nullptr;
     QLabel *m_selectedGridTileLabel = nullptr;
-    QPushButton *m_rotateTileButton = nullptr;
-    QPushButton *m_flipTileButton = nullptr;
     QPushButton *m_emptyCellButton = nullptr;
     QSpinBox *m_horizontalOverlapSpin = nullptr;
     QSpinBox *m_verticalOverlapSpin = nullptr;
@@ -58,4 +63,5 @@ private:
     QPushButton *m_importReferenceButton = nullptr;
     QPushButton *m_compareReferenceButton = nullptr;
     QPushButton *m_validateGridButton = nullptr;
+    QPushButton *m_freeCacheButton = nullptr;
 };

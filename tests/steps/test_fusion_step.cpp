@@ -7,6 +7,7 @@
 #include "core/data/tile.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/work_directory.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/step/data_store.h"
 #include "steps/export_step.h"
@@ -51,7 +52,8 @@ namespace {
     // Identifiants volontairement différents des indices dans `tiles`.
     constexpr int LEFT_TILE_ID = 5;
     constexpr int RIGHT_TILE_ID = 9;
-    // Valeurs des pixels : B = 10 x + 1, G = 10 y + 2, R = 1000 (id + 1) dans la tuile (ordre BGR d'OpenCV).
+    // Valeurs des pixels d'une tuile : R = 1000 (id + 1), G = 10 y + 2, B = 10 x + 1. Le TIFF pyramidal les garde
+    // dans cet ordre, celui qu'il déclare (core/io/pyramid_cache.h), et la mosaïque aussi.
     constexpr int COORDINATE_FACTOR = 10;
     constexpr int TILE_ID_FACTOR = 1000;
     constexpr int VALID_PIXEL = 255;
@@ -92,13 +94,13 @@ namespace {
                 toPixelValue(COORDINATE_FACTOR * tileX + 1)};
     }
 
+    // Contenu du TIFF pyramidal, donc déjà en RGB : c'est le cache d'import qui convertit l'ordre BGR de
+    // cv::imread, une fois, à l'écriture. fusion n'a plus d'échange à faire et recopie ces valeurs telles quelles.
     cv::Mat makePatternImage(int tileId, cv::Size size) {
         cv::Mat image(size, CV_16UC3);
         for (int row = 0; row < size.height; ++row)
-            for (int column = 0; column < size.width; ++column) {
-                const cv::Vec3w rgb = expectedRgb(tileId, column, row);
-                image.at<cv::Vec3w>(row, column) = cv::Vec3w(rgb[2], rgb[1], rgb[0]);   // BGR, comme cv::imread
-            }
+            for (int column = 0; column < size.width; ++column)
+                image.at<cv::Vec3w>(row, column) = expectedRgb(tileId, column, row);
         return image;
     }
 
@@ -145,11 +147,11 @@ namespace {
                                                                         scene.tileSize.height})});
     }
 
-    StepsNs::FusionStepClass makeFusionStep(const fs::path& outputDirectory, StepNs::DataStoreClass& dataStore) {
+    StepsNs::FusionStepClass makeFusionStep(const fs::path& cacheDirectory, StepNs::DataStoreClass& dataStore) {
         StepsNs::FusionStepClass step;
         step.importConfig({{"name", "fusion"},
-                           {"parameters", Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"},
-                                                            {"value", outputDirectory.u8string()}}})}});
+                           {"parameters", Json::array({Json{{"valueType", "string"}, {"name", "cacheDirectory"},
+                                                            {"value", cacheDirectory.u8string()}}})}});
         step.setDataStore(dataStore);
         return step;
     }
@@ -417,8 +419,28 @@ TEST(FusionStepTest, FingerprintFollowsTheProducedFiles) {
     EXPECT_NE(step.externalInputsFingerprint(), fingerprint);
 }
 
-// Sans outputDirectory, la mosaïque va dans <dossier des images>/.cache/mosaic, à côté du cache d'import.
-TEST(FusionStepTest, WritesNextToTheImagesWithoutOutputDirectory) {
+// Les trois TIFF vont dans <cacheDirectory>/mosaic, à côté des pyramides du même cache.
+TEST(FusionStepTest, WritesInTheMosaicFolderOfTheCacheDirectory) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    StepNs::DataStoreClass dataStore;
+    fillTwoTileStore(dataStore, temporaryDirectory.path / "tiles", smallScene());
+    const fs::path cacheDirectory = temporaryDirectory.path / "cache";
+    StepsNs::FusionStepClass step = makeFusionStep(cacheDirectory, dataStore);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const DataNs::Mosaic& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+    EXPECT_EQ(mosaic.imagePath, cacheDirectory / "mosaic" / "mosaic_image.tif");
+    EXPECT_EQ(mosaic.provenancePath, cacheDirectory / "mosaic" / "mosaic_provenance.tif");
+    EXPECT_EQ(mosaic.maskPath, cacheDirectory / "mosaic" / "mosaic_mask.tif");
+    EXPECT_TRUE(fs::exists(mosaic.imagePath));
+    // Le marqueur qui permet à export (removeMosaicCache) de reconnaître ce dossier comme un cache.
+    EXPECT_TRUE(fs::is_regular_file(cacheDirectory / "mosaic" / DataNs::MOSAIC_CACHE_MARKER));
+}
+
+// Sans cacheDirectory, fusion n'écrit pas à côté des images (issue #204) : elle prend le cache par défaut du dossier
+// de travail (KIKIRPA_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
+TEST(FusionStepTest, WithoutCacheDirectoryWritesInTheWorkDirectory) {
     const TemporaryDirectoryClass temporaryDirectory;
     StepNs::DataStoreClass dataStore;
     const fs::path imageDirectory = temporaryDirectory.path / "tiles";
@@ -428,28 +450,24 @@ TEST(FusionStepTest, WritesNextToTheImagesWithoutOutputDirectory) {
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
 
     const DataNs::Mosaic& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
-    const fs::path expectedDirectory = imageDirectory / ".cache" / "mosaic";
-    EXPECT_EQ(mosaic.imagePath, expectedDirectory / "mosaic_image.tif");
-    EXPECT_EQ(mosaic.provenancePath, expectedDirectory / "mosaic_provenance.tif");
-    EXPECT_EQ(mosaic.maskPath, expectedDirectory / "mosaic_mask.tif");
-    EXPECT_TRUE(fs::exists(mosaic.imagePath));
+    EXPECT_EQ(mosaic.imagePath.parent_path(), IONs::defaultCacheDirectory() / "mosaic");
+    EXPECT_FALSE(fs::exists(imageDirectory / ".cache"));
 }
 
-// Sans outputDirectory, le dossier vient des tuiles : l'empreinte n'existe qu'après execute(), puis suit les fichiers.
-TEST(FusionStepTest, FingerprintWithoutOutputDirectoryIsKnownAfterExecute) {
+// Le dossier ne dépend que de la configuration : l'empreinte est connue avant le premier execute(), donc une reprise
+// dans un nouveau processus peut sauter fusion si les trois fichiers n'ont pas changé.
+TEST(FusionStepTest, FingerprintIsKnownBeforeExecute) {
     const TemporaryDirectoryClass temporaryDirectory;
     StepNs::DataStoreClass dataStore;
     fillTwoTileStore(dataStore, temporaryDirectory.path / "tiles", smallScene());
-    StepsNs::FusionStepClass step = makeFusionStep(fs::path(), dataStore);
-    EXPECT_TRUE(step.externalInputsFingerprint().is_null());
+    const fs::path cacheDirectory = temporaryDirectory.path / "cache";
+    StepsNs::FusionStepClass first = makeFusionStep(cacheDirectory, dataStore);
+    ASSERT_TRUE(first.execute()) << first.getResult().dump();
 
-    ASSERT_TRUE(step.execute()) << step.getResult().dump();
-    const Json fingerprint = step.externalInputsFingerprint();
-    EXPECT_FALSE(fingerprint.is_null());
+    const StepsNs::FusionStepClass resumed = makeFusionStep(cacheDirectory, dataStore);   // jamais exécuté
 
-    fs::remove(dataStore.get<DataNs::Mosaic>("mosaic").maskPath);
-
-    EXPECT_NE(step.externalInputsFingerprint(), fingerprint);
+    EXPECT_FALSE(resumed.externalInputsFingerprint().is_null());
+    EXPECT_EQ(resumed.externalInputsFingerprint(), first.externalInputsFingerprint());
 }
 
 // Chaînage : fusion a besoin des territoires de graphcut, et export de la mosaïque de fusion.

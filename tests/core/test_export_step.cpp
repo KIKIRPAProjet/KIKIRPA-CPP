@@ -21,8 +21,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -45,6 +49,16 @@ namespace {
     constexpr double SIXTEEN_TO_EIGHT_BIT_DIVISOR = 257.0;
     constexpr double LEFT_VALUE = 100.0;
     constexpr double RIGHT_VALUE = 3000.0;
+    constexpr int WIDE_CANVAS_WIDTH = 66000;
+    constexpr int WIDE_CANVAS_HEIGHT = 16;
+    constexpr int JPEG_MAX_SIDE = 65500;
+    constexpr int WIDE_SPLIT_BLOCK_INDEX = 64;
+    constexpr int WIDE_JUNCTION_MARGIN = 100;
+    constexpr int ICC_HEADER_BYTES = 14;
+    constexpr std::uint8_t ICC_TAG_BYTE_0 = 0x4B;
+    constexpr std::uint8_t ICC_TAG_BYTE_1 = 0x49;
+    constexpr std::uint8_t ICC_TAG_BYTE_2 = 0x4B;
+    constexpr std::uint8_t ICC_TAG_BYTE_3 = 0x31;
 
     cv::Size testCanvasSize() { return {CANVAS_WIDTH, CANVAS_HEIGHT}; }
 
@@ -124,15 +138,30 @@ namespace {
         return names;
     }
 
+    void configureCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory, bool remove) {
+        const Json config = {{"name", "export"},
+                             {"parameters", Json::array({Json{{"valueType", "string"},
+                                                               {"name", "outputDirectory"},
+                                                               {"value", directory.u8string()}},
+                                                          Json{{"valueType", "bool"},
+                                                               {"name", "removeMosaicCache"},
+                                                               {"value", remove}}})}};
+        step.importConfig(config);
+    }
+
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
-        fs::path fusionDirectory = temporaryDirectory.path / "fusion";
+        // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
+        // ne reconnaît un cache qu’à ce marqueur : la fixture doit donc le reproduire, sinon elle testerait autre
+        // chose.
+        fs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
         fs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
         StepsNs::ExportStepClass step;
 
         explicit ExportFixture(int imageType) {
             dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+            const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
         }
@@ -310,6 +339,50 @@ TEST(ExportStepTest, PublishesBaselineJpegWhenFilenameIsJpg) {
                            RIGHT_VALUE);
 }
 
+namespace {
+
+    void configureJpegCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory,
+                                   const std::string& filename, bool remove) {
+        const Json config = {{"name", "export"},
+                             {"parameters", Json::array({Json{{"valueType", "string"},
+                                                               {"name", "outputDirectory"},
+                                                               {"value", directory.u8string()}},
+                                                          Json{{"valueType", "string"},
+                                                               {"name", "filename"},
+                                                               {"value", filename}},
+                                                          Json{{"valueType", "bool"},
+                                                               {"name", "removeMosaicCache"},
+                                                               {"value", remove}}})}};
+        step.importConfig(config);
+    }
+
+    std::vector<std::uint8_t> makeTestIccProfile() {
+        return {ICC_TAG_BYTE_0, ICC_TAG_BYTE_1, ICC_TAG_BYTE_2, ICC_TAG_BYTE_3};
+    }
+
+    std::vector<std::uint8_t> readFileBytes(const fs::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    }
+
+    void writeWideSplitTiff(const fs::path& path, const cv::Size& canvasSize, int splitX) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, canvasSize, CV_16UC3, errorMessage)) << errorMessage;
+        const cv::Mat leftBlock(canvasSize.height, DataNs::BLOCK_SIZE, CV_16UC3,
+                                cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
+        const cv::Mat rightBlock(canvasSize.height, DataNs::BLOCK_SIZE, CV_16UC3,
+                                 cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
+        for (int blockX = 0; blockX < canvasSize.width; blockX += DataNs::BLOCK_SIZE) {
+            const int width = std::min(DataNs::BLOCK_SIZE, canvasSize.width - blockX);
+            const cv::Mat& source = blockX < splitX ? leftBlock : rightBlock;
+            ASSERT_TRUE(writer.writeBlock({blockX, 0}, source.colRange(0, width), errorMessage)) << errorMessage;
+        }
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
+}
+
 TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
     ExportFixture fixture(CV_16UC3);
     const fs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
@@ -332,4 +405,145 @@ TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
     const cv::Vec3b& rightCropPixel = published.at<cv::Vec3b>(SAMPLE_OFFSET, cropRegion.width - SAMPLE_OFFSET);
     EXPECT_NEAR(rightCropPixel[2], static_cast<int>(std::round(RIGHT_VALUE / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
                 PIXEL_TOLERANCE);
+}
+
+TEST(ExportStepTest, KeepsTheMosaicCacheWhenExportingJpeg) {
+    ExportFixture fixture(CV_16UC3);
+    configureJpegCacheRemoval(fixture.step, fixture.outputDirectory, "mosaic.jpg", true);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic.jpg"));
+}
+
+TEST(ExportStepTest, PreservesIccProfileInBaselineJpeg) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "with_icc.tif";
+    const fs::path jpegPath = temporaryDirectory.path / "with_icc.jpg";
+    const std::vector<std::uint8_t> iccProfile = makeTestIccProfile();
+
+    IONs::TiledTiffWriterClass writer;
+    writer.setIccProfile(iccProfile);
+    std::string errorMessage;
+    ASSERT_TRUE(writer.open(sourceTiff, testCanvasSize(), CV_16UC3, errorMessage)) << errorMessage;
+    const cv::Mat reference = makeReferenceImage(CV_16UC3);
+    for (int blockX = 0; blockX < CANVAS_WIDTH; blockX += DataNs::BLOCK_SIZE) {
+        const cv::Rect rect(blockX, 0, std::min(DataNs::BLOCK_SIZE, CANVAS_WIDTH - blockX), CANVAS_HEIGHT);
+        ASSERT_TRUE(writer.writeBlock(rect.tl(), reference(rect), errorMessage)) << errorMessage;
+    }
+    ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage)) << errorMessage;
+
+    const std::vector<std::uint8_t> bytes = readFileBytes(jpegPath);
+    const std::vector<std::uint8_t> expectedMarker = {'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0, 1, 1};
+    ASSERT_EQ(expectedMarker.size(), static_cast<std::size_t>(ICC_HEADER_BYTES));
+    const auto headerPos = std::search(bytes.begin(), bytes.end(), expectedMarker.begin(), expectedMarker.end());
+    ASSERT_NE(headerPos, bytes.end());
+    const auto payloadStart = headerPos + ICC_HEADER_BYTES;
+    ASSERT_GE(std::distance(payloadStart, bytes.end()), static_cast<std::ptrdiff_t>(iccProfile.size()));
+    EXPECT_TRUE(std::equal(iccProfile.begin(), iccProfile.end(), payloadStart));
+}
+
+TEST(ExportStepTest, DownscalesBaselineJpegAboveMaxSide) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "wide.tif";
+    const fs::path jpegPath = temporaryDirectory.path / "wide.jpg";
+    const int splitX = DataNs::BLOCK_SIZE * WIDE_SPLIT_BLOCK_INDEX;
+    writeWideSplitTiff(sourceTiff, {WIDE_CANVAS_WIDTH, WIDE_CANVAS_HEIGHT}, splitX);
+
+    std::string errorMessage;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage)) << errorMessage;
+
+    const cv::Mat published = IONs::readImage(jpegPath, cv::IMREAD_COLOR);
+    ASSERT_FALSE(published.empty());
+    EXPECT_EQ(published.cols, JPEG_MAX_SIDE);
+    EXPECT_EQ(published.rows, WIDE_CANVAS_HEIGHT);
+
+    const int scaledSplitX =
+        static_cast<int>(std::round(splitX * (static_cast<double>(JPEG_MAX_SIDE) / WIDE_CANVAS_WIDTH)));
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, SAMPLE_OFFSET), LEFT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, scaledSplitX - WIDE_JUNCTION_MARGIN), LEFT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, scaledSplitX + WIDE_JUNCTION_MARGIN), RIGHT_VALUE);
+    expectNearRgbFrom16Bit(published.at<cv::Vec3b>(SAMPLE_OFFSET, JPEG_MAX_SIDE - SAMPLE_OFFSET), RIGHT_VALUE);
+}
+
+// Avec removeMosaicCache, le cache de la mosaïque part après la copie : l'image publiée en est une copie exacte, et
+// `fusion` sait la refaire. Le dossier suit s'il ne reste rien dedans.
+TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
+    ExportFixture fixture(CV_16UC3);
+    configureCacheRemoval(fixture.step, fixture.outputDirectory, true);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    ASSERT_TRUE(fs::exists(mosaicImage));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
+    EXPECT_FALSE(fs::exists(mosaicImage));
+    EXPECT_FALSE(fs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
+    // L'export, lui, est bien là : c'est tout l'intérêt.
+    EXPECT_TRUE(fs::exists(fixture.step.getOutput().imagePath));
+    EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
+}
+
+namespace {
+
+    // Une mosaïque sans le marqueur de fusion (checkpoint d'une version où fusion écrivait dans un dossier choisi
+    // par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les effacer,
+    // ni à supprimer leur dossier — quel que soit le nom de ce dossier.
+    void expectMosaicKeptIn(const std::string& folderName) {
+        TemporaryDirectoryClass temporaryDirectory;
+        const fs::path chosenByTheUser = temporaryDirectory.path / folderName;
+        const fs::path outputDirectory = temporaryDirectory.path / "output";
+        StepNs::DataStoreClass dataStore;
+        dataStore.replace("mosaic", makeMosaic(chosenByTheUser, CV_16UC3));
+        StepsNs::ExportStepClass step;
+        step.setDataStore(dataStore);
+        configureCacheRemoval(step, outputDirectory, true);
+        const fs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+        ASSERT_TRUE(fs::exists(mosaicImage));
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+        EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
+        EXPECT_TRUE(fs::exists(mosaicImage));
+        EXPECT_TRUE(fs::exists(chosenByTheUser));
+        EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+    }
+
+}
+
+TEST(ExportStepTest, DoesNotRemoveAMosaicThatLivesOutsideTheCache) {
+    expectMosaicKeptIn("travail");
+}
+
+// Le nom du dossier ne suffit pas : un dossier de l'utilisateur nommé « mosaic » n'a pas le marqueur de fusion.
+TEST(ExportStepTest, DoesNotRemoveAMosaicFromAFolderMerelyNamedMosaic) {
+    expectMosaicKeptIn("mosaic");
+}
+
+// Par défaut, rien n'est supprimé et le résultat ne parle pas de suppression.
+TEST(ExportStepTest, KeepsTheMosaicCacheByDefault) {
+    ExportFixture fixture(CV_16UC3);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+}
+
+// Le paramètre posé à faux explicitement se comporte comme le défaut.
+TEST(ExportStepTest, KeepsTheMosaicCacheWhenTheParameterIsFalse) {
+    ExportFixture fixture(CV_16UC3);
+    configureCacheRemoval(fixture.step, fixture.outputDirectory, false);
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+
+    // Le résultat ne porte la clé que lorsqu'une suppression a été demandée.
+    EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
+    EXPECT_TRUE(fs::exists(mosaicImage));
 }

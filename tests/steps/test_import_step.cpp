@@ -6,6 +6,7 @@
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -16,6 +17,7 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -53,13 +55,21 @@ namespace {
         return {{"file", file}, {"row", row}, {"column", column}};
     }
 
-    // Step import configuré avec un dossier, une liste de tuiles (vide : cases lues dans les noms) et un nombre de
-    // colonnes (0 : non donné).
-    StepsNs::ImportStepClass makeImportStep(const fs::path& directory, const Json& tiles, int columns = 0) {
+    // Cache propre à un test : <dossier du test>/cache. Le dossier par défaut du dossier de travail est partagé par
+    // tous les tests qui tournent en parallèle, et le ménage de fin d'import de l'un y toucherait aux autres.
+    fs::path testCacheDirectory(const fs::path& directory) { return directory / "cache"; }
+
+    // Step import configuré avec un dossier, une liste de tuiles (vide : cases lues dans les noms), un nombre de
+    // colonnes (0 : non donné) et un dossier de cache (vide : celui du test, testCacheDirectory).
+    StepsNs::ImportStepClass makeImportStep(const fs::path& directory, const Json& tiles, int columns = 0,
+                                             const fs::path& cacheDirectory = {}) {
+        const fs::path effectiveCache = cacheDirectory.empty() ? testCacheDirectory(directory) : cacheDirectory;
         StepsNs::ImportStepClass step;
         step.importConfig({{"parameters", {{{"valueType", "string"}, {"name", "path"}, {"value", directory.string()}},
                                            {{"valueType", "int"}, {"name", "columns"}, {"value", columns}},
-                                           {{"valueType", "json"}, {"name", "tiles"}, {"value", tiles}}}}});
+                                           {{"valueType", "json"}, {"name", "tiles"}, {"value", tiles}},
+                                           {{"valueType", "string"}, {"name", "cacheDirectory"},
+                                            {"value", effectiveCache.u8string()}}}}});
         return step;
     }
 
@@ -172,12 +182,67 @@ TEST(ImportStepTest, GivesEachTileItsOwnPyramidEvenWithTheSameFileName) {
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
     const DataNs::TileList& tiles = step.getOutput().tiles;
     ASSERT_EQ(tiles.size(), 2U);
-    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(directory.path);
+    const fs::path cacheDirectory = IONs::pyramidCacheDirectory(testCacheDirectory(directory.path));
     EXPECT_EQ(tiles[0]->getTiff(), IONs::pyramidCachePath(cacheDirectory, directory.path / "a.tif"));
     EXPECT_EQ(tiles[1]->getTiff(), IONs::pyramidCachePath(cacheDirectory, directory.path / "a.tiff"));
     EXPECT_NE(tiles[0]->getTiff(), tiles[1]->getTiff());
     EXPECT_TRUE(fs::is_regular_file(tiles[0]->getTiff()));
     EXPECT_TRUE(fs::is_regular_file(tiles[1]->getTiff()));
+}
+
+// Issue #204 : les pyramides vont dans <cacheDirectory>/pyramids, et rien n'est écrit dans le dossier des photos.
+TEST(ImportStepTest, PlacesPyramidsInTheConfiguredCacheDirectory) {
+    const TestDirectory photos;
+    const TestDirectory cache;
+    writeImage(photos.path / "photo.tif");
+    StepsNs::ImportStepClass step =
+        makeImportStep(photos.path, Json::array({listedTile("photo.tif", 0, 0)}), 0, cache.path);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().tiles.size(), 1U);
+    EXPECT_EQ(step.getOutput().tiles[0]->getTiff(),
+              IONs::pyramidCachePath(cache.path / "pyramids", photos.path / "photo.tif"));
+    EXPECT_TRUE(fs::is_regular_file(step.getOutput().tiles[0]->getTiff()));
+    std::size_t photoDirectoryEntries = 0;
+    for ([[maybe_unused]] const auto& entry : fs::directory_iterator(photos.path)) ++photoDirectoryEntries;
+    EXPECT_EQ(photoDirectoryEntries, 1U);   // la photo, et rien d'autre
+}
+
+// Sans cacheDirectory, le step n'écrit pas non plus à côté des photos : il prend le cache par défaut du dossier de
+// travail (KIKIRPA_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
+TEST(ImportStepTest, WithoutCacheDirectoryUsesTheWorkDirectory) {
+    const TestDirectory photos;
+    writeImage(photos.path / "photo.tif");
+    StepsNs::ImportStepClass step;
+    step.importConfig({{"parameters", {{{"valueType", "string"}, {"name", "path"}, {"value", photos.path.string()}},
+                                       {{"valueType", "json"}, {"name", "tiles"},
+                                        {"value", Json::array({listedTile("photo.tif", 0, 0)})}}}}});
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const fs::path pyramid = step.getOutput().tiles.at(0)->getTiff();
+    EXPECT_EQ(pyramid.parent_path(), IONs::pyramidCacheDirectory(IONs::defaultCacheDirectory()));
+    EXPECT_FALSE(fs::exists(photos.path / ".cache"));
+    std::error_code errorCode;
+    fs::remove(pyramid, errorCode);   // le cache par défaut est partagé : ne rien y laisser
+    fs::path provenance = pyramid;
+    provenance += ".source.json";
+    fs::remove(provenance, errorCode);
+}
+
+// Une pyramide supprimée du cache doit faire rejouer l'import, qui la reconstruit : l'empreinte regarde donc le
+// dossier où execute() écrit, et pas le dossier des photos (c'était le piège de la fusion de #230 avec #246).
+TEST(ImportStepTest, FingerprintNoticesAPyramidRemovedFromTheCacheDirectory) {
+    const TestDirectory photos;
+    const TestDirectory cache;
+    writeImage(photos.path / "photo.tif");
+    StepsNs::ImportStepClass step =
+        makeImportStep(photos.path, Json::array({listedTile("photo.tif", 0, 0)}), 0, cache.path);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const Json withPyramid = step.externalInputsFingerprint();
+
+    ASSERT_TRUE(fs::remove(step.getOutput().tiles.at(0)->getTiff()));
+
+    EXPECT_NE(step.externalInputsFingerprint(), withPyramid);
 }
 
 TEST(ImportStepTest, RejectsTwoTilesInTheSameCell) {
@@ -351,4 +416,44 @@ TEST(ImportStepTest, ReusedPyramidKeepsTheImageShape) {
     EXPECT_EQ(tile.getLevel(0).width, 2 * TILE_SIZE);
     EXPECT_EQ(tile.getLevel(0).height, TILE_SIZE);
     EXPECT_EQ(tile.getType(), CV_16UC3);
+}
+
+// L'empreinte suit la PRÉSENCE de la pyramide, pas sa date : la tâche de fond de l'interface les réécrit à l'identique
+// avec une date neuve, et le checkpoint de l'import ne doit pas en être périmé. En revanche, un cache supprimé doit
+// périmer le checkpoint, pour que l'import le reconstruise.
+TEST(ImportStepTest, FingerprintFollowsThePyramidPresenceButNotItsDate) {
+    const TestDirectory directory;
+    const Json tiles = writeFreeNamedGrid(directory.path);
+    StepsNs::ImportStepClass step = makeImportStep(directory.path, tiles);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const Json initial = step.externalInputsFingerprint();
+    ASSERT_FALSE(initial.is_null());
+
+    const fs::path pyramid = step.getOutput().tiles.front()->getTiff();
+    ASSERT_TRUE(fs::exists(pyramid));
+    fs::last_write_time(pyramid, fs::last_write_time(pyramid) + ONE_DAY);
+    EXPECT_EQ(step.externalInputsFingerprint(), initial);
+
+    ASSERT_TRUE(fs::remove(pyramid));
+    EXPECT_NE(step.externalInputsFingerprint(), initial);
+}
+
+// Le ménage de fin d'import retire les pyramides dont la source a disparu, et le compte dans son résultat.
+TEST(ImportStepTest, RemovesOrphanPyramidsAtTheEndOfTheRun) {
+    const TestDirectory directory;
+    const Json tiles = writeFreeNamedGrid(directory.path);
+    StepsNs::ImportStepClass firstRun = makeImportStep(directory.path, tiles);
+    ASSERT_TRUE(firstRun.execute()) << firstRun.getResult().dump();
+    EXPECT_EQ(firstRun.getResult().value("removedCachedFiles", -1), 0);
+    const fs::path orphanPyramid = firstRun.getOutput().tiles.back()->getTiff();
+
+    // La dernière image quitte le projet : sa pyramide n'a plus de source.
+    Json remaining = Json::array();
+    for (std::size_t index = 0; index + 1 < tiles.size(); ++index) remaining.push_back(tiles.at(index));
+    ASSERT_TRUE(fs::remove(directory.path / tiles.back().at("file").get<std::string>()));
+
+    StepsNs::ImportStepClass secondRun = makeImportStep(directory.path, remaining);
+    ASSERT_TRUE(secondRun.execute()) << secondRun.getResult().dump();
+    EXPECT_EQ(secondRun.getResult().value("removedCachedFiles", -1), 2);   // la pyramide et sa provenance
+    EXPECT_FALSE(fs::exists(orphanPyramid));
 }

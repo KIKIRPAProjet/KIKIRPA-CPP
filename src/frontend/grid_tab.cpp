@@ -5,8 +5,19 @@
 #include "mainwindow.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "pipeline_runner.h"
+
+#include "core/io/pyramid_cache.h"
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <system_error>
+#include <vector>
+#include <QLocale>
+#include <QMessageBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -63,6 +74,7 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     gridLayout->addWidget(createGridCaptureGroup(m_gridTabPage));
 
     createReferenceActions(gridLayout);
+    createCacheActions(gridLayout);
     gridLayout->addStretch();
 
     setWidget(m_gridTabPage);
@@ -72,17 +84,10 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
 }
 
 /**
- * Construit les boutons d'action sur la tuile sélectionnée (pivoter, retourner, case vide).
+ * Construit les boutons d'action sur la tuile sélectionnée (case vide).
  */
 void GridTab::createTileActions(QVBoxLayout *layout)
 {
-    auto *tileActions = new QHBoxLayout;
-    m_rotateTileButton = FrontendUtils::makeButton(tr("Pivoter 90°"), m_gridTabPage);
-    m_flipTileButton = FrontendUtils::makeButton(tr("Retourner"), m_gridTabPage);
-    tileActions->addWidget(m_rotateTileButton);
-    tileActions->addWidget(m_flipTileButton);
-    layout->addLayout(tileActions);
-
     m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
     layout->addWidget(m_emptyCellButton);
 }
@@ -103,6 +108,110 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
     layout->addWidget(m_validateGridButton);
+}
+
+/**
+ * Construit le bouton qui vide le cache des pyramides du projet.
+ */
+void GridTab::createCacheActions(QVBoxLayout *layout)
+{
+    m_freeCacheButton = FrontendUtils::makeButton(tr("Libérer l'espace du cache"), m_gridTabPage);
+    layout->addWidget(m_freeCacheButton);
+}
+
+/**
+ * Vide le cache des pyramides du projet, après avoir annoncé la place récupérée et demandé confirmation.
+ * Les pyramides sont des données dérivées : elles sont reconstruites au prochain calcul ou à la prochaine
+ * ouverture du projet. Rien n'est supprimé pendant un calcul : ce serait provoquer une course avec le pipeline,
+ * qui lit ces fichiers.
+ */
+bool GridTab::warnIfCacheIsInUse()
+{
+    if (m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning()) {
+        QMessageBox::information(this, tr("Calcul en cours"),
+                                 tr("Attendez la fin du calcul avant de supprimer le cache."));
+        return true;
+    }
+    // Le pipeline n'est pas le seul à se servir du cache : l'interface y écrit elle aussi, en arrière-plan,
+    // dès qu'une grille est chargée. Purger pendant cette tâche supprimerait des fichiers en cours d'écriture.
+    if (m_projectGrid->isGeneratingPyramids()) {
+        QMessageBox::information(this, tr("Préparation en cours"),
+                                 tr("Les vignettes sont en cours de préparation. Réessayez quand elle sera "
+                                    "terminée."));
+        return true;
+    }
+    return false;
+}
+
+void GridTab::updateCacheButtonState()
+{
+    const bool pipelineRunning =
+        m_mainWindow->pipelineRunner != nullptr && m_mainWindow->pipelineRunner->isRunning();
+    m_freeCacheButton->setEnabled(!pipelineRunning && !m_projectGrid->isGeneratingPyramids() &&
+                                  !m_projectGrid->state().tileDirectory.isEmpty());
+}
+
+void GridTab::freePyramidCache()
+{
+    // Le bouton grisé ne suffit pas : c'est de la signalisation, pas une garantie. L'état du bouton peut
+    // dater, et un raccourci clavier ou un script de test appelle cette fonction directement.
+    if (warnIfCacheIsInUse()) return;
+
+    if (m_projectGrid->state().tileDirectory.isEmpty()) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Aucun projet ouvert."));
+        return;
+    }
+    // Un seul dossier : le cache du projet ouvert, sous le dossier de travail (core/io/work_directory.h). Les
+    // caches des autres projets n'y sont pas touchés.
+    const std::filesystem::path cacheDirectory = FrontendUtils::projectCacheDirectory();
+    const QString shownDirectory = QString::fromStdString(IONs::pathToUtf8(cacheDirectory));
+    // Garde de la suppression : seul un sous-dossier direct de <travail>/.cache, nommé par une clé valide et sans
+    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .kikproj, que n'importe qui peut modifier.
+    if (!IONs::isProjectCacheDirectory(cacheDirectory)) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%1 n'est pas un dossier de cache de projet : rien n'a été supprimé.")
+                                 .arg(shownDirectory));
+        return;
+    }
+
+    // La place récupérée est annoncée avant de demander : l'utilisateur doit savoir ce qu'il échange.
+    std::error_code errorCode;
+    const std::uintmax_t total = FrontendUtils::cacheDirectorySize(cacheDirectory, errorCode);
+    if (errorCode) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("Le cache n'a pas pu être parcouru : %1")
+                                 .arg(QString::fromStdString(errorCode.message())));
+        return;
+    }
+    if (total == 0) {
+        QMessageBox::information(this, tr("Libérer l'espace"), tr("Le cache est déjà vide."));
+        return;
+    }
+
+    const QString question = tr("Supprimer les %1 du cache de ce projet ?\n%2\n\nLes pyramides, la mosaïque "
+                                "calculée et les points de reprise seront effacés : le prochain calcul repartira du "
+                                "début, et l'image finale ne pourra plus être exportée avant ce calcul.")
+                                 .arg(QLocale().formattedDataSize(static_cast<qint64>(total)), shownDirectory);
+    if (QMessageBox::question(this, tr("Libérer l'espace"), question) != QMessageBox::Yes)
+        return;
+
+    // Encore une fois, et c'est celle qui compte : la boîte de confirmation fait tourner la boucle
+    // d'événements, donc un calcul ou une préparation a pu démarrer pendant que la question était à l'écran.
+    if (warnIfCacheIsInUse()) return;
+
+    bool failed = false;
+    const std::size_t removed = FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    // Un ménage interrompu ne doit pas être annoncé comme terminé : il reste des fichiers, et c'est un deuxième
+    // appui sur le bouton qui les emportera.
+    if (failed) {
+        QMessageBox::warning(this, tr("Libérer l'espace"),
+                             tr("%n élément(s) supprimé(s), mais une partie du cache n'a pas pu l'être. "
+                                "Réessayez pour supprimer le reste.",
+                                "", static_cast<int>(removed)));
+        return;
+    }
+    QMessageBox::information(this, tr("Libérer l'espace"),
+                             tr("%n élément(s) supprimé(s) du cache.", "", static_cast<int>(removed)));
 }
 
 /**
@@ -214,10 +323,6 @@ void GridTab::setupConnections()
             [this](double value) { m_projectGrid->setUncertaintyMargin(value); });
 
     // Actions sur la tuile et la grille
-    connect(m_rotateTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::rotateSelectedTile);
-    connect(m_flipTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::flipSelectedTile);
     connect(m_emptyCellButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::toggleSelectedCellEmpty);
     connect(m_importReferenceButton, &QPushButton::clicked, this,
@@ -226,6 +331,20 @@ void GridTab::setupConnections()
             m_projectGrid, &ProjectGrid::compareReferenceImage);
     connect(m_validateGridButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::validateGrid);
+    connect(m_freeCacheButton, &QPushButton::clicked, this, &GridTab::freePyramidCache);
+
+    // L'état de la grille ne change pas quand un calcul démarre : sans ces quatre signaux, le bouton
+    // resterait actif pendant tout le run.
+    if (m_mainWindow->pipelineRunner != nullptr) {
+        for (void (PipelineRunnerClass::*signal)() :
+             {&PipelineRunnerClass::runStarted, &PipelineRunnerClass::runFinished,
+              &PipelineRunnerClass::runCancelled})
+            connect(m_mainWindow->pipelineRunner, signal, this, &GridTab::updateCacheButtonState);
+        connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
+                [this](bool) { updateCacheButtonState(); });
+    }
+    // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
+    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
@@ -291,13 +410,10 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
             tile.empty ? tr("Case sélectionnée : %1 (vide)").arg(label)
                        : tr("Case sélectionnée : %1").arg(label));
     } else {
-        const QString state = tile.empty ? tr("vide")
-                                         : (tile.flipped ? tr("retournée") : tr("normale"));
+        const QString fileName = QFileInfo(tile.path).fileName();
         m_selectedGridTileLabel->setText(
-            tr("Sélection : %1 · %2 · %3° · %4")
-                .arg(label, QFileInfo(tile.path).fileName())
-                .arg(tile.rotation)
-                .arg(state));
+            tile.empty ? tr("Sélection : %1 · %2 (vide)").arg(label,fileName)
+            :tr("Sélection : %1 · %2").arg(label, fileName));
     }
 
     const bool canRestore = hasSelection && tile.empty;
@@ -316,6 +432,9 @@ void GridTab::updateReferenceLabel(const ProjectGrid::State &gridState)
 
 void GridTab::updateState(const ProjectGrid::State &gridState)
 {
+    // Pas de suppression pendant un calcul : le pipeline lit ces mêmes fichiers.
+    updateCacheButtonState();
+
     updateParameters(gridState);
     updateSummary(gridState);
 }

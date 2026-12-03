@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 // clang-format off
 #include <jpeglib.h>
@@ -114,6 +115,17 @@ namespace StepsNs {
                 cleanName += ".tif";
             }
             return cleanName.empty() ? "mosaic.tif" : cleanName;
+        }
+
+        // Lecture défensive, comme les autres paramètres : une configuration incomplète garde le défaut.
+        bool configuredRemoveMosaicCache(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return false;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "removeMosaicCache" && parameter.contains("value") &&
+                    parameter["value"].is_boolean())
+                    return parameter["value"].get<bool>();
+            }
+            return false;
         }
 
         std::string configuredFilename(const Json& configJson) {
@@ -299,6 +311,7 @@ namespace StepsNs {
             cv::Rect region;
             cv::Size outputSize;
             double scale = 1.0;
+            std::vector<std::uint8_t> iccProfile;
         };
 
         bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
@@ -317,7 +330,9 @@ namespace StepsNs {
             plan.scale = maxSide > JPEG_MAX_SIDE ? static_cast<double>(JPEG_MAX_SIDE) / maxSide : 1.0;
             plan.outputSize = {std::max(1, static_cast<int>(std::round(plan.region.width * plan.scale))),
                                std::max(1, static_cast<int>(std::round(plan.region.height * plan.scale)))};
-            return true;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            return reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage);
         }
 
         bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
@@ -398,14 +413,22 @@ namespace StepsNs {
             return true;
         }
 
-        void configureBaselineJpeg(jpeg_compress_struct& cinfo, std::FILE* outputFile, const cv::Size& outputSize) {
-            jpeg_stdio_dest(&cinfo, outputFile);
-            cinfo.image_width = static_cast<JDIMENSION>(outputSize.width);
-            cinfo.image_height = static_cast<JDIMENSION>(outputSize.height);
-            cinfo.input_components = RGB_CHANNELS;
-            cinfo.in_color_space = JCS_RGB;
-            jpeg_set_defaults(&cinfo);
-            jpeg_set_quality(&cinfo, JPEG_BASELINE_QUALITY, TRUE);
+        void startBaselineJpeg(JpegCompressor& compressor, std::FILE* outputFile, const JpegStreamPlan& plan) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
+            jpeg_create_compress(&compressor.cinfo);
+            compressor.created = true;
+            jpeg_stdio_dest(&compressor.cinfo, outputFile);
+            compressor.cinfo.image_width = static_cast<JDIMENSION>(plan.outputSize.width);
+            compressor.cinfo.image_height = static_cast<JDIMENSION>(plan.outputSize.height);
+            compressor.cinfo.input_components = RGB_CHANNELS;
+            compressor.cinfo.in_color_space = JCS_RGB;
+            jpeg_set_defaults(&compressor.cinfo);
+            jpeg_set_quality(&compressor.cinfo, JPEG_BASELINE_QUALITY, TRUE);
+            jpeg_start_compress(&compressor.cinfo, TRUE);
+            if (!plan.iccProfile.empty()) {
+                jpeg_write_icc_profile(&compressor.cinfo, plan.iccProfile.data(),
+                                       static_cast<unsigned int>(plan.iccProfile.size()));
+            }
         }
 
         bool streamTiffToJpegFile(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
@@ -417,13 +440,8 @@ namespace StepsNs {
             }
             {
                 JpegCompressor compressor;
-                if (!runJpegCall(compressor.errorContext, errorMessage, [&]() {
-                        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
-                        jpeg_create_compress(&compressor.cinfo);
-                        compressor.created = true;
-                        configureBaselineJpeg(compressor.cinfo, outputFile.get(), plan.outputSize);
-                        jpeg_start_compress(&compressor.cinfo, TRUE);
-                    })) {
+                if (!runJpegCall(compressor.errorContext, errorMessage,
+                                 [&]() { startBaselineJpeg(compressor, outputFile.get(), plan); })) {
                     return false;
                 }
                 if (!encodeJpegStrips(reader, plan, compressor, errorMessage)) return false;
@@ -491,6 +509,48 @@ namespace StepsNs {
             }
         }
 
+        // Les trois TIFF du cache de la mosaïque, et leur dossier s'il ne reste rien dedans. Jamais le fichier
+        // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
+        // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
+        // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
+        // Un fichier n'est un cache que si `fusion` l'a dit : son dossier porte DataNs::MOSAIC_CACHE_MARKER, déposé
+        // par fusion là où il écrit. Le nom du dossier ne suffit pas : une mosaïque venue d'ailleurs (checkpoint
+        // d'une version qui écrivait dans un dossier choisi par l'utilisateur, même nommé « mosaic ») n'a pas ce
+        // marqueur, et elle n'est jamais supprimée.
+        bool isInMosaicCache(const fs::path& path) {
+            std::error_code errorCode;
+            return !path.empty() && fs::is_regular_file(path.parent_path() / DataNs::MOSAIC_CACHE_MARKER, errorCode);
+        }
+
+        std::size_t removeMosaicCacheFiles(const DataNs::Mosaic& mosaic, const fs::path& exportedPath) {
+            std::size_t removedCount = 0;
+            std::error_code errorCode;
+            for (const fs::path& path : {mosaic.imagePath, mosaic.provenancePath, mosaic.maskPath}) {
+                if (path.empty() || !isInMosaicCache(path) || fs::equivalent(path, exportedPath, errorCode))
+                    continue;
+                if (fs::remove(path, errorCode)) ++removedCount;
+            }
+            // Le marqueur ne part qu'une fois les trois fichiers partis (il doit continuer à les désigner sinon),
+            // puis le dossier, que fs::remove ne supprime que s'il est vide : il peut contenir autre chose.
+            const bool allGone = !fs::exists(mosaic.imagePath, errorCode) &&
+                                 !fs::exists(mosaic.provenancePath, errorCode) && !fs::exists(mosaic.maskPath, errorCode);
+            if (removedCount > 0 && allGone) {
+                const fs::path directory = mosaic.imagePath.parent_path();
+                fs::remove(directory / DataNs::MOSAIC_CACHE_MARKER, errorCode);
+                fs::remove(directory, errorCode);
+            }
+            return removedCount;
+        }
+
+        bool publishJpegMosaic(const fs::path& sourcePath, const fs::path& imagePath, ExportOutput& output,
+                               std::string& errorMessage) {
+            cv::Size exportedSize;
+            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath};
+            if (!exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage)) return false;
+            output = {imagePath, exportedSize, false};
+            return true;
+        }
+
         bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
             TiffHeader header;
             std::string errorMessage;
@@ -500,25 +560,20 @@ namespace StepsNs {
             }
             fs::path directory;
             if (!prepareOutputDirectory(config, directory, result)) return false;
-            const std::string filename = configuredFilename(config);
-            const fs::path imagePath = nextExportPath(directory, filename);
-            if (hasJpegExtension(imagePath)) {
-                cv::Size exportedSize;
-                const JpegExportRequest request{mosaic.imagePath, cv::Rect(), imagePath};
-                if (!exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage)) {
-                    result["error"] = errorMessage;
-                    return false;
-                }
-                output = {imagePath, exportedSize, false};
-            } else {
-                if (!IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage)) {
-                    result["error"] = errorMessage;
-                    return false;
-                }
-                output = {imagePath, mosaic.canvasSize, header.isBigTiff};
+            const fs::path imagePath = nextExportPath(directory, configuredFilename(config));
+            const bool isJpeg = hasJpegExtension(imagePath);
+            const bool published = isJpeg ? publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage)
+                                          : IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            if (!published) {
+                result["error"] = errorMessage;
+                return false;
             }
+            if (!isJpeg) output = {imagePath, mosaic.canvasSize, header.isBigTiff};
             result["image"] = {{"path", IONs::pathToUtf8(imagePath)}, {"bigTiff", output.isBigTiff}};
             result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
+            // Après une copie TIFF seulement : un JPEG 8 bits avec perte ne remplace pas la mosaïque 16 bits.
+            if (!isJpeg && configuredRemoveMosaicCache(config))
+                result["removedMosaicCacheFiles"] = removeMosaicCacheFiles(mosaic, imagePath);
             return true;
         }
 
@@ -537,7 +592,8 @@ namespace StepsNs {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "export";
         stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
-                                 {"string", "filename", initialInput.filename}};
+                                 {"string", "filename", initialInput.filename},
+                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}};
         configJson = stepConfig;
     }

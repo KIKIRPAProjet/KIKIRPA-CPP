@@ -8,6 +8,8 @@
 
 #include "algorithms/brightness_equalization/brightness_equalizer.h"
 #include "algorithms/brightness_equalization/output.h"
+#include "algorithms/brightness_equalization/preparation.h"
+#include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
 #include <gtest/gtest.h>
 #include <opencv2/imgproc.hpp>
@@ -18,6 +20,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+#include <algorithm>
+#include <utility>
 
 namespace {
 
@@ -25,6 +34,7 @@ using BrightnessEqualizationNs::BrightnessEqualizerClass;
 using BrightnessEqualizationNs::CorrectionMethod;
 using BrightnessEqualizationNs::EqualizationResult;
 using BrightnessEqualizationNs::NeighbourPair;
+using BrightnessEqualizationNs::PreparationClass;
 using BrightnessEqualizationNs::ReducedTile;
 
 constexpr int    LIGNES = 2, COLONNES = 3;
@@ -94,7 +104,7 @@ Jeu genererJeu(int canaux, int graine) {
             const bool huitBits = i % 2 == 0;
             t.convertTo(sortie, huitBits ? CV_8U : CV_16U, huitBits ? 255.0 : 65535.0);
             if (canaux == 3) {
-                // Couleur : même luminance répartie avec une teinte (B, G, R) fixe
+                // Couleur : même luminance répartie avec une teinte fixe, canaux dans l'ordre du fichier
                 std::vector<cv::Mat> plans;
                 for (double teinte : {0.6, 0.85, 1.0}) {
                     cv::Mat p;
@@ -212,8 +222,25 @@ void testerCasLimites() {
     verifier(a.luminance.size() == b.luminance.size() && ecart < 1e-3, format("réduction depuis un niveau 1/8 : écart max %.1e", ecart));
 }
 
+// Les poids de la luminance ne sont pas symétriques : 0,299 pour le rouge, 0,114 pour le bleu. Un pixel rouge
+// pur et un pixel bleu pur doivent donc donner des luminances très différentes, et c'est le rouge qui doit
+// être le plus clair. Lire les canaux dans l'ordre BGR échangerait les deux valeurs **sans rien casser** :
+// les autres tests d'égalisation vérifient des rapports de gains et des rapports de teinte, tous insensibles
+// à l'ordre des canaux. Celui-ci est le seul à tenir le contrat d'entrée (RGB, ce que rend readTileLevel).
+TEST(BrightnessEqualization, LaLuminanceEmploieLesPoidsDuRgb) {
+    const cv::Mat rouge(1, 1, CV_8UC3, cv::Scalar(255, 0, 0));   // canaux dans l'ordre R, G, B
+    const cv::Mat bleu(1, 1, CV_8UC3, cv::Scalar(0, 0, 255));
+    const float luminanceDuRouge = PreparationClass::computeLuminance(rouge).at<float>(0, 0);
+    const float luminanceDuBleu = PreparationClass::computeLuminance(bleu).at<float>(0, 0);
+    EXPECT_NEAR(luminanceDuRouge, 0.299, 0.01);
+    EXPECT_NEAR(luminanceDuBleu, 0.114, 0.01);
+    EXPECT_GT(luminanceDuRouge, luminanceDuBleu);
+}
+
 TEST(BrightnessEqualization, TuilesEnNiveauxDeGris) { testerJeu("Tuiles en niveaux de gris (8 et 16 bits)", 1); }
-TEST(BrightnessEqualization, TuilesCouleur) { testerJeu("Tuiles couleur BGR (8 et 16 bits)", 3); }
+// Les canaux sont en RGB depuis le 24/11/2026 ; le test vérifie des rapports de teinte, donc il ne dépend pas
+// de l'ordre — c'est LaLuminanceEmploieLesPoidsDuRgb qui le tient.
+TEST(BrightnessEqualization, TuilesCouleur) { testerJeu("Tuiles couleur RGB (8 et 16 bits)", 3); }
 TEST(BrightnessEqualization, CasLimites) { testerCasLimites(); }
 
 }

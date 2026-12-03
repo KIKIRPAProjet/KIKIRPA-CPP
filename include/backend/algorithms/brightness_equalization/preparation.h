@@ -3,10 +3,11 @@
 
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
-#include <opencv2/core.hpp>
 
 #include <string>
 #include <vector>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace BrightnessEqualizationNs {
 
@@ -32,7 +33,8 @@ namespace BrightnessEqualizationNs {
             static std::string validateInputs(const std::vector<ReducedTile>& tiles, const std::vector<NeighbourPair>& pairs);
 
             // Luminance dans [0, 1], CV_32F : 8 bits / 255, 16 bits / 65535, flottant supposé déjà dans [0, 1].
-            // Couleur (BGR ou BGRA, lue par cv::imread) : luminance pondérée, canal alpha ignoré.
+            // Couleur : les canaux sont attendus en **RGB** (ou RGBA), l'ordre que rend IONs::readTileLevel.
+            // Luminance pondérée, canal alpha ignoré. Donner du BGR échangerait les poids du rouge et du bleu.
             static cv::Mat computeLuminance(const cv::Mat& image);
 
             // Plus grande valeur d'un pixel pour la profondeur OpenCV `depth` (255, 65535… ; 1 pour un flottant)

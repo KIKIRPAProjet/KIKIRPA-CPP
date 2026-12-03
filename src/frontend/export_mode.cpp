@@ -23,7 +23,7 @@
 #include "workspace_ui.h"
 
 #include "core/io/pyramidal_tiff_reader.h"
-#include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 #include "steps/export_step.h"
 
@@ -74,9 +74,8 @@ void MainWindow::showExportDialog()
     auto *imagePathEdit = new QLineEdit(&dialog);
     const QString defaultImageName = projectName.isEmpty() ? QStringLiteral("mosaic.tif")
                                                            : (projectName + QStringLiteral(".tif"));
-    const QString defaultImagePath = outputDirectory.isEmpty()
-        ? defaultImageName
-        : QDir(outputDirectory).filePath(defaultImageName);
+    // Le dernier dossier choisi pour ce projet, sinon <travail>/<projet>/ (créé à l'export s'il n'existe pas).
+    const QString defaultImagePath = QDir(defaultExportDirectory()).filePath(defaultImageName);
     imagePathEdit->setText(defaultImagePath);
     auto *browseButton = new QPushButton(tr("Parcourir…"), &dialog);
     imagePathLayout->addWidget(imagePathEdit);
@@ -236,25 +235,17 @@ void MainWindow::showExportDialog()
                 return;
             }
         } else if (isCropped) {
-            IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(mosaicFilePath.toStdString()));
-            std::string readError;
-            cv::Mat croppedImage;
-            if (!reader.readRegion(0, cropRegion, croppedImage, readError)) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'extraire la zone recadrée : %1")
-                        .arg(QString::fromStdString(readError)));
-                return;
-            }
 
+            // Recopie bloc par bloc (IONs::copyRegionToTiledTiff) : lire la zone recadrée d'un seul coup
+            // demanderait des dizaines de Go sur une grande mosaïque, alors qu'un bloc suffit. Le fichier
+            // produit a le même format que l'export non recadré, qui est une simple copie.
             std::string writeError;
-            const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
-            if (!IONs::createPyramidalTiledTiff(croppedImage, destinationPath, writeError)) {
-                if (!IONs::writeImage(destinationPath, croppedImage)) {
-                    QMessageBox::warning(&dialog, tr("Export impossible"),
-                        tr("Impossible d'enregistrer le TIFF recadré : %1")
-                            .arg(QString::fromStdString(writeError)));
-                    return;
-                }
+            if (!IONs::copyRegionToTiledTiff(IONs::pathFromUtf8(mosaicFilePath.toStdString()), cropRegion,
+                                             IONs::pathFromUtf8(destination.toStdString()), writeError)) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Impossible d'enregistrer le TIFF recadré : %1")
+                        .arg(QString::fromStdString(writeError)));
+                return;
             }
         } else {
             QFile sourceFile(mosaicFilePath);
@@ -266,14 +257,14 @@ void MainWindow::showExportDialog()
             }
         }
 
+        // Retenu pour le prochain export de ce projet ; le cache et le calcul n'en dépendent pas.
         const QFileInfo fileInfo(destination);
-        outputDirectory = fileInfo.absolutePath();
+        lastExportDirectory = fileInfo.absolutePath();
         markProjectModified();
 
         if (report->isChecked()) {
             const QString reportName = projectName + QStringLiteral("_rapport.html");
-            const QString defaultPath = outputDirectory.isEmpty()
-                ? reportName : QDir(outputDirectory).filePath(reportName);
+            const QString defaultPath = QDir(lastExportDirectory).filePath(reportName);
             const QString path = QFileDialog::getSaveFileName(&dialog, tr("Enregistrer le rapport"),
                 defaultPath, tr("Rapport HTML (*.html)"));
             if (!path.isEmpty()) {
