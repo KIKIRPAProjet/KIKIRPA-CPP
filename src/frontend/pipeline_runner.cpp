@@ -194,10 +194,10 @@ void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
     setupProgressConnections();
     setupStateConnections();
     connect(worker, &PipelineWorkerClass::savedResultsLoaded, this,
-            [this](bool success, bool complete, const QString& error) {
+            [this](bool success, bool complete, const QString& error, int restoredSteps) {
         loadingSavedResults = false;
         cleanUpThread();
-        emit savedResultsLoaded(success, complete, error);
+        emit savedResultsLoaded(success, complete, error, restoredSteps);
     });
     connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
         worker->loadSavedResults(scriptJsonText);

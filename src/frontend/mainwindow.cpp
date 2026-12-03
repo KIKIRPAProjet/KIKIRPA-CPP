@@ -219,9 +219,9 @@ void MainWindow::setupProjectGridConnections()
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
         if (!switchingProject) {
             invalidatePipelineResults();
-            if (!pendingResumeScriptJson.isEmpty() || !resumeAfterLoadScriptJson.isEmpty()) {
+            if (!pendingResumeScriptJson.isEmpty() || savedLoad.resume) {
                 pendingResumeScriptJson.clear();
-                resumeAfterLoadScriptJson.clear();
+                savedLoad.resume = false;
                 updateStatus(tr("La grille a changé : la reprise sauvegardée est annulée. "
                                 "Validez la grille avant de lancer un nouveau calcul."));
             }
@@ -360,11 +360,9 @@ void MainWindow::setupSavedResultsConnections()
             static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setMosaicPreview(image);
     });
     connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, this,
-            [this](bool success, bool complete, const QString &error) {
-        const QString resumeScript = resumeAfterLoadScriptJson;
-        resumeAfterLoadScriptJson.clear();
-        const int loadedMode = pendingLoadedMode;
-        pendingLoadedMode = -1;
+            [this](bool success, bool complete, const QString &error, int restoredSteps) {
+        const SavedResultsLoad load = savedLoad;
+        savedLoad = {};
         if (pipelineResultsStale)
             return;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
@@ -373,17 +371,26 @@ void MainWindow::setupSavedResultsConnections()
         if (top)
             top->setExportVisible(hasFinalMosaic);
         refreshResultNavigation();
-        if (loadedMode >= 0) {
+        // setMode afficherait l'espace de travail : pas si l'utilisateur est revenu à l'accueil.
+        if (load.mode >= 0 && workspaceUI->pages()->currentWidget() == workspaceUI->workspace()) {
             switchingProject = true;
-            setMode(top && top->isModeEnabled(loadedMode) ? loadedMode : 0);
+            setMode(top && top->isModeEnabled(load.mode) ? load.mode : 0);
             switchingProject = false;
         }
         updateStatus(success ? (complete ? tr("Projet terminé : résultats chargés sans recalcul.")
                                         : tr("Résultats disponibles chargés. Le calcul peut être repris."))
                              : tr("Chargement des résultats impossible : %1").arg(error));
-        // La reprise passe par le même contrôle de grille que les autres lancements (#287).
-        if (success && !complete && !resumeScript.isEmpty())
-            resumeLoadedProject(resumeScript, resumeAfterLoadValidated);
+        if (!success || complete)
+            return;
+        // Une sortie illisible arrête la lecture avant ce qu'annonçaient les manifestes : les steps suivants seront
+        // recalculés, la grille doit donc être validée. La reprise passe par le contrôle de grille de #287.
+        const bool damaged = restoredSteps < load.expectedSteps;
+        if (load.resume) {
+            resumeLoadedProject(load.scriptJson, load.resumeValidated && !damaged);
+        } else if (damaged) {
+            pendingResumeScriptJson = load.scriptJson;
+            updateStatus(tr("Des résultats enregistrés sont illisibles : validez la grille pour reprendre le calcul."));
+        }
     });
 }
 
@@ -930,7 +937,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         projectCreated, projectPath, projectName, projectGrid->state().tilePaths.size());
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
-    resumeAfterLoadScriptJson.clear();
+    savedLoad = {};
     if (resume) {
         bool hasValidatedCheckpoint = false;
         if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
@@ -943,8 +950,8 @@ void MainWindow::applyLoadedProject(const QString &path)
             }
         }
         // Lancée par resumeLoadedProject quand les résultats enregistrés sont chargés (voir savedResultsLoaded).
-        resumeAfterLoadScriptJson = QString::fromStdString(summary.backendScript.dump());
-        resumeAfterLoadValidated = hasValidatedCheckpoint;
+        savedLoad.resume = true;
+        savedLoad.resumeValidated = hasValidatedCheckpoint;
     }
     switchingProject = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
@@ -952,8 +959,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     // Même « Ouvrir » recharge les données calculées ; seule la reprise exécute les étapes restantes.
     if (!summary.backendScript.is_null())
     {
-        pendingLoadedMode = projectData.mode;
-        pipelineRunner->loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+        savedLoad.scriptJson = QString::fromStdString(summary.backendScript.dump());
+        savedLoad.mode = projectData.mode;
+        savedLoad.expectedSteps = summary.restoredStepCount;
+        pipelineRunner->loadSavedResults(savedLoad.scriptJson);
     }
 }
 
@@ -985,6 +994,8 @@ void MainWindow::setMode(int mode)
         return; // Le mode n'a pas encore de résultats calculés : on bloque la navigation
     }
 
+    if (!switchingProject)
+        savedLoad.mode = -1;   // navigation de l'utilisateur : le mode enregistré ne la remplace plus
     if (!switchingProject && currentMode != mode)
         markProjectModified();
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);

@@ -61,6 +61,7 @@
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
 #include <QtWidgets/QStackedWidget>
+#include <QtWidgets/QStatusBar>
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
@@ -250,6 +251,45 @@ namespace {
                 return project;
             }
 
+            // Ouvre saved.kikproj par le bouton « Ouvrir » du dialogue, puis attend la fin du chargement des résultats.
+            // Délai écoulé : le dialogue encore ouvert est refusé, pour que le test échoue au lieu de bloquer.
+            bool openSavedProject(MainWindow& window, bool& complete, bool& resumeButtonVisible) const {
+                auto* runner = window.findChild<PipelineRunnerClass*>();
+                if (runner == nullptr) return false;
+                bool loaded = false;
+                QEventLoop loop;
+                QObject::connect(runner, &PipelineRunnerClass::savedResultsLoaded, &loop,
+                                 [&](bool success, bool isComplete, const QString&) {
+                    loaded = success;
+                    complete = isComplete;
+                    loop.quit();
+                });
+                QTimer chooseOpen;
+                QObject::connect(&chooseOpen, &QTimer::timeout, [&]() {
+                    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (dialog == nullptr) return;
+                    const auto buttons = dialog->findChildren<QPushButton*>();
+                    for (auto* button : buttons)
+                        if (button->text() == QStringLiteral("Ouvrir et reprendre")) resumeButtonVisible = !button->isHidden();
+                    for (auto* button : buttons) {
+                        if (button->text() != QStringLiteral("Ouvrir")) continue;
+                        chooseOpen.stop();
+                        button->click();
+                        return;
+                    }
+                });
+                chooseOpen.start(1);
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
+                if (!QMetaObject::invokeMethod(&window, "applyLoadedProject", Qt::QueuedConnection, Q_ARG(QString, path)))
+                    return false;
+                QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, [&]() {
+                    if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
+                    loop.quit();
+                });
+                loop.exec();
+                return loaded;
+            }
+
             std::map<fs::path, fs::file_time_type> fileTimes() const {
                 std::map<fs::path, fs::file_time_type> times;
                 for (const auto& entry : fs::recursive_directory_iterator(rootDirectory))
@@ -437,33 +477,11 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
     saveAndReopen(script);
     MainWindow window;
-    auto* runner = window.findChild<PipelineRunnerClass*>();
-    ASSERT_NE(runner, nullptr);
-    bool loaded = false;
-    bool dialogChecked = false;
-    QEventLoop loop;
-    QObject::connect(runner, &PipelineRunnerClass::savedResultsLoaded,
-                     [&](bool success, bool complete, const QString&) { loaded = success && complete; loop.quit(); });
-    QTimer chooseOpen;
-    QObject::connect(&chooseOpen, &QTimer::timeout, [&]() {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog) return;
-        for (auto* button : dialog->findChildren<QPushButton*>()) {
-            if (button->text() == QStringLiteral("Ouvrir et reprendre")) EXPECT_TRUE(button->isHidden());
-            if (button->text() == QStringLiteral("Ouvrir")) {
-                dialogChecked = true;
-                chooseOpen.stop();
-                button->click();
-            }
-        }
-    });
-    chooseOpen.start(1);
-    const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
-    ASSERT_TRUE(QMetaObject::invokeMethod(&window, "applyLoadedProject", Qt::QueuedConnection, Q_ARG(QString, path)));
-    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
-    loop.exec();
-    EXPECT_TRUE(dialogChecked);
-    ASSERT_TRUE(loaded);
+    bool complete = false;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_TRUE(complete);
+    EXPECT_FALSE(resumeButtonVisible);
     auto* canvas = window.findChild<ArtworkCanvas*>();
     ASSERT_NE(canvas, nullptr);
     EXPECT_FALSE(canvas->mosaicPreview().isNull());
@@ -473,6 +491,24 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
         EXPECT_TRUE(button->isEnabled());
     }
     EXPECT_TRUE(window.findChild<QPushButton*>(QStringLiteral("mode4"))->isChecked());
+}
+
+// Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.
+// La reprise est alors proposée et attend la validation de la grille (#287).
+TEST_F(PipelineWorkerTestClass, DamagedCheckpointFoundAtLoadOffersResumeAfterGridValidation) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = true;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_FALSE(resumeButtonVisible);
+    EXPECT_FALSE(complete);
+    EXPECT_FALSE(window.findChild<PipelineRunnerClass*>()->isBusy());
+    EXPECT_TRUE(window.statusBar()->currentMessage().contains(QStringLiteral("validez la grille")));
 }
 
 // 1. Exécution complète : started, stepStarted, stepCompleted, progressChanged (100%), pipelineFinished (succès + mosaïque)

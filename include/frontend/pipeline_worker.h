@@ -54,7 +54,8 @@ class PipelineWorkerClass : public QObject {
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
         void resultsReady(const PipelineResults& results);
         void savedPreviewReady(const QImage& image);
-        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage);
+        // restoredSteps : longueur du préfixe de checkpoints relu sans erreur.
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
 
     private:
         // Parse et valide la configuration avant exécution.

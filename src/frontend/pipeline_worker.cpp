@@ -63,7 +63,8 @@ namespace {
     BoundingBox computeBoundingBox(const std::vector<DataNs::TilePositionData>& positions,
                                    const DataNs::TileList& tiles) {
         BoundingBox box;
-        for (std::size_t i = 0; i < positions.size(); ++i) {
+        // Un checkpoint incohérent peut avoir plus de positions que de tuiles : ne jamais lire au-delà des tuiles.
+        for (std::size_t i = 0; i < std::min(positions.size(), tiles.size()); ++i) {
             const auto& pos = positions[i].position;
             const int width = tiles[i]->getLevel(0).width;
             const int height = tiles[i]->getLevel(0).height;
@@ -372,7 +373,8 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     std::string executionError;
     try {
         if (isResume) {
-            const std::size_t restoredCount = restoreResults();
+            // Vérification seule : l'aperçu et les calques ont été publiés au chargement, run() les republiera.
+            const std::size_t restoredCount = pipeline->restoreCompletedCheckpoints(logger);
             auto state = pipeline->getRunState();
             // Un fichier supprimé après le dernier run doit faire recalculer son step, pas bloquer la reprise.
             state.completedSteps.resize(restoredCount);
@@ -422,9 +424,10 @@ void PipelineWorkerClass::loadSavedResults(const QString& scriptJsonText) {
             pipeline = std::move(restored);
         }
         const std::size_t count = restoreResults();
-        emit savedResultsLoaded(true, count > 0 && count == pipeline->getSteps().size(), QString());
+        emit savedResultsLoaded(true, count > 0 && count == pipeline->getSteps().size(), QString(),
+                                static_cast<int>(count));
     } catch (const std::exception& exception) {
-        emit savedResultsLoaded(false, false, QString::fromUtf8(exception.what()));
+        emit savedResultsLoaded(false, false, QString::fromUtf8(exception.what()), 0);
     }
 }
 

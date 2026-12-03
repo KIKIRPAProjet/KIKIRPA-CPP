@@ -71,7 +71,7 @@ class PipelineRunnerClass : public QObject {
         void mosaicFileReady(const QString& imagePath);
         void resultsReady(const PipelineResults& results);
         void savedPreviewReady(const QImage& image);
-        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage);
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
         void pausedStateChanged(bool isPaused);
 
     private:

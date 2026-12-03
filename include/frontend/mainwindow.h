@@ -97,11 +97,16 @@ private:
     bool hasResultTiles = false;
     bool hasSeamResults = false;
     bool hasFinalMosaic = false;
-    int pendingLoadedMode = -1;
     QString pendingResumeScriptJson;
-    // « Ouvrir et reprendre » : la reprise attend la fin du chargement des résultats enregistrés.
-    QString resumeAfterLoadScriptJson;
-    bool resumeAfterLoadValidated = false;
+    // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
+    struct SavedResultsLoad {
+        QString scriptJson;
+        int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
+        int expectedSteps = 0;         // steps à jour d'après les manifestes
+        bool resume = false;           // « Ouvrir et reprendre »
+        bool resumeValidated = false;  // reprise permise sans valider la grille (#287)
+    };
+    SavedResultsLoad savedLoad;
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
