@@ -514,6 +514,25 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     EXPECT_TRUE(pairMode->isChecked());
     EXPECT_FALSE(finalMode->isEnabled());
     EXPECT_TRUE(canvas->mosaicPreview().isNull());
+
+    auto *recalculate = alignment->findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(recalculate, nullptr);
+    FrontendUtils::PairAlignmentInfo originalPair;
+    originalPair.pairIndex = 0;
+    emit alignment->manualPairEditReverted(0, originalPair, {});
+    EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+
+    bool validationRequested = false;
+    QTimer::singleShot(0, &window, [&validationRequested]() {
+        if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
+            dialog->reject();
+        }
+    });
+    recalculate->click();
+    QApplication::processEvents();
+    EXPECT_TRUE(validationRequested);
 }
 
 // Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.

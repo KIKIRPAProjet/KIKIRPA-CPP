@@ -176,6 +176,7 @@ void AlignmentTab::createSummary(QVBoxLayout *layout)
     m_relaunchLabel = FrontendUtils::mutedLabel(QString(), m_relaunchBar);
     m_relaunchLabel->setWordWrap(true);
     m_relaunchButton = FrontendUtils::makeButton(tr("Appliquer et recalculer"), m_relaunchBar, true);
+    m_relaunchButton->setObjectName(QStringLiteral("recalculatePairsButton"));
     m_relaunchButton->setToolTip(
         tr("Relancer l'assemblage à partir des corrections manuelles pour mettre à jour les positions et l'image finale"));
     relaunchLayout->addWidget(m_relaunchLabel, 1);
@@ -451,11 +452,12 @@ void AlignmentTab::setManualCorrectionState(int correctionCount, bool hasUnappli
     if (!canRecalculate)
         return;
     m_relaunchLabel->setText(correctionCount == 0
-        ? tr("Corrections retirées — relancez pour recalculer.")
+        ? tr("Les résultats sont périmés. Relancez le calcul.")
         : hasUnappliedChanges
         ? tr("%1 paire(s) corrigée(s) — relancez pour recalculer.").arg(correctionCount)
         : tr("%1 correction(s) manuelle(s) active(s).").arg(correctionCount));
-    m_relaunchButton->setText(hasUnappliedChanges ? tr("Appliquer et recalculer") : tr("Recalculer"));
+    m_relaunchButton->setText(hasUnappliedChanges && correctionCount > 0
+                                ? tr("Appliquer et recalculer") : tr("Recalculer"));
     m_relaunchButton->setProperty("primary", hasUnappliedChanges);
     m_relaunchButton->style()->unpolish(m_relaunchButton);
     m_relaunchButton->style()->polish(m_relaunchButton);

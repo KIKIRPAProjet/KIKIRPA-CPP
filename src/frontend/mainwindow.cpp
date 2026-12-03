@@ -757,7 +757,7 @@ void MainWindow::relaunchFromManualCorrections()
 {
     const FrontendNs::PipelineChoices &choices = projectGrid->state().pipelineChoices;
     if (choices.manualCorrections.empty()) {
-        if (!appliedManualCorrections.empty())
+        if (pipelineResultsStale || !appliedManualCorrections.empty())
             requestRun(1);
         return;
     }
@@ -833,7 +833,7 @@ void MainWindow::refreshManualCorrectionState()
         if (AlignmentTab *alignTab = right->alignmentTab()) {
             const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
             alignTab->setManualCorrectionState(static_cast<int>(corrections.size()),
-                                               corrections != appliedManualCorrections);
+                                               pipelineResultsStale || corrections != appliedManualCorrections);
         }
     }
 }
