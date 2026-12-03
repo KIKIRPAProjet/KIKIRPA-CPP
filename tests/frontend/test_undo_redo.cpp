@@ -188,6 +188,8 @@ protected:
         QImage preview(200, 160, QImage::Format_RGB888);
         preview.fill(Qt::darkGray);
         canvas()->setMosaicPreview(preview);
+        m_window->hasFinalMosaic = true;
+        m_window->refreshResultNavigation();
         ui()->topToolbars()->setExportVisible(true);
         QApplication::processEvents();
     }
@@ -251,50 +253,17 @@ TEST_F(UndoRedoTestFixture, GridRowsAndColumnsUndoRedoEvenWithSpinBoxFocus)
     EXPECT_EQ(grid()->state().gridColumns, initialCols + 1);
 }
 
-TEST_F(UndoRedoTestFixture, TileRotateFlipEmptyAndSwapUndoRedo)
+TEST_F(UndoRedoTestFixture, TileRemovalAndSwapUndoRedo)
 {
-    setMode(1);
+    setMode(FrontendUtils::kModeGrid);
     grid()->setSelectedGridCell(0);
-
-    auto findButton = [this](const QString &text) -> QPushButton * {
-        for (QPushButton *btn : gridTab()->findChildren<QPushButton *>()) {
-            if (btn->text() == text)
-                return btn;
-        }
-        return nullptr;
-    };
-
-    QPushButton *rotateBtn = findButton(QObject::tr("Pivoter 90°"));
-    QPushButton *flipBtn = findButton(QObject::tr("Retourner"));
-    QPushButton *emptyBtn = findButton(QObject::tr("Marquer une case vide"));
-    ASSERT_NE(rotateBtn, nullptr);
-    ASSERT_NE(flipBtn, nullptr);
-    ASSERT_NE(emptyBtn, nullptr);
-
-    rotateBtn->click();
-    QApplication::processEvents();
-    EXPECT_EQ(grid()->state().gridTiles.at(0).rotation, 90);
-
-    flipBtn->click();
-    QApplication::processEvents();
-    EXPECT_TRUE(grid()->state().gridTiles.at(0).flipped);
-
-    emptyBtn->click();
-    QApplication::processEvents();
-    EXPECT_TRUE(grid()->state().gridTiles.at(0).empty);
-
-    // Change la sélection vers la case 2 avant d'annuler : Ctrl+Z doit restaurer la case 0.
+    const QString removedPath = grid()->state().gridTiles.at(0).path;
+    applyGridChange(QStringLiteral("Retirer la tuile"), [this]() { grid()->removeSelectedTile(); });
+    EXPECT_TRUE(grid()->state().gridTiles.at(0).path.isEmpty());
     grid()->setSelectedGridCell(2);
-
     triggerUndo();
-    EXPECT_FALSE(grid()->state().gridTiles.at(0).empty);
+    EXPECT_EQ(grid()->state().gridTiles.at(0).path, removedPath);
     EXPECT_EQ(grid()->state().selectedGridCell, 0);
-
-    triggerUndo();
-    EXPECT_FALSE(grid()->state().gridTiles.at(0).flipped);
-
-    triggerUndo();
-    EXPECT_EQ(grid()->state().gridTiles.at(0).rotation, 0);
 
     // Permutation de deux tuiles
     const QString path0 = grid()->state().gridTiles.at(0).path;
@@ -370,13 +339,15 @@ TEST_F(UndoRedoTestFixture, AssemblyMethodCombosUndoRedo)
     QComboBox *intensityCombo = combos.at(2);
     QComboBox *seamCombo = combos.at(3);
 
-    overlapCombo->setCurrentIndex(1);
+    const int fixedOverlap = overlapCombo->findData(QStringLiteral(""));
+    ASSERT_GE(fixedOverlap, 0);
+    overlapCombo->setCurrentIndex(fixedOverlap);
     matchingCombo->setCurrentIndex(1); // SIFT
     intensityCombo->setCurrentIndex(1);
     seamCombo->setCurrentIndex(1);
     QApplication::processEvents();
 
-    EXPECT_TRUE(grid()->state().pipelineChoices.estimateOverlap);
+    EXPECT_FALSE(grid()->state().pipelineChoices.estimateOverlap);
     EXPECT_EQ(grid()->state().pipelineChoices.matchingStep, "sift");
     EXPECT_EQ(grid()->state().pipelineChoices.intensityMethod, "gain");
     EXPECT_EQ(grid()->state().pipelineChoices.seamStep, "dynamic-programming-dijkstra");
@@ -388,10 +359,10 @@ TEST_F(UndoRedoTestFixture, AssemblyMethodCombosUndoRedo)
     triggerUndo();
     EXPECT_EQ(grid()->state().pipelineChoices.matchingStep, "phase-correlation");
     triggerUndo();
-    EXPECT_FALSE(grid()->state().pipelineChoices.estimateOverlap);
+    EXPECT_TRUE(grid()->state().pipelineChoices.estimateOverlap);
 
     triggerRedo();
-    EXPECT_TRUE(grid()->state().pipelineChoices.estimateOverlap);
+    EXPECT_FALSE(grid()->state().pipelineChoices.estimateOverlap);
 }
 
 TEST_F(UndoRedoTestFixture, ProjectRenameUndoRedo)
@@ -431,7 +402,7 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     ASSERT_EQ(grid()->state().horizontalOverlap, 25);
 
     setupSampleResults();
-    setMode(3);
+    setMode(FrontendUtils::kModePair);
 
     auto findPairButton = [this](const QString &text) -> QPushButton * {
         for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
@@ -445,7 +416,7 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     QPushButton *correctBtn = findPairButton(QObject::tr("Corriger…"));
     QPushButton *undoPointBtn = findPairButton(QObject::tr("Retirer"));
     QPushButton *cancelPickingBtn = findPairButton(QObject::tr("Annuler"));
-    QPushButton *applyPointsBtn = findPairButton(QObject::tr("Appliquer"));
+    QPushButton *applyPointsBtn = findPairButton(QObject::tr("Terminer"));
     ASSERT_NE(validateBtn, nullptr);
     ASSERT_NE(correctBtn, nullptr);
     ASSERT_NE(undoPointBtn, nullptr);
@@ -520,12 +491,7 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     EXPECT_TRUE(canvas()->isPickingPoints());
     EXPECT_EQ(canvas()->pickedPointsInA().size(), 1);
 
-    // Appliquer les points manuels : ferme la confirmation de relance (Cancel) puis vérifie Ctrl+Z.
-    QTimer::singleShot(0, []() {
-        if (QWidget *modal = QApplication::activeModalWidget()) {
-            modal->close();
-        }
-    });
+    // Termine la saisie auto-enregistrée et vérifie son annulation dans l'historique du projet.
     applyPointsBtn->click();
     QApplication::processEvents();
     EXPECT_FALSE(canvas()->isPickingPoints());
@@ -540,7 +506,7 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
 TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 {
     setupSampleResults();
-    setMode(6);
+    setMode(FrontendUtils::kModeExport);
     QApplication::processEvents();
 
     QPushButton *applyCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("applyCropButton"));
@@ -593,23 +559,16 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
 {
     const auto checks = masksTab()->findChildren<QCheckBox *>();
-    ASSERT_GE(checks.size(), 5);
+    ASSERT_GE(checks.size(), 2);
     QCheckBox *seamCheck = checks.at(0);
     QCheckBox *alignCheck = checks.at(1);
-    QCheckBox *maskCheck = checks.at(4);
 
     seamCheck->setChecked(false);
     alignCheck->setChecked(false);
-    maskCheck->setChecked(false);
     QApplication::processEvents();
 
     EXPECT_FALSE(canvas()->isSeamVisible());
     EXPECT_FALSE(canvas()->isAlignmentErrorVisible());
-    EXPECT_FALSE(canvas()->isMaskVisible());
-
-    triggerUndo();
-    EXPECT_TRUE(canvas()->isMaskVisible());
-    EXPECT_TRUE(maskCheck->isChecked());
 
     triggerUndo();
     EXPECT_TRUE(canvas()->isAlignmentErrorVisible());

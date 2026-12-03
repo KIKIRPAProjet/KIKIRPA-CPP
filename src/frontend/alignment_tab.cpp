@@ -20,6 +20,9 @@
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
+#include "projectgrid.h"
+
+#include <algorithm>
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -36,12 +39,11 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStringList>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QUndoStack>
 #include <QVBoxLayout>
-
-#include <array>
 
 namespace {
 
@@ -51,7 +53,7 @@ constexpr int COLUMN_ERROR = 2;
 constexpr int COLUMN_COUNT = 3;
 constexpr int PAIR_INDEX_ROLE = Qt::UserRole;
 constexpr int SORT_KEY_ROLE = Qt::UserRole + 1;
-constexpr int TABLE_MINIMUM_HEIGHT = 180;
+constexpr int TABLE_MINIMUM_HEIGHT = 105;
 constexpr double MAXIMUM_OFFSET_PX = 100000.0;
 
 // Cellule triée sur une valeur (ordre des états, nombre, écart) plutôt que sur son texte.
@@ -65,18 +67,6 @@ public:
     }
 };
 
-// Les paires à traiter d'abord : échec, puis à vérifier.
-int stateOrder(FrontendUtils::PairStatus status)
-{
-    switch (status) {
-    case FrontendUtils::PairStatus::Failed: return 0;
-    case FrontendUtils::PairStatus::Dubious: return 1;
-    case FrontendUtils::PairStatus::Validated: return 2;
-    case FrontendUtils::PairStatus::Reliable: return 3;
-    }
-    return 3;
-}
-
 QColor stateColor(FrontendUtils::PairStatus status)
 {
     switch (status) {
@@ -88,9 +78,10 @@ QColor stateColor(FrontendUtils::PairStatus status)
     return {200, 200, 200};
 }
 
+// Seules les paires sans aucun point trouvé (0 point) doivent être vérifiées et corrigées à la main.
 bool needsCheck(const FrontendUtils::PairAlignmentInfo &pair)
 {
-    return pair.status == FrontendUtils::PairStatus::Dubious || pair.status == FrontendUtils::PairStatus::Failed;
+    return pair.totalMatches == 0;
 }
 
 QString formatPixels(double value)
@@ -145,26 +136,17 @@ QMap<QString, QString> shortTileNames(const QVector<FrontendUtils::PairAlignment
     return shortNames;
 }
 
-QLabel *valueLabel(QWidget *parent)
-{
-    auto *label = new QLabel(parent);
-    label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    label->setWordWrap(true);
-    return label;
-}
-
 }
 
 AlignmentTab::AlignmentTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
     : QWidget(parent), m_mainWindow(mainWindow), m_canvas(canvas)
 {
     auto *mainLayout = new QVBoxLayout(this);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
-    mainLayout->setSpacing(8);
+    mainLayout->setContentsMargins(6, 6, 6, 6);
+    mainLayout->setSpacing(6);
     createSummary(mainLayout);
     createTable(mainLayout);
     createDetails(mainLayout);
-    mainLayout->addStretch();
     setPairs({}, 0);   // les paires arrivent avec le premier calcul (MainWindow::applyPipelineResults)
 }
 
@@ -186,9 +168,26 @@ void AlignmentTab::createSummary(QVBoxLayout *layout)
     layout->addLayout(filterRow);
 
     connect(m_toCheckOnly, &QCheckBox::toggled, this, [this](bool) { rebuildTable(); });
-    connect(m_nextToCheckButton, &QPushButton::clicked, this, [this]() {
-        m_mainWindow->setMode(3);
-        emit nextDubiousRequested();
+    connect(m_nextToCheckButton, &QPushButton::clicked, this, &AlignmentTab::nextDubiousRequested);
+
+    m_relaunchBar = new QWidget(this);
+    auto *relaunchLayout = new QHBoxLayout(m_relaunchBar);
+    relaunchLayout->setContentsMargins(0, 0, 0, 0);
+    relaunchLayout->setSpacing(6);
+    m_relaunchLabel = FrontendUtils::mutedLabel(QString(), m_relaunchBar);
+    m_relaunchLabel->setWordWrap(true);
+    m_relaunchButton = FrontendUtils::makeButton(tr("Appliquer et recalculer"), m_relaunchBar, true);
+    m_relaunchButton->setObjectName(QStringLiteral("recalculatePairsButton"));
+    m_relaunchButton->setToolTip(
+        tr("Relancer l'assemblage à partir des corrections manuelles pour mettre à jour les positions et l'image finale"));
+    relaunchLayout->addWidget(m_relaunchLabel, 1);
+    relaunchLayout->addWidget(m_relaunchButton);
+    m_relaunchBar->setVisible(false);
+    layout->addWidget(m_relaunchBar);
+
+    connect(m_relaunchButton, &QPushButton::clicked, this, [this]() {
+        cancelPointPickingUi();
+        emit relaunchWithCorrectionsRequested();
     });
 }
 
@@ -208,7 +207,7 @@ void AlignmentTab::createTable(QVBoxLayout *layout)
     m_table->setMinimumHeight(TABLE_MINIMUM_HEIGHT);
     m_table->setSortingEnabled(true);
     m_table->sortByColumn(COLUMN_POINTS, Qt::AscendingOrder);   // paires avec le moins de points en premier
-    layout->addWidget(m_table);
+    layout->addWidget(m_table, 1);
 
     connect(m_table, &QTableWidget::itemSelectionChanged, this, [this]() {
         const QList<QTableWidgetItem *> selected = m_table->selectedItems();
@@ -226,12 +225,13 @@ void AlignmentTab::createTable(QVBoxLayout *layout)
     });
 }
 
-// Fiche de la paire choisie : état, explication, mesures, puis « Corriger… » et « Valider ».
+// Fiche de la paire choisie : état, explication, puis « Corriger… » et « Valider » (ou saisie de points).
 void AlignmentTab::createDetails(QVBoxLayout *layout)
 {
     m_details = new QWidget(this);
     auto *detailsLayout = new QVBoxLayout(m_details);
-    detailsLayout->setContentsMargins(0, 4, 0, 0);
+    detailsLayout->setContentsMargins(0, 2, 0, 0);
+    detailsLayout->setSpacing(5);
 
     auto *headerRow = new QHBoxLayout;
     m_pairTitleLabel = new QLabel(m_details);
@@ -244,18 +244,6 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     m_explanationLabel = new QLabel(m_details);
     m_explanationLabel->setWordWrap(true);
     detailsLayout->addWidget(m_explanationLabel);
-
-    auto *form = new QFormLayout;
-    m_offsetValueLabel = valueLabel(m_details);
-    m_pointsValueLabel = valueLabel(m_details);
-    m_errorValueLabel = valueLabel(m_details);
-    m_correctionTitleLabel = FrontendUtils::mutedLabel(tr("Correction"), m_details);
-    m_correctionValueLabel = valueLabel(m_details);
-    form->addRow(FrontendUtils::mutedLabel(tr("Décalage de B dans A"), m_details), m_offsetValueLabel);
-    form->addRow(FrontendUtils::mutedLabel(tr("Points"), m_details), m_pointsValueLabel);
-    form->addRow(FrontendUtils::mutedLabel(tr("Écart après positionnement"), m_details), m_errorValueLabel);
-    form->addRow(m_correctionTitleLabel, m_correctionValueLabel);
-    detailsLayout->addLayout(form);
 
     m_actionsBar = new QWidget(m_details);
     auto *actions = new QHBoxLayout(m_actionsBar);
@@ -277,12 +265,13 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     pickingLayout->addWidget(m_pickingHintLabel);
     auto *pickingButtons = new QHBoxLayout;
     pickingButtons->setContentsMargins(0, 0, 0, 0);
-    m_applyPointsButton = FrontendUtils::makeButton(tr("Appliquer"), m_pickingBar, true);
-    m_applyPointsButton->setEnabled(false);
+    m_finishPickingButton = FrontendUtils::makeButton(tr("Terminer"), m_pickingBar, true);
+    m_finishPickingButton->setToolTip(tr("Terminer la saisie sur cette paire (les points placés sont déjà enregistrés)"));
     m_undoPointButton = FrontendUtils::makeButton(tr("Retirer"), m_pickingBar);
     m_undoPointButton->setToolTip(tr("Retirer le dernier point placé (clic droit)"));
     m_cancelPickingButton = FrontendUtils::makeButton(tr("Annuler"), m_pickingBar);
-    pickingButtons->addWidget(m_applyPointsButton);
+    m_cancelPickingButton->setToolTip(tr("Annuler les modifications faites sur cette paire et quitter la saisie"));
+    pickingButtons->addWidget(m_finishPickingButton);
     pickingButtons->addWidget(m_undoPointButton);
     pickingButtons->addWidget(m_cancelPickingButton);
     pickingLayout->addLayout(pickingButtons);
@@ -297,41 +286,55 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
         if (m_canvas)
             m_canvas->undoLastPickedPoint();
     });
-    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
-    connect(m_applyPointsButton, &QPushButton::clicked, this, [this]() {
-        if (!m_canvas)
-            return;
-        const QVector<QPointF> pointsInA = m_canvas->pickedPointsInA();
-        const QVector<QPointF> pointsInB = m_canvas->pickedPointsInB();
+    connect(m_finishPickingButton, &QPushButton::clicked, this, [this]() {
+        if (m_modifiedDuringSession)
+            m_mainWindow->recordCompletedPointPicking(m_currentPairIndex, m_editingBackupPair,
+                                                       m_correctionsBeforeEditing);
         cancelPointPickingUi();
-        if (!pointsInA.isEmpty() && pointsInA.size() == pointsInB.size())
-            emit manualPointsApplied(m_currentPairIndex, pointsInA, pointsInB);
     });
+    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
     if (m_canvas) {
         connect(m_canvas, &ArtworkCanvas::manualPointsChanged, this, &AlignmentTab::refreshPickingUi);
         connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingByUser);
     }
 }
 
-void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pairs, int currentPairIndex)
+void AlignmentTab::refreshSummaryLabels()
 {
-    m_pairs = pairs;
-    m_shortTileNames = shortTileNames(m_pairs);
-    m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
-
-    std::array<int, 4> counts{};   // ordre de stateOrder : échec, à vérifier, validée, fiable
-    for (const auto &pair : m_pairs)
-        ++counts[stateOrder(pair.status)];
+    int toCheckCount = 0;
+    for (const auto &pair : m_pairs) {
+        if (needsCheck(pair))
+            ++toCheckCount;
+    }
+    const int reliableCount = static_cast<int>(m_pairs.size()) - toCheckCount;
     m_summaryLabel->setText(m_pairs.isEmpty()
         ? tr("Lancez l'assemblage pour voir les paires de tuiles et leur état.")
         : tr("%1 paire(s) : %2 fiable(s), %3 à vérifier")
-              .arg(m_pairs.size()).arg(counts[3] + counts[2]).arg(counts[0] + counts[1]));
+              .arg(m_pairs.size()).arg(reliableCount).arg(toCheckCount));
     m_toCheckOnly->setEnabled(!m_pairs.isEmpty());
-    m_nextToCheckButton->setEnabled(counts[0] + counts[1] > 0);
+    m_nextToCheckButton->setEnabled(toCheckCount > 0);
+}
 
+void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pairs, int currentPairIndex)
+{
+    const bool hadValidPrevious = !m_pairs.isEmpty() && m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size();
+    const int nextIndex = pairs.isEmpty() ? 0 : qBound(0, currentPairIndex, static_cast<int>(pairs.size()) - 1);
+    const bool sameSelectedPair = hadValidPrevious && !pairs.isEmpty()
+        && m_pairs.at(m_currentPairIndex).tileIndexA == pairs.at(nextIndex).tileIndexA
+        && m_pairs.at(m_currentPairIndex).tileIndexB == pairs.at(nextIndex).tileIndexB;
+
+    m_pairs = pairs;
+    m_shortTileNames = shortTileNames(m_pairs);
+    m_currentPairIndex = nextIndex;
+
+    refreshSummaryLabels();
     rebuildTable();
     m_details->setVisible(!m_pairs.isEmpty());
-    cancelPointPickingUi();
+    if (m_pairs.isEmpty() && m_relaunchBar)
+        m_relaunchBar->setVisible(false);
+    if (!sameSelectedPair) {
+        cancelPointPickingUi();
+    }
     if (m_pairs.isEmpty())
         return;
     setCurrentPair(m_pairs.at(m_currentPairIndex));
@@ -381,6 +384,22 @@ void AlignmentTab::fillRow(int row, const FrontendUtils::PairAlignmentInfo &pair
     m_table->setItem(row, COLUMN_ERROR, errorItem);
 }
 
+void AlignmentTab::updateRowInPlace(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    const QSignalBlocker blocker(m_table);
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        QTableWidgetItem *item = m_table->item(row, COLUMN_PAIR);
+        if (item && item->data(PAIR_INDEX_ROLE).toInt() == pair.pairIndex) {
+            const bool sortingEnabled = m_table->isSortingEnabled();
+            m_table->setSortingEnabled(false);
+            fillRow(row, pair);
+            m_table->setSortingEnabled(sortingEnabled);
+            selectCurrentRow();
+            return;
+        }
+    }
+}
+
 void AlignmentTab::selectCurrentRow()
 {
     const QSignalBlocker blocker(m_table);
@@ -396,13 +415,62 @@ void AlignmentTab::selectCurrentRow()
 
 void AlignmentTab::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 {
-    if (pair.pairIndex != m_currentPairIndex && m_canvas && m_canvas->isPickingPoints())
-        cancelPointPickingUi();
+    const bool pairChanged = (pair.pairIndex != m_currentPairIndex);
+    const bool wasPicking = m_canvas && m_canvas->isPickingPoints();
     m_currentPairIndex = pair.pairIndex;
     if (m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size())
         m_pairs[m_currentPairIndex] = pair;
     selectCurrentRow();
+    updateDetails(pair);
 
+    if (pairChanged && wasPicking) {
+        const bool canPick = !pair.imagePathA.isEmpty() && !pair.imagePathB.isEmpty()
+                             && !pair.tileSizeA.isEmpty() && !pair.tileSizeB.isEmpty();
+        if (canPick)
+            startInteractiveCorrection();
+        else
+            cancelPointPickingUi();
+    }
+}
+
+void AlignmentTab::updatePair(const FrontendUtils::PairAlignmentInfo &pair)
+{
+    if (pair.pairIndex < 0 || pair.pairIndex >= m_pairs.size())
+        return;
+    const bool membershipChanged = m_toCheckOnly->isChecked()
+        && needsCheck(m_pairs.at(pair.pairIndex)) != needsCheck(pair);
+    m_pairs[pair.pairIndex] = pair;
+    refreshSummaryLabels();
+    if (membershipChanged)
+        rebuildTable();
+    else
+        updateRowInPlace(pair);
+    if (pair.pairIndex == m_currentPairIndex)
+        updateDetails(pair);
+}
+
+void AlignmentTab::setManualCorrectionState(int correctionCount, bool hasUnappliedChanges)
+{
+    if (!m_relaunchBar || !m_relaunchLabel || !m_relaunchButton)
+        return;
+    const bool canRecalculate = correctionCount > 0 || hasUnappliedChanges;
+    m_relaunchBar->setVisible(canRecalculate && !m_pairs.isEmpty());
+    if (!canRecalculate)
+        return;
+    m_relaunchLabel->setText(correctionCount == 0
+        ? tr("Les résultats sont périmés. Relancez le calcul.")
+        : hasUnappliedChanges
+        ? tr("%1 paire(s) corrigée(s) — relancez pour recalculer.").arg(correctionCount)
+        : tr("%1 correction(s) manuelle(s) active(s).").arg(correctionCount));
+    m_relaunchButton->setText(hasUnappliedChanges && correctionCount > 0
+                                ? tr("Appliquer et recalculer") : tr("Recalculer"));
+    m_relaunchButton->setProperty("primary", hasUnappliedChanges);
+    m_relaunchButton->style()->unpolish(m_relaunchButton);
+    m_relaunchButton->style()->polish(m_relaunchButton);
+}
+
+void AlignmentTab::updateDetails(const FrontendUtils::PairAlignmentInfo &pair)
+{
     const PairOperatorText text = FrontendNs::describePairForOperator(pair);
     const QColor color = stateColor(pair.status);
     m_pairTitleLabel->setText(shortPairLabel(pair));
@@ -414,16 +482,6 @@ void AlignmentTab::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
     m_explanationLabel->setText(text.explanation);
     m_explanationLabel->setToolTip(text.details);
     m_stateLabel->setToolTip(text.details);
-
-    const bool measured = pair.totalMatches > 0 || !pair.overlapInA.isEmpty();   // échec sans estimation : rien de mesuré
-    m_offsetValueLabel->setText(measured ? tr("dx = %1 px ; dy = %2 px").arg(formatPixels(pair.dx), formatPixels(pair.dy))
-                                         : tr("non mesuré"));
-    m_pointsValueLabel->setText(tr("%1 retenu(s), %2 rejeté(s)").arg(pair.shownInliers).arg(pair.shownOutliers));
-    m_errorValueLabel->setText(FrontendUtils::formatMeasure(pair.optimizationErrorPx, 2, QStringLiteral(" px")));
-    const bool corrected = !pair.intervention.isEmpty() && pair.intervention != tr("aucune");
-    m_correctionTitleLabel->setVisible(corrected);
-    m_correctionValueLabel->setVisible(corrected);
-    m_correctionValueLabel->setText(pair.intervention);
     m_validateButton->setEnabled(pair.status == FrontendUtils::PairStatus::Dubious);
 }
 
@@ -444,35 +502,81 @@ void AlignmentTab::startInteractiveCorrection()
     }
     if (!m_canvas)
         return;
+    m_editingBackupPair = pair;
+    m_correctionsBeforeEditing = m_mainWindow->projectGrid->state().pipelineChoices.manualCorrections;
+    const auto correction = std::find_if(m_correctionsBeforeEditing.cbegin(), m_correctionsBeforeEditing.cend(),
+        [&pair](const FrontendNs::ManualCorrection &entry) {
+            return (entry.tileIdA == pair.tileIndexA && entry.tileIdB == pair.tileIndexB)
+                || (entry.tileIdA == pair.tileIndexB && entry.tileIdB == pair.tileIndexA);
+        });
+    m_hadManualCorrectionBefore = correction != m_correctionsBeforeEditing.cend();
+    QVector<QPointF> pointsInA;
+    QVector<QPointF> pointsInB;
+    if (m_hadManualCorrectionBefore) {
+        const bool reversed = correction->tileIdA != pair.tileIndexA;
+        const auto &storedA = reversed ? correction->pointsInB : correction->pointsInA;
+        const auto &storedB = reversed ? correction->pointsInA : correction->pointsInB;
+        const auto count = std::min(storedA.size(), storedB.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            pointsInA.append(QPointF(storedA[i][0], storedA[i][1]));
+            pointsInB.append(QPointF(storedB[i][0], storedB[i][1]));
+        }
+    }
+    m_modifiedDuringSession = false;
+    m_lastSyncedPointCount = static_cast<int>(pointsInA.size());
     m_actionsBar->setVisible(false);
     m_pickingBar->setVisible(true);
-    const bool alreadyManual = pair.status == FrontendUtils::PairStatus::Validated
-                               && pair.statusReason.contains(QStringLiteral("main"));
-    if (alreadyManual)
-        m_canvas->startPointPicking(pair.pointsInA, pair.pointsInB);
-    else
-        m_canvas->startPointPicking();
+    m_canvas->startPointPicking(pointsInA, pointsInB);
     refreshPickingUi();
     m_mainWindow->updateStatus(tr("Correction manuelle : cliquez un point dans A puis dans B (%1).").arg(pair.pairLabel()));
+}
+
+void AlignmentTab::revertCurrentPickingSession()
+{
+    const int pairIndex = m_currentPairIndex;
+    const bool modified = m_modifiedDuringSession;
+    const FrontendUtils::PairAlignmentInfo backup = m_editingBackupPair;
+    const auto correctionsBefore = m_correctionsBeforeEditing;
+    cancelPointPickingUi();
+    if (modified)
+        emit manualPairEditReverted(pairIndex, backup, correctionsBefore);
 }
 
 void AlignmentTab::refreshPickingUi()
 {
     if (!m_canvas)
         return;
-    const int count = static_cast<int>(m_canvas->pickedPointsInA().size());
+    const QVector<QPointF> pointsInA = m_canvas->pickedPointsInA();
+    const QVector<QPointF> pointsInB = m_canvas->pickedPointsInB();
+    const int count = static_cast<int>(qMin(pointsInA.size(), pointsInB.size()));
     const bool pending = m_canvas->hasPendingPointInA();
-    m_pickingHintLabel->setText(pending
-        ? tr("%1 paire(s) — cliquez le même détail dans B (clic droit : retirer).")
-              .arg(count)
-        : tr("%1 paire(s) — cliquez un détail dans A, puis le même dans B.")
-              .arg(count));
-    m_applyPointsButton->setEnabled(count > 0);
+
+    if (!pending && count != m_lastSyncedPointCount) {
+        m_lastSyncedPointCount = count;
+        m_modifiedDuringSession = true;
+        if (count > 0)
+            emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
+        else
+            emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, m_hadManualCorrectionBefore);
+    }
+
+    if (pending) {
+        m_pickingHintLabel->setText(
+            tr("%1 point(s) enregistré(s) — cliquez le même détail dans B (clic droit : retirer).").arg(count));
+    } else if (count > 0) {
+        m_pickingHintLabel->setText(
+            tr("%1 point(s) enregistré(s) — continuez, passez à une autre paire ou cliquez Terminer.").arg(count));
+    } else {
+        m_pickingHintLabel->setText(
+            tr("Cliquez un détail dans A, puis le même dans B (enregistrement automatique)."));
+    }
     m_undoPointButton->setEnabled(pending || count > 0);
 }
 
 void AlignmentTab::cancelPointPickingUi()
 {
+    m_modifiedDuringSession = false;
+    m_lastSyncedPointCount = 0;
     if (m_canvas)
         m_canvas->stopPointPicking();
     if (m_pickingBar)
@@ -491,7 +595,7 @@ void AlignmentTab::cancelPointPickingByUser()
                           && m_mainWindow->m_pickingUndoStack->count() > 0;
     const ArtworkCanvas::PointPickingState savedState = m_canvas->pointPickingState();
     const int pairIndex = m_currentPairIndex;
-    cancelPointPickingUi();
+    revertCurrentPickingSession();
     if (hadEdits && m_mainWindow) {
         m_mainWindow->recordCancelledPointPicking(
             pairIndex, savedState.pointsInA, savedState.pointsInB, savedState.pendingPointInA);
@@ -506,7 +610,7 @@ void AlignmentTab::resumeInteractiveCorrection(const QVector<QPointF> &pointsInA
         return;
     m_actionsBar->setVisible(false);
     m_pickingBar->setVisible(true);
-    m_canvas->startPointPicking(pointsInA, pointsInB);
+    startInteractiveCorrection();
     m_canvas->setPointPickingState({pointsInA, pointsInB, pendingPointInA});
     refreshPickingUi();
 }

@@ -14,15 +14,11 @@ class QImage;
 struct GridTile
 {
     QString path;
-    int rotation = 0;
-    bool flipped = false;
     bool empty = false;
 
     bool operator==(const GridTile &other) const
     {
         return path == other.path
-               && rotation == other.rotation
-               && flipped == other.flipped
                && empty == other.empty;
     }
 
@@ -99,6 +95,10 @@ public:
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
     void validateGrid();
+    // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
+    void invalidateGrid();
+    // Explique pourquoi une grille avec des cases vides ne peut pas être validée.
+    static QString emptyCellsMessage(int emptyCells);
     void swapGridTiles(int first, int second);
     void setSelectedGridCell(int cell);
     void setGridRows(int rows);
@@ -110,9 +110,11 @@ public:
     void setAutomaticUncertainty(bool automatic);
     void setUncertaintyMargin(double margin);
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
-    void rotateSelectedTile();
-    void flipSelectedTile();
     void toggleSelectedCellEmpty();
+    void addTileToSelectedCell(const QString &path);
+    void removeSelectedTile();
+    // Prépare en arrière-plan les TIFF pyramidaux manquants des tuiles actives de la grille, ou annonce la réutilisation des caches déjà valides.
+    void startBackgroundPyramidGeneration();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
@@ -122,10 +124,17 @@ public:
     bool isGeneratingPyramids() const;
 
 signals:
+    void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
+    // sans marquer le document comme modifié.
+    void pyramidCacheUpdated();
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.
     void pyramidGenerationChanged();
+    // Progression des tuiles traitées, caches réutilisés et échecs compris.
+    // Le message distingue une préparation en cours de son bilan final.
+    void pyramidProgressChanged(const QString& message, int percentage);
     void gridChanged();
     void gridValidated(bool valid);
     void gridValidationCompleted(bool valid, int activeTileCount, const QStringList &errors);
@@ -134,15 +143,17 @@ signals:
     void tilesImported(const QString &directory, int importedCount);
     void messageRequested(const QString &title, const QString &message, bool warning);
     void statusRequested(const QString &message);
-    void logRequested(const QString &message);
+    // Demande l'ajout d'une entrée dans le journal avec sa gravité ("info", "success", "warning", "error").
+    void logRequested(const QString &message, const QString &level);
     void comparisonReady(const QString &referencePath, const QString &tilePath,
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
-    void startBackgroundPyramidGeneration();
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();
+    // Publie la progression globale du lot, y compris les caches réutilisés.
+    void reportPyramidProgress(const QString& message);
 
     State gridState;
     QFutureWatcher<PyramidGenerationResult> pyramidWatcher;   // tâche en cours ; ses signaux arrivent dans ce thread
@@ -152,6 +163,7 @@ private:
     int pyramidTotal = 0;      // pyramides à préparer dans la tâche en cours
     int pyramidSuccesses = 0;
     int pyramidFailures = 0;
+    int pyramidReusedCount = 0;
     bool pyramidCancelRequested = false;   // annulée par cancelBackgroundPyramidGeneration (lancement du calcul)
     bool pyramidTaskStarted = false;       // une tâche a déjà été confiée à pyramidWatcher (sinon sa QFuture est nulle)
 };

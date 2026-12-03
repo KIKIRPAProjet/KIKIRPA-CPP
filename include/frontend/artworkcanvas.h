@@ -1,6 +1,8 @@
+// include/frontend/artworkcanvas.h
 #pragma once
 
 #include "projectgrid.h"
+#include "image_layer.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
 
@@ -10,6 +12,9 @@
 #include <QWidget>
 #include <QImage>
 #include <QCache>
+#include <QHash>
+#include <QSize>
+#include <QFutureWatcher>
 #include <QPoint>
 #include <QPointF>
 #include <QTransform>
@@ -18,16 +23,21 @@
 #include <functional>
 #include <optional>
 
+class QHideEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QPaintEvent;
 class QPainter;
+class QResizeEvent;
+class QScrollBar;
+class QTimer;
 class QWheelEvent;
 
 /**
- * Zone d'affichage centrale : œuvre, grille de tuiles, paire, masque et couture.
- * L'implémentation est répartie entre artworkcanvas.cpp (événements, paintEvent)
- * et artworkcanvas_draw.cpp (fonctions de dessin).
+ * Zone d'affichage centrale : œuvre, grille de tuiles, paire, couture et image finale.
+ * Les événements sont dans artworkcanvas.cpp, le dessin dans
+ * artworkcanvas_draw.cpp et la navigation de la grille dans
+ * artworkcanvas_grid.cpp.
  */
 class ArtworkCanvas final : public QWidget
 {
@@ -79,39 +89,106 @@ public:
 
     explicit ArtworkCanvas(QWidget *parent = nullptr);
 
-    void setMode(int mode) { modeValue = mode; update(); }
-    void setZoom(int zoom) { zoomPercent = zoom; update(); }
-    void setGridState(int rows, int columns, const QVector<GridTile>& tiles,
-        int selectedCell);
+    void setMode(int mode);
+    void setZoom(qreal zoom);
+    qreal zoom() const { return modeValue == GRID_MODE ? getGridZoomPercent() : zoomPercent; }
+    // Recentre la vue et choisit le zoom qui fait tenir le contenu du mode dans le widget.
+    void fitToWindow();
+    void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
+    {
+        imageLayers = layers;
+        imageLayerBounds = bounds;
+        globalImageLayerOpacity = 1.0;
+        update();
+    }
+
+    // Facteur de rendu commun aux couches TIFF en mode Image finale.
+    void setGlobalImageLayerOpacity(qreal opacity)
+    {
+        globalImageLayerOpacity = qBound(qreal(0), opacity, qreal(1));
+        update();
+    }
+
+    // Renvoie les réglages courants de la couche ou nullptr si elle n'existe plus.
+    const ImageLayer *findImageLayer(const QString &id) const
+    {
+        for (const ImageLayer &layer : imageLayers) {
+            if (layer.id == id)
+                return &layer;
+        }
+        return nullptr;
+    }
+
+    void setImageLayerOpacity(const QString &id, qreal opacity)
+    {
+        for (ImageLayer &layer : imageLayers) {
+            if (layer.id == id) {
+                layer.opacity = qBound(qreal(0), opacity, qreal(1));
+                update();
+                return;
+            }
+        }
+    }
+
+    void setImageLayerVisible(const QString &id, bool visible)
+    {
+        for (ImageLayer &layer : imageLayers) {
+            if (layer.id == id) {
+                layer.visible = visible;
+                update();
+                return;
+            }
+        }
+    }
+
+    void setFusedMosaicVisible(bool visible) { fusedMosaicVisible = visible; update(); }
+    void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
+                      int selectedCell);
     void setGridCallbacks(std::function<void(int)> selectionChanged,
-                          std::function<void(int, int)> cellsSwapped);
+                          std::function<void(int, int)> cellsSwapped,
+                          std::function<void(int)> cellDoubleClicked = nullptr,
+                          std::function<void()> cellDeleteRequested = nullptr);
     void toggleComparison() { comparison = !comparison; update(); }
     void setComparisonVisible(bool visible) { comparison = visible; update(); }
-    void toggleMask() { maskVisible = !maskVisible; update(); }
-    void setMaskVisible(bool visible) { maskVisible = visible; update(); }
+    void setPyramidLoading(bool loading)
+    {
+        m_pyramidLoading = loading;
+        m_pyramidLevels.clear();   // les pyramides générées depuis remplacent les lectures précédentes
+        update();
+    }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
+    // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
+    void setMosaicFilePath(const QString &path);
 
     // Retourne l'aperçu actuel de la mosaïque (recadré ou original).
     const QImage &mosaicPreview() const { return m_mosaicPreview; }
     const QImage &originalMosaicPreview() const { return m_originalMosaicPreview; }
-    // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Assemblage et Ligne de couture.
+    QRect mosaicDisplayedRect() const;
+    // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Ligne de couture et Image finale.
     void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
     const SeamLines &seamLines() const { return m_seamLines; }
     const QVector<ResultTile> &resultTiles() const { return m_resultTiles; }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
-    void setAlignmentOverview(const QVector<ResultTile> &tiles, const QVector<FrontendUtils::PairAlignmentInfo> &pairs)
+    void setAlignmentOverview(const QVector<ResultTile> &tiles, const QVector<FrontendUtils::PairAlignmentInfo> &pairs,
+                              bool preserveViewState = false)
     {
-        stopPointPicking();
-        setPairOverlayMode(false);
-        setPairIsolated(false);
+        if (!preserveViewState) {
+            stopPointPicking();
+            setPairOverlayMode(false);
+            setPairIsolated(false);
+        }
         m_resultTiles = tiles;
         m_allPairs = pairs;
-        update();
+        if (!preserveViewState && modeValue == FrontendUtils::kModePair)
+            fitToWindow();
+        else
+            update();
     }
-    void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture dans les modes Assemblage et Export
+    void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
+    void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
+    bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
-    bool isMaskVisible() const { return maskVisible; }
     bool isSeamVisible() const { return seamVisible; }
     bool isAlignmentErrorVisible() const { return alignmentErrorVisible; }
     void setPairOverlayMode(bool enabled); //superposer les deux tuiles (différence) en vue Paire
@@ -159,11 +236,10 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
-    void resetView();
-    void setImagePaths(const QStringList &paths) { imagePaths = paths; m_imageCache.clear(); update(); }
+    void setImagePaths(const QStringList &paths);
 
     signals:
-        void zoomChanged(int zoomPercent);
+        void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
         // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
         void pairClicked(int pairIndex);
@@ -188,19 +264,29 @@ protected:
     void paintEvent(QPaintEvent *) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
 private:
     // artworkcanvas_draw.cpp
     void drawEmptyState(QPainter &p);
     void drawGrid(QPainter &p);
     void drawPainting(QPainter &p, const QRect &r);
-    void drawPhoto(QPainter &p, const QRect &r, const QString &path,
-                   int rotation = 0, bool flipped = false);
-    // Aperçu de la mosaïque ajusté à la vue, avec ou sans le calque des coutures ; false s'il n'y a pas d'aperçu.
+    void drawPhoto(QPainter &p, const QRect &r, const QString &path);
+    bool drawAssemblyLayers(QPainter &p);
+    // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
+    void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
+    // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
+    // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
+    // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
+    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
+    // Pourcentage réellement affiché, ajustement à la fenêtre compris.
+    int getGridZoomPercent() const;
     void drawTilesOverview(QPainter &p);
     void drawFocusedPair(QPainter &p);
     void drawSuperposedPair(QPainter &p);
@@ -210,9 +296,36 @@ private:
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
+    // Contenu du mode à l'échelle 1, centré dans le widget (repère non zoomé) ; vide si la vue est déjà ajustée au
+    // widget (paire isolée) ou n'a rien à montrer.
+    QRect contentRect() const;
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
+    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
+    void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
+                         qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
+
+    // Navigation propre à la grille, indépendante du zoom des autres vues.
+    void initializeGridNavigation();
+    void updateGridNavigation();
+    void updateGridScrollBars();
+    void setGridTileWidth(int widthPixels);
+    void fitGridToViewport();
+    void ensureGridSelectionVisible();
+    void cancelGridDrag();
+    void autoScrollGrid();
+    void handleGridWheel(QWheelEvent* event);
+
+    // Géométrie en pixels logiques, avant le défilement et l'ajustement global.
+    QSize getGridCellSize() const;
+    QSize getGridContentSize() const;
+    QRect getGridCellRect(int cellIndex) const;
+    QTransform getGridTransform() const;
+
+    void drawGridCell(QPainter& painter, int cellIndex);
+    void drawGridCellLabel(QPainter& painter, const QRect& cellRect,
+        int cellIndex);
 
     enum class CropHandle : std::uint8_t {
         None,
@@ -227,27 +340,35 @@ private:
         Move
     };
 
-    CropHandle hitTestCropHandle(const QPoint &pos) const;
+    CropHandle hitTestCropHandle(const QPoint &scenePos) const;
 
-    int modeValue = 4;
-    int zoomPercent = 100;
+    int modeValue = FrontendUtils::kModePair;
+    qreal zoomPercent = 100.0;
     QStringList imagePaths;
+    QVector<ImageLayer> imageLayers;
+    QRectF imageLayerBounds;
+    qreal globalImageLayerOpacity = 1.0;
+    bool fusedMosaicVisible = false;
     QVector<GridTile> gridTiles;
-    QVector<QRect> gridCellRects;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
+    std::function<void(int)> cellDoubleClickedCallback;
+    std::function<void()> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;
     int dragStartCell = -1;
     int dragTargetCell = -1;
-    bool maskVisible = true;
     bool comparison = false;
+    bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
+    QString m_mosaicFilePath;
+    QSize m_mosaicFullDimensions;
     SeamLines m_seamLines;
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
     bool seamVisible = true;
+    bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
     bool m_pairIsolated = false;
@@ -263,8 +384,17 @@ private:
     bool m_panning = false;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
+    QFutureWatcher<QImage> *m_previewWatcher = nullptr;
+    QString m_pendingPreviewKey;
+    QString m_failedPreviewKey;
+    QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
+    QString m_pendingViewportKey;
+    QString m_failedViewportKey;
+    // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
+    // Résolu une fois, pas à chaque dessin.
+    struct PyramidLevels { QString path; QVector<QSize> sizes; };
+    QHash<QString, PyramidLevels> m_pyramidLevels;
 
-    QRect mosaicDisplayedRect() const;
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
     QTransform viewTransform() const;
     // Paire de la vue d'ensemble sous ce point du repère non zoomé, -1 si aucune (artworkcanvas_draw.cpp).
@@ -283,4 +413,29 @@ private:
     QRect m_cropRectAtDragStart;
     MosaicCropState m_cropStateAtPress;
     quint64 m_mosaicRevision = 0;
+
+    static constexpr int GRID_MODE = 1;
+    static constexpr int GRID_DEFAULT_TILE_WIDTH = 240;
+    static constexpr int GRID_MIN_ZOOM_PERCENT = 70;
+    static constexpr int GRID_MAX_ZOOM_PERCENT = 200;
+    static constexpr int GRID_MIN_TILE_WIDTH = GRID_DEFAULT_TILE_WIDTH * GRID_MIN_ZOOM_PERCENT / 100;
+    static constexpr int GRID_MAX_TILE_WIDTH = GRID_DEFAULT_TILE_WIDTH * GRID_MAX_ZOOM_PERCENT / 100;
+    static constexpr int GRID_MARGIN = 24;
+    static constexpr int GRID_COLUMN_GAP = 18;
+    static constexpr int GRID_ROW_GAP = 20;
+    static constexpr int GRID_LABEL_HEIGHT = 24;
+    static constexpr int GRID_SUMMARY_HEIGHT = 32;
+    static constexpr qreal GRID_HEIGHT_RATIO = 0.75;
+
+    // Les widgets sont possédés par leur parent Qt.
+    QScrollBar* gridHorizontalScrollBar = nullptr;
+    QScrollBar* gridVerticalScrollBar = nullptr;
+    QTimer* gridAutoScrollTimer = nullptr;
+
+    QRect gridViewportRect;
+    int gridTileWidth = GRID_DEFAULT_TILE_WIDTH;
+    qreal gridDisplayScale = 1.0;
+    bool gridFitsViewport = false;
+    bool gridDragActive = false;
+    QPoint gridPressPosition;
 };

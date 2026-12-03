@@ -7,6 +7,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
+#include "core/step/step.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -22,7 +23,9 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -456,4 +459,21 @@ TEST(ImportStepTest, RemovesOrphanPyramidsAtTheEndOfTheRun) {
     ASSERT_TRUE(secondRun.execute()) << secondRun.getResult().dump();
     EXPECT_EQ(secondRun.getResult().value("removedCachedFiles", -1), 2);   // la pyramide et sa provenance
     EXPECT_FALSE(fs::exists(orphanPyramid));
+}
+
+// Chaque tuile préparée (ou réutilisée) remonte son avancement sur la phase "pyramids", de 0/N à N/N.
+TEST(ImportStepTest, ReportsPyramidProgressForEachTile) {
+    const TestDirectory directory;
+    StepsNs::ImportStepClass step = makeImportStep(directory.path, writeFreeNamedGrid(directory.path));
+
+    std::vector<std::tuple<int, int, std::string>> events;
+    step.setProgressCallback([&](const StepNs::Progress& progress) {
+        events.emplace_back(progress.completedCount, progress.totalCount, progress.phase);
+    });
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(events.size(), 5U);
+    for (int index = 0; index <= 4; ++index) {
+        EXPECT_EQ(events[static_cast<std::size_t>(index)], std::make_tuple(index, 4, std::string("pyramids")));
+    }
 }
