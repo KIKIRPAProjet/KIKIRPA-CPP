@@ -52,6 +52,8 @@ class PipelineWorkerClass : public QObject {
         void logMessageReceived(const QString& message, const QString& severity);
         void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
+        // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
+        void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
         void intermediatePreviewReady(const QImage& previewImage);
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void pipelineCancelled();
@@ -71,6 +73,8 @@ class PipelineWorkerClass : public QObject {
         void handleStepProgress(const PipelineNs::StepProgress& progress);
         // Analyse l'état de sortie de run() et émet le signal approprié.
         void processExecutionResult(bool success, const std::string& executionError);
+        // Identifie l'étape en échec et émet pipelineFailed avec une explication lisible.
+        void emitPipelineFailure(const std::string& executionError);
         QVector<ImageLayer> collectImageLayers(QRectF& bounds);
         // Construit l'image d'aperçu à partir des données du DataStore.
         QImage generatePreviewImage();
@@ -83,4 +87,5 @@ class PipelineWorkerClass : public QObject {
         mutable QMutex pipelineMutex;
         std::atomic<bool> pauseRequested{false};
         std::atomic<bool> cancelRequested{false};
+        QString lastErrorLog;
 };

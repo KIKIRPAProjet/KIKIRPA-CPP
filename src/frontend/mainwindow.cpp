@@ -346,6 +346,8 @@ void MainWindow::setupPipelineConnections()
                 continuingFromValidatedCheckpoint = false;
                 removeCancelRunButton();
             });
+    connect(pipelineRunner, &PipelineRunnerClass::runFailed,
+            this, &MainWindow::showPipelineError);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
             this, &MainWindow::showComparisonDialog);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
@@ -1780,6 +1782,33 @@ void MainWindow::removeCancelRunButton()
     statusBar()->removeWidget(cancelRunButton);
     cancelRunButton->deleteLater();
     workspaceUI->setCancelRunButton(nullptr);
+}
+
+void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
+{
+    // Lors d'une fermeture volontaire de la fenêtre, ne pas bloquer la sortie par une boîte modale.
+    if (isClosing)
+        return;
+
+    const QString stepLabel = stepTechnicalName.isEmpty()
+        ? QString()
+        : FrontendUtils::stepDisplayName(stepTechnicalName.toStdString());
+
+    const DialogHelpers::PipelineErrorInfo info{
+        stepNumber,
+        stepLabel,
+        explanation,
+        !m_pairs.isEmpty()
+    };
+
+    const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
+    if (action == DialogHelpers::PipelineErrorAction::OpenLog && workspaceUI->logPanel()) {
+        workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
+        setLogVisible(true);
+        workspaceUI->logPanel()->setFocus();
+    } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
+        setMode(kModePair);
+    }
 }
 
 void MainWindow::setLogVisible(bool visible)

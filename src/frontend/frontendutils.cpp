@@ -61,7 +61,7 @@ const QStringList MODE_NAMES = {
 };
 
 // Libellé affiché de chaque step du registre que l'interface peut mettre dans le script.
-static QString stepDisplayName(const std::string &technicalName)
+QString stepDisplayName(const std::string &technicalName)
 {
     if (technicalName == "import") return QObject::tr("Importation des tuiles");
     if (technicalName == "overlap-estimation") return QObject::tr("Recouvrement réel (première passe)");

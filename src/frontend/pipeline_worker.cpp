@@ -38,6 +38,9 @@ namespace {
 
     // Catégorise le message backend afin de router correctement les filtres dans le LogPanel.
     QString extractSeverity(const QString& message) {
+        if (message.startsWith(QStringLiteral("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+            return QStringLiteral("error");
+        }
         // Priorité au statut explicite d'étape : un JSON de résultat réussi (ex. SIFT) peut contenir "failed".
         const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
         if (stepMatch.hasMatch()) {
@@ -221,6 +224,62 @@ namespace {
         return readPreviewImage(firstPath, QSize(PREVIEW_TARGET_WIDTH, PREVIEW_TARGET_WIDTH));
     }
 
+    QString extractStepTechnicalName(const StepNs::StepClass& step) {
+        const auto& config = step.getConfigJson();
+        if (!config.is_object() || !config.contains("name") || !config.at("name").is_string()) {
+            return {};
+        }
+        return QString::fromStdString(config.at("name").get<std::string>());
+    }
+
+    QString extractStepErrorText(const StepNs::StepClass& step) {
+        const auto result = step.getResult();
+        if (!result.is_object() || !result.contains("error") || !result.at("error").is_string()) {
+            return {};
+        }
+        return QString::fromStdString(result.at("error").get<std::string>());
+    }
+
+    // Traduit une cause technique backend en explication compréhensible sans exposer le JSON ni la trace brute.
+    QString translateFailureReason(const QString& stepTechnicalName, const QString& rawError) {
+        if (rawError.contains(QLatin1String("cannot restore checkpoint"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("startFromStep"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("cannot start at"), Qt::CaseInsensitive)) {
+            return QObject::tr("Impossible de reprendre le calcul à partir des sauvegardes existantes. Relancez depuis la première étape.");
+        }
+        if (rawError.contains(QLatin1String("no pair could be measured"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("no pair could be estimated"), Qt::CaseInsensitive)) {
+            return QObject::tr("Aucune correspondance fiable n'a pu être trouvée entre les tuiles voisines (points communs insuffisants ou recouvrement imprécis).");
+        }
+        if (rawError.contains(QLatin1String("no neighboring tile pairs"), Qt::CaseInsensitive)) {
+            return QObject::tr("Aucune paire de tuiles voisines n'a été détectée dans la configuration de la grille.");
+        }
+        if (rawError.contains(QLatin1String("disconnected from the reference"), Qt::CaseInsensitive)) {
+            return QObject::tr("Impossible de positionner toutes les tuiles ensemble : au moins une tuile ou un groupe de tuiles n'est relié à la tuile de référence par aucune chaîne d'appariements valides.");
+        }
+        if (stepTechnicalName == QLatin1String("lightglue") &&
+            (rawError.contains(QLatin1String("model"), Qt::CaseInsensitive) ||
+             rawError.contains(QLatin1String("onnx"), Qt::CaseInsensitive))) {
+            return QObject::tr("Le modèle requis pour l'appariement LightGlue est introuvable ou invalide.");
+        }
+        if (stepTechnicalName == QLatin1String("manual-matches")) {
+            return QObject::tr("Les corrections manuelles d'appariement sont invalides ou désignent des tuiles incompatibles.");
+        }
+        if (rawError.contains(QLatin1String("cannot open"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("cannot read"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("cannot write"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("cannot create"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("unsupported"), Qt::CaseInsensitive)) {
+            return QObject::tr("Un fichier ou une image requis par cette étape est introuvable, illisible ou dans un format non pris en charge.");
+        }
+        if (rawError.contains(QLatin1String("invalid option"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("invalid parameter"), Qt::CaseInsensitive) ||
+            rawError.contains(QLatin1String("DataStore"), Qt::CaseInsensitive)) {
+            return QObject::tr("Les paramètres ou les données d'entrée de cette étape sont incomplets ou invalides.");
+        }
+        return QObject::tr("L'étape n'a pas pu aboutir avec les images ou les réglages actuels.");
+    }
+
 }
 
 PipelineWorkerClass::PipelineWorkerClass(QObject* parent)
@@ -257,6 +316,7 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
             pipeline = std::move(builtPipeline);
         }
     } catch (const std::exception& exception) {
+        emit pipelineFailed(0, QString(), tr("La configuration du pipeline est invalide ou incomplète."));
         emit pipelineFinished(false, tr("Erreur pipeline : %1").arg(exception.what()), QImage());
         return false;
     }
@@ -323,7 +383,12 @@ void PipelineWorkerClass::handleStepProgress(const PipelineNs::StepProgress& pro
 }
 
 void PipelineWorkerClass::handleLogMessage(const QString& message, int totalSteps) {
-    emit logMessageReceived(message, extractSeverity(message));
+    const QString severity = extractSeverity(message);
+    if (severity == QLatin1String("error")) {
+        lastErrorLog = message;
+    }
+
+    emit logMessageReceived(message, severity);
 
     // Décode le format standard des messages backend : "Step X/Y OK" ou "Step X/Y failed"
     // La progression n'est pas temporisée : elle reflète l'achèvement effectif de chaque algorithme.
@@ -350,6 +415,36 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
             emit stepStarted(stepIndex + 1, stepCount, QString());
         }
     }
+}
+
+void PipelineWorkerClass::emitPipelineFailure(const std::string& executionError) {
+    if (!executionError.empty()) {
+        const QString rawError = QString::fromStdString(executionError);
+        emit pipelineFailed(0, QString(), translateFailureReason(QString(), rawError));
+        return;
+    }
+
+    // Une erreur de restauration de checkpoint survient avant la boucle des étapes : aucune étape n'a échoué.
+    if (lastErrorLog.startsWith(QLatin1String("cannot restore checkpoint:"), Qt::CaseInsensitive)) {
+        emit pipelineFailed(0, QString(), translateFailureReason(QString(), lastErrorLog));
+        return;
+    }
+
+    const auto& steps = pipeline->getSteps();
+    const std::size_t failedIndex = pipeline->getRunState().completedSteps.size();
+    if (failedIndex >= steps.size()) {
+        emit pipelineFailed(0, QString(), translateFailureReason(QString(), lastErrorLog));
+        return;
+    }
+
+    const auto& failedStep = *steps[failedIndex];
+    const QString technicalName = extractStepTechnicalName(failedStep);
+    QString rawError = extractStepErrorText(failedStep);
+    if (rawError.isEmpty()) {
+        rawError = lastErrorLog;
+    }
+    emit pipelineFailed(static_cast<int>(failedIndex + 1), technicalName,
+                        translateFailureReason(technicalName, rawError));
 }
 
 void PipelineWorkerClass::processExecutionResult(bool success, const std::string& executionError) {
@@ -399,10 +494,13 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
         : QString::fromStdString(executionError);
     // Après un échec (une tuile non reliée, par exemple), les paires et leurs raisons d'échec aident à comprendre.
     emit resultsReady(collectResults(QSize()));
+    emitPipelineFailure(executionError);
     emit pipelineFinished(false, errorText, QImage());
 }
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
+    lastErrorLog.clear();
+
     pauseRequested.store(false);
     cancelRequested.store(false);
 

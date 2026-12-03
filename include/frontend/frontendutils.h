@@ -45,6 +45,9 @@ struct PipelineStepInfo {
     QString displayName;
 };
 
+// Libellé lisible d'un step à partir de son nom technique dans le script ; renvoie le nom technique s'il est inconnu.
+QString stepDisplayName(const std::string &technicalName);
+
 // Étapes du script pour ces méthodes, dans l'ordre (liste de l'onglet Chaîne, relance, étape de départ).
 std::vector<PipelineStepInfo> pipelineSteps(const FrontendNs::PipelineChoices &choices);
 
