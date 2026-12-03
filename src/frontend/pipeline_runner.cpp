@@ -87,7 +87,15 @@ void PipelineRunnerClass::setupProgressConnections() {
 // Branche les signaux de fin ou d'interruption du worker (mise en pause, annulation, succès final avec la mosaïque ou erreur) pour actualiser l'état global et libérer le thread.
 void PipelineRunnerClass::setupStateConnections() {
     connect(worker, &PipelineWorkerClass::mosaicFileReady, this, &PipelineRunnerClass::mosaicFileReady);
+    connect(worker, &PipelineWorkerClass::intermediatePreviewReady,
+            this, &PipelineRunnerClass::intermediatePreviewReady);
+    connect(worker, &PipelineWorkerClass::imageLayersReady, this,
+            [this](const QVector<ImageLayer>& layers, const QRectF& bounds) {
+                if (!imageLayersInvalidated)
+                    emit imageLayersReady(layers, bounds);
+            }, Qt::QueuedConnection);
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
+    connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
     // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
     connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name) {
         running = false;
@@ -124,8 +132,10 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
         emit statusChanged(tr("Calcul du pipeline terminé avec succès."));
         // Émission de l'image finale pour basculer automatiquement en mode Export sur le canevas.
         if (!previewImage.isNull()) emit mosaicReady(previewImage);
+        emit runSucceeded();
         emit runFinished();
     } else {
+        emit imageLayersReady({}, {});
         emit stepChanged(0, tr("Erreur"));
         emit statusChanged(tr("Erreur lors de l'exécution : %1").arg(errorText));
         emit runFinished();
@@ -133,8 +143,13 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
     cleanUpThread();
 }
 
+void PipelineRunnerClass::invalidateImageLayers() {
+    imageLayersInvalidated = true;
+    emit imageLayersReady({}, {});
+}
+
 void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
-    if (running) {
+    if (isBusy()) {
         emit statusChanged(tr("Une exécution du pipeline est déjà en cours."));
         return;
     }
@@ -143,6 +158,7 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     progress = 0;
     running = true;
     paused = false;
+    imageLayersInvalidated = false;
 
     cleanUpThread();
 
@@ -161,6 +177,34 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
         worker->runPipeline(script, startStep, true, isResume);
     });
 
+    emit runScheduled();
+    workerThread->start();
+}
+
+void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
+    if (isBusy()) return;
+    cleanUpThread();
+    scriptJson = scriptJsonText;
+    startFromStepName.clear();
+    loadingSavedResults = true;
+    imageLayersInvalidated = false;
+    paused = false;
+    emit pausedStateChanged(false);
+    workerThread = new QThread(this);
+    worker = new PipelineWorkerClass();
+    worker->moveToThread(workerThread);
+    setupProgressConnections();
+    setupStateConnections();
+    connect(worker, &PipelineWorkerClass::savedResultsLoaded, this,
+            [this](bool success, bool complete, const QString& error, int restoredSteps) {
+        loadingSavedResults = false;
+        cleanUpThread();
+        emit savedResultsLoaded(success, complete, error, restoredSteps);
+    });
+    connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
+        worker->loadSavedResults(scriptJsonText);
+    });
+    emit statusChanged(tr("Chargement des résultats enregistrés sans recalcul…"));
     workerThread->start();
 }
 
@@ -181,8 +225,8 @@ void PipelineRunnerClass::resumeRun() {
 
 void PipelineRunnerClass::cancelRun() {
     // Interrompt d'urgence le calcul en cours.
-    if (!running && !paused) return;
-    if (worker && running) {
+    if (!running && !paused && !loadingSavedResults) return;
+    if (worker && (running || loadingSavedResults)) {
         emit statusChanged(tr("Interruption du calcul en cours..."));
         worker->requestCancel();
     } else if (paused) {

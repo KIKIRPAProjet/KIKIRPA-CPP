@@ -12,6 +12,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/types.hpp>
 
+#include <QLineF>
 #include <QPointF>
 #include <QPolygonF>
 #include <QRectF>
@@ -57,6 +58,15 @@ DataNs::PairMatches makePair(int idA, int idB, int pointCount) {
 nlohmann::json phaseCorrelationResult(const char *state) {
     return {{"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", state}, {"ncc", 0.9}}}},
             {"failures", {{{"idA", 0}, {"idB", 2}, {"reason", "tiles have different sizes"}}}}};
+}
+
+// Longueur totale des coutures : un tronçon tracé deux fois (aller-retour) la double.
+double seamLength(const SeamLines &seams) {
+    double length = 0.0;
+    for (const QPolygonF &line : seams.lines)
+        for (int index = 1; index < line.size(); ++index)
+            length += QLineF(line.at(index - 1), line.at(index)).length();
+    return length;
 }
 
 TEST(PipelineResultsTest, ReliablePairCarriesPointsSizesAndResidual) {
@@ -186,6 +196,40 @@ TEST(PipelineResultsTest, SeamLinesFollowOnlyTheBoundaryBetweenTiles) {
     EXPECT_GT(extent.bottom(), 47.0);
 }
 
+// Jonction en T (0 à gauche, 1 en haut à droite, 2 en bas à droite) : chaque couture est tracée une seule fois,
+// sur la limite entre les pixels (x = 10 ou y = 10), sans le demi-pixel de décalage de l'ancien tracé.
+TEST(PipelineResultsTest, SeamLinesTraceEachBoundaryOnceOnPixelEdges) {
+    constexpr int SIDE = 20;
+    constexpr int HALF = 10;
+    constexpr int LAST = SIDE - 1;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {HALF - 1, 0}, {HALF - 1, LAST}, {0, LAST}}}, {{}}},
+        {1, {{{HALF, 0}, {LAST, 0}, {LAST, HALF - 1}, {HALF, HALF - 1}}}, {{}}},
+        {2, {{{HALF, HALF}, {LAST, HALF}, {LAST, LAST}, {HALF, LAST}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(SIDE, SIDE), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    for (const QPolygonF &line : seams.lines)
+        for (const QPointF &point : line)
+            EXPECT_TRUE(point.x() == HALF || point.y() == HALF) << point.x() << ", " << point.y();
+    // Verticale sur toute la hauteur (20) et horizontale sur la moitié droite (10).
+    EXPECT_DOUBLE_EQ(seamLength(seams), SIDE + HALF);
+}
+
+// Frontière en escalier (diagonale) : l'ancien tracé faisait le tour d'une bande de deux pixels, vue comme une couture
+// double. Tracée une fois, elle mesure entre la diagonale (~1,41 × SIDE) et l'escalier (2 × SIDE).
+TEST(PipelineResultsTest, DiagonalSeamIsNotTracedTwice) {
+    constexpr int SIDE = 100;
+    constexpr int LAST = SIDE - 1;
+    constexpr double STAIRCASE_LENGTH = 2.0 * SIDE;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {LAST, LAST}, {0, LAST}}}, {{}}},
+        {1, {{{1, 0}, {LAST, 0}, {LAST, LAST - 1}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(SIDE, SIDE), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    EXPECT_GT(seamLength(seams), SIDE);
+    EXPECT_LE(seamLength(seams), STAIRCASE_LENGTH);
+}
+
 // Toutes les tuiles, avec leur case de grille : la vue Alignement les place toutes.
 TEST(PipelineResultsTest, ResultTilesKeepIdsSizesAndGridCells) {
     DataNs::TileList tiles = makeTiles();
@@ -197,6 +241,42 @@ TEST(PipelineResultsTest, ResultTilesKeepIdsSizesAndGridCells) {
     EXPECT_EQ(resultTiles.at(2).column, 0);
     EXPECT_EQ(resultTiles.at(2).size, QSize(TILE_WIDTH, TILE_HEIGHT));
     EXPECT_EQ(resultTiles.at(2).name, QStringLiteral("photo_2"));
+}
+
+// Les positions absolues et territoires sont ramenés dans le repère de l'aperçu, trous compris.
+TEST(PipelineResultsTest, AttachMosaicPositionsAndTerritoriesMapsTilesToPreviewFrame) {
+    constexpr double PREVIEW_SCALE = 0.5;
+    constexpr double NEGATIVE_X = -100.0;
+    constexpr double POSITIVE_X = 220.0;
+    constexpr double POSITIVE_Y = 40.0;
+    constexpr int OUTER_SIZE = 200;
+    constexpr int HOLE_MIN = 60;
+    constexpr int HOLE_MAX = 140;
+    constexpr double INSIDE_X = 20.0;
+    constexpr double HOLE_CENTER_X = 50.0;
+
+    auto resultTiles = FrontendNs::buildResultTiles(makeTiles());
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {NEGATIVE_X, 0.0}, 0.0},
+        {1, {POSITIVE_X, POSITIVE_Y}, 0.0},
+        {2, {0.0, 0.0}, 0.0},
+    };
+    FrontendNs::attachMosaicPositions(resultTiles, positions, PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(0).mosaicRect.left(), 0.0);
+    EXPECT_DOUBLE_EQ(resultTiles.at(0).mosaicRect.width(), TILE_WIDTH * PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(1).mosaicRect.left(), (POSITIVE_X - NEGATIVE_X) * PREVIEW_SCALE);
+    EXPECT_DOUBLE_EQ(resultTiles.at(1).mosaicRect.top(), POSITIVE_Y * PREVIEW_SCALE);
+
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0,
+         {{{0, 0}, {OUTER_SIZE, 0}, {OUTER_SIZE, OUTER_SIZE}, {0, OUTER_SIZE}}},
+         {{{{HOLE_MIN, HOLE_MIN}, {HOLE_MAX, HOLE_MIN}, {HOLE_MAX, HOLE_MAX}, {HOLE_MIN, HOLE_MAX}}}}}};
+    FrontendNs::attachTileTerritories(resultTiles, territories, PREVIEW_SCALE);
+    EXPECT_TRUE(resultTiles.at(0).hasTerritory);
+    EXPECT_TRUE(resultTiles.at(0).territoryClip.contains(QPointF(INSIDE_X, INSIDE_X)));
+    EXPECT_FALSE(resultTiles.at(0).territoryClip.contains(QPointF(HOLE_CENTER_X, HOLE_CENTER_X)));
+    EXPECT_TRUE(resultTiles.at(1).hasTerritory);
+    EXPECT_TRUE(resultTiles.at(1).territoryClip.isEmpty());
 }
 
 // La zone estimée par overlap-estimation est recopiée dans la paire, même en échec : on voit où elle a été cherchée.

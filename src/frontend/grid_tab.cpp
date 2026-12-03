@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <system_error>
 #include <vector>
+#include <QFileDialog>
 #include <QLocale>
 #include <QMessageBox>
 #include <QVBoxLayout>
@@ -84,18 +85,22 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
 }
 
 /**
- * Construit les boutons d'action sur la tuile sélectionnée (pivoter, retourner, case vide).
+ * Construit les boutons d'action sur la tuile sélectionnée (ajout, retrait, case vide).
  */
 void GridTab::createTileActions(QVBoxLayout *layout)
 {
-    auto *tileActions = new QHBoxLayout;
-    m_rotateTileButton = FrontendUtils::makeButton(tr("Pivoter 90°"), m_gridTabPage);
-    m_flipTileButton = FrontendUtils::makeButton(tr("Retourner"), m_gridTabPage);
-    tileActions->addWidget(m_rotateTileButton);
-    tileActions->addWidget(m_flipTileButton);
-    layout->addLayout(tileActions);
-
-    m_emptyCellButton = FrontendUtils::makeButton(tr("Marquer une case vide"), m_gridTabPage);
+    m_importFolderButton = FrontendUtils::makeButton(tr("Importer un dossier de tuiles…"), m_gridTabPage);
+    m_importFolderButton->setToolTip(tr("Ajoute à la grille toutes les tuiles d'un dossier (Ctrl+I)"));
+    layout->addWidget(m_importFolderButton);
+    auto *tileEditLayout = new QHBoxLayout;
+    m_addTileButton = FrontendUtils::makeButton(tr("Ajouter tuile…"), m_gridTabPage);
+    m_removeTileButton = FrontendUtils::makeButton(tr("Supprimer tuile"), m_gridTabPage);
+    tileEditLayout->addWidget(m_addTileButton);
+    tileEditLayout->addWidget(m_removeTileButton);
+    layout->addLayout(tileEditLayout);
+    m_emptyCellButton = FrontendUtils::makeButton(tr("Cases vides non prises en charge"), m_gridTabPage);
+    m_emptyCellButton->setEnabled(false);
+    m_emptyCellButton->setToolTip(tr("Le calcul exige une tuile dans chaque case."));
     layout->addWidget(m_emptyCellButton);
 }
 
@@ -114,6 +119,11 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
+
+    m_emptyCellsLabel = new QLabel(m_gridTabPage);
+    m_emptyCellsLabel->setWordWrap(true);
+    m_emptyCellsLabel->setStyleSheet(QStringLiteral("color:#e0a850;"));
+    layout->addWidget(m_emptyCellsLabel);
     layout->addWidget(m_validateGridButton);
 }
 
@@ -231,6 +241,7 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
 
     auto *dimensions = new QFormLayout;
+    dimensions->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_gridRowsSpin = new QSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
@@ -254,6 +265,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *captureGroup = new QGroupBox(tr("Prise de vue"), parent);
     auto *groupLayout = new QVBoxLayout(captureGroup);
     auto *captureForm = new QFormLayout;
+    captureForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
     m_horizontalOverlapSpin = new QSpinBox(captureGroup);
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
@@ -282,6 +294,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *advancedWidget = new QWidget(captureGroup);
     advancedWidget->setVisible(false);
     auto *advancedForm = new QFormLayout(advancedWidget);
+    advancedForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
     advancedForm->setContentsMargins(0, 4, 0, 0);
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
@@ -330,10 +343,28 @@ void GridTab::setupConnections()
             [this](double value) { m_projectGrid->setUncertaintyMargin(value); });
 
     // Actions sur la tuile et la grille
-    connect(m_rotateTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::rotateSelectedTile);
-    connect(m_flipTileButton, &QPushButton::clicked,
-            m_projectGrid, &ProjectGrid::flipSelectedTile);
+    connect(m_importFolderButton, &QPushButton::clicked, this, [this]() { m_mainWindow->chooseTilesDirectory(); });
+    // Ajouter, remplacer ou retirer une tuile efface toutes les corrections manuelles (onglet Paire) :
+    // on prévient quand il y en a.
+    const auto keepsCorrections = [this](const QString &title) {
+        const qulonglong count = m_projectGrid->state().pipelineChoices.manualCorrections.size();
+        return count == 0 || QMessageBox::question(this, title,
+                   tr("Les %1 correction(s) manuelle(s) de paires seront effacées. Continuer ?").arg(count))
+                   == QMessageBox::Yes;
+    };
+    connect(m_addTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Choisir une tuile pour la case"), QString(), tr("Images TIFF (*.tif *.tiff)"));
+        if (!path.isEmpty() && keepsCorrections(tr("Ajouter la tuile")))
+            m_projectGrid->addTileToSelectedCell(path);
+    });
+    // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
+    connect(m_removeTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
+        if (QMessageBox::question(this, tr("Supprimer la tuile"),
+                                  tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes
+                && keepsCorrections(tr("Supprimer la tuile")))
+            m_projectGrid->removeSelectedTile();
+    });
     connect(m_emptyCellButton, &QPushButton::clicked,
             m_projectGrid, &ProjectGrid::toggleSelectedCellEmpty);
     connect(m_importReferenceButton, &QPushButton::clicked, this,
@@ -359,7 +390,9 @@ void GridTab::setupConnections()
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
-        [this](int first, int second) { m_projectGrid->swapGridTiles(first, second); });
+        [this](int first, int second) { m_projectGrid->swapGridTiles(first, second); },
+        [this](int) { if (m_addTileButton->isEnabled()) m_addTileButton->click(); },     // double-clic sur une case
+        [this]() { if (m_removeTileButton->isEnabled()) m_removeTileButton->click(); }); // touche Suppr
 }
 
 /**
@@ -399,6 +432,12 @@ void GridTab::updateSummary(const ProjectGrid::State &gridState)
     m_gridSummaryLabel->setText(tr("%1 tuile(s) active(s) · %2 lignes × %3 colonnes%4")
                 .arg(activeTiles).arg(gridState.gridRows).arg(gridState.gridColumns).arg(validationStatus));
 
+    // Le backend exige une tuile par case : validation bloquée tant qu'il reste des cases vides.
+    const int emptyCells = gridState.gridRows * gridState.gridColumns - activeTiles;
+    m_validateGridButton->setEnabled(emptyCells == 0);
+    m_emptyCellsLabel->setVisible(emptyCells > 0);
+    m_emptyCellsLabel->setText(ProjectGrid::emptyCellsMessage(emptyCells));
+
     updateSelectionLabel(gridState);
     updateReferenceLabel(gridState);
 }
@@ -421,17 +460,19 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
             tile.empty ? tr("Case sélectionnée : %1 (vide)").arg(label)
                        : tr("Case sélectionnée : %1").arg(label));
     } else {
-        const QString state = tile.empty ? tr("vide")
-                                         : (tile.flipped ? tr("retournée") : tr("normale"));
+        const QString fileName = QFileInfo(tile.path).fileName();
         m_selectedGridTileLabel->setText(
-            tr("Sélection : %1 · %2 · %3° · %4")
-                .arg(label, QFileInfo(tile.path).fileName())
-                .arg(tile.rotation)
-                .arg(state));
+            tile.empty ? tr("Sélection : %1 · %2 (vide)").arg(label,fileName)
+            :tr("Sélection : %1 · %2").arg(label, fileName));
     }
 
-    const bool canRestore = hasSelection && tile.empty;
-    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Marquer une case vide"));
+    const bool canRestore = hasSelection && tile.empty && !tile.path.isEmpty();
+    m_emptyCellButton->setEnabled(canRestore);
+    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Cases vides non prises en charge"));
+    m_emptyCellButton->setToolTip(canRestore ? tr("Restaurer cette tuile dans la grille.")
+                                             : tr("Le calcul exige une tuile dans chaque case."));
+    m_addTileButton->setEnabled(selected >= 0 && selected < gridState.gridRows * gridState.gridColumns);
+    m_removeTileButton->setEnabled(hasSelection && (!tile.path.isEmpty() || tile.empty));
 }
 
 /**

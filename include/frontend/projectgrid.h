@@ -14,8 +14,6 @@ class QImage;
 struct GridTile
 {
     QString path;
-    int rotation = 0;
-    bool flipped = false;
     bool empty = false;
 };
 
@@ -62,6 +60,10 @@ public:
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
     void validateGrid();
+    // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
+    void invalidateGrid();
+    // Explique pourquoi une grille avec des cases vides ne peut pas être validée.
+    static QString emptyCellsMessage(int emptyCells);
     void swapGridTiles(int first, int second);
     void setSelectedGridCell(int cell);
     void setGridRows(int rows);
@@ -73,9 +75,9 @@ public:
     void setAutomaticUncertainty(bool automatic);
     void setUncertaintyMargin(double margin);
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
-    void rotateSelectedTile();
-    void flipSelectedTile();
     void toggleSelectedCellEmpty();
+    void addTileToSelectedCell(const QString &path);
+    void removeSelectedTile();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
@@ -85,6 +87,7 @@ public:
     bool isGeneratingPyramids() const;
 
 signals:
+    void pipelineChoicesChanged();
     void gridUpdated();
     // Émis quand la tâche de fond des pyramides démarre et quand elle se termine, pour que l'interface sache
     // rafraîchir ce qui dépend de l'état du cache.

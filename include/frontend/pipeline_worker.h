@@ -1,14 +1,17 @@
 // include/frontend/pipeline_worker.h
 #pragma once
 
+#include "image_layer.h"
 #include "pipeline_results.h"
 
 #include <QImage>
 #include <QObject>
 #include <QString>
 #include <QMutex>
+#include <QVector>
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -30,6 +33,8 @@ class PipelineWorkerClass : public QObject {
     public slots:
         // Construit et lance le pipeline à partir du script JSON fourni.
         void runPipeline(const QString& scriptJsonText, const QString& startFromStep = QString(), bool skipCompletedSteps = true, bool isResume = false);
+        // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
+        void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
         // Demande l'arrêt d'urgence du pipeline en cours.
         void requestCancel();
@@ -42,10 +47,15 @@ class PipelineWorkerClass : public QObject {
         void logMessageReceived(const QString& message, const QString& severity);
         void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
+        void intermediatePreviewReady(const QImage& previewImage);
+        void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void pipelineCancelled();
         void mosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
         void resultsReady(const PipelineResults& results);
+        void savedPreviewReady(const QImage& image);
+        // restoredSteps : longueur du préfixe de checkpoints relu sans erreur.
+        void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
 
     private:
         // Parse et valide la configuration avant exécution.
@@ -53,10 +63,13 @@ class PipelineWorkerClass : public QObject {
         void handleLogMessage(const QString& message, int totalSteps);
         // Analyse l'état de sortie de run() et émet le signal approprié.
         void processExecutionResult(bool success, const std::string& executionError);
+        QVector<ImageLayer> collectImageLayers(QRectF& bounds);
         // Construit l'image d'aperçu à partir des données du DataStore.
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        std::size_t restoreResults();
+        void publishRestoredResults();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;

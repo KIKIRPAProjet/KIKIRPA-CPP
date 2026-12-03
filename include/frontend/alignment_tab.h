@@ -39,7 +39,8 @@ signals:
     void manualOffsetApplied(int pairIndex, double dx, double dy);
     void manualPointsUpdated(int pairIndex, const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
     void manualPointsCleared(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, bool hadManualBefore);
-    void manualPairEditReverted(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair, bool hadManualBefore);
+    void manualPairEditReverted(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                const std::vector<FrontendNs::ManualCorrection> &correctionsBefore);
     void relaunchWithCorrectionsRequested();
 
 private:
@@ -87,6 +88,7 @@ private:
     QPushButton *m_relaunchButton = nullptr;
 
     FrontendUtils::PairAlignmentInfo m_editingBackupPair;
+    std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
     bool m_hadManualCorrectionBefore = false;
     bool m_modifiedDuringSession = false;
     int m_lastSyncedPointCount = 0;
