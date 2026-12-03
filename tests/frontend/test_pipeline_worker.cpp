@@ -523,16 +523,43 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
 
-    bool validationRequested = false;
-    QTimer::singleShot(0, &window, [&validationRequested]() {
-        if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-            validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
-            dialog->reject();
-        }
-    });
-    recalculate->click();
-    QApplication::processEvents();
-    EXPECT_TRUE(validationRequested);
+    const auto recalculateRequestsValidation = [&]() {
+        bool validationRequested = false;
+        QTimer::singleShot(0, &window, [&validationRequested]() {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
+                dialog->reject();
+            }
+        });
+        recalculate->click();
+        QApplication::processEvents();
+        return validationRequested;
+    };
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    ASSERT_NE(runner, nullptr);
+    // Un échec émet runFinished sans runSucceeded ; un arrêt émet runCancelled.
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runFinished();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runCancelled();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    QImage newPreview(8, 8, QImage::Format_RGB32);
+    newPreview.fill(Qt::black);
+    emit runner->mosaicReady(newPreview);
+    emit runner->runSucceeded();
+    emit runner->runFinished();
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
 }
 
 // Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.

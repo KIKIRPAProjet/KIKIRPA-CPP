@@ -327,8 +327,10 @@ void MainWindow::setupPipelineConnections()
         });
         if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
             appliedManualCorrections = choices.manualCorrections;
-            refreshManualCorrectionState();
         }
+        if (hasFinalMosaic)
+            resultsNeedRecalculation = false;
+        refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::removeCancelRunButton);
@@ -757,7 +759,7 @@ void MainWindow::relaunchFromManualCorrections()
 {
     const FrontendNs::PipelineChoices &choices = projectGrid->state().pipelineChoices;
     if (choices.manualCorrections.empty()) {
-        if (pipelineResultsStale || !appliedManualCorrections.empty())
+        if (resultsNeedRecalculation || !appliedManualCorrections.empty())
             requestRun(1);
         return;
     }
@@ -833,7 +835,7 @@ void MainWindow::refreshManualCorrectionState()
         if (AlignmentTab *alignTab = right->alignmentTab()) {
             const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
             alignTab->setManualCorrectionState(static_cast<int>(corrections.size()),
-                                               pipelineResultsStale || corrections != appliedManualCorrections);
+                                               resultsNeedRecalculation || corrections != appliedManualCorrections);
         }
     }
 }
@@ -908,6 +910,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 void MainWindow::markPipelineResultsStale()
 {
     pipelineResultsStale = true;
+    resultsNeedRecalculation = true;
     hasSeamResults = false;
     hasFinalMosaic = false;
     continuingFromValidatedCheckpoint = false;
@@ -962,6 +965,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     switchingProject = true;
     appliedManualCorrections.clear();
     pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
@@ -1098,6 +1102,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     switchingProject = true;
     appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();

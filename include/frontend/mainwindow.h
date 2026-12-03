@@ -102,6 +102,8 @@ private:
     bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
+    bool resultsNeedRecalculation = false;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
