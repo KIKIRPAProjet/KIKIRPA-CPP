@@ -633,6 +633,10 @@ void MainWindow::selectNextDubiousPair()
 //une fois une paire validée, mise à jour du status
 void MainWindow::validatePair(int pairIndex)
 {
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Attendez la fin du calcul ou du chargement avant de valider une paire."));
+        return;
+    }
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
     const FrontendUtils::PairAlignmentInfo beforePair = m_pairs.at(pairIndex);
@@ -2338,10 +2342,12 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
                                              const QVector<QPointF> &pointsInB,
                                              const std::optional<QPointF> &pendingPointInA)
 {
-    if (m_restoringUndoState || !m_projectUndoStack)
+    if (m_restoringUndoState || !m_projectUndoStack || pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
-    if (pointsInA.isEmpty() && pointsInB.isEmpty() && !pendingPointInA.has_value())
-        return;
+    // L'appelant a déjà annulé la saisie : ces valeurs représentent l'état d'origine,
+    // même si tous les points de la version éditée avaient été retirés.
+    const auto originalPair = m_pairs.at(pairIndex);
+    const auto originalCorrections = projectGrid->state().pipelineChoices.manualCorrections;
     const QString label = tr("Annuler le placement de points");
     m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
         label,
@@ -2351,12 +2357,13 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
             updateRedoAction();
             updateStatus(tr("Annulé : %1").arg(label));
         },
-        [this, label]() {
-            if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
-                if (AlignmentTab *alignTab = right->alignmentTab()) {
-                    alignTab->revertCurrentPickingSession();
-                }
-            }
+        [this, pairIndex, originalPair, originalCorrections, label]() {
+            if (pairIndex >= m_pairs.size() || m_pairs.at(pairIndex).tileIndexA != originalPair.tileIndexA
+                || m_pairs.at(pairIndex).tileIndexB != originalPair.tileIndexB)
+                return;
+            if (auto *alignTab = workspaceUI->rightPanel()->alignmentTab())
+                alignTab->cancelPointPickingUi();
+            revertManualPairEdit(pairIndex, originalPair, originalCorrections);
             updateStatus(tr("Rétabli : %1").arg(label));
         }));
 }

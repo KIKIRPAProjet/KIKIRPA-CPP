@@ -28,6 +28,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QEvent>
+#include <QEventLoop>
 #include <QImage>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -108,6 +109,11 @@ protected:
     QUndoStack *projectUndoStack() const { return m_window->m_projectUndoStack; }
     QUndoStack *pickingUndoStack() const { return m_window->m_pickingUndoStack; }
     void setMode(int mode) { m_window->setMode(mode); }
+    void validateFirstPair() { m_window->validatePair(0); }
+    void suppressPipelineFailureDialog(PipelineRunnerClass *runner)
+    {
+        QObject::disconnect(runner, &PipelineRunnerClass::runFailed, m_window.get(), &MainWindow::showPipelineError);
+    }
     void applyGridChange(const QString &label, const std::function<void()> &op)
     {
         m_window->applyGridChange(label, op);
@@ -509,16 +515,42 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     ASSERT_TRUE(canvas()->isPickingPoints());
     ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 
+    setMode(FrontendUtils::kModeGrid);
+    EXPECT_FALSE(canvas()->isPickingPoints());
+    triggerRedo();
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+
+    triggerUndo();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+
     // Termine la saisie auto-enregistrée et vérifie son annulation dans l'historique du projet.
     applyPointsBtn->click();
     QApplication::processEvents();
     EXPECT_FALSE(canvas()->isPickingPoints());
-    EXPECT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 
     triggerUndo();
     EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
-    EXPECT_EQ(pairs().size(), 1);
+    ASSERT_EQ(pairs().size(), 1);
     EXPECT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Dubious);
+    triggerRedo();
+
+    correctBtn->click();
+    ASSERT_EQ(canvas()->pickedPointsInA().size(), 1);
+    undoPointBtn->click();
+    ASSERT_TRUE(canvas()->pickedPointsInA().isEmpty());
+    ASSERT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    cancelPickingBtn->click();
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+
+    triggerUndo();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+    EXPECT_TRUE(canvas()->pickedPointsInA().isEmpty());
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    triggerRedo();
+    EXPECT_FALSE(canvas()->isPickingPoints());
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 }
 
 TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
@@ -614,6 +646,29 @@ TEST_F(UndoRedoTestFixture, SchedulingNewCalculationClearsPreviousResultsHistory
     EXPECT_EQ(projectUndoStack()->count(), 0);
     EXPECT_FALSE(m_window->undoAction()->isEnabled());
     EXPECT_FALSE(m_window->redoAction()->isEnabled());
+}
+
+TEST_F(UndoRedoTestFixture, PairValidationIsBlockedWhileCalculationIsBusy)
+{
+    setupSampleResults();
+    auto *runner = m_window->findChild<PipelineRunnerClass *>();
+    ASSERT_NE(runner, nullptr);
+    suppressPipelineFailureDialog(runner);
+    QEventLoop completion;
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &completion, &QEventLoop::quit);
+    QTimer::singleShot(5000, &completion, &QEventLoop::quit);
+    runner->setScriptJson(QStringLiteral("{ invalid"));
+    runner->startRun();
+    EXPECT_TRUE(runner->isBusy());
+
+    validateFirstPair();
+    EXPECT_EQ(pairs().size(), 1);
+    if (!pairs().isEmpty())
+        EXPECT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Dubious);
+    EXPECT_EQ(projectUndoStack()->count(), 0);
+
+    completion.exec();
+    EXPECT_FALSE(runner->isBusy());
 }
 
 TEST_F(UndoRedoTestFixture, NewProjectClearsUndoHistory)
