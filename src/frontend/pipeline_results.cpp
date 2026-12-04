@@ -49,6 +49,7 @@ namespace FrontendNs {
             std::map<PairKey, PairVerdict> verdicts;
             std::map<PairKey, std::string> failureReasons;
             std::set<PairKey> correctedPairs;   // corrigées à la main (manual-matches)
+            std::map<PairKey, double> rejectedResiduals;   // écartées par absolute-pos : résidu en px
         };
 
         PairKey pairKey(const nlohmann::json &entry) { return {entry.at("idA").get<int>(), entry.at("idB").get<int>()}; }
@@ -84,6 +85,14 @@ namespace FrontendNs {
                 if (hasPairIds(entry)) findings.correctedPairs.insert(pairKey(entry));
         }
 
+        // Paires retirées par absolute-pos (rejectedPairs) : leur mesure contredit les autres, elle n'a pas servi.
+        void readRejectedPairs(const nlohmann::json &result, StepFindings &findings) {
+            if (!result.contains("rejectedPairs") || !result.at("rejectedPairs").is_array()) return;
+            for (const nlohmann::json &entry : result.at("rejectedPairs"))
+                if (hasPairIds(entry) && entry.value("residual", nlohmann::json()).is_number())
+                    findings.rejectedResiduals[pairKey(entry)] = entry.at("residual").get<double>();
+        }
+
         // Rempli en place plutôt que renvoyé : déplacer des std::map peut lever selon la bibliothèque standard (MSVC),
         // ce que bugprone-exception-escape signale.
         void readStepFindings(const std::vector<nlohmann::json> &stepResults, StepFindings &findings) {
@@ -92,6 +101,7 @@ namespace FrontendNs {
                 readVerdicts(result, findings);
                 readFailures(result, findings);
                 readCorrectedPairs(result, findings);
+                readRejectedPairs(result, findings);
             }
         }
 
@@ -161,6 +171,13 @@ namespace FrontendNs {
                 info.status = PairStatus::Validated;
                 info.statusReason = QObject::tr("corrigée à la main");
                 info.intervention = QObject::tr("manuelle (%1 point(s))").arg(info.totalMatches);
+            }
+            // Retirée par le positionnement global, correction comprise : la tuile a été placée sans cette mesure.
+            const auto rejected = findings.rejectedResiduals.find({pairMatches.tileIdA, pairMatches.tileIdB});
+            if (rejected != findings.rejectedResiduals.end()) {
+                info.status = PairStatus::Dubious;
+                info.statusReason = QObject::tr("écartée par le positionnement global : écart de %1 px avec les autres paires")
+                                        .arg(QString::number(rejected->second, 'f', 1).replace('.', ','));
             }
             return info;
         }
@@ -336,7 +353,8 @@ namespace FrontendNs {
             const char *keyword;
             const char *sentence;
         };
-        constexpr std::array<ReasonText, 15> REASON_TEXTS = {{
+        constexpr std::array<ReasonText, 16> REASON_TEXTS = {{
+            {"positionnement global", QT_TRANSLATE_NOOP("PairOperatorText", "Ce décalage contredit celui des autres paires : il a été écarté du placement des tuiles.")},
             {"different sizes", QT_TRANSLATE_NOOP("PairOperatorText", "Les deux tuiles n'ont pas la même taille : elles ne peuvent pas être comparées.")},
             {"cannot read", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux images n'a pas pu être lue.")},
             {"not enough common content", QT_TRANSLATE_NOOP("PairOperatorText", "La zone commune contient trop peu de détails (fond noir, reflets, zone uniforme) ou elle est trop petite.")},

@@ -255,6 +255,10 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
     replaceParameter(stepJson, "railMargin", setup.railMargin);
     replaceParameter(stepJson, "modelPath", IONs::pathToUtf8(setup.lightGlueModelPath));
+  } else if (stepName == "absolute-pos") {
+    // Recouvrements nominaux : ils placent sur la grille les tuiles qu'aucune paire ne relie à la référence.
+    replaceParameter(stepJson, "overlap", setup.overlap);
+    replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
   } else if (stepName == "manual-matches") {
     replaceParameter(stepJson, "corrections", createCorrectionsJson(setup.pipelineChoices.manualCorrections));
   } else if (stepName == "intensity-correction") {

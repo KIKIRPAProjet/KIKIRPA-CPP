@@ -172,6 +172,16 @@ TEST(PipelineResultsTest, AmbiguousVerdictMakesThePairDubious) {
 
 // Sans verdict (step repris d'un checkpoint, SIFT…), peu de points rend la paire douteuse, pas en échec : elle a servi
 // au positionnement.
+// Une paire retirée par absolute-pos (rejectedPairs) est à vérifier, avec son écart, même si l'appariement la jugeait fiable.
+TEST(PipelineResultsTest, PairRejectedByPositioningIsDubious) {
+    const nlohmann::json positioningResult = {{"rejectedPairs", {{{"idA", 0}, {"idB", 1}, {"residual", 200.26}}}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("200,3 px")));
+    EXPECT_TRUE(FrontendNs::describePairForOperator(pairs.at(0)).explanation.contains(QStringLiteral("contredit")));
+}
+
 TEST(PipelineResultsTest, FewPointsWithoutVerdictIsDubiousNotFailed) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, 2)}, {}, {});
     ASSERT_EQ(pairs.size(), 1);
