@@ -42,6 +42,7 @@
 #include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QUndoStack>
 #include <QVBoxLayout>
 
 namespace {
@@ -285,11 +286,16 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
         if (m_canvas)
             m_canvas->undoLastPickedPoint();
     });
-    connect(m_finishPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingUi);
-    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::revertCurrentPickingSession);
+    connect(m_finishPickingButton, &QPushButton::clicked, this, [this]() {
+        if (m_modifiedDuringSession)
+            m_mainWindow->recordCompletedPointPicking(m_currentPairIndex, m_editingBackupPair,
+                                                       m_correctionsBeforeEditing);
+        cancelPointPickingUi();
+    });
+    connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
     if (m_canvas) {
         connect(m_canvas, &ArtworkCanvas::manualPointsChanged, this, &AlignmentTab::refreshPickingUi);
-        connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingUi);
+        connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingByUser);
     }
 }
 
@@ -517,7 +523,8 @@ void AlignmentTab::startInteractiveCorrection()
         }
     }
     m_modifiedDuringSession = false;
-    m_lastSyncedPointCount = static_cast<int>(pointsInA.size());
+    m_syncedPointsInA = pointsInA;
+    m_syncedPointsInB = pointsInB;
     m_actionsBar->setVisible(false);
     m_pickingBar->setVisible(true);
     m_canvas->startPointPicking(pointsInA, pointsInB);
@@ -538,15 +545,16 @@ void AlignmentTab::revertCurrentPickingSession()
 
 void AlignmentTab::refreshPickingUi()
 {
-    if (!m_canvas)
+    if (!m_canvas || !m_canvas->isPickingPoints())
         return;
     const QVector<QPointF> pointsInA = m_canvas->pickedPointsInA();
     const QVector<QPointF> pointsInB = m_canvas->pickedPointsInB();
     const int count = static_cast<int>(qMin(pointsInA.size(), pointsInB.size()));
     const bool pending = m_canvas->hasPendingPointInA();
 
-    if (!pending && count != m_lastSyncedPointCount) {
-        m_lastSyncedPointCount = count;
+    if (pointsInA != m_syncedPointsInA || pointsInB != m_syncedPointsInB) {
+        m_syncedPointsInA = pointsInA;
+        m_syncedPointsInB = pointsInB;
         m_modifiedDuringSession = true;
         if (count > 0)
             emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
@@ -570,13 +578,43 @@ void AlignmentTab::refreshPickingUi()
 void AlignmentTab::cancelPointPickingUi()
 {
     m_modifiedDuringSession = false;
-    m_lastSyncedPointCount = 0;
+    m_syncedPointsInA.clear();
+    m_syncedPointsInB.clear();
     if (m_canvas)
         m_canvas->stopPointPicking();
     if (m_pickingBar)
         m_pickingBar->setVisible(false);
     if (m_actionsBar)
         m_actionsBar->setVisible(true);
+}
+
+void AlignmentTab::cancelPointPickingByUser()
+{
+    if (!m_canvas || !m_canvas->isPickingPoints()) {
+        cancelPointPickingUi();
+        return;
+    }
+    const bool hadEdits = m_modifiedDuringSession
+        || (m_mainWindow && m_mainWindow->m_pickingUndoStack
+            && m_mainWindow->m_pickingUndoStack->count() > 0);
+    const ArtworkCanvas::PointPickingState savedState = m_canvas->pointPickingState();
+    const int pairIndex = m_currentPairIndex;
+    revertCurrentPickingSession();
+    if (hadEdits && m_mainWindow) {
+        m_mainWindow->recordCancelledPointPicking(
+            pairIndex, savedState.pointsInA, savedState.pointsInB, savedState.pendingPointInA);
+    }
+}
+
+void AlignmentTab::resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
+                                               const QVector<QPointF> &pointsInB,
+                                               const std::optional<QPointF> &pendingPointInA)
+{
+    if (m_currentPairIndex < 0 || m_currentPairIndex >= m_pairs.size() || !m_canvas)
+        return;
+    startInteractiveCorrection();
+    if (m_canvas->isPickingPoints())
+        m_canvas->setPointPickingState({pointsInA, pointsInB, pendingPointInA});
 }
 
 // Ouvre une fenêtre permettant à l'opérateur de corriger manuellement le décalage (dx, dy) de la paire sélectionnée.

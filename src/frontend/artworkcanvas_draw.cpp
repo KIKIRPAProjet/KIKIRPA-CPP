@@ -680,18 +680,27 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
                        qBound(0.0, point.y(), static_cast<double>(size.height())));
     };
 
+    const PointPickingState before = pointPickingState();
     if ((!pairOverlayMode || !m_pendingPointInA.has_value()) && placementA.rect.contains(scenePos)) {
         m_pendingPointInA = clampToTile(placementA.unmap(scenePos), currentPair.tileSizeA);
+        const PointPickingState after = pointPickingState();
         emit manualPointsChanged();
         update();
+        if (after != before) {
+            emit pointPickingEdited(tr("Placer un point dans A"), before, after);
+        }
         return true;
     }
     if (m_pendingPointInA.has_value() && placementB.rect.contains(scenePos)) {
         m_manualPointsA.append(*m_pendingPointInA);
         m_manualPointsB.append(clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB));
         m_pendingPointInA.reset();
+        const PointPickingState after = pointPickingState();
         emit manualPointsChanged();
         update();
+        if (after != before) {
+            emit pointPickingEdited(tr("Placer un point dans B"), before, after);
+        }
         return true;
     }
     return false;

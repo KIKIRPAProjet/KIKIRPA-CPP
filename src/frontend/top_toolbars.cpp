@@ -222,6 +222,7 @@ void TopToolbars::updateTitle(const QString &/*projectName*/)
 
 void TopToolbars::setExportVisible(bool visible)
 {
+    m_exportVisible = visible;
     if (m_exportButton) {
         m_exportButton->setVisible(visible);
     }

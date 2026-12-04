@@ -5,6 +5,9 @@
 #include <QString>
 #include <QWidget>
 #include <QVector>
+
+#include <optional>
+
 #include "frontendutils.h"
 
 class MainWindow;
@@ -30,6 +33,9 @@ public:
     void updatePair(const FrontendUtils::PairAlignmentInfo &pair);
     void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges);
     void cancelPointPickingUi();
+    void resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
+                                     const QVector<QPointF> &pointsInB,
+                                     const std::optional<QPointF> &pendingPointInA);
 
 signals:
     void pairSelectionRequested(int pairIndex);
@@ -54,6 +60,7 @@ private:
     void updateDetails(const FrontendUtils::PairAlignmentInfo &pair);
     void selectCurrentRow();
     void startInteractiveCorrection();
+    void cancelPointPickingByUser();
     void revertCurrentPickingSession();
     void refreshPickingUi();
     void showManualAdjustmentDialog();
@@ -91,5 +98,6 @@ private:
     std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
     bool m_hadManualCorrectionBefore = false;
     bool m_modifiedDuringSession = false;
-    int m_lastSyncedPointCount = 0;
+    QVector<QPointF> m_syncedPointsInA;
+    QVector<QPointF> m_syncedPointsInB;
 };

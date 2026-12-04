@@ -320,7 +320,10 @@ void ProjectGrid::setSelectedGridCell(int cell)
 
 void ProjectGrid::setGridRows(int rows)
 {
-    gridState.gridRows = qBound(1, rows, 20);
+    const int bounded = qBound(1, rows, 20);
+    if (bounded == gridState.gridRows)
+        return;
+    gridState.gridRows = bounded;
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
     gridState.selectedGridCell = qMin(gridState.selectedGridCell,
@@ -333,7 +336,10 @@ void ProjectGrid::setGridRows(int rows)
 
 void ProjectGrid::setGridColumns(int columns)
 {
-    gridState.gridColumns = qBound(1, columns, 20);
+    const int bounded = qBound(1, columns, 20);
+    if (bounded == gridState.gridColumns)
+        return;
+    gridState.gridColumns = bounded;
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
     gridState.selectedGridCell = qMin(gridState.selectedGridCell,
@@ -346,7 +352,10 @@ void ProjectGrid::setGridColumns(int columns)
 
 void ProjectGrid::setCaptureOrder(int order)
 {
-    gridState.captureOrder = qBound(0, order, 5);
+    const int bounded = qBound(0, order, 5);
+    if (bounded == gridState.captureOrder)
+        return;
+    gridState.captureOrder = bounded;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
@@ -355,7 +364,11 @@ void ProjectGrid::setCaptureOrder(int order)
 
 void ProjectGrid::setHorizontalOverlap(int overlap)
 {
-    gridState.horizontalOverlap = qBound(0, overlap, 90);
+    const int bounded = qBound(0, overlap, 90);
+    if (bounded == gridState.horizontalOverlap
+        && (!gridState.overlapsLinked || gridState.verticalOverlap == bounded))
+        return;
+    gridState.horizontalOverlap = bounded;
     if (gridState.overlapsLinked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
     gridState.gridValidated = false;
@@ -365,7 +378,11 @@ void ProjectGrid::setHorizontalOverlap(int overlap)
 
 void ProjectGrid::setVerticalOverlap(int overlap)
 {
-    gridState.verticalOverlap = qBound(0, overlap, 90);
+    const int bounded = qBound(0, overlap, 90);
+    if (bounded == gridState.verticalOverlap
+        && (!gridState.overlapsLinked || gridState.horizontalOverlap == bounded))
+        return;
+    gridState.verticalOverlap = bounded;
     if (gridState.overlapsLinked)
         gridState.horizontalOverlap = gridState.verticalOverlap;
     gridState.gridValidated = false;
@@ -375,6 +392,9 @@ void ProjectGrid::setVerticalOverlap(int overlap)
 
 void ProjectGrid::setOverlapsLinked(bool linked)
 {
+    if (gridState.overlapsLinked == linked
+        && (!linked || gridState.verticalOverlap == gridState.horizontalOverlap))
+        return;
     gridState.overlapsLinked = linked;
     if (linked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
@@ -395,6 +415,8 @@ void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
 
 void ProjectGrid::setAutomaticUncertainty(bool automatic)
 {
+    if (gridState.automaticUncertainty == automatic)
+        return;
     gridState.automaticUncertainty = automatic;
     gridState.gridValidated = false;
     emit gridUpdated();
@@ -403,6 +425,8 @@ void ProjectGrid::setAutomaticUncertainty(bool automatic)
 
 void ProjectGrid::setUncertaintyMargin(double margin)
 {
+    if (qFuzzyCompare(1.0 + margin, 1.0 + gridState.uncertaintyMargin))
+        return;
     gridState.uncertaintyMargin = margin;
     gridState.gridValidated = false;
     emit gridUpdated();

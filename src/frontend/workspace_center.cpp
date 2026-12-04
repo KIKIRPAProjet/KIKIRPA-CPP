@@ -61,11 +61,7 @@ void WorkspaceCenter::createProjectMode()
         }
         if (newName == m_mainWindow->projectName)
             return;
-        m_mainWindow->projectName = newName;
-        m_mainWindow->markProjectModified();
-        m_mainWindow->refreshProjectInfo();
-        m_mainWindow->updateStatus(
-            tr("Projet renommé : %1").arg(m_mainWindow->projectName));
+        m_mainWindow->renameProject(newName);
         renameProject->setEnabled(false);
     };
 
@@ -168,7 +164,6 @@ void WorkspaceCenter::createCanvasAndControls()
     });
     connect(overviewBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvas->isPickingPoints()) {
-            m_canvas->stopPointPicking();
             emit m_canvas->pointPickingCancelled();
         }
         m_canvas->setPairOverlayMode(false);
@@ -209,9 +204,20 @@ void WorkspaceCenter::createCanvasAndControls()
     });
 }
 
+void WorkspaceCenter::setProjectNameText(const QString &projectName)
+{
+    m_lastSyncedProjectName = projectName;
+    if (!m_projectNameEdit)
+        return;
+    const QSignalBlocker blocker(m_projectNameEdit);
+    m_projectNameEdit->setText(projectName);
+}
+
 void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
 {
-    m_projectNameEdit->setText(projectName);
+    if (m_lastSyncedProjectName != projectName) {
+        setProjectNameText(projectName);
+    }
 
     m_projectFolderLabel->setText(gridState.tileDirectory.isEmpty()
             ? tr("Dossier sélectionné : aucun dossier")

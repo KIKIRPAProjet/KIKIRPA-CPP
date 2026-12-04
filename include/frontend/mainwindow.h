@@ -2,15 +2,24 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
+#include <optional>
+
+#include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "pipeline_results.h"
 #include "project_setup_model.h"
 
+class QAction;
 class QCloseEvent;
 class QKeyEvent;
+class QUndoGroup;
+class QUndoStack;
 class QWidget;
 class ProjectGrid;
 class PipelineRunnerClass;
@@ -27,10 +36,14 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override = default;
 
+    QAction *undoAction() const { return m_undoAction; }
+    QAction *redoAction() const { return m_redoAction; }
+
 public slots:
     void updateProgress(const QString &stepName, int percentage);
 
 private:
+    friend class UndoRedoTestFixture;
     friend class WorkspaceUI;
     friend class GridTab;
     friend class AssemblyTab;
@@ -97,6 +110,44 @@ private:
     bool confirmDiscardUnsavedChanges();
     void markProjectModified();
     void refreshWindowTitle();
+    struct PipelineViewSnapshot
+    {
+        QVector<FrontendUtils::PairAlignmentInfo> pairs;
+        int currentPairIndex = 0;
+        SeamLines seams;
+        QVector<ResultTile> resultTiles;
+        ArtworkCanvas::MosaicCropState cropState;
+        QImage originalMosaicPreview;
+        QString mosaicFilePath;
+        bool pipelineResultsStale = false;
+        bool exportVisible = false;
+        bool resultsNeedRecalculation = false;
+        std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
+    };
+
+    PipelineViewSnapshot capturePipelineViewSnapshot() const;
+    void restoreProjectSnapshot(const ProjectGrid::State &gridState,
+                                const PipelineViewSnapshot &results,
+                                const QString &statusMessage);
+    void applyGridChange(const QString &description, const std::function<void()> &operation);
+    void renameProject(const QString &newName);
+    void applyLayerVisibilityChange(const QString &description, bool seamVisible,
+                                    bool alignmentErrorVisible);
+    void recordCompletedPointPicking(int pairIndex, const FrontendUtils::PairAlignmentInfo &beforePair,
+                                     const std::vector<FrontendNs::ManualCorrection> &beforeCorrections);
+    void recordCancelledPointPicking(int pairIndex, const QVector<QPointF> &pointsInA,
+                                     const QVector<QPointF> &pointsInB,
+                                     const std::optional<QPointF> &pendingPointInA);
+    void resumePointPicking(int pairIndex, const QVector<QPointF> &pointsInA,
+                            const QVector<QPointF> &pointsInB,
+                            const std::optional<QPointF> &pendingPointInA);
+    void updateActiveUndoStack();
+    void updateRedoAction();
+    QUndoStack *redoStack() const;
+    void clearUndoHistory();
+    void setupUndoConnections();
+
+    bool m_restoringUndoState = false;
     bool projectModified = false;
     // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
     bool unsavedChangesDiscarded = false;
@@ -151,6 +202,12 @@ private:
     PipelineRunnerClass *pipelineRunner = nullptr;
     WorkspaceUI *workspaceUI = nullptr;
     MenuBarManager *menuBarManager = nullptr;
+    QUndoGroup *m_undoGroup = nullptr;
+    QUndoStack *m_projectUndoStack = nullptr;
+    QUndoStack *m_pickingUndoStack = nullptr;
+    QAction *m_undoAction = nullptr;
+    QAction *m_redoAction = nullptr;
+    bool m_redoPickingCancellation = false;
     QString projectName = QStringLiteral("Polyptik");
     QString projectPath;
     // Nom du cache du projet sous <travail>/.cache (IONs::newProjectCacheKey), tiré à la création puis enregistré.

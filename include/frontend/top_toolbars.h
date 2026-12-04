@@ -23,6 +23,7 @@ public:
     void updateDubiousState(int dubiousCount);
     // Affiche ou masque le bouton d'exportation de la mosaïque finale selon sa disponibilité.
     void setExportVisible(bool visible);
+    bool isExportVisible() const { return m_exportVisible; }
     // Synchronise le bouton avec la visibilité des paramètres.
     void setParametersState(bool available, bool visible);
 
@@ -54,6 +55,7 @@ private:
     QPushButton *m_runButton = nullptr;
     QPushButton *m_stopButton = nullptr;
     QPushButton *m_exportButton = nullptr;
+    bool m_exportVisible = false;
     QPushButton* m_parametersButton = nullptr;
     QGridLayout* m_toolbarLayout = nullptr;
 };

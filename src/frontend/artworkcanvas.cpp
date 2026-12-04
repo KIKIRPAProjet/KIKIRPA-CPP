@@ -337,6 +337,7 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
         const QRect displayedImageRect = mosaicDisplayedRect();
         if (displayedImageRect.contains(scenePos)) {
+            m_cropStateAtPress = mosaicCropState();
             m_cropDragStart = scenePos;
             m_cropRectAtDragStart = m_cropSelectionRect;
             m_activeHandle = hitTestCropHandle(scenePos);
@@ -626,6 +627,10 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
         if (m_cropSelectionRect.width() < 15 || m_cropSelectionRect.height() < 15) {
             m_cropSelectionRect = QRect();
         }
+        const MosaicCropState after = mosaicCropState();
+        if (after != m_cropStateAtPress) {
+            emit cropStateEdited(tr("Sélection de recadrage"), m_cropStateAtPress, after);
+        }
         update();
         event->accept();
         return;
@@ -678,8 +683,8 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     }
     if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
         if (m_pickingPoints) {
-            stopPointPicking();
             emit pointPickingCancelled();
+            stopPointPicking();
             event->accept();
             return;
         }
@@ -870,20 +875,26 @@ void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
     m_manualPointsB = initialPointsB.mid(0, count);
     setPairOverlayMode(false);
     setPairIsolated(true);
+    emit pointPickingStarted();
     emit manualPointsChanged();
     update();
 }
 
 void ArtworkCanvas::undoLastPickedPoint()
 {
+    const PointPickingState before = pointPickingState();
     if (m_pendingPointInA.has_value()) {
         m_pendingPointInA.reset();
     } else if (!m_manualPointsA.isEmpty() && !m_manualPointsB.isEmpty()) {
         m_manualPointsA.removeLast();
         m_manualPointsB.removeLast();
     }
+    const PointPickingState after = pointPickingState();
     emit manualPointsChanged();
     update();
+    if (after != before) {
+        emit pointPickingEdited(tr("Retirer un point"), before, after);
+    }
 }
 
 void ArtworkCanvas::stopPointPicking()
@@ -897,10 +908,26 @@ void ArtworkCanvas::stopPointPicking()
     m_manualPointsA.clear();
     m_manualPointsB.clear();
     unsetCursor();
+    emit pointPickingStopped();
+    update();
+}
+
+ArtworkCanvas::PointPickingState ArtworkCanvas::pointPickingState() const
+{
+    return {m_manualPointsA, m_manualPointsB, m_pendingPointInA};
+}
+
+void ArtworkCanvas::setPointPickingState(const PointPickingState &state)
+{
+    m_manualPointsA = state.pointsInA;
+    m_manualPointsB = state.pointsInB;
+    m_pendingPointInA = state.pendingPointInA;
+    emit manualPointsChanged();
     update();
 }
 
 void ArtworkCanvas::setMosaicPreview(const QImage &image) {
+    ++m_mosaicRevision;
     m_mosaicPreview = image;
     m_originalMosaicPreview = image;
     m_isCropped = false;
@@ -935,6 +962,33 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
         update();
     else
         fitToWindow();
+}
+
+ArtworkCanvas::MosaicCropState ArtworkCanvas::mosaicCropState() const
+{
+    return {m_mosaicPreview, m_isCropped, m_cropNormalizedRect, m_cropSelectionRect, m_mosaicRevision};
+}
+
+void ArtworkCanvas::setMosaicCropState(const MosaicCropState &state)
+{
+    if (state.revision != m_mosaicRevision)
+        return;
+    m_mosaicPreview = state.mosaicPreview;
+    m_isCropped = state.isCropped;
+    m_cropNormalizedRect = state.cropNormalizedRect;
+    m_cropSelectionRect = state.cropSelectionRect;
+    update();
+}
+
+void ArtworkCanvas::restoreMosaicPreview(const QImage &original, const MosaicCropState &cropState)
+{
+    m_originalMosaicPreview = original;
+    m_mosaicPreview = cropState.mosaicPreview;
+    m_isCropped = cropState.isCropped;
+    m_cropNormalizedRect = cropState.cropNormalizedRect;
+    m_cropSelectionRect = cropState.cropSelectionRect;
+    m_mosaicRevision = cropState.revision;
+    update();
 }
 
 QRect ArtworkCanvas::mosaicDisplayedRect() const
@@ -1013,6 +1067,8 @@ void ArtworkCanvas::applyCrop()
     const QRect displayedImageRect = mosaicDisplayedRect();
     if (displayedImageRect.isEmpty()) return;
 
+    const MosaicCropState before = mosaicCropState();
+
     // Coordonnées relatives [0..1] par rapport à l'image actuellement affichée.
     const double relativeX = static_cast<double>(m_cropSelectionRect.left() - displayedImageRect.left()) / displayedImageRect.width();
     const double relativeY = static_cast<double>(m_cropSelectionRect.top() - displayedImageRect.top()) / displayedImageRect.height();
@@ -1046,23 +1102,37 @@ void ArtworkCanvas::applyCrop()
     m_mosaicPreview = m_mosaicPreview.copy(pixelX, pixelY, pixelWidth, pixelHeight);
     m_isCropped = true;
     m_cropSelectionRect = QRect();
+    const MosaicCropState after = mosaicCropState();
     update();
+    if (after != before) {
+        emit cropStateEdited(tr("Valider le recadrage"), before, after);
+    }
 }
 
 void ArtworkCanvas::cancelCropSelection()
 {
+    const MosaicCropState before = mosaicCropState();
     m_cropSelectionRect = QRect();
     m_isCropping = false;
+    const MosaicCropState after = mosaicCropState();
     update();
+    if (after != before) {
+        emit cropStateEdited(tr("Effacer la sélection de recadrage"), before, after);
+    }
 }
 
 void ArtworkCanvas::resetCrop()
 {
     if (!m_originalMosaicPreview.isNull()) {
+        const MosaicCropState before = mosaicCropState();
         m_mosaicPreview = m_originalMosaicPreview;
         m_isCropped = false;
         m_cropNormalizedRect = QRectF(0, 0, 1, 1);
         m_cropSelectionRect = QRect();
+        const MosaicCropState after = mosaicCropState();
         update();
+        if (after != before) {
+            emit cropStateEdited(tr("Annuler le recadrage"), before, after);
+        }
     }
 }
