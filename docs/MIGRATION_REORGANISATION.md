@@ -522,3 +522,16 @@ Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territ
 ### Build (18/11)
 
 - La CI Windows installe une version figée d'aqt (`build-test-windows.yml`, `b9d1839`).
+
+## 16. Positionnement robuste (#327, décembre 2026)
+
+Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'`absolute-pos` pour une tuile non reliée, doit reprendre ces changements.
+
+| Avant | Après |
+|---|---|
+| `PositioningNs::RelativeTilePosition::rotationRadians` (toujours 0 dans `absolute-pos`) | `RelativeTilePosition::weight` : poids de la paire, fini et > 0, 1 par défaut. Un initialiseur `{a, b, translation, angle}` donne désormais un poids : le remplacer par `{a, b, translation}` ou `{a, b, translation, poids}` |
+| `PositionSolution::rotations` | supprimé : le solveur ne résout plus de colonne de rotation. `TilePositionData::rotationRadians` reste, à 0 |
+| `solveRelativePositions(tileCount, offsets, referenceIndex)`, SVD à poids égaux | même appel, 4e argument facultatif `RobustSolverSettings` (`huberIterations`, `huberThresholdPixels`, `rejectionThresholdPixels`) ; moindres carrés pondérés par Cholesky, IRLS de Huber, retrait des paires fausses (`PositionSolution::rejected`) |
+| tuiles non reliées à la référence laissées en (0, 0), `connected = false` | `connected = false` toujours, mais chaque composante est résolue dans son propre repère (`PositionSolution::components`) ; `placeComponentsOnGrid(solution, nominalPositions, gridNeighbours)` la pose sur la grille nominale |
+| `absolute-pos` échoue (« some tiles are disconnected from the reference ») | succès ; tuiles listées dans `result["isolatedTiles"]`, paires retirées dans `result["rejectedPairs"]` |
+| paramètre `referenceTileId` seul | en plus `overlap`, `verticalOverlap` (recouvrements nominaux, transmis par l'interface comme aux steps d'appariement), `huberIterations`, `huberThreshold`, `rejectionThreshold`. Un ancien script reste valide ; un ancien checkpoint d'`absolute-pos` n'est plus reconnu (paramètres différents) et le step est refait |
