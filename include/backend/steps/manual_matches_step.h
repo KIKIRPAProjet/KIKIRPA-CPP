@@ -38,6 +38,9 @@ namespace StepsNs {
         public:
             explicit ManualMatchesStepClass(const ManualMatchesInput& input = {});
             bool execute() override;
+            // 1 : paires corrigées marquées PairMatches::source = Manual (#327). Un checkpoint plus ancien relirait ses
+            // paires comme automatiques et absolute-pos ne leur donnerait plus la priorité : il est refait.
+            int checkpointFormatVersion() const override { return 1; }
             const ManualMatchesOutput& getOutput() const { return output; }
 
         private:

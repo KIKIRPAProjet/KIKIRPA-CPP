@@ -112,23 +112,25 @@ namespace CheckpointNs {
                 complete = false;
             }
         }
-        // Le manifest enregistre de quoi décider plus tard si le checkpoint est encore bon (voir valid) : nom, paramètres,
-        // empreinte des entrées externes, sorties sauvegardées et indicateur de complétude.
+        // Le manifest garde de quoi juger plus tard le checkpoint (voir valid), les sorties sauvegardées et la complétude.
         const Json manifest = {{"step", stepConfig.name}, {"parameters", step.getConfigJson().value("parameters", Json::array())},
-                            {"inputs", step.externalInputsFingerprint()}, {"outputs", outputs}, {"result", step.getResult()}, {"complete", complete}};
+                            {"inputs", step.externalInputsFingerprint()}, {"formatVersion", step.checkpointFormatVersion()},
+                            {"outputs", outputs}, {"result", step.getResult()}, {"complete", complete}};
         writeAtomic(directory / "manifest.json", manifest.dump(2));   // en dernier : sa présence marque le checkpoint complet
         return complete;
     }
 
-    // Compare le manifest sauvegardé à l'état actuel du step : tout écart (paramètre modifié, fichier source changé)
-    // rend le checkpoint périmé et le step sera refait.
+    // Compare le manifest sauvegardé à l'état actuel du step : tout écart (paramètre modifié, fichier source changé,
+    // format de sortie changé) rend le checkpoint périmé et le step sera refait. Un manifest sans "formatVersion" a la
+    // version 0.
     bool CheckpointClass::valid(size_t stepIndex, const StepNs::StepClass& step) const {
         if (!enabled()) return false;
         const std::string stepName = step.getConfigJson().value("name", "");
         const Json manifest = readManifest(stepDir(stepIndex, stepName));
         return manifest.is_object() && manifest.value("complete", false) && manifest.value("step", "") == stepName &&
             manifest.value("parameters", Json()) == step.getConfigJson().value("parameters", Json::array()) &&   // paramètres inchangés
-            manifest.value("inputs", Json()) == step.externalInputsFingerprint();                               // sources externes inchangées
+            manifest.value("inputs", Json()) == step.externalInputsFingerprint() &&                             // sources externes inchangées
+            manifest.value("formatVersion", 0) == step.checkpointFormatVersion();                                // format inchangé
     }
 
     // Retrouve la sortie dans le manifest du step, puis délègue la lecture au chargeur de son type.

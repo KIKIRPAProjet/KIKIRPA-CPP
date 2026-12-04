@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -298,4 +299,32 @@ TEST(ManualMatchesStep, ChangedCorrectionInvalidatesItsCheckpoint) {
     checkpoint.load(0, step, "matches", "PairMatches", restored);
     EXPECT_NEAR(restored.get<std::vector<DataNs::PairMatches>>("matches").at(0).featureMatches.translationX,
                 TRUE_SHIFT_X, TOLERANCE);
+}
+
+// Un checkpoint de manual-matches écrit avant #327 (manifest sans "formatVersion") relirait ses paires corrigées
+// comme automatiques : il n'est plus reconnu, et le step est refait à la reprise.
+TEST(ManualMatchesStep, CheckpointWrittenBeforePairSourcesIsInvalid) {
+    TestDirectory directory;
+    StepNs::DataStoreClass store;
+    fillStore(store);
+    StepsNs::ManualMatchesStepClass step(StepsNs::ManualMatchesInput{Json::array({correctionWithOneWrongPoint(0, 1)})});
+    step.setDataStore(store);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").at(0).source, DataNs::MatchSource::Manual);
+    EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").at(1).source, DataNs::MatchSource::Automatic);
+
+    const CheckpointNs::CheckpointClass checkpoint(directory.path);
+    std::string failureReason;
+    ASSERT_TRUE(checkpoint.save(0, step, store, failureReason)) << failureReason;
+    ASSERT_TRUE(checkpoint.valid(0, step));
+
+    const std::filesystem::path manifestPath = directory.path / "00_manual-matches" / "manifest.json";
+    Json manifest;
+    {
+        std::ifstream input(manifestPath);
+        input >> manifest;
+    }
+    manifest.erase("formatVersion");
+    std::ofstream(manifestPath) << manifest.dump();
+    EXPECT_FALSE(checkpoint.valid(0, step));
 }

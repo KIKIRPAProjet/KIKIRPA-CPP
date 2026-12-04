@@ -39,8 +39,9 @@ namespace CheckpointNs {
             // n'a pas pu être écrite (cause dans failureReason) : le checkpoint est alors marqué incomplet.
             bool save(size_t stepIndex, const StepNs::StepClass& step, const StepNs::DataStoreClass& dataStore, std::string& failureReason) const;
 
-            // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres et même
-            // empreinte des entrées externes (externalInputsFingerprint) qu'à la sauvegarde.
+            // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres, même
+            // empreinte des entrées externes (externalInputsFingerprint) et même version de format
+            // (checkpointFormatVersion, 0 si le manifest n'en a pas) qu'à la sauvegarde.
             bool valid(size_t stepIndex, const StepNs::StepClass& step) const;
 
             // Recharge dans le dataStore la sortie `key` de type `dataType` sauvegardée par le step `stepIndex`.

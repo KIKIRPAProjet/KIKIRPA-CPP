@@ -51,6 +51,11 @@ namespace StepNs {
             // dans le checkpoint : si elle change, le checkpoint est périmé. Par défaut nulle : seuls les paramètres comptent.
             virtual Json externalInputsFingerprint() const { return Json(); }
 
+            // Version du format de ce que le step sauvegarde. Un step l'incrémente quand une sortie change de sens à
+            // paramètres égaux : un checkpoint écrit avec une autre version, ou sans version (écrit avant), est périmé
+            // et le step est refait. 0 par défaut, la valeur d'un manifest qui n'en a pas.
+            virtual int checkpointFormatVersion() const { return 0; }
+
             const Json& getConfigJson() const { return configJson; }
             // Posé par le pipeline avant execute().
             void setDataStore(DataStoreClass& store) { dataStore = &store; }
