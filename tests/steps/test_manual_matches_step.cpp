@@ -250,14 +250,16 @@ TEST(ManualMatchesStep, RejectsInvalidCorrectionsWithoutChangingMatches) {
     }
 }
 
-// Cas de la tâche 7 : la tuile 3 a perdu toutes ses paires, absolute-pos échoue. La paire (1, 3) saisie à la main
-// la relie de nouveau, et absolute-pos la place à la position de la tuile 1 plus la translation saisie.
+// Cas de la tâche 7 : la tuile 3 a perdu toutes ses paires, absolute-pos la signale isolée (posée sur la grille
+// nominale). La paire (1, 3) saisie à la main la relie de nouveau, et absolute-pos la place à la position de la
+// tuile 1 plus la translation saisie.
 TEST(ManualMatchesStep, AddedPairReconnectsATileForAbsolutePos) {
     StepNs::DataStoreClass store;
     fillStore(store);
     StepsNs::AbsolutePosStepClass absolutePos;
     absolutePos.setDataStore(store);
-    ASSERT_FALSE(absolutePos.execute());
+    ASSERT_TRUE(absolutePos.execute()) << absolutePos.getResult().dump();
+    EXPECT_EQ(absolutePos.getResult()["isolatedTiles"], Json::array({3}));
 
     StepsNs::ManualMatchesStepClass manualMatches(
         StepsNs::ManualMatchesInput{Json::array({correctionWithOneWrongPoint(1, 3)})});
@@ -270,6 +272,7 @@ TEST(ManualMatchesStep, AddedPairReconnectsATileForAbsolutePos) {
     EXPECT_EQ(positions.at(3).tileId, 3);
     EXPECT_NEAR(positions.at(3).position.x, MATCHED_SHIFT_X + TRUE_SHIFT_X, TOLERANCE);
     EXPECT_NEAR(positions.at(3).position.y, MATCHED_SHIFT_Y + TRUE_SHIFT_Y, TOLERANCE);
+    EXPECT_TRUE(absolutePos.getResult()["isolatedTiles"].empty());
 }
 
 // Reprise : modifier une correction invalide le checkpoint de manual-matches, donc ce step et les suivants sont

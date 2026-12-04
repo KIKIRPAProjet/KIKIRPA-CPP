@@ -184,10 +184,11 @@ namespace PositioningNs {
             }
 
             const cv::Point2d positionDifference(computeMedian(translationsX), computeMedian(translationsY));
-            // Angle relatif theta = atan2(m10, m00), extrait de la matrice 3x3 d'alignement
+            // Angle relatif theta = atan2(m10, m00), extrait de la matrice 3x3 d'alignement : seulement journalisé, le
+            // solveur commun ne calcule que des translations (poids 1 pour chaque paire).
             const double rotationRadians = alignment.transformBToA.empty() ? 0.0
                 : std::atan2(alignment.transformBToA.at<double>(1, 0), alignment.transformBToA.at<double>(0, 0));
-            measurement.offsets.push_back({pair.tileIndexA, pair.tileIndexB, positionDifference, rotationRadians});
+            measurement.offsets.push_back({pair.tileIndexA, pair.tileIndexB, positionDifference, 1.0});
             log << matches.pointsInA.size() << " matches, " << translationsX.size() << " inliers, offset = ("
                 << std::fixed << std::setprecision(2) << positionDifference.x << ", " << positionDifference.y << "), rot = "
                 << std::setprecision(4) << rotationRadians << " rad\n";
@@ -253,13 +254,13 @@ namespace PositioningNs {
             }
         }
 
-        // Solution globale, angle de rotation compris. L'identifiant d'une tuile est son rang dans l'ordre ligne par
+        // Solution globale, en translation seule (rotation 0). L'identifiant d'une tuile est son rang dans l'ordre ligne par
         // ligne, puis colonne par colonne, comme dans le step import.
         void collectPositions(const std::vector<TileInfo>& tiles, const PositionSolution& solved,
                               std::vector<DataNs::TilePositionData>& positions, std::ostream& log) {
             for (std::size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex) {
                 if (solved.connected[tileIndex]) {
-                    positions.push_back({static_cast<int>(tileIndex), solved.positions[tileIndex], solved.rotations[tileIndex]});
+                    positions.push_back({static_cast<int>(tileIndex), solved.positions[tileIndex], 0.0});
                 } else {
                     log << "WARNING: tile " << tiles[tileIndex].tileId << " is not linked to the reference tile by any valid pair\n";
                 }
