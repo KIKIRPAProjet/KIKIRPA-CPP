@@ -8,8 +8,10 @@
 
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
+#include "core/io/psd_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -29,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -88,16 +91,29 @@ namespace StepsNs {
             return downloadsDirectory();
         }
 
-        std::string sanitizeFilename(const std::string& filename) {
+        std::string configuredFormat(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return "tiff";
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "format" && parameter.contains("value") &&
+                    parameter["value"].is_string())
+                    return parameter["value"].get<std::string>();
+            }
+            return "tiff";
+        }
+
+        std::string sanitizeFilename(const std::string& filename, const std::string& format) {
+            const std::string extension = format == "psb" ? ".psb" : format == "psd" ? ".psd" : ".tif";
             if (filename.empty()) {
-                return "mosaic.tif";
+                return "mosaic" + extension;
             }
             const fs::path filenamePath = IONs::pathFromUtf8(filename).filename();
             std::string cleanName = IONs::pathToUtf8(filenamePath);
-            if (filenamePath.extension().empty()) {
-                cleanName += ".tif";
+            if (format == "psd" || format == "psb") {
+                cleanName = IONs::pathToUtf8(filenamePath.stem()) + extension;
+            } else if (filenamePath.extension().empty()) {
+                cleanName += extension;
             }
-            return cleanName.empty() ? "mosaic.tif" : cleanName;
+            return cleanName.empty() ? "mosaic" + extension : cleanName;
         }
 
         // Lecture défensive, comme les autres paramètres : une configuration incomplète garde le défaut.
@@ -111,17 +127,28 @@ namespace StepsNs {
             return false;
         }
 
+        bool configuredSplitLayers(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return true;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "splitLayers" && parameter.contains("value") &&
+                    parameter["value"].is_boolean())
+                    return parameter["value"].get<bool>();
+            }
+            return true;
+        }
+
         std::string configuredFilename(const Json& configJson) {
+            const std::string format = configuredFormat(configJson);
             if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
-                return "mosaic.tif";
+                return format == "psb" ? "mosaic.psb" : format == "psd" ? "mosaic.psd" : "mosaic.tif";
             }
             for (const Json& parameter : configJson.at("parameters")) {
                 if (parameter.value("name", "") == "filename" && parameter.contains("value") &&
                     parameter["value"].is_string()) {
-                    return sanitizeFilename(parameter["value"].get<std::string>());
+                    return sanitizeFilename(parameter["value"].get<std::string>(), format);
                 }
             }
-            return "mosaic.tif";
+            return format == "psb" ? "mosaic.psb" : format == "psd" ? "mosaic.psd" : "mosaic.tif";
         }
 
         // Copies numérotées d'un même export : <nom><ext> est le rang 0, « <nom> (1)<ext> » le rang 1, etc. Un nouvel
@@ -263,7 +290,13 @@ namespace StepsNs {
             return removedCount;
         }
 
-        bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
+        bool exportMosaic(const DataNs::Mosaic& mosaic, const DataNs::TileList* tiles, const Json& config,
+                          ExportOutput& output, Json& result) {
+            const std::string format = configuredFormat(config);
+            if (format != "tiff" && format != "psd" && format != "psb") {
+                result["error"] = "unsupported export format '" + format + "'";
+                return false;
+            }
             TiffHeader header;
             std::string errorMessage;
             if (!validateMosaicImage(mosaic, header, errorMessage)) {
@@ -274,12 +307,46 @@ namespace StepsNs {
             if (!prepareOutputDirectory(config, directory, result)) return false;
             const std::string filename = configuredFilename(config);
             const fs::path imagePath = nextExportPath(directory, filename);
-            if (!IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage)) {
+            const cv::Rect imageRegion({0, 0}, mosaic.canvasSize);
+            const bool isTiff = format == "tiff";
+            const bool splitLayers = configuredSplitLayers(config);
+            bool exported = false;
+            if (isTiff) {
+                exported = IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            } else if (!splitLayers) {
+                exported = format == "psb"
+                               ? IONs::writeFlattenedPsb(mosaic.imagePath, imageRegion, imagePath, errorMessage)
+                               : IONs::writeFlattenedPsd(mosaic.imagePath, imageRegion, imagePath, errorMessage);
+            } else {
+                if (!tiles) {
+                    result["error"] = "Photoshop export requires the source tile list";
+                    return false;
+                }
+                std::vector<IONs::PhotoshopLayer> layers;
+                layers.reserve(tiles->size());
+                for (const auto& tile : *tiles) {
+                    if (!tile) {
+                        result["error"] = "Photoshop export received a null source tile";
+                        return false;
+                    }
+                    layers.push_back({tile->getId(), IONs::pathToUtf8(tile->getSource().filename())});
+                }
+                exported = format == "psb"
+                               ? IONs::writePsb(mosaic.imagePath, imageRegion, mosaic.provenancePath,
+                                                mosaic.maskPath, layers, imagePath, errorMessage)
+                               : IONs::writePsd(mosaic.imagePath, imageRegion, mosaic.provenancePath,
+                                                mosaic.maskPath, layers, imagePath, errorMessage);
+            }
+            if (!exported) {
                 result["error"] = errorMessage;
                 return false;
             }
-            output = {imagePath, mosaic.canvasSize, header.isBigTiff};
-            result["image"] = {{"path", IONs::pathToUtf8(imagePath)}, {"bigTiff", output.isBigTiff}};
+            output = {imagePath, mosaic.canvasSize, isTiff ? header.isBigTiff : false};
+            result["image"] = {
+                {"path", IONs::pathToUtf8(imagePath)},
+                {"bigTiff", output.isBigTiff},
+                {"format", format}
+            };
             result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
             // Après la copie seulement : la mosaïque n'est jetable que lorsqu'elle est publiée ailleurs.
             if (configuredRemoveMosaicCache(config))
@@ -294,8 +361,10 @@ namespace StepsNs {
         stepConfig.name = "export";
         stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
                                  {"string", "filename", initialInput.filename},
-                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache}};
-        stepConfig.inputs = {{"Mosaic", "mosaic"}};
+                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache},
+                                 {"string", "format", initialInput.format},
+                                 {"bool", "splitLayers", initialInput.splitLayers}};
+        stepConfig.inputs = {{"Mosaic", "mosaic"}, {"Tiles", "tiles"}};
         configJson = stepConfig;
     }
 
@@ -321,7 +390,9 @@ namespace StepsNs {
         try {
             if (!dataStore) throw std::runtime_error("data store is not available");
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
-            return exportMosaic(mosaic, configJson, output, result);
+            const DataNs::TileList* tiles =
+                dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
+            return exportMosaic(mosaic, tiles, configJson, output, result);
         } catch (const std::exception& exception) {
             result["error"] = exception.what();
             return false;

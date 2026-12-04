@@ -3,6 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/step/data_store.h"
@@ -17,9 +18,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -28,7 +31,6 @@ namespace fs = std::filesystem;
 using Json = StepsNs::Json;
 
 namespace {
-
     // Deux blocs : un complet et un bloc de bord.
     constexpr int CANVAS_WIDTH = DataNs::BLOCK_SIZE + 88;
     constexpr int CANVAS_HEIGHT = 300;
@@ -38,35 +40,37 @@ namespace {
     cv::Size testCanvasSize() { return {CANVAS_WIDTH, CANVAS_HEIGHT}; }
 
     class TemporaryDirectoryClass {
-        public:
-            TemporaryDirectoryClass() {
-                const auto uniqueValue = std::chrono::steady_clock::now().time_since_epoch().count();
-                path = fs::temp_directory_path() / ("kikirpa-export-" + std::to_string(uniqueValue));
-                fs::create_directories(path);
-            }
+    public:
+        TemporaryDirectoryClass() {
+            const auto uniqueValue = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = fs::temp_directory_path() / ("kikirpa-export-" + std::to_string(uniqueValue));
+            fs::create_directories(path);
+        }
 
-            ~TemporaryDirectoryClass() {
-                std::error_code errorCode;
-                fs::remove_all(path, errorCode);
-            }
+        ~TemporaryDirectoryClass() {
+            std::error_code errorCode;
+            fs::remove_all(path, errorCode);
+        }
 
-            TemporaryDirectoryClass(const TemporaryDirectoryClass&) = delete;
-            TemporaryDirectoryClass& operator=(const TemporaryDirectoryClass&) = delete;
+        TemporaryDirectoryClass(const TemporaryDirectoryClass &) = delete;
 
-            fs::path path;
+        TemporaryDirectoryClass &operator=(const TemporaryDirectoryClass &) = delete;
+
+        fs::path path;
     };
 
     // Image de référence : le premier bloc d'une couleur, le bloc de bord d'une autre.
     cv::Mat makeReferenceImage(int type) {
         // Canaux différents : une inversion RGB / BGR se verrait.
         cv::Mat image(testCanvasSize(), type, cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
+        image(cv::Rect(0, 0, 1, 1)).setTo(cv::Scalar::all(0));
         image(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
-            .setTo(cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
+                .setTo(cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
         return image;
     }
 
     // Écrit l'image comme le ferait l'assemblage : bloc par bloc, avec le writer partagé.
-    void writeTiledImage(const fs::path& path, const cv::Mat& image) {
+    void writeTiledImage(const fs::path &path, const cv::Mat &image) {
         IONs::TiledTiffWriterClass writer;
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
@@ -77,50 +81,308 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
-    DataNs::Mosaic makeMosaic(const fs::path& directory, int imageType) {
+    DataNs::Mosaic makeMosaic(const fs::path &directory, int imageType) {
         DataNs::Mosaic mosaic;
         mosaic.imagePath = directory / "mosaic_image.tif";
+        mosaic.provenancePath = directory / "mosaic_provenance.tif";
+        mosaic.maskPath = directory / "mosaic_mask.tif";
         mosaic.canvasSize = testCanvasSize();
         writeTiledImage(mosaic.imagePath, makeReferenceImage(imageType));
+        cv::Mat provenance(testCanvasSize(), CV_16UC1, cv::Scalar(0));
+        provenance(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
+            .setTo(cv::Scalar(1));
+        cv::Mat mask(testCanvasSize(), CV_8UC1, cv::Scalar(255));
+        mask.at<std::uint8_t>(0, 0) = 0;
+        writeTiledImage(mosaic.provenancePath, provenance);
+        writeTiledImage(mosaic.maskPath, mask);
         return mosaic;
     }
 
-    void configureOutputDirectory(StepsNs::ExportStepClass& step, const fs::path& directory) {
-        const Json config = {{"name", "export"},
-                             {"parameters", Json::array({Json{{"valueType", "string"},
-                                                               {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}}})}};
+    DataNs::TileList makeTiles() {
+        return {
+            std::make_shared<DataNs::TileClass>(0, "left.tif", "left-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3),
+            std::make_shared<DataNs::TileClass>(1, "right.tif", "right-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3),
+            std::make_shared<DataNs::TileClass>(2, "empty.tif", "empty-pyramid.tif", CANVAS_WIDTH, CANVAS_HEIGHT,
+                                                CV_16UC3)
+        };
+    }
+
+    void configureOutputDirectory(StepsNs::ExportStepClass &step, const fs::path &directory) {
+        const Json config = {
+            {"name", "export"},
+            {
+                "parameters", Json::array({
+                    Json{
+                        {"valueType", "string"},
+                        {"name", "outputDirectory"},
+                        {"value", directory.u8string()}
+                    }
+                })
+            }
+        };
         step.importConfig(config);
     }
 
-    void configureOutput(StepsNs::ExportStepClass& step, const fs::path& directory, const std::string& filename) {
-        Json parameters = Json::array({Json{{"valueType", "string"},
-                                            {"name", "outputDirectory"},
-                                            {"value", directory.u8string()}}});
+    void configureOutput(StepsNs::ExportStepClass &step, const fs::path &directory, const std::string &filename) {
+        Json parameters = Json::array({
+            Json{
+                {"valueType", "string"},
+                {"name", "outputDirectory"},
+                {"value", directory.u8string()}
+            }
+        });
         if (!filename.empty()) {
-            parameters.push_back(Json{{"valueType", "string"},
-                                      {"name", "filename"},
-                                      {"value", filename}});
+            parameters.push_back(Json{
+                {"valueType", "string"},
+                {"name", "filename"},
+                {"value", filename}
+            });
         }
         const Json config = {{"name", "export"}, {"parameters", parameters}};
         step.importConfig(config);
     }
 
-    std::vector<std::string> fileNames(const fs::path& directory) {
+    void configureFormat(StepsNs::ExportStepClass &step, const fs::path &directory, const std::string &format,
+                         bool splitLayers = true) {
+        const Json config = {
+            {"name", "export"},
+            {
+                "parameters", Json::array({
+                    Json{
+                        {"valueType", "string"},
+                        {"name", "outputDirectory"},
+                        {"value", directory.u8string()}
+                    },
+                    Json{
+                        {"valueType", "string"},
+                        {"name", "format"},
+                        {"value", format}
+                    },
+                    Json{
+                        {"valueType", "bool"},
+                        {"name", "splitLayers"},
+                        {"value", splitLayers}
+                    }
+                })
+            }
+        };
+        step.importConfig(config);
+    }
+
+    std::vector<std::string> fileNames(const fs::path &directory) {
         std::vector<std::string> names;
-        for (const fs::directory_entry& entry : fs::directory_iterator(directory))
+        for (const fs::directory_entry &entry: fs::directory_iterator(directory))
             names.push_back(entry.path().filename().string());
         return names;
     }
 
-    void configureCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory, bool remove) {
-        const Json config = {{"name", "export"},
-                             {"parameters", Json::array({Json{{"valueType", "string"},
-                                                               {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}},
-                                                          Json{{"valueType", "bool"},
-                                                               {"name", "removeMosaicCache"},
-                                                               {"value", remove}}})}};
+    std::uint16_t readU16(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8) | bytes[offset + 1]);
+    }
+
+    std::uint32_t readU32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return (static_cast<std::uint32_t>(bytes[offset]) << 24) |
+               (static_cast<std::uint32_t>(bytes[offset + 1]) << 16) |
+               (static_cast<std::uint32_t>(bytes[offset + 2]) << 8) |
+               static_cast<std::uint32_t>(bytes[offset + 3]);
+    }
+
+    std::uint64_t readU64(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+        return (static_cast<std::uint64_t>(readU32(bytes, offset)) << 32) | readU32(bytes, offset + 4);
+    }
+
+    struct ParsedLayer {
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        std::string name;
+        std::vector<std::int16_t> channelIds;
+        std::vector<std::size_t> channelOffsets;
+        std::vector<std::uint64_t> channelLengths;
+    };
+
+    struct ParsedPhotoshop {
+        std::uint16_t version = 0;
+        std::uint64_t layerMaskLength = 0;
+        std::uint64_t layerInfoLength = 0;
+        std::size_t compositeOffset = 0;
+        std::vector<ParsedLayer> layers;
+    };
+
+    ParsedPhotoshop parsePhotoshop(const std::vector<std::uint8_t>& bytes) {
+        ParsedPhotoshop result;
+        result.version = readU16(bytes, 4);
+        const std::size_t lengthBytes = result.version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::size_t innerLengthOffset = outerLengthOffset + lengthBytes;
+        const std::size_t layerInfoStart = innerLengthOffset + lengthBytes;
+        result.layerMaskLength = lengthBytes == 8 ? readU64(bytes, outerLengthOffset)
+                                                 : readU32(bytes, outerLengthOffset);
+        result.layerInfoLength = lengthBytes == 8 ? readU64(bytes, innerLengthOffset)
+                                                  : readU32(bytes, innerLengthOffset);
+        const std::uint16_t layerCount = readU16(bytes, layerInfoStart);
+        std::size_t cursor = layerInfoStart + 2;
+        for (std::uint16_t layerIndex = 0; layerIndex < layerCount; ++layerIndex) {
+            ParsedLayer layer;
+            layer.top = static_cast<std::int32_t>(readU32(bytes, cursor));
+            layer.left = static_cast<std::int32_t>(readU32(bytes, cursor + 4));
+            layer.bottom = static_cast<std::int32_t>(readU32(bytes, cursor + 8));
+            layer.right = static_cast<std::int32_t>(readU32(bytes, cursor + 12));
+            const std::uint16_t channelCount = readU16(bytes, cursor + 16);
+            cursor += 18;
+            for (std::uint16_t channel = 0; channel < channelCount; ++channel) {
+                layer.channelIds.push_back(static_cast<std::int16_t>(readU16(bytes, cursor)));
+                cursor += 2;
+                const std::uint64_t length = lengthBytes == 8 ? readU64(bytes, cursor) : readU32(bytes, cursor);
+                layer.channelLengths.push_back(length);
+                cursor += lengthBytes;
+            }
+            const std::uint32_t extraLength = readU32(bytes, cursor + 12);
+            const std::size_t extraStart = cursor + 16;
+            const std::size_t nameOffset = extraStart + 8;
+            const std::uint8_t nameLength = bytes[nameOffset];
+            layer.name.assign(bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset + 1),
+                              bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset + 1 + nameLength));
+            cursor = extraStart + extraLength;
+            result.layers.push_back(std::move(layer));
+        }
+        for (ParsedLayer& layer : result.layers) {
+            for (const std::uint64_t length : layer.channelLengths) {
+                layer.channelOffsets.push_back(cursor);
+                cursor += static_cast<std::size_t>(length);
+            }
+        }
+        result.compositeOffset = innerLengthOffset + static_cast<std::size_t>(result.layerMaskLength);
+        return result;
+    }
+
+    void expectLayeredPhotoshop(const std::vector<std::uint8_t>& bytes, std::uint16_t version) {
+        ASSERT_GE(bytes.size(), 60U);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
+        EXPECT_EQ(readU16(bytes, 4), version);
+        EXPECT_EQ(readU16(bytes, 12), 3);
+        EXPECT_EQ(readU32(bytes, 14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
+        EXPECT_EQ(readU32(bytes, 18), static_cast<std::uint32_t>(CANVAS_WIDTH));
+        EXPECT_EQ(readU16(bytes, 22), 16);
+        EXPECT_EQ(readU16(bytes, 24), 3);
+        EXPECT_EQ(readU32(bytes, 26), 0);
+        EXPECT_EQ(readU32(bytes, 30), 0);
+
+        const ParsedPhotoshop parsed = parsePhotoshop(bytes);
+        EXPECT_GT(parsed.layerMaskLength, 0U);
+        EXPECT_GT(parsed.layerInfoLength, 0U);
+        ASSERT_EQ(parsed.layers.size(), 2U);
+        EXPECT_EQ(parsed.layers[0].name, "left.tif");
+        EXPECT_EQ(parsed.layers[1].name, "right.tif");
+        EXPECT_EQ(parsed.layers[0].left, 0);
+        EXPECT_EQ(parsed.layers[0].top, 0);
+        EXPECT_EQ(parsed.layers[0].right, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(parsed.layers[0].bottom, CANVAS_HEIGHT);
+        EXPECT_EQ(parsed.layers[1].left, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(parsed.layers[1].top, 0);
+        EXPECT_EQ(parsed.layers[1].right, CANVAS_WIDTH);
+        EXPECT_EQ(parsed.layers[1].bottom, CANVAS_HEIGHT);
+
+        const std::size_t lengthBytes = version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::size_t innerLengthOffset = outerLengthOffset + lengthBytes;
+        const std::size_t layerInfoStart = innerLengthOffset + lengthBytes;
+        EXPECT_EQ(layerInfoStart + parsed.layerInfoLength + 4, outerLengthOffset + lengthBytes +
+                  parsed.layerMaskLength);
+        EXPECT_EQ(readU32(bytes, layerInfoStart + static_cast<std::size_t>(parsed.layerInfoLength)), 0);
+        EXPECT_EQ(parsed.compositeOffset, outerLengthOffset + lengthBytes + parsed.layerMaskLength);
+        const std::size_t compositeBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 6;
+        ASSERT_EQ(bytes.size(), parsed.compositeOffset + 2 + compositeBytes);
+        EXPECT_EQ(readU16(bytes, parsed.compositeOffset), 0);
+        for (std::size_t layerIndex = 0; layerIndex < parsed.layers.size(); ++layerIndex) {
+            const ParsedLayer& layer = parsed.layers[layerIndex];
+            ASSERT_EQ(layer.channelIds, (std::vector<std::int16_t>{0, 1, 2, -1}));
+            ASSERT_EQ(layer.channelOffsets.size(), 4U);
+            const std::size_t area = static_cast<std::size_t>(layer.right - layer.left) *
+                                     (layer.bottom - layer.top);
+            for (std::size_t channel = 0; channel < 4; ++channel) {
+                EXPECT_EQ(layer.channelLengths[channel], 2 + area * 2);
+                EXPECT_EQ(readU16(bytes, layer.channelOffsets[channel]), 0);
+            }
+            const std::size_t sampleInChannel = layerIndex == 0 ? 4 : 2;
+            const std::uint16_t alpha = readU16(bytes, layer.channelOffsets[3] + sampleInChannel);
+            EXPECT_EQ(alpha, 65535);
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const std::uint16_t sample = readU16(bytes, layer.channelOffsets[channel] + sampleInChannel);
+                const std::uint16_t expected = static_cast<std::uint16_t>(
+                    (layerIndex == 0 ? 1 : 30) * (channel + 1) * LEFT_VALUE);
+                EXPECT_EQ(sample, expected);
+            }
+        }
+
+        EXPECT_EQ(readU16(bytes, parsed.layers[0].channelOffsets[3] + 2), 0);
+
+        const std::size_t canvasChannelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
+        const cv::Mat reference = makeReferenceImage(CV_16UC3);
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const std::size_t sampleOffset = parsed.compositeOffset + 2 + channel * canvasChannelBytes;
+            const std::uint16_t leftExpected = reference.at<cv::Vec<std::uint16_t, 3> >(0, 0)[channel];
+            EXPECT_EQ(readU16(bytes, sampleOffset), leftExpected);
+            const std::uint16_t nextLeftExpected = reference.at<cv::Vec<std::uint16_t, 3> >(0, 1)[channel];
+            EXPECT_EQ(readU16(bytes, sampleOffset + 2), nextLeftExpected);
+            const std::size_t rightSampleOffset =
+                sampleOffset + static_cast<std::size_t>(DataNs::BLOCK_SIZE) * 2;
+            const std::uint16_t rightExpected =
+                reference.at<cv::Vec<std::uint16_t, 3> >(0, DataNs::BLOCK_SIZE)[channel];
+            EXPECT_EQ(readU16(bytes, rightSampleOffset), rightExpected);
+        }
+    }
+
+    void expectFlattenedPhotoshop(const std::vector<std::uint8_t>& bytes, std::uint16_t version) {
+        ASSERT_GE(bytes.size(), 60U);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "8BPS");
+        EXPECT_EQ(readU16(bytes, 4), version);
+        EXPECT_EQ(readU16(bytes, 12), 3);
+        EXPECT_EQ(readU32(bytes, 14), static_cast<std::uint32_t>(CANVAS_HEIGHT));
+        EXPECT_EQ(readU32(bytes, 18), static_cast<std::uint32_t>(CANVAS_WIDTH));
+        EXPECT_EQ(readU16(bytes, 22), 16);
+        EXPECT_EQ(readU16(bytes, 24), 3);
+        const std::size_t lengthBytes = version == 2 ? 8 : 4;
+        const std::size_t outerLengthOffset = 34;
+        const std::uint64_t layerMaskLength = lengthBytes == 8 ? readU64(bytes, outerLengthOffset)
+                                                              : readU32(bytes, outerLengthOffset);
+        EXPECT_EQ(layerMaskLength, 0U);
+        const std::size_t compositeOffset = outerLengthOffset + lengthBytes;
+        const std::size_t compositeBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 6;
+        ASSERT_EQ(bytes.size(), compositeOffset + 2 + compositeBytes);
+        EXPECT_EQ(readU16(bytes, compositeOffset), 0);
+        const cv::Mat reference = makeReferenceImage(CV_16UC3);
+        const std::size_t channelBytes = static_cast<std::size_t>(CANVAS_WIDTH) * CANVAS_HEIGHT * 2;
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const std::size_t sampleOffset = compositeOffset + 2 + channel * channelBytes;
+            EXPECT_EQ(readU16(bytes, sampleOffset),
+                      (reference.at<cv::Vec<std::uint16_t, 3> >(0, 0))[channel]);
+            EXPECT_EQ(readU16(bytes, sampleOffset + 2),
+                      (reference.at<cv::Vec<std::uint16_t, 3> >(0, 1))[channel]);
+        }
+    }
+
+    void configureCacheRemoval(StepsNs::ExportStepClass &step, const fs::path &directory, bool remove) {
+        const Json config = {
+            {"name", "export"},
+            {
+                "parameters", Json::array({
+                    Json{
+                        {"valueType", "string"},
+                        {"name", "outputDirectory"},
+                        {"value", directory.u8string()}
+                    },
+                    Json{
+                        {"valueType", "bool"},
+                        {"name", "removeMosaicCache"},
+                        {"value", remove}
+                    }
+                })
+            }
+        };
         step.importConfig(config);
     }
 
@@ -136,19 +398,19 @@ namespace {
 
         explicit ExportFixture(int imageType) {
             dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+            dataStore.replace("tiles", makeTiles());
             const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
         }
     };
-
 }
 
 TEST(ExportStepTest, PublishesOnlyTheMosaicImage) {
     ExportFixture fixture(CV_16UC3);
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
-    const StepsNs::ExportOutput& output = fixture.step.getOutput();
+    const StepsNs::ExportOutput &output = fixture.step.getOutput();
     EXPECT_EQ(output.imagePath, fixture.outputDirectory / "mosaic.tif");
     EXPECT_EQ(output.canvasSize, testCanvasSize());
     EXPECT_FALSE(output.isBigTiff);
@@ -156,11 +418,78 @@ TEST(ExportStepTest, PublishesOnlyTheMosaicImage) {
     cv::Mat published;
     std::string errorMessage;
     ASSERT_TRUE(IONs::PyramidalTiffReaderClass(output.imagePath)
-                    .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), published, errorMessage)) << errorMessage;
+        .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), published, errorMessage)) << errorMessage;
     EXPECT_EQ(cv::norm(published, makeReferenceImage(CV_16UC3), cv::NORM_INF), 0.0);
     EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
     // La sortie de l'assemblage reste en place : l'export peut être refait sans refaire l'assemblage.
     EXPECT_TRUE(fs::exists(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath));
+}
+
+TEST(ExportStepTest, WritesAnUncompressedRgb16PsdWhenRequested) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psd");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const fs::path psdPath = fixture.outputDirectory / "mosaic.psd";
+    EXPECT_EQ(fixture.step.getOutput().imagePath, psdPath);
+    EXPECT_FALSE(fixture.step.getOutput().isBigTiff);
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "psd");
+
+    std::ifstream input(psdPath, std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectLayeredPhotoshop(bytes, 1);
+}
+
+TEST(ExportStepTest, WritesAnUncompressedRgb16PsbWhenRequested) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psb");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const fs::path psbPath = fixture.outputDirectory / "mosaic.psb";
+    EXPECT_EQ(fixture.step.getOutput().imagePath, psbPath);
+    EXPECT_FALSE(fixture.step.getOutput().isBigTiff);
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "psb");
+
+    std::ifstream input(psbPath, std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectLayeredPhotoshop(bytes, 2);
+}
+
+TEST(ExportStepTest, WritesAFlattenedRgb16PsdWhenLayerSplittingIsDisabled) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psd", false);
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    std::ifstream input(fixture.outputDirectory / "mosaic.psd", std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectFlattenedPhotoshop(bytes, 1);
+}
+
+TEST(ExportStepTest, WritesAFlattenedRgb16PsbWhenLayerSplittingIsDisabled) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "psb", false);
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    std::ifstream input(fixture.outputDirectory / "mosaic.psb", std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                          std::istreambuf_iterator<char>());
+    expectFlattenedPhotoshop(bytes, 2);
+}
+
+TEST(ExportStepTest, RejectsAnUnknownOutputFormat) {
+    ExportFixture fixture(CV_16UC3);
+    configureFormat(fixture.step, fixture.outputDirectory, "gif");
+
+    EXPECT_FALSE(fixture.step.execute());
+    EXPECT_EQ(fixture.step.getResult().value("error", ""), "unsupported export format 'gif'");
+    EXPECT_FALSE(fs::exists(fixture.outputDirectory));
 }
 
 TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
@@ -169,7 +498,7 @@ TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
     std::ofstream(fixture.outputDirectory / "mosaic.tif") << "old_output";
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
-    const StepsNs::ExportOutput& output = fixture.step.getOutput();
+    const StepsNs::ExportOutput &output = fixture.step.getOutput();
     EXPECT_EQ(output.imagePath, fixture.outputDirectory / "mosaic (1).tif");
     EXPECT_EQ(output.canvasSize, testCanvasSize());
 
@@ -294,20 +623,19 @@ TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
-    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
+    EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 3);
     EXPECT_FALSE(fs::exists(mosaicImage));
-    EXPECT_FALSE(fs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
+    EXPECT_FALSE(fs::exists(fixture.fusionDirectory)); // il ne restait que ce fichier
     // L'export, lui, est bien là : c'est tout l'intérêt.
     EXPECT_TRUE(fs::exists(fixture.step.getOutput().imagePath));
     EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
 }
 
 namespace {
-
     // Une mosaïque sans le marqueur de fusion (checkpoint d'une version où fusion écrivait dans un dossier choisi
     // par l'utilisateur) n'est pas un cache : ce sont ses fichiers, et « libérer le cache » n'a pas à les effacer,
     // ni à supprimer leur dossier — quel que soit le nom de ce dossier.
-    void expectMosaicKeptIn(const std::string& folderName) {
+    void expectMosaicKeptIn(const std::string &folderName) {
         TemporaryDirectoryClass temporaryDirectory;
         const fs::path chosenByTheUser = temporaryDirectory.path / folderName;
         const fs::path outputDirectory = temporaryDirectory.path / "output";
@@ -324,9 +652,8 @@ namespace {
         EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
         EXPECT_TRUE(fs::exists(mosaicImage));
         EXPECT_TRUE(fs::exists(chosenByTheUser));
-        EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+        EXPECT_TRUE(fs::exists(step.getOutput().imagePath)); // l'export, lui, a bien eu lieu
     }
-
 }
 
 TEST(ExportStepTest, DoesNotRemoveAMosaicThatLivesOutsideTheCache) {
