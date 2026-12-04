@@ -28,7 +28,7 @@
 | `manualPairsInConflict` | paires saisies à la main que les autres mesures contredisent de plus de `rejectionThreshold` : `{idA, idB, residual}`. Elles sont gardées, mais à revoir |
 | `error` | raison de l'échec, vide en cas de succès |
 
-`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface affiche une paire retirée « À vérifier », avec son écart (`pipeline_results.cpp`). Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
+`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface (`pipeline_results.cpp`, onglet Paire) les affiche « À vérifier » : une paire retirée ou une correction manuelle contredite avec son écart ; une paire qui touche une tuile isolée avec « placée à sa position nominale : aucune paire fiable ne la relie aux autres » (une paire en échec le reste, avec cette raison). Une paire de grille d'une tuile isolée qui n'apparaît nulle part est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile. Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
 
 Les identifiants numériques de `TileClass` relient les paires aux tuiles, et identifient aussi les positions produites. Ils doivent être uniques. Le nom des fichiers n'a aucune importance : la case de chaque tuile est fixée par `import` (voir [ImportStep.md](ImportStep.md)).
 
