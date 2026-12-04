@@ -42,6 +42,9 @@ namespace {
     constexpr double ADJUSTED_FIRST = 11.0;
     constexpr double ADJUSTED_SECOND = 22.0;
     constexpr double ROTATION = 0.125;
+    // Mesure qui contredit SHIFT de CONTRADICTION px.
+    constexpr float CONTRADICTORY_SHIFT = 50.0f;
+    constexpr double CONTRADICTION = 40.0;
 
     DataNs::TileList makeTiles(int count = 3) {
         DataNs::TileList tiles;
@@ -375,6 +378,67 @@ namespace {
         EXPECT_NEAR(step.getResult()["rejectedPairs"][0]["residual"].get<double>(), 40.0, TOLERANCE);
     }
 
+    // Une paire sans point (corrélation de phase non vérifiée) prend le poids médian des paires qui ont des points, pas
+    // le poids maximal : 10 px (poids 0,8), 11 px (poids 0,2) et 12 px sans point (poids médian 0,5) donnent
+    // (8 + 2,2 + 6) / 1,5 = 10,8 px ; avec un poids 1, la paire sans point tirerait à 11,1 px.
+    TEST(AbsolutePosStep, PairWithoutPointsGetsTheMedianWeight) {
+        constexpr float SECOND_SHIFT = 11.0f;
+        constexpr float UNCHECKED_SHIFT = 12.0f;
+        constexpr ScoredPoints CONFIDENT = {32, 0.8f};
+        constexpr ScoredPoints DOUBTFUL = {32, 0.2f};
+        constexpr double EXPECTED_X = 10.8;
+        constexpr double FLOAT_SCORE_TOLERANCE = 1e-6;   // scores en float : 0,8f n'est pas exactement 0,8
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        const std::vector<DataNs::PairMatches> pairs = {makeScoredPair({SHIFT, 0.0f}, CONFIDENT),
+                                                        makeScoredPair({SECOND_SHIFT, 0.0f}, DOUBTFUL),
+                                                        makePair(0, 1, {UNCHECKED_SHIFT, 0.0f})};
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, EXPECTED_X, FLOAT_SCORE_TOLERANCE);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+    }
+
+    // Une paire saisie à la main avec un seul point l'emporte sur une paire automatique sûre qui la contredit (32 points
+    // de confiance 0,9) : c'est l'automatique qui est retirée, jamais la manuelle.
+    TEST(AbsolutePosStep, ManualPairWithOnePointBeatsContradictoryAutomaticPair) {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        constexpr ScoredPoints SINGLE_DOUBTFUL_POINT = {1, 0.1f};
+        constexpr ScoredPoints CONFIDENT = {32, 0.9f};
+        DataNs::PairMatches manual = makeScoredPair({SHIFT, 0.0f}, SINGLE_DOUBTFUL_POINT);
+        manual.source = DataNs::MatchSource::Manual;
+        store.replace("matches", std::vector<DataNs::PairMatches>{makeScoredPair({CONTRADICTORY_SHIFT, 0.0f}, CONFIDENT), manual});
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, SHIFT, TOLERANCE);
+        const auto rejected = step.getResult()["rejectedPairs"];
+        ASSERT_EQ(rejected.size(), 1U);
+        EXPECT_NEAR(rejected[0]["residual"].get<double>(), CONTRADICTION, TOLERANCE);
+        EXPECT_TRUE(step.getResult()["manualPairsInConflict"].empty());
+    }
+
+    // Deux saisies manuelles contradictoires (10 et 50 px) : aucune n'est retirée, la solution les départage à poids égal
+    // (30 px) et toutes deux sont signalées, avec leur résidu de 20 px.
+    TEST(AbsolutePosStep, ReportsManualPairsInConflictInsteadOfRejectingThem) {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        std::vector<DataNs::PairMatches> pairs = {makePair(0, 1, {SHIFT, 0.0f}), makePair(0, 1, {CONTRADICTORY_SHIFT, 0.0f})};
+        for (auto& pair : pairs) pair.source = DataNs::MatchSource::Manual;
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, (SHIFT + CONTRADICTORY_SHIFT) / 2, TOLERANCE);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+        const auto conflicts = step.getResult()["manualPairsInConflict"];
+        ASSERT_EQ(conflicts.size(), 2U);
+        for (const auto& conflict : conflicts) EXPECT_NEAR(conflict["residual"].get<double>(), CONTRADICTION / 2, TOLERANCE);
+    }
+
     TEST(AbsolutePosStep, RejectsInvalidRobustnessAndOverlapParameters) {
         StepNs::DataStoreClass store;
         fillStore(store);
@@ -460,6 +524,16 @@ namespace {
         const auto solution = PositioningNs::solveRelativePositions(2, offsets);
         EXPECT_NEAR(solution.positions[1].x, 10.2, TOLERANCE);
         EXPECT_EQ(solution.rejected, (std::vector<bool>{false, false}));
+    }
+
+    // Une mesure non rejetable n'est ni dépondérée par Huber ni retirée : face à une mesure de même poids qui la
+    // contredit de 40 px, c'est l'autre qui part.
+    TEST(PositionSolver, NeverRejectsNorDownweightsANonRejectableMeasurement) {
+        std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {CONTRADICTORY_SHIFT, 0.0}}, {0, 1, {SHIFT, 0.0}}};
+        offsets[1].isRejectable = false;
+        const auto solution = PositioningNs::solveRelativePositions(2, offsets);
+        EXPECT_NEAR(solution.positions[1].x, SHIFT, TOLERANCE);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>{true, false}));
     }
 
     // Deux mesures contradictoires (10 et 50 px) seules à relier la tuile 2 : l'une est retirée, jamais les deux,

@@ -12,7 +12,7 @@
 | Sortie | `pairResiduals` | `PairResiduals` | `std::vector<DataNs::PairResidual>` | pas encore de consommateur |
 
 - **Lit** dans `tiles` l'identifiant de chaque tuile (`TileClass::getId()`), et, pour placer les tuiles isolées, sa case (`getGridRow()`, `getGridColumn()`) et la taille de la tuile de référence. Ni le nom du fichier ni l'image ne sont lus.
-- **Lit** dans `matches` `tileIdA`, `tileIdB`, `translationX` et `translationY`, et le **nombre** de points et leurs **scores** (`confidenceScores`) pour le poids de la paire (voir [Poids](#poids-dune-paire)). Les coordonnées des points ne servent pas.
+- **Lit** dans `matches` `tileIdA`, `tileIdB`, `translationX` et `translationY`, et, pour le poids de la paire, son origine (`source`), le **nombre** de ses points et leurs **scores** (`confidenceScores`) (voir [Poids](#poids-dune-paire)). Les coordonnées des points ne servent pas.
 - **Écrit** dans `positions` une entrée par tuile, dans l'ordre de `tiles` : `tileId` (l'identifiant de la tuile, `TileClass::getId()`) ; `position`, le coin haut-gauche de la tuile en pixels de pleine résolution, dans le repère de la tuile de référence placée en (0, 0) (les valeurs négatives sont possibles) ; et `rotationRadians`, toujours 0.
 - **Écrit** dans `pairResiduals` une entrée par paire utilisée : l'écart entre la translation mesurée et les positions ajustées (voir [Écart de chaque paire après ajustement](#écart-de-chaque-paire-après-ajustement)).
 
@@ -25,9 +25,10 @@
 | `failures` | paires ignorées avant le calcul : `{idA, idB, reason}` |
 | `rejectedPairs` | paires retirées par l'ajustement robuste : `{idA, idB, residual}`, `residual` = norme de l'écart final en px |
 | `isolatedTiles` | identifiants des tuiles qu'aucune paire gardée ne relie à la référence, placées sur la grille nominale |
+| `manualPairsInConflict` | paires saisies à la main que les autres mesures contredisent de plus de `rejectionThreshold` : `{idA, idB, residual}`. Elles sont gardées, mais à revoir |
 | `error` | raison de l'échec, vide en cas de succès |
 
-`rejectedPairs` et `isolatedTiles` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface affiche une paire retirée « À vérifier », avec son écart (`pipeline_results.cpp`). Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
+`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface affiche une paire retirée « À vérifier », avec son écart (`pipeline_results.cpp`). Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
 
 Les identifiants numériques de `TileClass` relient les paires aux tuiles, et identifient aussi les positions produites. Ils doivent être uniques. Le nom des fichiers n'a aucune importance : la case de chaque tuile est fixée par `import` (voir [ImportStep.md](ImportStep.md)).
 
@@ -61,8 +62,8 @@ Les translations doivent être exprimées en pixels pleine résolution, dans les
 Le solveur commun `PositioningNs::solveRelativePositions()` (`algorithms/stitching/positioning/position_solver.h`) ajuste toutes les contraintes simultanément. Une boucle de mesures incohérentes est donc ajustée globalement, contrairement à une simple propagation suivant un chemin dans le graphe. L'ancien `TilePositioner` (code mort) utilise le même solveur.
 
 1. **Moindres carrés pondérés.** Chaque paire pèse son poids `w` (voir ci-dessous). Le système est résolu par ses équations normales `AᵀWA · p = AᵀW · t` (une colonne pour x, une pour y, la même matrice), par **Cholesky** (`cv::DECOMP_CHOLESKY`) : la matrice est symétrique définie positive tant que chaque tuile est reliée à une ancre. Sans aberrant, avec des poids égaux, le résultat est celui de l'ancienne SVD (vérifié à 1e-6 px près par les tests).
-2. **IRLS de Huber.** Après chaque résolution, le poids d'une paire devient `w × min(1, huberThreshold / résidu)`, et le système est résolu de nouveau, `huberIterations` fois au plus (arrêt dès que plus aucune position ne bouge de 1e-6 px). Une paire décalée d'une période de motif perd son influence au lieu d'être répartie sur toute la mosaïque.
-3. **Retrait.** Les paires dont le résidu final dépasse `rejectionThreshold` sont retirées, de la plus forte à la plus faible, et tout est recalculé sans elles (étapes 1 et 2), jusqu'à ce qu'il n'en reste plus. Une paire n'est **jamais** retirée si son retrait coupe sa composante en deux : quand deux paires contradictoires sont seules à relier une tuile, l'une est gardée et la tuile reste placée par une mesure. Une paire seule à relier deux parties de la mosaïque a de toute façon un résidu nul.
+2. **IRLS de Huber.** Après chaque résolution, le poids d'une paire automatique devient `w × min(1, huberThreshold / résidu)`, et le système est résolu de nouveau, `huberIterations` fois au plus (arrêt dès que plus aucune position ne bouge de 1e-6 px). Une paire décalée d'une période de motif perd son influence au lieu d'être répartie sur toute la mosaïque.
+3. **Retrait.** Les paires dont le résidu final dépasse `rejectionThreshold` sont retirées, de la plus forte à la plus faible, et tout est recalculé sans elles (étapes 1 et 2), jusqu'à ce qu'il n'en reste plus. Une paire saisie à la main n'est jamais retirée ni dépondérée (`RelativeTilePosition::isRejectable = false`) : si son résidu dépasse le seuil, elle est listée dans `manualPairsInConflict`. Une paire n'est **jamais** retirée non plus si son retrait coupe sa composante en deux : quand deux paires contradictoires sont seules à relier une tuile, l'une est gardée et la tuile reste placée par une mesure. Une paire seule à relier deux parties de la mosaïque a de toute façon un résidu nul.
 
 Limite connue : une tuile de coin n'a que deux paires. Si l'une est fausse, rien ne dit laquelle (une mesure contre une, le reste de la mosaïque étant rigide) ; le solveur en garde une, sans pouvoir choisir la bonne. Une pondération différente des deux paires (confiance, saisie manuelle) tranche ; sinon, la paire retirée est listée dans `rejectedPairs` pour être vérifiée.
 
@@ -72,9 +73,13 @@ La matrice normale est stockée dense (nombre de tuiles hors ancres au carré). 
 
 ### Poids d'une paire
 
-`computePairWeight` (`absolute_pos_step.cpp`) : confiance moyenne des points de la paire (scores de 0 à 1 du matcher) × √(min(1, nombre de points / 16)), avec un plancher de 0,01. En dessous de 16 points, une paire est moins sûre ; au-delà, son poids ne grandit plus, car les points d'une même paire ne sont pas des mesures indépendantes (un motif répété en fournit beaucoup de faux). Une paire sans point (tests, anciens checkpoints) pèse 1 ; des scores absents ou incohérents comptent comme 1.
+`assignPairWeights` (`absolute_pos_step.cpp`) fixe le poids en deux temps, car deux cas dépendent des autres paires :
 
-C'est le seul endroit où le poids est calculé : la confiance propre à une paire tirée du vote 2D (#325) et le bonus d'une paire corrigée à la main (#326) s'y ajouteront, le solveur n'ayant qu'à recevoir `RelativeTilePosition::weight`.
+- **paire automatique avec points** (`computePointWeight`) : confiance moyenne des points (scores de 0 à 1 du matcher) × √(min(1, nombre de points / 16)), avec un plancher de 0,01. En dessous de 16 points, une paire est moins sûre ; au-delà, son poids ne grandit plus, car les points d'une même paire ne sont pas des mesures indépendantes (un motif répété en fournit beaucoup de faux). Des scores absents ou incohérents comptent comme 1 ;
+- **paire automatique sans point** (corrélation de phase dont aucun point de contrôle n'a passé la NCC, anciens checkpoints) : poids **médian** des paires automatiques qui ont des points, 1 s'il n'y en a aucune. C'est la mesure la moins vérifiable : elle ne doit pas peser plus qu'une paire ordinaire ;
+- **paire saisie à la main** (`PairMatches::source == Manual`, posé par `manual-matches`) : `MANUAL_PAIR_WEIGHT_FACTOR` (10) × le plus fort poids automatique (1 s'il n'y en a aucun), sans facteur de nombre de points, car l'opérateur en saisit souvent un seul. Elle n'est jamais retirée ni dépondérée par Huber : une paire automatique qui la contredit cède.
+
+C'est le seul endroit où le poids est calculé : la confiance propre à une paire tirée du vote 2D (#325) s'y ajoutera, le solveur n'ayant qu'à recevoir `RelativeTilePosition::weight` et `isRejectable`. Le marqueur `source` est le début de #326 ; le reste de #326 n'est pas fait.
 
 ### Tuiles isolées
 
@@ -151,6 +156,8 @@ Pour #327 :
 - grille 4 × 4 bruitée (0,3 px) avec une paire fausse de 200 px, à chacune des 16 places hors des coins : paire retirée et listée, résidu médian des autres sous 1 px, positions à moins d'1 px de la vérité ;
 - sans aberrant ni score, positions identiques à 1e-6 px près aux moindres carrés à poids égaux de l'ancienne SVD ;
 - poids : une paire de 32 points de confiance 0,9 l'emporte sur une paire contradictoire de 2 points de confiance 0,3 ; au niveau du solveur, poids 9 contre 1 ;
+- une paire sans point prend le poids médian (10,8 px attendus, 11,1 px avec l'ancien poids 1) ;
+- une paire manuelle d'un seul point l'emporte sur une paire automatique de 32 points qui la contredit, sans être retirée ; deux saisies manuelles contradictoires sont gardées toutes deux et listées dans `manualPairsInConflict` ; au niveau du solveur, une mesure non rejetable n'est ni dépondérée ni retirée ;
 - solveur : composantes résolues chacune dans son repère, aucune tuile déconnectée par un retrait, groupe isolé placé contre sa voisine de grille ou sur la grille décalée.
 
 `ManualMatchesStep.AddedPairReconnectsATileForAbsolutePos` vérifie qu'une tuile isolée est signalée, puis replacée par une paire saisie à la main.

@@ -121,7 +121,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 | Type | Ce qui est écrit |
 |---|---|
 | `Tiles` | les fiches `TileClass` (`id`, `source`, `row`, `column`, `tiff`, `width`, `height`, `type`, voisines). **Les pixels ne sont pas recopiés** : à la reprise, le TIFF pyramidal doit toujours exister. |
-| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY` |
+| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY`, `source` (`"automatic"` ou `"manual"` ; absent d'un checkpoint écrit avant #327 : automatique) |
 | `Positions` | `tileId` (l'`id` de la tuile), `position`, `rotationRadians` |
 | `Territories` | `tileIndex`, `polygons`, `holes` |
 | `IntensityCorrection` | `tileGains`, `fieldStrength`, `isolatedTileIndices` (enregistré par `registerType`, voir `core/checkpoint/intensity_correction_checkpoint.cpp`) |

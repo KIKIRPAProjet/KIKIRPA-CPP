@@ -501,4 +501,40 @@ TEST_F(Reprise, RestoreAcceptsLegacyCheckpointWithoutStepResult) {
     EXPECT_TRUE(reopened.p.getSteps()[1]->getResult().is_null());
 }
 
+// Origine d'une paire (#327) : "manual" survit à l'aller-retour ; un checkpoint écrit avant #327, sans "source", se
+// relit avec des paires automatiques ; une origine inconnue est refusée.
+TEST_F(Reprise, PairMatchesKeepTheirSourceAndLegacyCheckpointsAreAutomatic) {
+    fs::create_directories(dossier);
+    const auto types = CheckpointNs::pipelineTypes();
+    const auto& [save, load] = types.at("PairMatches");
+    DataNs::PairMatches manual = appariementDEssai();
+    manual.source = DataNs::MatchSource::Manual;
+    StepNs::DataStoreClass avant;
+    avant.replace("matches", std::vector<DataNs::PairMatches>{appariementDEssai(), manual});
+    save(avant, "matches", dossier);
+    StepNs::DataStoreClass apres;
+    load(apres, "matches", dossier);
+    const auto& relues = apres.get<std::vector<DataNs::PairMatches>>("matches");
+    ASSERT_EQ(relues.size(), 2U);
+    EXPECT_EQ(relues[0].source, DataNs::MatchSource::Automatic);
+    EXPECT_EQ(relues[1].source, DataNs::MatchSource::Manual);
+
+    Json paires;
+    {
+        std::ifstream input(dossier / "matches.json");
+        input >> paires;
+    }
+    for (Json& paire : paires) paire.erase("source");
+    std::ofstream(dossier / "matches.json") << paires.dump();
+    StepNs::DataStoreClass ancien;
+    load(ancien, "matches", dossier);
+    for (const auto& paire : ancien.get<std::vector<DataNs::PairMatches>>("matches"))
+        EXPECT_EQ(paire.source, DataNs::MatchSource::Automatic);
+
+    paires[0]["source"] = "guessed";
+    std::ofstream(dossier / "matches.json") << paires.dump();
+    StepNs::DataStoreClass invalide;
+    EXPECT_THROW(load(invalide, "matches", dossier), std::runtime_error);
+}
+
 }

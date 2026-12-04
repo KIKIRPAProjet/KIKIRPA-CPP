@@ -25,7 +25,9 @@ Les paires de `matches` vont toujours de A vers sa voisine de droite ou du bas. 
 
 ## Calcul
 
-`absolute-pos` ne lit que `translationX` et `translationY`, pas les points. Après remplacement des points, la translation de la paire est donc recalculée, avec la même convention que les matchers (position de B dans le repère de A) :
+Chaque paire corrigée ou ajoutée est marquée `source = MatchSource::Manual` (`PairMatches`, écrit `"source": "manual"` dans le checkpoint ; un ancien checkpoint sans ce champ se relit en paires automatiques). `absolute-pos` lui donne alors 10 fois le plus fort poids automatique, quel que soit son nombre de points, et ne la retire jamais : si les autres mesures la contredisent, elle est listée dans `manualPairsInConflict` (voir [AbsolutePosStep.md](AbsolutePosStep.md#poids-dune-paire)).
+
+`absolute-pos` ne lit des points que leur nombre et leurs scores, pas leurs coordonnées. Après remplacement des points, la translation de la paire est donc recalculée, avec la même convention que les matchers (position de B dans le repère de A) :
 
 ```
 translationX = médiane de (pointsInA[i].x - pointsInB[i].x)
@@ -59,7 +61,7 @@ En cas d'erreur, `matches` n'est pas modifié, même si des corrections précéd
 - correction saisie dans l'autre sens appliquée à la paire existante ;
 - liste vide transmise sans changement ;
 - refus sans modification de `matches` (tuile inconnue, tuiles non voisines ou identiques, paire corrigée deux fois, listes vides, de tailles différentes ou mal formées, `corrections` qui n'est pas un tableau) ;
-- tuile reliée à aucune autre : `absolute-pos` échoue, puis la place une fois la paire ajoutée ;
+- tuile reliée à aucune autre : `absolute-pos` la signale dans `isolatedTiles`, puis la relie une fois la paire ajoutée ;
 - checkpoint invalidé quand une correction change.
 
 Non couvert : le paramètre lu depuis le script (`importConfig`) et le refus par `buildPipeline` sans step d'appariement.

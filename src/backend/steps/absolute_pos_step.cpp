@@ -42,6 +42,8 @@ namespace StepsNs {
         constexpr double POINT_COUNT_FOR_FULL_WEIGHT = 16.0;
         // Poids plancher : une paire de confiance nulle compte à peine, sans rendre le système singulier.
         constexpr double MINIMUM_PAIR_WEIGHT = 0.01;
+        // Une paire saisie à la main pèse ce multiple du plus fort poids automatique (proposé dans #326).
+        constexpr double MANUAL_PAIR_WEIGHT_FACTOR = 10.0;
 
         struct TileIndex {
             std::map<int, std::size_t> indexById;
@@ -60,13 +62,11 @@ namespace StepsNs {
             return index;
         }
 
-        // Poids d'une paire dans l'ajustement : confiance moyenne de ses points (scores entre 0 et 1 des matchers) ×
-        // √(min(1, points / POINT_COUNT_FOR_FULL_WEIGHT)). Sans point, aucune information : poids 1. C'est le seul
-        // endroit où le poids est calculé : une confiance propre à la paire (vote 2D, #325) ou le bonus d'une paire
-        // corrigée à la main (#326) s'ajouteront ici.
-        double computePairWeight(const DataNs::Matches& matches) {
+        // Poids d'une paire automatique qui a des points : confiance moyenne de ses points (scores entre 0 et 1 des
+        // matchers) × √(min(1, points / POINT_COUNT_FOR_FULL_WEIGHT)). Une paire sans point est traitée par
+        // assignPairWeights. Une confiance propre à la paire (vote 2D, #325) s'ajoutera ici.
+        double computePointWeight(const DataNs::Matches& matches) {
             const std::size_t pointCount = matches.pointsInA.size();
-            if (pointCount == 0) return 1.0;
             double meanConfidence = 1.0;   // scores absents ou incohérents : seule la quantité de points compte
             if (matches.confidenceScores.size() == pointCount) {
                 double confidenceSum = 0.0;
@@ -78,8 +78,47 @@ namespace StepsNs {
             return std::max(MINIMUM_PAIR_WEIGHT, meanConfidence * countFactor);
         }
 
+        double computeMedian(std::vector<double> values) {
+            const std::size_t middle = values.size() / 2;
+            std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle), values.end());
+            if (values.size() % 2 == 1) return values[middle];
+            const double lower = *std::max_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle));
+            return (lower + values[middle]) / 2;
+        }
+
+        // Poids de chaque mesure, en deux temps, car certains dépendent des autres paires :
+        // - paire automatique avec points : computePointWeight ;
+        // - paire automatique sans point (corrélation de phase dont aucun point de contrôle n'a passé la NCC : la moins
+        //   vérifiable) : poids médian des paires automatiques qui ont des points, 1 s'il n'y en a aucune ;
+        // - paire manuelle : MANUAL_PAIR_WEIGHT_FACTOR × le plus fort poids automatique, sans facteur de nombre de points
+        //   (l'opérateur en saisit souvent un seul), et jamais retirée (isRejectable = false).
+        void assignPairWeights(std::vector<PositioningNs::RelativeTilePosition>& offsets,
+                               const std::vector<const DataNs::PairMatches*>& sourcePairs) {
+            std::vector<double> pointWeights;
+            for (std::size_t offsetIndex = 0; offsetIndex < offsets.size(); ++offsetIndex) {
+                const DataNs::PairMatches& pair = *sourcePairs[offsetIndex];
+                if (pair.source == DataNs::MatchSource::Automatic && !pair.featureMatches.pointsInA.empty()) {
+                    offsets[offsetIndex].weight = computePointWeight(pair.featureMatches);
+                    pointWeights.push_back(offsets[offsetIndex].weight);
+                }
+            }
+            const double medianWeight = pointWeights.empty() ? 1.0 : computeMedian(pointWeights);
+            const double largestWeight = pointWeights.empty() ? 1.0 : *std::max_element(pointWeights.begin(), pointWeights.end());
+            for (std::size_t offsetIndex = 0; offsetIndex < offsets.size(); ++offsetIndex) {
+                const DataNs::PairMatches& pair = *sourcePairs[offsetIndex];
+                if (pair.source == DataNs::MatchSource::Manual) {
+                    offsets[offsetIndex].weight = MANUAL_PAIR_WEIGHT_FACTOR * largestWeight;
+                    offsets[offsetIndex].isRejectable = false;
+                } else if (pair.featureMatches.pointsInA.empty()) {
+                    offsets[offsetIndex].weight = medianWeight;
+                }
+            }
+        }
+
+        // Mesures valides, et la paire d'où vient chacune (sourcePairs[i] pour offsets[i]) ; les autres vont dans failures.
         std::vector<PositioningNs::RelativeTilePosition> collectOffsets(const std::vector<DataNs::PairMatches>& pairs,
-                                                                       const TileIndex& index, Json& failures) {
+                                                                       const TileIndex& index, Json& failures,
+                                                                       std::vector<const DataNs::PairMatches*>& sourcePairs) {
             std::vector<PositioningNs::RelativeTilePosition> offsets;
             for (const auto& pair : pairs) {
                 auto first = index.indexById.find(pair.tileIdA);
@@ -94,9 +133,10 @@ namespace StepsNs {
                     continue;
                 }
                 offsets.push_back({first->second, second->second,
-                                   {pair.featureMatches.translationX, pair.featureMatches.translationY},
-                                   computePairWeight(pair.featureMatches)});
+                                   {pair.featureMatches.translationX, pair.featureMatches.translationY}});
+                sourcePairs.push_back(&pair);
             }
+            assignPairWeights(offsets, sourcePairs);
             return offsets;
         }
 
@@ -164,6 +204,18 @@ namespace StepsNs {
             for (std::size_t tileIndex = 0; tileIndex < index.ids.size(); ++tileIndex)
                 if (!solution.connected[tileIndex]) isolatedTiles.push_back(index.ids[tileIndex]);
             return isolatedTiles;
+        }
+
+        // Paires manuelles que les autres mesures contredisent de plus de thresholdPixels : gardées (elles font foi), mais
+        // à revoir. residuals est dans l'ordre des mesures, comme offsets.
+        Json describeManualPairsInConflict(const std::vector<DataNs::PairResidual>& residuals,
+                                           const std::vector<PositioningNs::RelativeTilePosition>& offsets, double thresholdPixels) {
+            Json conflicts = Json::array();
+            for (std::size_t offsetIndex = 0; offsetIndex < residuals.size(); ++offsetIndex)
+                if (!offsets[offsetIndex].isRejectable && residuals[offsetIndex].residualNorm > thresholdPixels)
+                    conflicts.push_back({{"idA", residuals[offsetIndex].tileIdA}, {"idB", residuals[offsetIndex].tileIdB},
+                                         {"residual", residuals[offsetIndex].residualNorm}});
+            return conflicts;
         }
 
         // residuals est dans l'ordre des mesures, comme solution.rejected.
@@ -257,7 +309,8 @@ namespace StepsNs {
         const auto& tiles = dataStore->get<DataNs::TileList>("tiles");
         const TileIndex index = indexTiles(tiles);
         const std::size_t referenceIndex = selectReference(index, input.referenceTileId);
-        const auto offsets = collectOffsets(dataStore->get<std::vector<DataNs::PairMatches>>("matches"), index, result["failures"]);
+        std::vector<const DataNs::PairMatches*> sourcePairs;
+        const auto offsets = collectOffsets(dataStore->get<std::vector<DataNs::PairMatches>>("matches"), index, result["failures"], sourcePairs);
         result["pairs"] = offsets.size();
         const PositioningNs::RobustSolverSettings settings{input.huberIterations, input.huberThreshold, input.rejectionThreshold};
         auto solution = PositioningNs::solveRelativePositions(index.ids.size(), offsets, referenceIndex, settings);
@@ -268,12 +321,13 @@ namespace StepsNs {
         output.residuals = computeResiduals(index, offsets, solution);   // écart de chaque paire après ajustement
         result["rejectedPairs"] = describeRejectedPairs(output.residuals, solution);
         result["isolatedTiles"] = describeIsolatedTiles(index, solution);
+        result["manualPairsInConflict"] = describeManualPairsInConflict(output.residuals, offsets, input.rejectionThreshold);
     }
 
     bool AbsolutePosStepClass::execute() {
         output = {};
         result = {{"pairs", 0}, {"positions", 0}, {"failures", Json::array()}, {"rejectedPairs", Json::array()},
-                  {"isolatedTiles", Json::array()}, {"error", ""}};
+                  {"isolatedTiles", Json::array()}, {"manualPairsInConflict", Json::array()}, {"error", ""}};
         try {
             if (!dataStore) throw std::invalid_argument("absolute-pos: DataStore is not attached");
             dataStore->replace(output.key, std::vector<DataNs::TilePositionData>{});

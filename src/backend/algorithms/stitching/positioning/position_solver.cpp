@@ -194,7 +194,8 @@ namespace PositioningNs {
         }
 
         // IRLS de Huber : poids de la paire × min(1, seuil / résidu), recalculé après chaque résolution. Une paire
-        // aberrante perd son influence au lieu d'être répartie sur toute la mosaïque.
+        // aberrante perd son influence au lieu d'être répartie sur toute la mosaïque. Une paire non rejetable (saisie à
+        // la main) garde son poids : c'est elle qui fait foi.
         std::vector<cv::Point2d> solveRobust(const MeasurementGraph& graph, const Unknowns& unknowns, const RobustSolverSettings& settings) {
             std::vector<double> weights(graph.offsets.size());
             for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) weights[offsetIndex] = graph.offsets[offsetIndex].weight;
@@ -202,7 +203,8 @@ namespace PositioningNs {
             for (int iteration = 0; iteration < settings.huberIterations; ++iteration) {
                 for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
                     const double residual = residualNorm(graph.offsets[offsetIndex], positions);
-                    const double huberFactor = residual > settings.huberThresholdPixels ? settings.huberThresholdPixels / residual : 1.0;
+                    const bool isDownweighted = graph.offsets[offsetIndex].isRejectable && residual > settings.huberThresholdPixels;
+                    const double huberFactor = isDownweighted ? settings.huberThresholdPixels / residual : 1.0;
                     weights[offsetIndex] = graph.offsets[offsetIndex].weight * huberFactor;
                 }
                 std::vector<cv::Point2d> reweighted = solveWeighted(graph, weights, unknowns);
@@ -213,13 +215,14 @@ namespace PositioningNs {
             return positions;
         }
 
-        // Paires gardées dont le résidu dépasse le seuil, de la plus forte à la plus faible (à égalité, ordre d'entrée).
+        // Paires gardées et rejetables dont le résidu dépasse le seuil, de la plus forte à la plus faible (à égalité,
+        // ordre d'entrée).
         std::vector<std::size_t> findRejectionCandidates(const MeasurementGraph& graph, const std::vector<cv::Point2d>& positions,
                                                          double thresholdPixels) {
             std::vector<std::size_t> candidates;
             std::vector<double> residuals(graph.offsets.size(), 0.0);
             for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
-                if (!graph.isKept[offsetIndex]) continue;
+                if (!graph.isKept[offsetIndex] || !graph.offsets[offsetIndex].isRejectable) continue;
                 residuals[offsetIndex] = residualNorm(graph.offsets[offsetIndex], positions);
                 if (residuals[offsetIndex] > thresholdPixels) candidates.push_back(offsetIndex);
             }

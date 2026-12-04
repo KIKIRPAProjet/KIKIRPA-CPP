@@ -17,6 +17,9 @@ namespace PositioningNs {
         // Confiance de la mesure (fini, > 0) : poids de la paire dans les moindres carrés. Seul le rapport entre les
         // poids compte ; 1 pour toutes les paires redonne l'ajustement à poids égaux.
         double weight = 1.0;
+        // false : mesure jamais retirée ni dépondérée par Huber (paire saisie à la main) ; si elle contredit les
+        // autres, elle est gardée telle quelle et c'est à l'appelant de le signaler.
+        bool isRejectable = true;
     };
 
     // Valeurs par défaut de l'ajustement robuste : l'erreur d'une bonne paire reste sous 1 à 2 px ; une paire décalée
@@ -49,7 +52,8 @@ namespace PositioningNs {
     // Ajuste toutes les contraintes B − A simultanément, par moindres carrés pondérés (matrice normale, Cholesky),
     // rendus robustes par une IRLS de Huber. Les paires dont le résidu final dépasse settings.rejectionThresholdPixels
     // sont retirées, la plus forte d'abord, et le calcul est refait sans elles, jusqu'à ce qu'il n'en reste plus.
-    // Une paire n'est jamais retirée si cela sépare une composante en deux (la tuile serait sinon déconnectée) :
+    // Une paire n'est jamais retirée si elle n'est pas isRejectable, ni si cela sépare une composante en deux (la tuile
+    // serait sinon déconnectée) :
     // les composantes de solution.components sont celles du graphe complet des mesures.
     // Lève std::invalid_argument si les indices, les mesures, les poids ou les réglages sont invalides, et
     // std::runtime_error si la résolution échoue.
