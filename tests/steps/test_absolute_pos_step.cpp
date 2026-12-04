@@ -12,11 +12,17 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <nlohmann/json_fwd.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <system_error>
 #include <utility>
@@ -36,6 +42,9 @@ namespace {
     constexpr double ADJUSTED_FIRST = 11.0;
     constexpr double ADJUSTED_SECOND = 22.0;
     constexpr double ROTATION = 0.125;
+    // Mesure qui contredit SHIFT de CONTRADICTION px.
+    constexpr float CONTRADICTORY_SHIFT = 50.0f;
+    constexpr double CONTRADICTION = 40.0;
 
     DataNs::TileList makeTiles(int count = 3) {
         DataNs::TileList tiles;
@@ -58,6 +67,75 @@ namespace {
     void fillStore(StepNs::DataStoreClass& store) {
         store.replace("tiles", makeTiles());
         store.replace("matches", std::vector<DataNs::PairMatches>{makePair(0, 1), makePair(1, 2)});
+    }
+
+    // Recouvrements nominaux des tests de grille : pas nominal de 100 × (1 − 0,2) = 80 px et 80 × (1 − 0,25) = 60 px.
+    constexpr double NOMINAL_OVERLAP = 0.2;
+    constexpr double NOMINAL_VERTICAL_OVERLAP = 0.25;
+    constexpr float NOMINAL_STEP_X = 80.0f;
+    constexpr float NOMINAL_STEP_Y = 60.0f;
+
+    // Grille size × size, identifiants ligne par ligne comme import, case fixée par setGridPosition.
+    DataNs::TileList makeGrid(int size) {
+        DataNs::TileList tiles;
+        for (int row = 0; row < size; ++row) {
+            for (int column = 0; column < size; ++column) {
+                auto path = "tile_C" + std::to_string(column + 1) + "_R" + std::to_string(row + 1) + ".tif";
+                auto tile = std::make_shared<DataNs::TileClass>(row * size + column, path, "cache.tif", TILE_WIDTH, TILE_HEIGHT, CV_8UC1);
+                tile->setGridPosition(row, column);
+                tiles.push_back(tile);
+            }
+        }
+        return tiles;
+    }
+
+    // Position vraie d'une tuile de la grille : pas de GRID_STEP_X × GRID_STEP_Y, un peu de travers, comme un rail réel.
+    constexpr double GRID_STEP_X = 82.0;
+    constexpr double GRID_STEP_Y = 61.0;
+    constexpr double GRID_SKEW_X = 0.5;   // px de x par ligne
+    constexpr double GRID_SKEW_Y = 0.3;   // px de y par colonne
+    cv::Point2d truePosition(const DataNs::TileClass& tile) {
+        return {tile.getGridColumn() * GRID_STEP_X + GRID_SKEW_X * tile.getGridRow(),
+                tile.getGridRow() * GRID_STEP_Y - GRID_SKEW_Y * tile.getGridColumn()};
+    }
+
+    // Une paire par voisine droite et dessous d'une grille carrée (makeGrid), translation vraie + bruit déterministe
+    // d'amplitude noiseAmplitude (px).
+    std::vector<DataNs::PairMatches> makeGridPairs(const DataNs::TileList& tiles, double noiseAmplitude) {
+        const int size = static_cast<int>(std::lround(std::sqrt(static_cast<double>(tiles.size()))));
+        std::vector<DataNs::PairMatches> pairs;
+        for (const auto& tile : tiles) {
+            const int tileId = tile->getId();
+            const bool hasRight = tile->getGridColumn() + 1 < size;
+            const bool hasBottom = tile->getGridRow() + 1 < size;
+            for (const int neighbourId : {hasRight ? tileId + 1 : -1, hasBottom ? tileId + size : -1}) {
+                if (neighbourId < 0) continue;
+                const double phase = static_cast<double>(pairs.size());
+                const cv::Point2d noise(noiseAmplitude * std::sin(1.7 * phase + 0.3), noiseAmplitude * std::cos(2.3 * phase + 1.1));
+                const cv::Point2d translation = truePosition(*tiles[static_cast<std::size_t>(neighbourId)]) - truePosition(*tile) + noise;
+                pairs.push_back(makePair(tileId, neighbourId, cv::Point2f(static_cast<float>(translation.x), static_cast<float>(translation.y))));
+            }
+        }
+        return pairs;
+    }
+
+    // Points d'une paire, tous de même score : seuls leur nombre et leur confiance comptent pour le poids.
+    struct ScoredPoints {
+        int count = 0;
+        float confidence = 0.0f;
+    };
+
+    DataNs::PairMatches makeScoredPair(cv::Point2f translation, ScoredPoints points) {
+        DataNs::PairMatches pair = makePair(0, 1, translation);
+        pair.featureMatches.pointsInA.assign(static_cast<std::size_t>(points.count), cv::Point2f(1.0f, 1.0f));
+        pair.featureMatches.pointsInB.assign(static_cast<std::size_t>(points.count), cv::Point2f(1.0f, 1.0f));
+        pair.featureMatches.confidenceScores.assign(static_cast<std::size_t>(points.count), points.confidence);
+        return pair;
+    }
+
+    nlohmann::json overlapParameters(double overlap, double verticalOverlap) {
+        return {{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", overlap}},
+                                {{"valueType", "float"}, {"name", "verticalOverlap"}, {"value", verticalOverlap}}}}};
     }
 
     struct TestDirectory {
@@ -131,18 +209,252 @@ namespace {
         EXPECT_EQ(step.getResult()["failures"][0]["idB"], 3);
     }
 
-    TEST(AbsolutePosStep, RejectsDisconnectedGraphAndClearsPreviousOutput) {
+    // Un échec (ici une référence inconnue) vide aussi les sorties d'une exécution réussie précédente.
+    TEST(AbsolutePosStep, ClearsPreviousOutputAfterFailure) {
         StepNs::DataStoreClass store;
         fillStore(store);
         StepsNs::AbsolutePosStepClass step;
         step.setDataStore(store);
         ASSERT_TRUE(step.execute());
-        store.replace("matches", std::vector<DataNs::PairMatches>{makePair(0, 1)});
+        constexpr int UNKNOWN_TILE_ID = 7;
+        step.importConfig({{"parameters", {{{"valueType", "int"}, {"name", "referenceTileId"}, {"value", UNKNOWN_TILE_ID}}}}});
         EXPECT_FALSE(step.execute());
         EXPECT_TRUE(step.getOutput().value.empty());
         EXPECT_TRUE(store.get<std::vector<DataNs::TilePositionData>>("positions").empty());
         EXPECT_TRUE(store.get<std::vector<DataNs::PairResidual>>("pairResiduals").empty());   // résidus vidés aussi après l'échec
         EXPECT_FALSE(step.getResult()["error"].get<std::string>().empty());
+    }
+
+    // Grille 3 × 3 dont la tuile centrale n'a aucune paire : le step réussit, la signale et la pose à sa position
+    // nominale (pas de 100 × (1 − 0,2) = 80 px et de 80 × (1 − 0,25) = 60 px).
+    TEST(AbsolutePosStep, PlacesTileWithoutPairsAtItsNominalGridPosition) {
+        constexpr int SIZE = 3;
+        constexpr int CENTER_TILE = 4;
+        StepNs::DataStoreClass store;
+        const auto tiles = makeGrid(SIZE);
+        store.replace("tiles", tiles);
+        std::vector<DataNs::PairMatches> pairs;
+        for (const auto& tile : tiles) {
+            const int tileId = tile->getId();
+            if (tile->getGridColumn() + 1 < SIZE && tileId != CENTER_TILE && tileId + 1 != CENTER_TILE)
+                pairs.push_back(makePair(tileId, tileId + 1, {NOMINAL_STEP_X, 0.0f}));
+            if (tile->getGridRow() + 1 < SIZE && tileId != CENTER_TILE && tileId + SIZE != CENTER_TILE)
+                pairs.push_back(makePair(tileId, tileId + SIZE, {0.0f, NOMINAL_STEP_Y}));
+        }
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.importConfig(overlapParameters(NOMINAL_OVERLAP, NOMINAL_VERTICAL_OVERLAP));
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_EQ(step.getResult()["isolatedTiles"], nlohmann::json::array({CENTER_TILE}));
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+        ASSERT_EQ(step.getOutput().value.size(), 9U);
+        EXPECT_NEAR(step.getOutput().value[CENTER_TILE].position.x, 80.0, TOLERANCE);
+        EXPECT_NEAR(step.getOutput().value[CENTER_TILE].position.y, 60.0, TOLERANCE);
+        EXPECT_NEAR(step.getOutput().value[8].position.x, 160.0, TOLERANCE);
+    }
+
+    // Le pas réel (82, 61) diffère du nominal (80, 60) : une tuile de coin isolée suit ses voisines placées,
+    // à l'écart nominal de chacune, en moyenne : ((164, 61) + (0, 60) + (82, 122) + (80, 0)) / 2 = (163, 121,5).
+    TEST(AbsolutePosStep, IsolatedTileFollowsItsPlacedGridNeighbours) {
+        constexpr int SIZE = 3;
+        constexpr int CORNER_TILE = 8;
+        StepNs::DataStoreClass store;
+        constexpr float MEASURED_STEP_X = 82.0f;
+        constexpr float MEASURED_STEP_Y = 61.0f;
+        const auto tiles = makeGrid(SIZE);
+        store.replace("tiles", tiles);
+        std::vector<DataNs::PairMatches> pairs;
+        for (const auto& tile : tiles) {
+            const int tileId = tile->getId();
+            if (tile->getGridColumn() + 1 < SIZE && tileId + 1 != CORNER_TILE) pairs.push_back(makePair(tileId, tileId + 1, {MEASURED_STEP_X, 0.0f}));
+            if (tile->getGridRow() + 1 < SIZE && tileId + SIZE != CORNER_TILE) pairs.push_back(makePair(tileId, tileId + SIZE, {0.0f, MEASURED_STEP_Y}));
+        }
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.importConfig(overlapParameters(NOMINAL_OVERLAP, NOMINAL_VERTICAL_OVERLAP));
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_EQ(step.getResult()["isolatedTiles"], nlohmann::json::array({CORNER_TILE}));
+        EXPECT_NEAR(step.getOutput().value[CORNER_TILE].position.x, 163.0, TOLERANCE);
+        EXPECT_NEAR(step.getOutput().value[CORNER_TILE].position.y, 121.5, TOLERANCE);
+    }
+
+    // Grille 4 × 4, bruit de 0,3 px et une paire fausse de 200 px, à chaque place possible hors des coins : la paire
+    // est retirée et listée, les autres gardent un résidu médian sous 1 px, et les positions restent à moins d'1 px de
+    // la vérité. Une tuile de coin n'a que deux paires : si l'une est fausse, rien ne dit laquelle (une mesure contre
+    // une), le solveur en garde une sans pouvoir choisir la bonne ; ce cas est exclu.
+    TEST(AbsolutePosStep, RejectsWrongPairAndKeepsMedianResidualBelowOnePixel) {
+        constexpr int SIZE = 4;
+        constexpr float WRONG_SHIFT = 200.0f;
+        constexpr double NOISE_PIXELS = 0.3;
+        const auto tiles = makeGrid(SIZE);
+        const auto correctPairs = makeGridPairs(tiles, NOISE_PIXELS);
+        const auto isCorner = [&tiles, lastIndex = SIZE - 1](int tileId) {
+            const auto& tile = *tiles[static_cast<std::size_t>(tileId)];
+            return (tile.getGridRow() == 0 || tile.getGridRow() == lastIndex) && (tile.getGridColumn() == 0 || tile.getGridColumn() == lastIndex);
+        };
+        int testedPairCount = 0;
+        for (std::size_t wrongPair = 0; wrongPair < correctPairs.size(); ++wrongPair) {
+            if (isCorner(correctPairs[wrongPair].tileIdA) || isCorner(correctPairs[wrongPair].tileIdB)) continue;
+            ++testedPairCount;
+            SCOPED_TRACE("wrong pair " + std::to_string(wrongPair));
+            StepNs::DataStoreClass store;
+            store.replace("tiles", tiles);
+            auto pairs = correctPairs;
+            pairs[wrongPair].featureMatches.translationX += WRONG_SHIFT;
+            store.replace("matches", pairs);
+            StepsNs::AbsolutePosStepClass step;
+            step.setDataStore(store);
+            ASSERT_TRUE(step.execute()) << step.getResult();
+            const auto rejectedPairs = step.getResult()["rejectedPairs"];   // copie : getResult() renvoie une valeur
+            ASSERT_EQ(rejectedPairs.size(), 1U) << rejectedPairs;
+            EXPECT_EQ(rejectedPairs[0]["idA"], pairs[wrongPair].tileIdA);
+            EXPECT_EQ(rejectedPairs[0]["idB"], pairs[wrongPair].tileIdB);
+            EXPECT_GT(rejectedPairs[0]["residual"].get<double>(), 190.0);
+            std::vector<double> keptResiduals;
+            const auto& residuals = step.getOutput().residuals;
+            for (std::size_t pairIndex = 0; pairIndex < residuals.size(); ++pairIndex)
+                if (pairIndex != wrongPair) keptResiduals.push_back(residuals[pairIndex].residualNorm);
+            const auto middle = keptResiduals.begin() + static_cast<std::ptrdiff_t>(keptResiduals.size() / 2);
+            std::nth_element(keptResiduals.begin(), middle, keptResiduals.end());
+            EXPECT_LT(*middle, 1.0);
+            for (const auto& tile : tiles) {
+                const cv::Point2d error = step.getOutput().value[static_cast<std::size_t>(tile->getId())].position -
+                                          (truePosition(*tile) - truePosition(*tiles[0]));
+                EXPECT_LT(std::hypot(error.x, error.y), 1.0) << "tile " << tile->getId();
+            }
+            EXPECT_TRUE(step.getResult()["isolatedTiles"].empty());
+        }
+        EXPECT_EQ(testedPairCount, 16);   // 24 paires, dont 8 touchent un coin
+    }
+
+    // Sans aberrant ni score (poids 1) et avec des résidus sous le seuil de Huber, les positions sont celles des
+    // moindres carrés à poids égaux de l'ancienne version (SVD dense du système complet), à 1e-6 près.
+    TEST(AbsolutePosStep, MatchesUnweightedLeastSquaresWithoutOutliers) {
+        constexpr int SIZE = 4;
+        StepNs::DataStoreClass store;
+        constexpr double NOISE_PIXELS = 0.8;   // résidus sous le seuil de Huber (2,5 px)
+        const auto tiles = makeGrid(SIZE);
+        store.replace("tiles", tiles);
+        const auto pairs = makeGridPairs(tiles, NOISE_PIXELS);
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+
+        const int unknownCount = SIZE * SIZE - 1;   // tuile 0 = référence, en (0, 0)
+        cv::Mat coefficients = cv::Mat::zeros(static_cast<int>(pairs.size()), unknownCount, CV_64F);
+        cv::Mat measurements = cv::Mat::zeros(static_cast<int>(pairs.size()), 2, CV_64F);
+        for (int row = 0; row < static_cast<int>(pairs.size()); ++row) {
+            const auto& pair = pairs[static_cast<std::size_t>(row)];
+            if (pair.tileIdA != 0) coefficients.at<double>(row, pair.tileIdA - 1) = -1.0;
+            if (pair.tileIdB != 0) coefficients.at<double>(row, pair.tileIdB - 1) = 1.0;
+            measurements.at<double>(row, 0) = pair.featureMatches.translationX;
+            measurements.at<double>(row, 1) = pair.featureMatches.translationY;
+        }
+        cv::Mat expected;
+        ASSERT_TRUE(cv::solve(coefficients, measurements, expected, cv::DECOMP_SVD));
+        for (int tileId = 1; tileId < SIZE * SIZE; ++tileId) {
+            EXPECT_NEAR(step.getOutput().value[static_cast<std::size_t>(tileId)].position.x, expected.at<double>(tileId - 1, 0), 1e-6);
+            EXPECT_NEAR(step.getOutput().value[static_cast<std::size_t>(tileId)].position.y, expected.at<double>(tileId - 1, 1), 1e-6);
+        }
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+    }
+
+    // Deux mesures contradictoires de la même paire : 32 points de confiance 0,9 (10 px) contre 2 points de confiance
+    // 0,3 (50 px). La paire sûre l'emporte, la faible est retirée.
+    TEST(AbsolutePosStep, ConfidentPairWinsOverContradictoryWeakPair) {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        const std::vector<DataNs::PairMatches> pairs = {makeScoredPair({50.0f, 0.0f}, {2, 0.3f}),
+                                                        makeScoredPair({SHIFT, 0.0f}, {32, 0.9f})};
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, SHIFT, TOLERANCE);
+        ASSERT_EQ(step.getResult()["rejectedPairs"].size(), 1U);
+        EXPECT_NEAR(step.getResult()["rejectedPairs"][0]["residual"].get<double>(), 40.0, TOLERANCE);
+    }
+
+    // Une paire sans point (corrélation de phase non vérifiée) prend le poids médian des paires qui ont des points, pas
+    // le poids maximal : 10 px (poids 0,8), 11 px (poids 0,2) et 12 px sans point (poids médian 0,5) donnent
+    // (8 + 2,2 + 6) / 1,5 = 10,8 px ; avec un poids 1, la paire sans point tirerait à 11,1 px.
+    TEST(AbsolutePosStep, PairWithoutPointsGetsTheMedianWeight) {
+        constexpr float SECOND_SHIFT = 11.0f;
+        constexpr float UNCHECKED_SHIFT = 12.0f;
+        constexpr ScoredPoints CONFIDENT = {32, 0.8f};
+        constexpr ScoredPoints DOUBTFUL = {32, 0.2f};
+        constexpr double EXPECTED_X = 10.8;
+        constexpr double FLOAT_SCORE_TOLERANCE = 1e-6;   // scores en float : 0,8f n'est pas exactement 0,8
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        const std::vector<DataNs::PairMatches> pairs = {makeScoredPair({SHIFT, 0.0f}, CONFIDENT),
+                                                        makeScoredPair({SECOND_SHIFT, 0.0f}, DOUBTFUL),
+                                                        makePair(0, 1, {UNCHECKED_SHIFT, 0.0f})};
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, EXPECTED_X, FLOAT_SCORE_TOLERANCE);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+    }
+
+    // Une paire saisie à la main avec un seul point l'emporte sur une paire automatique sûre qui la contredit (32 points
+    // de confiance 0,9) : c'est l'automatique qui est retirée, jamais la manuelle.
+    TEST(AbsolutePosStep, ManualPairWithOnePointBeatsContradictoryAutomaticPair) {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        constexpr ScoredPoints SINGLE_DOUBTFUL_POINT = {1, 0.1f};
+        constexpr ScoredPoints CONFIDENT = {32, 0.9f};
+        DataNs::PairMatches manual = makeScoredPair({SHIFT, 0.0f}, SINGLE_DOUBTFUL_POINT);
+        manual.source = DataNs::MatchSource::Manual;
+        store.replace("matches", std::vector<DataNs::PairMatches>{makeScoredPair({CONTRADICTORY_SHIFT, 0.0f}, CONFIDENT), manual});
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, SHIFT, TOLERANCE);
+        const auto rejected = step.getResult()["rejectedPairs"];
+        ASSERT_EQ(rejected.size(), 1U);
+        EXPECT_NEAR(rejected[0]["residual"].get<double>(), CONTRADICTION, TOLERANCE);
+        EXPECT_TRUE(step.getResult()["manualPairsInConflict"].empty());
+    }
+
+    // Deux saisies manuelles contradictoires (10 et 50 px) : aucune n'est retirée, la solution les départage à poids égal
+    // (30 px) et toutes deux sont signalées, avec leur résidu de 20 px.
+    TEST(AbsolutePosStep, ReportsManualPairsInConflictInsteadOfRejectingThem) {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        std::vector<DataNs::PairMatches> pairs = {makePair(0, 1, {SHIFT, 0.0f}), makePair(0, 1, {CONTRADICTORY_SHIFT, 0.0f})};
+        for (auto& pair : pairs) pair.source = DataNs::MatchSource::Manual;
+        store.replace("matches", pairs);
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, (SHIFT + CONTRADICTORY_SHIFT) / 2, TOLERANCE);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+        const auto conflicts = step.getResult()["manualPairsInConflict"];
+        ASSERT_EQ(conflicts.size(), 2U);
+        for (const auto& conflict : conflicts) EXPECT_NEAR(conflict["residual"].get<double>(), CONTRADICTION / 2, TOLERANCE);
+    }
+
+    TEST(AbsolutePosStep, RejectsInvalidRobustnessAndOverlapParameters) {
+        StepNs::DataStoreClass store;
+        fillStore(store);
+        const std::vector<nlohmann::json> invalidParameters = {
+            {{"valueType", "float"}, {"name", "huberThreshold"}, {"value", 0.0}},
+            {{"valueType", "float"}, {"name", "rejectionThreshold"}, {"value", -1.0}},
+            {{"valueType", "int"}, {"name", "huberIterations"}, {"value", -1}},
+            {{"valueType", "float"}, {"name", "overlap"}, {"value", 1.5}},
+        };
+        for (const auto& parameter : invalidParameters) {
+            StepsNs::AbsolutePosStepClass step;
+            step.importConfig({{"parameters", {parameter}}});
+            step.setDataStore(store);
+            EXPECT_FALSE(step.execute()) << parameter;
+            EXPECT_FALSE(step.getResult()["error"].get<std::string>().empty());
+        }
     }
 
     TEST(AbsolutePosStep, PlacesSingleTileWithoutMeasurements) {
@@ -189,15 +501,74 @@ namespace {
         step->importConfig({{"name", "absolute-pos"}, {"parameters", nlohmann::json::array()}});
     }
 
-    TEST(PositionSolver, PreservesLegacyRotationAndDisconnectedComponentContract) {
-        std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {SHIFT, -SHIFT}, ROTATION}};
-        auto solution = PositioningNs::solveRelativePositions(3, offsets);
-        EXPECT_TRUE(solution.connected[1]);
-        EXPECT_FALSE(solution.connected[2]);
+    // Chaque composante est résolue dans le repère de sa plus petite tuile ; seule celle de la référence est « connected ».
+    TEST(PositionSolver, SolvesEachComponentFromItsOwnAnchor) {
+        constexpr std::size_t TILE_COUNT = 5;
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {SHIFT, -SHIFT}}, {3, 2, {SHIFT, 0.0}}};
+        auto solution = PositioningNs::solveRelativePositions(TILE_COUNT, offsets);
+        EXPECT_EQ(solution.components, (std::vector<std::size_t>{0, 0, 1, 1, 2}));
+        EXPECT_EQ(solution.connected, (std::vector<bool>{true, true, false, false, false}));
         EXPECT_NEAR(solution.positions[1].x, SHIFT, TOLERANCE);
-        EXPECT_NEAR(solution.rotations[1], ROTATION, TOLERANCE);
+        EXPECT_NEAR(solution.positions[1].y, -SHIFT, TOLERANCE);
+        EXPECT_NEAR(solution.positions[2].x, 0.0, TOLERANCE);    // ancre de la composante 1
+        EXPECT_NEAR(solution.positions[3].x, -SHIFT, TOLERANCE);
         EXPECT_THROW(PositioningNs::solveRelativePositions(0, {}), std::invalid_argument);
         EXPECT_THROW(PositioningNs::solveRelativePositions(1, offsets), std::invalid_argument);
+        EXPECT_THROW(PositioningNs::solveRelativePositions(2, {{0, 1, {SHIFT, 0.0}, 0.0}}), std::invalid_argument);   // poids nul
+        EXPECT_THROW(PositioningNs::solveRelativePositions(2, {{0, 1, {SHIFT, 0.0}}}, 0, {0, -1.0, 1.0}), std::invalid_argument);
+    }
+
+    // Moindres carrés pondérés : 10 px de poids 9 et 12 px de poids 1 donnent 10,2 px (résidus sous le seuil de Huber).
+    TEST(PositionSolver, HeavierPairPullsTheSolutionTowardItsMeasurement) {
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {10.0, 0.0}, 9.0}, {0, 1, {12.0, 0.0}, 1.0}};
+        const auto solution = PositioningNs::solveRelativePositions(2, offsets);
+        EXPECT_NEAR(solution.positions[1].x, 10.2, TOLERANCE);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>{false, false}));
+    }
+
+    // Une mesure non rejetable n'est ni dépondérée par Huber ni retirée : face à une mesure de même poids qui la
+    // contredit de 40 px, c'est l'autre qui part.
+    TEST(PositionSolver, NeverRejectsNorDownweightsANonRejectableMeasurement) {
+        std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {CONTRADICTORY_SHIFT, 0.0}}, {0, 1, {SHIFT, 0.0}}};
+        offsets[1].isRejectable = false;
+        const auto solution = PositioningNs::solveRelativePositions(2, offsets);
+        EXPECT_NEAR(solution.positions[1].x, SHIFT, TOLERANCE);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>{true, false}));
+    }
+
+    // Deux mesures contradictoires (10 et 50 px) seules à relier la tuile 2 : l'une est retirée, jamais les deux,
+    // et la tuile reste reliée à la référence.
+    TEST(PositionSolver, NeverDisconnectsATileWhenRejectingPairs) {
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {SHIFT, 0.0}}, {1, 2, {SHIFT, 0.0}}, {1, 2, {50.0, 0.0}}};
+        const auto solution = PositioningNs::solveRelativePositions(3, offsets);
+        EXPECT_TRUE(solution.connected[2]);
+        EXPECT_FALSE(solution.rejected[0]);
+        EXPECT_NE(solution.rejected[1], solution.rejected[2]);
+    }
+
+    // Une composante isolée de deux tuiles garde sa forme interne (83 px mesurés) et se pose à l'écart nominal (80 px)
+    // de sa voisine de grille déjà placée : tuile 2 en 82 + 80 = 162, tuile 3 en 162 + 83 = 245.
+    TEST(PositionSolver, PlacesIsolatedComponentNextToItsPlacedGridNeighbour) {
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {82.0, 0.0}}, {2, 3, {83.0, 0.0}}};
+        auto solution = PositioningNs::solveRelativePositions(4, offsets);
+        const std::vector<cv::Point2d> nominal = {{0.0, 0.0}, {80.0, 0.0}, {160.0, 0.0}, {240.0, 0.0}};
+        PositioningNs::placeComponentsOnGrid(solution, nominal, {{0, 1}, {1, 2}, {2, 3}});
+        EXPECT_NEAR(solution.positions[2].x, 162.0, TOLERANCE);
+        EXPECT_NEAR(solution.positions[3].x, 245.0, TOLERANCE);
+        EXPECT_FALSE(solution.connected[2]);
+        EXPECT_THROW(PositioningNs::placeComponentsOnGrid(solution, {{0.0, 0.0}}, {}), std::invalid_argument);
+        EXPECT_THROW(PositioningNs::placeComponentsOnGrid(solution, nominal, {{0, 4}}), std::invalid_argument);
+    }
+
+    // Sans voisine de grille placée, une composante est alignée sur la grille nominale, décalée comme la référence.
+    TEST(PositionSolver, AlignsComponentWithoutPlacedNeighbourOnTheShiftedGrid) {
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {82.0, 0.0}}};
+        auto solution = PositioningNs::solveRelativePositions(3, offsets);
+        const std::vector<cv::Point2d> nominal = {{0.0, 0.0}, {80.0, 0.0}, {400.0, 100.0}};
+        PositioningNs::placeComponentsOnGrid(solution, nominal, {});
+        // Décalage moyen de la référence : ((0 − 0) + (82 − 80)) / 2 = 1 px en x.
+        EXPECT_NEAR(solution.positions[2].x, 401.0, TOLERANCE);
+        EXPECT_NEAR(solution.positions[2].y, 100.0, TOLERANCE);
     }
 
     TEST(AbsolutePosStep, RestoresPositionsFromCheckpoint) {

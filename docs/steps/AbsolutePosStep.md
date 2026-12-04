@@ -11,20 +11,43 @@
 | Sortie | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `graphcut`, `dynamic-programming-dijkstra` |
 | Sortie | `pairResiduals` | `PairResiduals` | `std::vector<DataNs::PairResidual>` | pas encore de consommateur |
 
-- **Lit** dans `tiles` seulement l'identifiant de chaque tuile (`TileClass::getId()`). Ni le nom du fichier ni l'image ne sont lus.
-- **Lit** dans `matches` seulement `tileIdA`, `tileIdB`, `translationX` et `translationY`. Les points et les scores ne servent pas.
+- **Lit** dans `tiles` l'identifiant de chaque tuile (`TileClass::getId()`), et, pour placer les tuiles isolées, sa case (`getGridRow()`, `getGridColumn()`) et la taille de la tuile de référence. Ni le nom du fichier ni l'image ne sont lus.
+- **Lit** dans `matches` `tileIdA`, `tileIdB`, `translationX` et `translationY`, et, pour le poids de la paire, son origine (`source`), le **nombre** de ses points et leurs **scores** (`confidenceScores`) (voir [Poids](#poids-dune-paire)). Les coordonnées des points ne servent pas.
 - **Écrit** dans `positions` une entrée par tuile, dans l'ordre de `tiles` : `tileId` (l'identifiant de la tuile, `TileClass::getId()`) ; `position`, le coin haut-gauche de la tuile en pixels de pleine résolution, dans le repère de la tuile de référence placée en (0, 0) (les valeurs négatives sont possibles) ; et `rotationRadians`, toujours 0.
 - **Écrit** dans `pairResiduals` une entrée par paire utilisée : l'écart entre la translation mesurée et les positions ajustées (voir [Écart de chaque paire après ajustement](#écart-de-chaque-paire-après-ajustement)).
 
-`AbsolutePosOutput` regroupe `key`, `value`, `type` pour les positions, et `residualsKey`, `residuals`, `residualsType` pour les écarts. `getOutput()` donne les positions et les écarts détaillés ; `getResult()` ne contient qu'un résumé (`pairs`, `positions`, `failures`, `error`). Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
+`AbsolutePosOutput` regroupe `key`, `value`, `type` pour les positions, et `residualsKey`, `residuals`, `residualsType` pour les écarts. `getOutput()` donne les positions et les écarts détaillés ; `getResult()` ne contient qu'un résumé :
+
+| Clé | Contenu |
+|---|---|
+| `pairs` | nombre de paires valides passées au solveur (retirées comprises) |
+| `positions` | nombre de positions publiées (toutes les tuiles) |
+| `failures` | paires ignorées avant le calcul : `{idA, idB, reason}` |
+| `rejectedPairs` | paires retirées par l'ajustement robuste : `{idA, idB, residual}`, `residual` = norme de l'écart final en px |
+| `isolatedTiles` | identifiants des tuiles qu'aucune paire gardée ne relie à la référence, placées sur la grille nominale |
+| `manualPairsInConflict` | paires saisies à la main que les autres mesures contredisent de plus de `rejectionThreshold` : `{idA, idB, residual}`. Elles sont gardées, mais à revoir |
+| `error` | raison de l'échec, vide en cas de succès |
+
+`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface (`pipeline_results.cpp`, onglet Paire) les affiche « À vérifier » : une paire retirée ou une correction manuelle contredite avec son écart ; une paire qui touche une tuile isolée avec « placée à sa position nominale : aucune paire fiable ne la relie aux autres » (une paire en échec le reste, avec cette raison). Une paire de grille d'une tuile isolée qui n'apparaît nulle part est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile. Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
 
 Les identifiants numériques de `TileClass` relient les paires aux tuiles, et identifient aussi les positions produites. Ils doivent être uniques. Le nom des fichiers n'a aucune importance : la case de chaque tuile est fixée par `import` (voir [ImportStep.md](ImportStep.md)).
 
-## Paramètre
+## Paramètres
 
-`referenceTileId` est un entier, par défaut `-1`. Cette valeur sélectionne la tuile de plus petit identifiant numérique, indépendamment de l'ordre de `tiles`. Sinon, la valeur doit désigner une tuile présente dans l'entrée. Sa position est fixée à `(0, 0)`. Les positions des autres tuiles peuvent être négatives : le step ne translate pas les résultats vers une boîte englobante positive.
+| Nom | Type | Défaut | Rôle |
+|---|---|---|---|
+| `referenceTileId` | `int` | `-1` | tuile fixée en (0, 0) ; `-1` = la tuile de plus petit identifiant |
+| `overlap` | `float` | `0.2` | recouvrement nominal horizontal (fraction de la tuile, dans ]0, 1[) ; vertical aussi si `verticalOverlap` = 0 |
+| `verticalOverlap` | `float` | `0` | recouvrement nominal vertical ; `0` = comme `overlap` |
+| `huberIterations` | `int` | `10` | résolutions repondérées (IRLS) après la première, de 0 à 100 ; `0` = moindres carrés pondérés simples |
+| `huberThreshold` | `float` | `2.5` | px : au-delà de ce résidu, le poids d'une paire décroît |
+| `rejectionThreshold` | `float` | `10` | px : résidu final au-delà duquel une paire est retirée |
 
-La validation des clés et des types est assurée par `StepClass::importConfig()` ; le step vérifie la présence de la référence et la cohérence des données.
+`referenceTileId` sélectionne, à `-1`, la tuile de plus petit identifiant numérique, indépendamment de l'ordre de `tiles`. Sinon, la valeur doit désigner une tuile présente dans l'entrée. Sa position est fixée à `(0, 0)`. Les positions des autres tuiles peuvent être négatives : le step ne translate pas les résultats vers une boîte englobante positive.
+
+`overlap` et `verticalOverlap` suivent la convention des steps d'appariement (`lightglue`, `sift`, `overlap-estimation`) ; ils ne servent qu'à placer les tuiles isolées. L'interface les remplit avec les recouvrements du projet (`createStepJson`, `project_setup_model.cpp`).
+
+La validation des clés et des types est assurée par `StepClass::importConfig()` ; le step vérifie la présence de la référence, les bornes des recouvrements et des seuils, et la cohérence des données. Une valeur invalide fait échouer le step avec un message qui nomme le paramètre.
 
 ## Calcul
 
@@ -36,11 +59,37 @@ positionB - positionA = (translationX, translationY)
 
 Les translations doivent être exprimées en pixels pleine résolution, dans les repères des tuiles complètes. Ce sont les champs `featureMatches.translationX` et `translationY` ; les points bruts ne sont pas recalculés ni filtrés ici. Les correspondances aberrantes doivent être rejetées en amont.
 
-Le solveur commun `PositioningNs::solveRelativePositions()` ajuste toutes les contraintes simultanément par SVD, à poids égaux. Une boucle de mesures incohérentes est donc ajustée globalement, contrairement à une simple propagation suivant un chemin dans le graphe. L'ancien `TilePositioner` utilise le même solveur pour conserver un seul calcul de moindres carrés.
+Le solveur commun `PositioningNs::solveRelativePositions()` (`algorithms/stitching/positioning/position_solver.h`) ajuste toutes les contraintes simultanément. Une boucle de mesures incohérentes est donc ajustée globalement, contrairement à une simple propagation suivant un chemin dans le graphe. L'ancien `TilePositioner` (code mort) utilise le même solveur.
 
-Le type `PairMatches` ne transporte pas d'angle relatif : **ce step ne calcule pas les rotations**, et `rotationRadians` vaut zéro. Le solveur commun accepte aussi des angles additifs, pour préserver le comportement existant de `TilePositioner` ; il ne s'agit pas d'une optimisation générale de poses rigides avec composition de rotations.
+1. **Moindres carrés pondérés.** Chaque paire pèse son poids `w` (voir ci-dessous). Le système est résolu par ses équations normales `AᵀWA · p = AᵀW · t` (une colonne pour x, une pour y, la même matrice), par **Cholesky** (`cv::DECOMP_CHOLESKY`) : la matrice est symétrique définie positive tant que chaque tuile est reliée à une ancre. Sans aberrant, avec des poids égaux, le résultat est celui de l'ancienne SVD (vérifié à 1e-6 px près par les tests).
+2. **IRLS de Huber.** Après chaque résolution, le poids d'une paire automatique devient `w × min(1, huberThreshold / résidu)`, et le système est résolu de nouveau, `huberIterations` fois au plus (arrêt dès que plus aucune position ne bouge de 1e-6 px). Une paire décalée d'une période de motif perd son influence au lieu d'être répartie sur toute la mosaïque.
+3. **Retrait.** Les paires dont le résidu final dépasse `rejectionThreshold` sont retirées, de la plus forte à la plus faible, et tout est recalculé sans elles (étapes 1 et 2), jusqu'à ce qu'il n'en reste plus. Une paire saisie à la main n'est jamais retirée ni dépondérée (`RelativeTilePosition::isRejectable = false`) : si son résidu dépasse le seuil, elle est listée dans `manualPairsInConflict`. Une paire n'est **jamais** retirée non plus si son retrait coupe sa composante en deux : quand deux paires contradictoires sont seules à relier une tuile, l'une est gardée et la tuile reste placée par une mesure. Une paire seule à relier deux parties de la mosaïque a de toute façon un résidu nul.
 
-La SVD utilise une matrice dense (nombre de contraintes × nombre de tuiles hors référence). Elle convient aux grilles usuelles du projet ; un très grand graphe demanderait un solveur creux.
+Limite connue : une tuile de coin n'a que deux paires. Si l'une est fausse, rien ne dit laquelle (une mesure contre une, le reste de la mosaïque étant rigide) ; le solveur en garde une, sans pouvoir choisir la bonne. Une pondération différente des deux paires (confiance, saisie manuelle) tranche ; sinon, la paire retirée est listée dans `rejectedPairs` pour être vérifiée.
+
+Le type `PairMatches` ne transporte pas d'angle relatif : **ce step ne calcule pas les rotations**, et `rotationRadians` vaut zéro dans `positions`. Le solveur ne résout plus de colonne de rotation (elle recevait toujours 0 ici) ; `TilePositionData::rotationRadians` est gardé pour ne rien changer en aval.
+
+La matrice normale est stockée dense (nombre de tuiles hors ancres au carré). Sa factorisation de Cholesky coûte bien moins que la SVD de la matrice des contraintes (contraintes × tuiles) de l'ancienne version, mais elle est refaite à chaque itération de l'IRLS et à chaque tour de retrait. Pour quelques centaines de tuiles, c'est négligeable devant l'appariement ; un très grand graphe (plusieurs milliers de tuiles) demanderait un solveur creux, la matrice ne contenant que les voisines directes.
+
+### Poids d'une paire
+
+`assignPairWeights` (`absolute_pos_step.cpp`) fixe le poids en deux temps, car deux cas dépendent des autres paires :
+
+- **paire automatique avec points** (`computePointWeight`) : confiance moyenne des points (scores de 0 à 1 du matcher) × √(min(1, nombre de points / 16)), avec un plancher de 0,01. En dessous de 16 points, une paire est moins sûre ; au-delà, son poids ne grandit plus, car les points d'une même paire ne sont pas des mesures indépendantes (un motif répété en fournit beaucoup de faux). Des scores absents ou incohérents comptent comme 1 ;
+- **paire automatique sans point** (corrélation de phase dont aucun point de contrôle n'a passé la NCC, anciens checkpoints) : poids **médian** des paires automatiques qui ont des points, 1 s'il n'y en a aucune. C'est la mesure la moins vérifiable : elle ne doit pas peser plus qu'une paire ordinaire ;
+- **paire saisie à la main** (`PairMatches::source == Manual`, posé par `manual-matches`) : `MANUAL_PAIR_WEIGHT_FACTOR` (10) × le plus fort poids automatique (1 s'il n'y en a aucun), sans facteur de nombre de points, car l'opérateur en saisit souvent un seul. Elle n'est jamais retirée ni dépondérée par Huber : une paire automatique qui la contredit cède.
+
+C'est le seul endroit où le poids est calculé : la confiance propre à une paire tirée du vote 2D (#325) s'y ajoutera, le solveur n'ayant qu'à recevoir `RelativeTilePosition::weight` et `isRejectable`. Le marqueur `source` est le début de #326 ; le reste de #326 n'est pas fait.
+
+### Tuiles isolées
+
+Une tuile (ou un groupe de tuiles reliées entre elles) qu'aucune paire ne relie à la référence ne fait plus échouer le step. Le solveur place chaque groupe dans son propre repère (sa tuile de plus petit indice en (0, 0)), puis `PositioningNs::placeComponentsOnGrid()` le ramène dans le repère de la mosaïque :
+
+- **position nominale** d'une tuile : `(colonne × largeur × (1 − overlap), ligne × hauteur × (1 − verticalOverlap))`, avec la taille de la tuile de référence ;
+- un groupe ayant une **voisine de grille déjà placée** (droite, gauche, dessus, dessous) est translaté de la moyenne de ce qu'elles prédisent : position de la voisine + écart nominal. La propagation part de la composante de référence, et un groupe placé sert de voisine aux suivants ;
+- un groupe sans aucune voisine placée est aligné, en moyenne, sur la grille nominale, décalée du décalage moyen (position − position nominale) de la composante de référence.
+
+La forme interne d'un groupe (ses propres paires) est gardée. Les tuiles concernées sont listées dans `isolatedTiles` : leur position est une estimation, à vérifier ou à corriger par une saisie manuelle.
 
 ## Écart de chaque paire après ajustement
 
@@ -56,7 +105,7 @@ Il le publie dans `pairResiduals`, une entrée `DataNs::PairResidual` (`core/dat
 - `residual` : `(rx, ry)`, en pixels de pleine résolution ;
 - `residualNorm` : la norme de `residual`.
 
-Un grand résidu indique une mesure en contradiction avec les autres : la paire est à vérifier. Les paires ignorées (`failures`) n'ont pas de résidu. Sans boucle dans le graphe des paires (par exemple une ligne de tuiles), chaque paire est la seule à relier ses deux tuiles et son résidu vaut 0. Le résidu mesure donc l'incohérence entre les mesures, pas l'erreur réelle de position.
+Un grand résidu indique une mesure en contradiction avec les autres : la paire est à vérifier. Les paires retirées (`rejectedPairs`) ont aussi leur entrée, avec leur écart à la solution finale ; les paires ignorées (`failures`) n'en ont pas. Les paires internes à un groupe isolé ont l'écart calculé dans ce groupe. Sans boucle dans le graphe des paires (par exemple une ligne de tuiles), chaque paire est la seule à relier ses deux tuiles et son résidu vaut 0. Le résidu mesure donc l'incohérence entre les mesures, pas l'erreur réelle de position.
 
 Le type `PairResiduals` a sa sérialisation de checkpoint, enregistrée par le constructeur du step (`CheckpointClass::registerType`). Le fichier `pairResiduals.json` contient une entrée par paire :
 
@@ -69,7 +118,9 @@ Le type `PairResiduals` a sa sérialisation de checkpoint, enregistrée par le c
 
 Une paire faisant référence à une tuile inconnue, à elle-même ou à une translation non finie est ignorée et enregistrée dans `failures` : `{idA, idB, reason}`.
 
-La résolution réussit seulement si toutes les tuiles restent reliées à la référence. Un graphe déconnecté n'a pas de placement absolu unique ; le step renvoie `false` avec un message explicite plutôt que de publier des coordonnées arbitraires. Une tuile unique est placée à l'origine même sans paire. Les entrées `tiles` et `matches` restent obligatoires, avec un tableau de paires vide dans ce cas.
+Un graphe déconnecté ne fait plus échouer le step : les tuiles non reliées à la référence sont placées sur la grille nominale et listées dans `isolatedTiles` (voir [Tuiles isolées](#tuiles-isolées)). Une tuile unique est placée à l'origine même sans paire. Les entrées `tiles` et `matches` restent obligatoires, avec un tableau de paires vide dans ce cas.
+
+Le step échoue (`false`, raison dans `error`) pour une entrée manquante, une liste de tuiles vide, nulle ou à identifiants dupliqués, une référence inconnue, un paramètre hors bornes, ou si la résolution numérique échoue.
 
 Les sorties de l'exécution précédente sont vidées au début de chaque appel, y compris dans le DataStore. Aucun résultat partiel n'est publié en cas d'échec. Il n'y a pas de journal contenant les listes de points ou les positions complètes.
 
@@ -81,18 +132,35 @@ Les sorties de l'exécution précédente sont vidées au début de chaque appel,
 {
   "name": "absolute-pos",
   "parameters": [
-    { "valueType": "int", "name": "referenceTileId", "value": -1 }
+    { "valueType": "int", "name": "referenceTileId", "value": -1 },
+    { "valueType": "float", "name": "overlap", "value": 0.2 },
+    { "valueType": "float", "name": "verticalOverlap", "value": 0.0 },
+    { "valueType": "int", "name": "huberIterations", "value": 10 },
+    { "valueType": "float", "name": "huberThreshold", "value": 2.5 },
+    { "valueType": "float", "name": "rejectionThreshold", "value": 10.0 }
   ]
 }
 ```
+
+Un paramètre absent garde sa valeur par défaut : un ancien script qui ne donne que `referenceTileId` reste valide. Les fichiers de checkpoint (`positions.json`, `pairResiduals.json`) n'ont pas changé de format ; comme la liste des paramètres du step a changé, un checkpoint d'`absolute-pos` écrit avant #327 n'est plus reconnu à la reprise, et le step est refait (quelques millisecondes), avec les steps suivants.
 
 `buildPipeline()` vérifie que `tiles` et `matches` ont été produits en amont avec les bons types. La configuration complète exportée par le step ajoute automatiquement ses `inputs` et `outputs`.
 
 ## Vérification
 
-Les tests synthétiques couvrent les translations horizontales et verticales signées, une boucle incohérente, une référence explicite, les paires invalides ignorées, les graphes déconnectés, le nettoyage des résultats, la tuile unique, les entrées invalides et l'enregistrement JSON. Les tests vérifient aussi la restauration des positions par checkpoint, les bornes du paramètre entier, des noms de fichiers libres, la stabilité de la référence après permutation des tuiles, le chaînage JSON avec un matcher existant et l'écart de chaque paire après ajustement sur une boucle incohérente, ainsi que sa restauration par checkpoint.
+Les tests synthétiques (`tests/steps/test_absolute_pos_step.cpp`) couvrent les translations horizontales et verticales signées, une boucle incohérente, une référence explicite, les paires invalides ignorées, le nettoyage des résultats après un échec, la tuile unique, les entrées et paramètres invalides et l'enregistrement JSON. Ils vérifient aussi la restauration des positions et des écarts par checkpoint, les bornes du paramètre entier, des noms de fichiers libres, la stabilité de la référence après permutation des tuiles et le chaînage JSON avec un matcher existant.
 
-Le solveur est également testé avec une rotation relative pour vérifier le contrat utilisé par l'ancien positionneur.
+Pour #327 :
+
+- grille 3 × 3 dont la tuile centrale n'a aucune paire : succès, tuile listée dans `isolatedTiles`, posée à sa position nominale ; tuile de coin isolée quand le pas réel diffère du nominal : moyenne des prédictions de ses voisines ;
+- grille 4 × 4 bruitée (0,3 px) avec une paire fausse de 200 px, à chacune des 16 places hors des coins : paire retirée et listée, résidu médian des autres sous 1 px, positions à moins d'1 px de la vérité ;
+- sans aberrant ni score, positions identiques à 1e-6 px près aux moindres carrés à poids égaux de l'ancienne SVD ;
+- poids : une paire de 32 points de confiance 0,9 l'emporte sur une paire contradictoire de 2 points de confiance 0,3 ; au niveau du solveur, poids 9 contre 1 ;
+- une paire sans point prend le poids médian (10,8 px attendus, 11,1 px avec l'ancien poids 1) ;
+- une paire manuelle d'un seul point l'emporte sur une paire automatique de 32 points qui la contredit, sans être retirée ; deux saisies manuelles contradictoires sont gardées toutes deux et listées dans `manualPairsInConflict` ; au niveau du solveur, une mesure non rejetable n'est ni dépondérée ni retirée ;
+- solveur : composantes résolues chacune dans son repère, aucune tuile déconnectée par un retrait, groupe isolé placé contre sa voisine de grille ou sur la grille décalée.
+
+`ManualMatchesStep.AddedPairReconnectsATileForAbsolutePos` vérifie qu'une tuile isolée est signalée, puis replacée par une paire saisie à la main.
 
 ```sh
 ctest --test-dir build --output-on-failure -R 'AbsolutePosStep|PositionSolver'
