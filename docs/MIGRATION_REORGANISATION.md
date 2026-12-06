@@ -525,7 +525,7 @@ Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territ
 
 ## 16. Corrélation de phase : coût et cas limites (issue #321)
 
-Le step `phase-correlation` est environ deux fois plus rapide (paire 4000 × 3000 : 1,5 s → 0,75 s), et quelques cas limites sont corrigés. Détail dans [PhaseCorrelation.md](algorithms/stitching/phase_correlation/PhaseCorrelation.md) et [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md).
+Le step `phase-correlation` est environ deux fois plus rapide (paire 4000 × 3000 : 1,5 s → 0,74 s), et quelques cas limites sont corrigés. Détail dans [PhaseCorrelation.md](algorithms/stitching/phase_correlation/PhaseCorrelation.md) et [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md).
 
 ### Paramètres et résultat du step `phase-correlation`
 
@@ -549,11 +549,11 @@ Les paramètres prennent le nom du champ C++ qu'ils remplissent. **Les anciens n
 | Avant | Après |
 |---|---|
 | clé de résultat `niveau` | `level` |
-| `upsamplingFactor` (`facteurDft`) = 100 par défaut | 10 : erreur ≤ 0,05 px au lieu de ≤ 0,01 px |
+| `upsamplingFactor` (`facteurDft`) = 100 par défaut | 10 (`PhaseCorrelationNs::DEFAULT_UPSAMPLING_FACTOR`), affiné par une parabole entre deux points de la grille : même précision qu'au facteur 100 (≤ 0,003 px sur des paires synthétiques) |
 | — | `confidence[i].ambiguityTestSkipped` = `true`, présent seulement quand le test du second pic n'a pas pu être fait (marge du rail sous 2 × `smoothingSigma`) |
 | message « Increase the rail margin (Parameters::railMargin, 'marge' in the step, >= N px) » | « Increase the rail margin (railMargin >= N px) » |
 
-**Reprise** : le checkpoint du step, enregistré avec les anciens noms, est jugé périmé une fois et refait. Un projet enregistré avec `facteurDft` = 100 garde cette valeur (elle est écrite dans le script) : seul un nouveau script prend le défaut 10.
+**Reprise** : le checkpoint du step, enregistré avec les anciens noms, est jugé périmé une fois et refait. Un projet enregistré avant porte `facteurDft` = 100 (l'ancien défaut, écrit dans le script) : cette valeur est relue comme le nouveau défaut, 10. Une autre valeur de `facteurDft`, ou `upsamplingFactor` = 100 sous son nouveau nom, est gardée.
 
 ### API de la corrélation de phase
 
@@ -567,10 +567,11 @@ Les paramètres prennent le nom du champ C++ qu'ils remplissent. **Les anciens n
 | `PhaseCorrelationStepClass::selfSimilarity(imageA, direction, overlap, margin)` : bande nominale de A | `selfSimilarity(imageA, direction, translation, margin)` : zone commune réelle de A à la translation mesurée, réduite de moitié |
 | `maximumValueOfDepth` (interne à `preparation.cpp`) | supprimée : la saturation se mesure par rapport au maximum de la zone, en plages d'au moins 3 × 3 px |
 | tuiles de tailles différentes refusées (`describePairFailure`) | acceptées : bandes nominales prises sur la taille commune |
-| corrélation en float64 | float32 (`CV_32F`), complétée par des zéros jusqu'à `cv::getOptimalDFTSize` |
+| corrélation en float64, à la taille des images | float32 (`CV_32F`), images recadrées (coin haut-gauche) à la plus grande taille rapide pour la DFT |
+| saturation : gris ≥ 99,8 % du maximum du type (65 535 en 16 bits) | gris ≥ 99,8 % du plafond du capteur (255, 1023, 4095, 16383 ou 65535 : le premier au moins égal au pixel le plus clair de la zone ; 1 en flottant), en plages d'au moins 3 × 3 px |
 | épaisseur de bande tronquée (`static_cast<int>`) | arrondie (`std::lround`) |
 | checkpoint `overlapEstimates` : un `peakRatio` infini, écrit `null` par nlohmann::json, faisait échouer la relecture | relu comme infini (`loadOverlapEstimates`) ; possible dès que la marge du rail d'`overlap-estimation` est sous 2 × `smoothingSigma` |
 
 ### Tests
 
-`test_phase_correlation` : la tolérance sur la translation passe de 0,05 à 0,06 px (facteur 10). Le cas « tailles différentes → `false` » est retiré. Nouveaux tests : `PrecisionSousPixel`, `TaillesDifferentes`, `PetiteMarge`, `Saturation12Bits`, `SecondPicDeuxiemePasse`. `test_phase_correlation_confidence` : `StepReportsSkippedAmbiguityTest`, `OldFrenchParameterNamesAreStillRead`. Les tests qui écrivaient `niveau`, `marge` ou `nbPoints` (`test_project_setup`, `test_pipeline`) utilisent les nouveaux noms. Dans `test_reprise`, l'estimation d'essai a un `peakRatio` infini, pour éprouver l'aller-retour par `null`.
+`test_phase_correlation` : la tolérance sur la translation reste 0,05 px. Le cas « tailles différentes → `false` » est retiré. Nouveaux tests : `PrecisionSousPixel` (≤ 0,01 px au facteur 10), `TaillesDifferentes`, `PetiteMarge`, `Saturation12Bits`, `PlafondSaturation`, `SecondPicDeuxiemePasse`. `test_phase_correlation_confidence` : `StepReportsSkippedAmbiguityTest`, `OldFrenchParameterNamesAreStillRead`, `OldDefaultUpsamplingFactorBecomesNewDefault`. Les tests qui écrivaient `niveau`, `marge` ou `nbPoints` (`test_project_setup`, `test_pipeline`) utilisent les nouveaux noms. Dans `test_reprise`, l'estimation d'essai a un `peakRatio` infini, pour éprouver l'aller-retour par `null`.

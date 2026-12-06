@@ -19,9 +19,9 @@ Les signes et les axes sont détaillés dans « Conventions ».
 
 `getResult()` : `pairs`, `level`, `failures` (`{idA, idB, reason}`), `confidence` (une entrée par paire, voir § Confiance), `overlapCalibration` (si un recouvrement a été recalé, voir § Recalage), `error`.
 
-**Paramètres** : `overlap` (0.2 ; seulement les paires horizontales si `verticalOverlap` > 0), `verticalOverlap` (0 = comme `overlap`), `overlapCalibration` (`bool`, `true` : § Recalage), `level` (0 = pleine résolution, n = 1/2ⁿ, de 0 à 3), et les paramètres de la corrélation de phase, sous le nom du champ de `PhaseCorrelationNs::Parameters` ([PhaseCorrelation.md §5](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#5-paramètres)) : `smoothingSigma`, `minimumPeakRatio`, `localSmoothingSigma`, `maximumLocalDeviation`, `minimumPointSpacing`, `railMargin`, `minimumValidFraction`, `maximumPointCount`, `patchSize`, `upsamplingFactor` (10 : 0,1 px), et les contrôles de confiance (§ Confiance). Ce sont les mêmes noms qu'`overlap-estimation`. Un paramètre absent du JSON prend sa valeur par défaut. Les longueurs en px sont en pixels **du niveau analysé** : à un niveau réduit, réduire `patchSize`, par exemple à `max(16, 64 / 2ⁿ)`, sinon aucun point local n'est trouvé.
+**Paramètres** : `overlap` (0.2 ; seulement les paires horizontales si `verticalOverlap` > 0), `verticalOverlap` (0 = comme `overlap`), `overlapCalibration` (`bool`, `true` : § Recalage), `level` (0 = pleine résolution, n = 1/2ⁿ, de 0 à 3), et les paramètres de la corrélation de phase, sous le nom du champ de `PhaseCorrelationNs::Parameters` ([PhaseCorrelation.md §5](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#5-paramètres)) : `smoothingSigma`, `minimumPeakRatio`, `localSmoothingSigma`, `maximumLocalDeviation`, `minimumPointSpacing`, `railMargin`, `minimumValidFraction`, `maximumPointCount`, `patchSize`, `upsamplingFactor` (10 : grille au 0,1 px, affinée par une parabole), et les contrôles de confiance (§ Confiance). Ce sont les mêmes noms qu'`overlap-estimation`. Un paramètre absent du JSON prend sa valeur par défaut. Les longueurs en px sont en pixels **du niveau analysé** : à un niveau réduit, réduire `patchSize`, par exemple à `max(16, 64 / 2ⁿ)`, sinon aucun point local n'est trouvé.
 
-**Anciens noms** (avant l'issue #321) : `niveau`, `lissage`, `seuilRapport`, `lissageLocal`, `ecartMax`, `espacementMin`, `marge`, `fractionValideMin`, `nbPoints`, `fenetre`, `facteurDft`. Un script ou un projet enregistré qui les emploie s'ouvre encore : `PhaseCorrelationStepClass::importConfig` les renomme avant la lecture (correspondance dans [MIGRATION_REORGANISATION.md §16](../MIGRATION_REORGANISATION.md#16-corrélation-de-phase--coût-et-cas-limites-issue-321)). Le script réécrit porte les nouveaux noms ; le checkpoint du step, enregistré avec les anciens, est jugé périmé une fois et refait.
+**Anciens noms** (avant l'issue #321) : `niveau`, `lissage`, `seuilRapport`, `lissageLocal`, `ecartMax`, `espacementMin`, `marge`, `fractionValideMin`, `nbPoints`, `fenetre`, `facteurDft`. Un script ou un projet enregistré qui les emploie s'ouvre encore : `PhaseCorrelationStepClass::importConfig` les renomme avant la lecture (correspondance dans [MIGRATION_REORGANISATION.md §16](../MIGRATION_REORGANISATION.md#16-corrélation-de-phase--coût-et-cas-limites-issue-321)). `facteurDft` = 100, l'ancien défaut écrit dans chaque projet, est relu comme le nouveau défaut (10). Le script réécrit porte les nouveaux noms ; le checkpoint du step, enregistré avec les anciens, est jugé périmé une fois et refait.
 
 ## Conventions
 
@@ -37,7 +37,7 @@ Au niveau n (s = 2ⁿ) : translation × s ; point `p ↦ (p + 0,5)·s − 0,5`.
 
 | Niveau | Tolérance sur la translation (px pleine résolution) |
 | ------ | --------------------------------------------------- |
-| 0      | ±0,06 (grille de raffinement de 1/10 px)            |
+| 0      | ±0,05                                               |
 | n ≥ 1  | ±0,25·2ⁿ                                            |
 
 La perte de précision aux niveaux réduits vient de la pyramide (moyenne 2 × 2), pas de la conversion.
