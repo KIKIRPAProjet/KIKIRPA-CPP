@@ -86,7 +86,7 @@ TEST_F(ProjectSetupTestClass, CreatesBackendAcceptedJsonForThreeByTwoGrid) {
   EXPECT_DOUBLE_EQ(parameterValue(overlapStep, "overlap"), 0.2);
   EXPECT_EQ(phaseStep.at("name"), "phase-correlation");
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.2);
-  EXPECT_EQ(parameterValue(phaseStep, "niveau"), 0);
+  EXPECT_EQ(parameterValue(phaseStep, "level"), 0);
   EXPECT_EQ(script.at("run").at("checkpointDirectory"),
             (fs::absolute(root / "cache") / "checkpoints").string());
 }
@@ -251,7 +251,7 @@ TEST_F(ProjectSetupTestClass, PassesBothOverlapsAndRailMarginToPhaseCorrelation)
   ASSERT_EQ(phaseStep.at("name"), "phase-correlation");
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.21);
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "verticalOverlap"), 0.26);
-  EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "marge"), 350.0);
+  EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "railMargin"), 350.0);
 }
 
 TEST_F(ProjectSetupTestClass, PassesBothOverlapsAndRailMarginToOverlapEstimationAndSift) {

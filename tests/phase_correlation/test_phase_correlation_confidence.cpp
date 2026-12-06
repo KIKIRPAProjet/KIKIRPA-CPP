@@ -21,6 +21,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -50,6 +51,9 @@ namespace {
     constexpr int ROOMY_TRANSLATION = 100;     // px : la zone commune permet de placer des patchs
     constexpr double ROUNDED_VALUE = 0.12346;
     constexpr double EXPECTED_ROUNDED_VALUE = 0.123;
+    constexpr double SMALL_RAIL_MARGIN = 4.0;  // px : trop petite pour chercher un second pic (lissage de 3 px)
+    constexpr double OLD_NAME_SIGMA = 2.5;
+    constexpr int OLD_NAME_LEVEL = 1;
 
     cv::Mat createTexture(cv::Size size) {
         cv::Mat texture(size, CV_8UC1);
@@ -147,7 +151,7 @@ namespace {
 
     TEST(PhaseCorrelationConfidence, TextureIsNotRepeated) {
         const double autosim = PhaseCorrelationStepClass::selfSimilarity(createTexture({TILE_SIZE, TILE_SIZE}), DataNs::Direction::Right,
-                                                                         StepsNs::PhaseCorrelationInput{}.overlap, 0.0);
+                                                                         {TILE_SHIFT, 0}, 0.0);
         EXPECT_LT(autosim, REPEATED_LIMIT);
     }
 
@@ -191,7 +195,42 @@ namespace {
         ASSERT_EQ(result.at("confidence").size(), 1U);
         EXPECT_EQ(result.at("confidence").at(0).at("etat"), "fiable");
         EXPECT_FALSE(result.at("confidence").at(0).at("dispersion").is_null());
+        EXPECT_FALSE(result.at("confidence").at(0).contains("ambiguityTestSkipped"));
         EXPECT_FALSE(result.contains("failures"));
+    }
+
+    TEST(PhaseCorrelationConfidence, StepReportsSkippedAmbiguityTest) {
+        const TemporaryDirectoryClass directory;
+        StepNs::DataStoreClass dataStore;
+        dataStore.replace("tiles", createTiles(directory.path));
+        StepsNs::PhaseCorrelationInput input;
+        input.parameters.railMargin = SMALL_RAIL_MARGIN;
+        PhaseCorrelationStepClass step(input);
+        step.setDataStore(dataStore);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto result = step.getResult();
+        EXPECT_TRUE(result.at("confidence").at(0).value("ambiguityTestSkipped", false)) << result.dump();
+    }
+
+    // Les projets enregistrés avant l'issue #321 portent les anciens noms français : ils sont encore lus
+    TEST(PhaseCorrelationConfidence, OldFrenchParameterNamesAreStillRead) {
+        PhaseCorrelationStepClass step;
+        step.importConfig({{"name", "phase-correlation"},
+                           {"parameters", {{{"valueType", "float"}, {"name", "lissage"}, {"value", OLD_NAME_SIGMA}},
+                                           {{"valueType", "int"}, {"name", "niveau"}, {"value", OLD_NAME_LEVEL}}}}});
+        const auto parameters = step.getConfigJson().at("parameters");
+        auto valueOf = [&parameters](const std::string& name) {
+            for (const auto& parameter : parameters)
+                if (parameter.at("name") == name) return parameter.at("value");
+            return nlohmann::json();
+        };
+        EXPECT_DOUBLE_EQ(valueOf("smoothingSigma").get<double>(), OLD_NAME_SIGMA);
+        EXPECT_EQ(valueOf("level").get<int>(), OLD_NAME_LEVEL);
+        EXPECT_TRUE(valueOf("lissage").is_null());
+        EXPECT_THROW(step.importConfig({{"name", "phase-correlation"},
+                                        {"parameters", {{{"valueType", "float"}, {"name", "inconnu"}, {"value", 1.0}}}}}),
+                     std::invalid_argument);
     }
 
     TEST(PhaseCorrelationConfidence, StepReportsRejectedPairInFailures) {

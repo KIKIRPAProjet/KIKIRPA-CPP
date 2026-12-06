@@ -21,6 +21,7 @@ namespace PhaseCorrelationNs {
         matches = {};
         failureReason.clear();
         outOfMarginPeak.reset();
+        ambiguityTestSkipped = false;
 
         // 1. Première passe : position de B au pixel près sur les bandes nominales, sauf si le pipeline l'a faite
         std::optional<cv::Point2d> translation = context.estimatedTranslation;
@@ -52,6 +53,12 @@ namespace PhaseCorrelationNs {
             failureReason = OutputClass::describeRefinementFailure(*translation, *commonArea);
             return false;
         }
+        // Même contrôle du second pic qu'à la première passe, qui a pu être faite ailleurs (overlap-estimation)
+        if (measurement->peakRatio < parameters.minimumPeakRatio) {
+            failureReason = OutputClass::describeAmbiguousRefinement(measurement->peakRatio, parameters);
+            return false;
+        }
+        ambiguityTestSkipped = measurement->ambiguityTestSkipped;
 
         // 3. Points raffinés localement dans la zone commune réelle (absents si elle est trop étroite)
         const auto overlap = PreparationClass::extractOverlap(*pair, *measurement, parameters);

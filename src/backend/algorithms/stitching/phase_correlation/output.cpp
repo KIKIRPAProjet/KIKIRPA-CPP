@@ -71,9 +71,6 @@ namespace PhaseCorrelationNs {
                                                  const DataNs::PairContext& context) {
         if (imageA.empty() || imageB.empty())
             return std::string("tile ") + (imageA.empty() ? "A" : "B") + " is empty (image not loaded)";
-        if (imageA.size() != imageB.size())
-            return "tiles have different sizes (A " + std::to_string(imageA.cols) + " x " + std::to_string(imageA.rows) +
-                   ", B " + std::to_string(imageB.cols) + " x " + std::to_string(imageB.rows) + ")";
         return "nominal overlap " + formatNumber(context.overlapFraction, 2) +
                " outside ]0, 1] (fraction of the tile, e.g. 0.2)";
     }
@@ -108,8 +105,7 @@ namespace PhaseCorrelationNs {
 
         const double actualOverlapFraction = findOutOfMarginPeak(diagnostic, pair, strips, parameters)->overlapFraction;
         return "translation outside the rail margin: " + offsetText + " (ratio " +
-               formatNumber(diagnostic.unconstrainedPeakRatio, 2) + "). Increase the rail margin (Parameters::railMargin, "
-               "'marge' in the step, >= " +
+               formatNumber(diagnostic.unconstrainedPeakRatio, 2) + "). Increase the rail margin (railMargin >= " +
                formatNumber(std::ceil(std::max(std::abs(alongShift), std::abs(acrossShift)) + SAFETY_MARGIN), 0) +
                " px) or give the actual overlap (about " + formatNumber(actualOverlapFraction * 100, 0) + " % instead of " +
                formatNumber(context.overlapFraction * 100, 0) + " %). To check: on a repetitive pattern, this peak may be "
@@ -132,6 +128,12 @@ namespace PhaseCorrelationNs {
                formatNumber(translation.y, 0) + ") in A: the tiles do not overlap, or less than " +
                formatNumber(parameters.minimumValidFraction * 100, 0) + " % of usable pixels, or common area too small. "
                "Check the first pass translation (PairContext::estimatedTranslation)";
+    }
+
+    std::string OutputClass::describeAmbiguousRefinement(double peakRatio, const Parameters& parameters) {
+        return "second pass: ambiguous correlation peak in the actual common area (peak / second peak ratio " +
+               formatNumber(peakRatio, 2) + " < threshold " + formatNumber(parameters.minimumPeakRatio, 2) +
+               " within the rail margin): weakly textured common area or repetitive pattern";
     }
 
     std::string OutputClass::describeRefinementFailure(cv::Point2d translation, const Strips& commonArea) {

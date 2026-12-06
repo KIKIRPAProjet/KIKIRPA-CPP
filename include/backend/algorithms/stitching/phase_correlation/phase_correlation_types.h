@@ -10,24 +10,24 @@
 namespace PhaseCorrelationNs {
 
     // Réglages de l'algorithme, remplis par l'appelant (vérifiés par PreparationClass::validateParameters).
-    // Entre parenthèses : nom du paramètre dans le step phase-correlation.
+    // Le step phase-correlation les expose sous le même nom (sauf automaticRailMarginFraction).
     struct Parameters {
-        double smoothingSigma = 3.0;          // (lissage) sigma (px) du flou gaussien de la surface de corrélation globale
-        double minimumPeakRatio = 1.5;        // (seuilRapport) rapport minimal pic / second pic pour accepter une mesure
-        double localSmoothingSigma = 1.5;     // (lissageLocal) sigma (px) du flou gaussien des surfaces locales
-        double maximumLocalDeviation = 3.0;   // (ecartMax) écart maximal (px) entre la translation locale et la globale
-        double minimumPointSpacing = 16.0;    // (espacementMin) distance minimale (px) entre deux points
-        double railMargin = 0.0;              // (marge) écart maximal (px) entre la translation globale et le recouvrement
+        double smoothingSigma = 3.0;          // sigma (px) du flou gaussien de la surface de corrélation globale
+        double minimumPeakRatio = 1.5;        // rapport minimal pic / second pic pour accepter une mesure
+        double localSmoothingSigma = 1.5;     // sigma (px) du flou gaussien des surfaces locales
+        double maximumLocalDeviation = 3.0;   // écart maximal (px) entre la translation locale et la globale
+        double minimumPointSpacing = 16.0;    // distance minimale (px) entre deux points
+        double railMargin = 0.0;              // écart maximal (px) entre la translation globale et le recouvrement
                                               // nominal (incertitude du rail, première passe) ; 0 = automatique
                                               // (voir computeRailMargin dans preparation.cpp)
         double automaticRailMarginFraction = 0.05;   // (pas de paramètre) marge automatique (railMargin = 0) : part de la
                                                      // tuile dans le sens du déplacement, dans ]0, 0,5] ; 0,10 pour le
                                                      // step overlap-estimation
-        double minimumValidFraction = 0.25;   // (fractionValideMin) part minimale de pixels exploitables, communs aux deux bandes
-        int maximumPointCount = 10;           // (nbPoints) nombre maximal de points renvoyés (0 = translation seule)
-        int patchSize = 64;                   // (fenetre) côté (px) des patchs de corrélation locale
-        int upsamplingFactor = 100;           // (facteurDft) précision du sous-pixel : 1/upsamplingFactor px
-                                              // (1 = au pixel, sans raffinement)
+        double minimumValidFraction = 0.25;   // part minimale de pixels exploitables, communs aux deux bandes
+        int maximumPointCount = 10;           // nombre maximal de points renvoyés (0 = translation seule)
+        int patchSize = 64;                   // côté (px) des patchs de corrélation locale
+        int upsamplingFactor = 10;            // précision du sous-pixel : 1/upsamplingFactor px (1 = au pixel, sans
+                                              // raffinement) ; 0,1 px suffit, la fusion arrondit les positions au pixel
     };
 
     // Paire de tuiles ramenée au cas « B en bas ou à droite de A ».
@@ -41,16 +41,18 @@ namespace PhaseCorrelationNs {
     // Bandes prêtes pour la corrélation globale : bandes de recouvrement nominal (première passe)
     // ou zone commune réelle (deuxième passe).
     struct Strips {
-        cv::Mat stripA, stripB;   // gris float64, NaN = vide, même taille, découpées sur la zone avec contenu
+        cv::Mat stripA, stripB;   // gris float32, NaN = vide, même taille, découpées sur la zone avec contenu
         cv::Point2d origin;       // (tx0, ty0) : position de B dans A si le décalage résiduel est nul
         double searchMargin;      // décalage résiduel maximal (px) cherché, sur chaque axe : marge du rail
                                   // (première passe) ou erreur permise à la première passe (deuxième passe)
+        double ambiguityMargin;   // décalage résiduel maximal (px) où le second pic est cherché : la marge du rail,
+                                  // dans les deux passes
     };
 
     // Résultat d'une corrélation de phase : a(y, x) ≈ b(y - shiftY, x - shiftX).
     struct Correlation {
         double shiftY, shiftX;
-        double peakHeight;     // hauteur du pic sur la surface brute
+        cv::Point peakPixel;   // pic entier : indices (x, y) du maximum de la surface lissée dans la zone autorisée
         cv::Mat surface;       // surface lissée (non centrée : décalage nul en (0, 0))
         cv::Mat allowedMask;   // masque 8 bits des décalages où le pic est cherché (vide = toute la surface)
     };
@@ -74,13 +76,14 @@ namespace PhaseCorrelationNs {
     // Translation globale entre les deux tuiles.
     struct Measurement {
         double translationX, translationY;   // coin haut-gauche de B dans le repère de A (px)
-        double peakRatio;                    // rapport pic / second pic (première passe ; NaN après la deuxième, qui
-                                             // ne le mesure pas)
+        double peakRatio;                    // rapport pic / second pic (infini si le test n'a pas pu être fait)
+        bool ambiguityTestSkipped;           // true : marge trop petite pour chercher un second pic (voir
+                                             // AlgorithmClass), le rapport n'a pas été contrôlé
     };
 
     // Zone où A et B se superposent, une fois B placée à la translation globale arrondie.
     struct Overlap {
-        cv::Mat regionA, regionB;       // même zone vue dans A et dans B, gris float64, NaN = vide
+        cv::Mat regionA, regionB;       // même zone vue dans A et dans B, gris float32, NaN = vide
         cv::Point originInA;            // coin de la zone dans A
         cv::Point roundedTranslation;   // translation globale arrondie (tx, ty)
         int borderMargin;               // distance minimale (px) entre un candidat et le bord de la zone

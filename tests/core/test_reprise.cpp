@@ -27,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <memory>
 #include <stdexcept>
@@ -63,7 +64,7 @@ constexpr double FORCE_CHAMP = -0.03125;
 constexpr double ESTIMATION_TRANSLATION_X = 319.875;
 constexpr double ESTIMATION_TRANSLATION_Y = -0.03125;
 constexpr float ESTIMATION_RECOUVREMENT = 0.1875F;
-constexpr double ESTIMATION_RAPPORT_PIC = 2.5;
+constexpr double ESTIMATION_RAPPORT_PIC = std::numeric_limits<double>::infinity();   // test du second pic non fait : écrit null
 constexpr int ESTIMATION_LARGEUR_COMMUNE = 80;
 constexpr int ESTIMATION_ORIGINE_EN_A = 320;
 

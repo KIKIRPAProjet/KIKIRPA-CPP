@@ -62,7 +62,9 @@ namespace StepsNs {
         std::string reason;                   // pourquoi la paire est rejetée (vide si gardée)
         std::optional<double> ncc;            // NCC médiane des points (0 à 1) : le score de la paire
         std::optional<double> dispersion;     // écart médian (px pleine résolution) entre pointsInA − pointsInB et la translation
-        std::optional<double> autosim;        // auto-similarité de la bande de A (0 à 1 ; 1 = motif répété)
+        std::optional<double> autosim;        // auto-similarité de la zone commune de A (0 à 1 ; 1 = motif répété)
+        bool ambiguityTestSkipped = false;    // second pic non contrôlé : marge du rail trop petite (voir
+                                              // PhaseCorrelationMatcherClass::isAmbiguityTestSkipped)
         std::vector<PointConfidence> points;  // paires de points avec leur score
     };
 
@@ -87,12 +89,12 @@ namespace StepsNs {
     // (voir docs/steps/PhaseCorrelationStep.md).
     //
     // Nom : "phase-correlation".
-    // Paramètres : overlap, verticalOverlap (float), overlapCalibration (bool), niveau (int, champ level) et les champs
-    //   de PhaseCorrelationNs::Parameters, sous leur
-    //   nom d'origine : lissage, seuilRapport, lissageLocal, ecartMax, espacementMin, marge, fractionValideMin (float) ;
-    //   nbPoints, fenetre, facteurDft (int). Correspondance avec les champs : phase_correlation_types.h.
-    //   Contrôles de confiance : nccMin, dispersionMax, autosimMax (float).
-    //   Un paramètre absent du JSON garde sa valeur par défaut.
+    // Paramètres : overlap, verticalOverlap (float), overlapCalibration (bool), level (int) et les champs de
+    //   PhaseCorrelationNs::Parameters, sous le même nom : smoothingSigma, minimumPeakRatio, localSmoothingSigma,
+    //   maximumLocalDeviation, minimumPointSpacing, railMargin, minimumValidFraction (float) ; maximumPointCount,
+    //   patchSize, upsamplingFactor (int). Contrôles de confiance : nccMin, dispersionMax, autosimMax (float).
+    //   Un paramètre absent du JSON garde sa valeur par défaut. Les anciens noms français (niveau, lissage,
+    //   seuilRapport…, voir importConfig) sont encore acceptés à la lecture.
     // Entrée : "Tiles" (clé "tiles").   Sortie : "PairMatches" (clé "matches").
     //
     // Paires : pour chaque tuile A, sa voisine de droite puis celle du dessous (B). Chaque PairMatches contient
@@ -102,9 +104,10 @@ namespace StepsNs {
     //   au pixel (X − translationX, Y − translationY) de B, et pointsInA[i] − pointsInB[i] ≈ (translationX, translationY).
     //   Right : translationX > 0, translationY du signe du décalage vertical de B (négatif si B est plus haute que A).
     //   Bottom : translationY > 0, translationX négatif si B est décalée vers la gauche.
-    // Niveau réduit (niveau = n, s = 2^n) : la mesure est faite sur les images réduites, puis ramenée en pleine
+    // Niveau réduit (level = n, s = 2^n) : la mesure est faite sur les images réduites, puis ramenée en pleine
     //   résolution : translation × s, et chaque point p devient (p + 0,5)·s − 0,5 (centre des pixels moyennés). Les
-    //   longueurs des paramètres (marge, fenetre, ecartMax...) et les messages d'échec sont en px du niveau analysé.
+    //   longueurs des paramètres (railMargin, patchSize, maximumLocalDeviation...) et les messages d'échec sont en px
+    //   du niveau analysé.
     //
     // Confiance : chaque paire mesurée passe les contrôles actifs (NCC, auto-similarité ; dispersion désactivée par
     //   défaut). Une paire qui en échoue un est rejetée comme une paire non mesurable. Chaque paire, gardée ou non, a ses indicateurs (PairConfidence) dans
@@ -121,6 +124,11 @@ namespace StepsNs {
         public:
             explicit PhaseCorrelationStepClass(const PhaseCorrelationInput& initialInput = {});
             bool execute() override;
+
+            // Comme StepClass::importConfig, en acceptant aussi les anciens noms français des paramètres (niveau,
+            // lissage, seuilRapport, lissageLocal, ecartMax, espacementMin, marge, fractionValideMin, nbPoints, fenetre,
+            // facteurDft) : ils sont renommés avant la lecture.
+            void importConfig(const nlohmann::json& newConfig) override;
             const PhaseCorrelationOutput& getOutput() const { return output; }
 
             // Pixels de la tuile au niveau `level` de la pyramide, type d'origine (8/16 bits, gris ou couleur),
@@ -134,11 +142,13 @@ namespace StepsNs {
             // Ramène une mesure faite au niveau `level` vers la pleine résolution (voir « Niveau réduit » ci-dessus).
             static void scaleToFullResolution(DataNs::Matches& matches, int level);
 
-            // Auto-similarité de la bande de recouvrement nominal de A, côté B (Right ou Bottom) : la bande ressemble-t-elle
-            // à elle-même à un décalage non nul de la marge du rail (hors ±10 px) ? 1 = motif répété (plusieurs positions
-            // de B possibles), proche de 0 = aucune répétition. NaN si la bande est vide à plus de 75 % ou trop étroite.
-            // margin : Parameters::railMargin (0 = automatique, même règle que l'algorithme).
-            static double selfSimilarity(const cv::Mat& imageA, DataNs::Direction direction, float overlap, double margin);
+            // Auto-similarité de la zone commune de A, B (supposée de la taille de A, côté Right ou Bottom) placée à
+            // `translation` (coin de B dans A, px de imageA) : la zone ressemble-t-elle à elle-même à un décalage non nul
+            // de la marge du rail (hors ±10 px) ? 1 = motif répété (plusieurs positions de B possibles), proche de 0 =
+            // aucune répétition. NaN si la zone est vide à plus de 75 % ou trop étroite. Calculée sur la zone réduite de
+            // moitié. margin : Parameters::railMargin (0 = automatique, même règle que l'algorithme).
+            static double selfSimilarity(const cv::Mat& imageA, DataNs::Direction direction, cv::Point2d translation,
+                                         double margin);
 
             // Indicateurs et état de confiance d'une paire mesurée (matches et imageA au niveau analysé ; tileIdA, tileIdB
             // et points ne sont pas remplis). Tous les indicateurs mesurables sont calculés, puis la décision est prise :
@@ -151,7 +161,8 @@ namespace StepsNs {
             static const char* stateName(ConfidenceState state);   // "fiable", "non_verifie", "ambigu", "rejete"
 
             // Une paire en JSON : { idA, idB, dir, etat, ncc, dispersion, autosim, points: [{ a, b, ncc }] }
-            // (indicateur absent : null ; valeurs arrondies au millième)
+            // (indicateur absent : null ; valeurs arrondies au millième), plus "ambiguityTestSkipped": true si le
+            // second pic n'a pas pu être contrôlé
             static nlohmann::json toJson(const PairConfidence& confidence);
 
         private:

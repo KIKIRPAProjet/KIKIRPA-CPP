@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -25,7 +24,7 @@ namespace PhaseCorrelationNs {
         constexpr int MINIMUM_CONTENT_SIDE = 32;      // px : zone commune plus petite = mesure peu fiable
         constexpr double MINIMUM_RAIL_MARGIN = 48.0;  // px : marge du rail par défaut minimale
         constexpr double MAXIMUM_AUTOMATIC_MARGIN_FRACTION = 0.5;   // au-delà, la marge dépasse la moitié de la tuile
-        constexpr double SATURATION_FRACTION = 0.998; // gris ≥ cette part du maximum du type : pixel saturé (reflet)
+        constexpr double SATURATION_FRACTION = 0.998; // gris ≥ cette part du maximum de la zone : pixel saturé (reflet)
         constexpr int EROSION_RADIUS = 4;             // px rognés autour des pixels vides ou saturés
         constexpr double SECOND_PASS_MARGIN = 4.0;    // px : écart maximal permis à la translation de la première passe
 
@@ -40,16 +39,14 @@ namespace PhaseCorrelationNs {
             return direction;
         }
 
-        // Rectangle de la bande de recouvrement d'une tuile de taille `tileSize` sur le côté `side`.
-        cv::Rect stripRectangle(cv::Size tileSize, Direction side, double overlapFraction) {
-            const int height = tileSize.height, width = tileSize.width;
-            const int stripHeight = static_cast<int>(height * overlapFraction);
-            const int stripWidth = static_cast<int>(width * overlapFraction);
+        // Rectangle de taille `stripSize`, collé au côté `side` d'une tuile de taille `tileSize` (en haut à gauche de
+        // ce côté).
+        cv::Rect stripRectangle(cv::Size tileSize, cv::Size stripSize, Direction side) {
             switch (side) {
-                case Direction::Top:    return {0, 0, width, stripHeight};
-                case Direction::Bottom: return {0, height - stripHeight, width, stripHeight};
-                case Direction::Left:   return {0, 0, stripWidth, height};
-                case Direction::Right:  return {width - stripWidth, 0, stripWidth, height};
+                case Direction::Top:
+                case Direction::Left:   return {cv::Point(0, 0), stripSize};
+                case Direction::Bottom: return {cv::Point(0, tileSize.height - stripSize.height), stripSize};
+                case Direction::Right:  return {cv::Point(tileSize.width - stripSize.width, 0), stripSize};
             }
             return {};
         }
@@ -86,37 +83,35 @@ namespace PhaseCorrelationNs {
             return emptyMask == 128;
         }
 
-        // Plus grande valeur d'un pixel pour la profondeur OpenCV `depth` (255, 65535… ; 1 pour un flottant).
-        double maximumValueOfDepth(int depth) {
-            // Les tuiles flottantes sont supposées normalisées entre 0 et 1
-            switch (depth) {
-                case CV_8U:  return std::numeric_limits<uint8_t>::max();
-                case CV_8S:  return std::numeric_limits<int8_t>::max();
-                case CV_16U: return std::numeric_limits<uint16_t>::max();
-                case CV_16S: return std::numeric_limits<int16_t>::max();
-                case CV_32S: return std::numeric_limits<int32_t>::max();
-                default:     return 1.0;
-            }
-        }
-
-        // Gris float64 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
+        // Gris float32 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
         // EROSION_RADIUS px ; zone uniforme → tout NaN.
         cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask) {
             // Pas de normalisation par percentiles comme dans le Python : la corrélation de phase (phase seule)
             // et la NCC sont insensibles à une transformation affine de l'intensité.
             cv::Mat luminance;
-            tile.convertTo(luminance, CV_64F);   // pas de mise à l'échelle : la dynamique 16 bits est conservée
+            tile.convertTo(luminance, CV_32F);   // pas de mise à l'échelle : la dynamique 16 bits est conservée (24 bits de
+                                                 // mantisse)
             if (luminance.channels() > 1) {      // tuile couleur : moyenne des canaux
                 cv::Mat grey;
-                cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_64F, cv::Scalar(1.0 / luminance.channels())));
+                cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_32F, cv::Scalar(1.0 / luminance.channels())));
                 luminance = grey;
             }
-            luminance.setTo(std::numeric_limits<double>::quiet_NaN(), outsideMask);
+            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
 
             // Pixels saturés (reflets) : l'écrêtage efface la texture, et la tache claire n'est pas au même endroit
-            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage.
-            luminance.setTo(std::numeric_limits<double>::quiet_NaN(),
-                            luminance >= SATURATION_FRACTION * maximumValueOfDepth(tile.depth()));
+            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Le seuil est relatif au maximum
+            // présent dans la zone, et non au maximum du type : un capteur 12 ou 14 bits rangé en 16 bits n'atteint
+            // jamais 65 535. Un reflet écrêté forme une plaque ; sans reflet, les pixels les plus clairs sont épars (bruit
+            // du capteur) : l'ouverture 3 × 3 les écarte, sinon leurs trous, différents dans A et B, biaiseraient le
+            // sous-pixel (0,02 px mesuré).
+            const cv::Mat insideMask = ~outsideMask;
+            double brightestValue = 0;
+            if (cv::countNonZero(insideMask) > 0) cv::minMaxLoc(luminance, nullptr, &brightestValue, nullptr, nullptr, insideMask);
+            if (brightestValue > 0) {
+                cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * brightestValue;
+                cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
+                luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
+            }
 
             // La transition entre une zone retirée et la peinture (quelques px sombres ou très clairs, non retirés)
             // est au même endroit dans les deux tuiles : elle formerait un faux détail commun, de décalage nul.
@@ -126,14 +121,14 @@ namespace PhaseCorrelationNs {
                 cv::Mat erodedMask;
                 cv::erode(validMask, erodedMask,
                           cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2 * EROSION_RADIUS + 1, 2 * EROSION_RADIUS + 1)));
-                luminance.setTo(std::numeric_limits<double>::quiet_NaN(), ~erodedMask);
+                luminance.setTo(std::numeric_limits<float>::quiet_NaN(), ~erodedMask);
                 validMask = erodedMask;
             }
 
             // Zone vide ou uniforme : aucune information de position
             double lowestValue = 0, highestValue = 0;
             if (cv::countNonZero(validMask) > 0) cv::minMaxLoc(luminance, &lowestValue, &highestValue, nullptr, nullptr, validMask);
-            if (highestValue == lowestValue) luminance.setTo(std::numeric_limits<double>::quiet_NaN());
+            if (highestValue == lowestValue) luminance.setTo(std::numeric_limits<float>::quiet_NaN());
             return luminance;
         }
 
@@ -207,6 +202,7 @@ namespace PhaseCorrelationNs {
             strips.stripB = stripB(*contentRectangle);
             strips.origin = origin;
             strips.searchMargin = searchMargin;
+            strips.ambiguityMargin = computeRailMargin(pair, parameters);
             return strips;
         }
 
@@ -228,7 +224,9 @@ namespace PhaseCorrelationNs {
 
     std::optional<OrientedPair> PreparationClass::orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                              const DataNs::PairContext& context) {
-        if (imageA.empty() || imageB.empty() || imageA.size() != imageB.size()) return std::nullopt;
+        // Les tuiles peuvent être de tailles différentes (tuile de bord recadrée) : chaque passe découpe des zones
+        // de même taille dans les deux
+        if (imageA.empty() || imageB.empty()) return std::nullopt;
         if (context.overlapFraction <= 0.f || context.overlapFraction > 1.f) return std::nullopt;
 
         // B en haut ou à gauche : on se ramène au cas bas / droite en échangeant A et B
@@ -252,13 +250,19 @@ namespace PhaseCorrelationNs {
                                                                  const Parameters& parameters) {
         // On corrèle seulement les deux bandes censées se recouvrir (recouvrement nominal du rail),
         // pas les tuiles entières : ailleurs, le contenu est différent et brouillerait le pic.
-        const cv::Rect rectangleA = stripRectangle(pair.imageA.size(), pair.direction, overlapFraction);
-        const cv::Rect rectangleB = stripRectangle(pair.imageB.size(), oppositeDirection(pair.direction), overlapFraction);
-        const cv::Point2d origin = pair.direction == Direction::Bottom ? cv::Point2d(0, pair.imageA.rows - rectangleA.height)
-                                                                       : cv::Point2d(pair.imageA.cols - rectangleA.width, 0);
-        // Les bandes sont prises au recouvrement nominal : le décalage résiduel attendu est nul,
-        // et la marge du rail le borne directement
-        return prepareStrips(pair, rectangleA, rectangleB, origin, computeRailMargin(pair, parameters), parameters);
+        // Même taille dans les deux tuiles, prise sur la plus petite : B est posée contre le bord gauche (Bottom) ou
+        // haut (Right) de A.
+        const cv::Size commonSize(std::min(pair.imageA.cols, pair.imageB.cols), std::min(pair.imageA.rows, pair.imageB.rows));
+        const cv::Size stripSize =
+            pair.direction == Direction::Bottom
+                ? cv::Size(commonSize.width, static_cast<int>(std::lround(commonSize.height * overlapFraction)))
+                : cv::Size(static_cast<int>(std::lround(commonSize.width * overlapFraction)), commonSize.height);
+        const cv::Rect rectangleA = stripRectangle(pair.imageA.size(), stripSize, pair.direction);
+        const cv::Rect rectangleB = stripRectangle(pair.imageB.size(), stripSize, oppositeDirection(pair.direction));
+        // Les bandes sont prises au recouvrement nominal : le décalage résiduel attendu est nul (B en
+        // rectangleA.tl() - rectangleB.tl()), et la marge du rail le borne directement
+        return prepareStrips(pair, rectangleA, rectangleB, cv::Point2d(rectangleA.tl() - rectangleB.tl()),
+                             computeRailMargin(pair, parameters), parameters);
     }
 
     std::optional<Strips> PreparationClass::extractCommonArea(const OrientedPair& pair, cv::Point2d translation,

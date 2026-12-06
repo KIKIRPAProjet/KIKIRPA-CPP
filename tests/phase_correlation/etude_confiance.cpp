@@ -279,7 +279,8 @@ Resultat mesurer1(const CasEtude& studyCase, cv::Point2d truth, unsigned seed) {
     const PairContext context{Direction::Bottom, OVERLAP};
     const cv::Point2d expected(truth.x, NOMINAL_STEP + truth.y);
     Resultat result{studyCase.famille, studyCase.nom, truth};
-    result.autoSim = StepsNs::PhaseCorrelationStepClass::selfSimilarity(IMAGE_A, Direction::Bottom, OVERLAP, 0);
+    // Zone commune au recouvrement nominal (le step, lui, prend la translation mesurée)
+    result.autoSim = StepsNs::PhaseCorrelationStepClass::selfSimilarity(IMAGE_A, Direction::Bottom, {0, NOMINAL_STEP}, 0);
     assessPipeline(result, IMAGE_A, IMAGE_B, context);
     measureUnfiltered(result, {IMAGE_A, IMAGE_B, context, expected});
     return result;
