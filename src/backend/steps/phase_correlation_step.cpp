@@ -319,11 +319,18 @@ namespace StepsNs {
             {"espacementMin", "minimumPointSpacing"}, {"marge", "railMargin"}, {"fractionValideMin", "minimumValidFraction"},
             {"nbPoints", "maximumPointCount"}, {"fenetre", "patchSize"}, {"facteurDft", "upsamplingFactor"}}};
 
-        // Donne son nom actuel à un paramètre du script JSON qui porte un ancien nom
+        // Ancien défaut de facteurDft, écrit dans le script de chaque projet enregistré avant l'issue #321
+        constexpr int OLD_DEFAULT_UPSAMPLING_FACTOR = 100;
+
+        // Donne son nom actuel à un paramètre du script JSON qui porte un ancien nom. Un facteurDft resté à l'ancien
+        // défaut (×100) prend le nouveau (×10) : sinon, aucun projet existant ne profiterait du changement.
         void renameOldParameter(Json& parameter) {
             if (!parameter.is_object() || !parameter.contains("name") || !parameter.at("name").is_string()) return;
+            const std::string name = parameter.at("name").get<std::string>();
+            if (name == "facteurDft" && parameter.contains("value") && parameter.at("value") == OLD_DEFAULT_UPSAMPLING_FACTOR)
+                parameter["value"] = PhaseCorrelationNs::DEFAULT_UPSAMPLING_FACTOR;
             for (const auto& [oldName, newName] : OLD_PARAMETER_NAMES)
-                if (parameter.at("name").get<std::string>() == oldName) parameter["name"] = newName;
+                if (name == oldName) parameter["name"] = newName;
         }
 
     }

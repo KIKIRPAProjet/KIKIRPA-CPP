@@ -4,6 +4,10 @@
 #include "algorithms/stitching/phase_correlation/preparation.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -36,17 +40,19 @@ namespace PhaseCorrelationNs {
             return signedShift(frequencyIndex, sampleCount) / static_cast<double>(sampleCount);
         }
 
-        // Spectre d'une image : vides remplis, moyenne retirée, fenêtre de Hann, zéros ajoutés à droite et en bas
-        // jusqu'à dftSize, DFT complexe.
-        cv::Mat computeSpectrum(const cv::Mat& image, const cv::Mat& hannWindow, cv::Size dftSize) {
+        // Spectre d'une image : vides remplis, moyenne retirée, fenêtre de Hann, DFT complexe.
+        cv::Mat computeSpectrum(const cv::Mat& image, const cv::Mat& hannWindow) {
             const cv::Mat filledImage = PreparationClass::fillEmptyPixels(image);
-            cv::Mat windowedImage = (filledImage - cv::mean(filledImage)[0]).mul(hannWindow);
-            // Les zéros sont ajoutés après la fenêtre, qui vaut déjà 0 au bord : ils ne créent pas de bord net
-            cv::copyMakeBorder(windowedImage, windowedImage, 0, dftSize.height - image.rows, 0, dftSize.width - image.cols,
-                               cv::BORDER_CONSTANT, cv::Scalar(0));
             cv::Mat spectrum;
-            cv::dft(windowedImage, spectrum, cv::DFT_COMPLEX_OUTPUT);
+            cv::dft((filledImage - cv::mean(filledImage)[0]).mul(hannWindow), spectrum, cv::DFT_COMPLEX_OUTPUT);
             return spectrum;
+        }
+
+        // Plus grande taille rapide pour la DFT (produit de 2, 3 et 5) au plus égale à `size`.
+        int largestFastDftSize(int size) {
+            int fastSize = size;
+            while (fastSize > 1 && cv::getOptimalDFTSize(fastSize) != fastSize) --fastSize;   // quelques pas au plus
+            return fastSize;
         }
 
         // spectrumA · conj(spectrumB) / |spectrumA · conj(spectrumB)| : seule la phase (donc la position) est conservée.
@@ -61,16 +67,19 @@ namespace PhaseCorrelationNs {
             return crossSpectrum;
         }
 
-        // Spectre croisé normalisé de deux images de même taille (float32), fenêtre de Hann appliquée. Sa taille est
-        // celle de l'image, agrandie jusqu'à une taille rapide pour la DFT (cv::getOptimalDFTSize).
+        // Spectre croisé normalisé de deux images de même taille (float32), fenêtre de Hann appliquée. Les deux images
+        // sont d'abord recadrées à la plus grande taille rapide pour la DFT, en gardant leur coin haut-gauche : le
+        // décalage entre elles et l'origine des positions ne changent pas.
         cv::Mat computeCrossSpectrum(const cv::Mat& imageA, const cv::Mat& imageB) {
+            // Une taille dont un facteur premier est grand (findContentRectangle peut en donner) rend la DFT très lente.
+            // On recadre au lieu de compléter par des zéros : une bande de zéros n'a pas de contenu, et elle a fait
+            // accepter une paire fausse dans l'étude de confiance. On perd au plus quelques % de chaque côté.
+            const cv::Rect fastArea(0, 0, largestFastDftSize(imageA.cols), largestFastDftSize(imageA.rows));
             // Fenêtre de Hann : sans elle, les bords de l'image créent un faux pic en (0, 0)
             cv::Mat hannWindow;
-            cv::createHanningWindow(hannWindow, imageA.size(), CV_32F);
-            // Une taille dont un facteur premier est grand (findContentRectangle peut en donner) rend la DFT très lente
-            const cv::Size dftSize(cv::getOptimalDFTSize(imageA.cols), cv::getOptimalDFTSize(imageA.rows));
-            return normalizeCrossSpectrum(computeSpectrum(imageA, hannWindow, dftSize),
-                                          computeSpectrum(imageB, hannWindow, dftSize));
+            cv::createHanningWindow(hannWindow, fastArea.size(), CV_32F);
+            return normalizeCrossSpectrum(computeSpectrum(imageA(fastArea), hannWindow),
+                                          computeSpectrum(imageB(fastArea), hannWindow));
         }
 
         // exp(-2π²σ²(u² + v²)) : multiplier le spectre par ce filtre floute la surface (σ = smoothingSigma px).
@@ -145,8 +154,16 @@ namespace PhaseCorrelationNs {
             return kernel;
         }
 
+        // Sommet de la parabole passant par les valeurs (gauche, centre, droite) aux abscisses -1, 0 et 1 : dans
+        // [-0,5 ; 0,5] quand le centre est le plus haut ; 0 si la parabole n'a pas de maximum.
+        double parabolaVertex(const cv::Vec3d& values) {
+            const double curvature = values[0] - 2 * values[1] + values[2];
+            return curvature < 0 ? (values[0] - values[2]) / (2 * curvature) : 0.0;
+        }
+
         // Décalage (dx, dy) sous-pixel du maximum de la surface brute, cherché à ±UPSAMPLED_GRID_EXTENT/2 px autour du
-        // pic entier par DFT suréchantillonnée du spectre croisé (Guizar-Sicairos 2008), au pas de 1/upsamplingFactor px.
+        // pic entier par DFT suréchantillonnée du spectre croisé (Guizar-Sicairos 2008), au pas de 1/upsamplingFactor px,
+        // puis entre deux pas par une parabole.
         cv::Point2d refinePeak(const cv::Mat& crossSpectrum, cv::Point2d integerPeak, int upsamplingFactor) {
             // Suréchantillonner toute la surface (zéro-padding ×facteur) serait hors de portée sur des bandes de plusieurs
             // milliers de px. On évalue exactement la transformée inverse sur une petite grille autour du pic entier, par
@@ -167,7 +184,18 @@ namespace PhaseCorrelationNs {
             cv::extractChannel(grid, realGrid, 0);
             cv::Point bestPixel;
             cv::minMaxLoc(realGrid, nullptr, nullptr, nullptr, &bestPixel);
-            return {gridStartX + bestPixel.x * gridStep, gridStartY + bestPixel.y * gridStep};
+            // Entre deux points de la grille : parabole sur le meilleur point et ses deux voisins, sur chaque axe
+            // (sauf au bord de la grille). Au pas de 1/10 px, le sommet du pic est assez lisse pour qu'elle approche
+            // la précision d'une grille au 1/100 px, pour un coût négligeable.
+            cv::Point2d vertex(0, 0);
+            const auto gridValue = [&realGrid](cv::Point point) { return static_cast<double>(realGrid.at<float>(point)); };
+            if (bestPixel.x > 0 && bestPixel.x < realGrid.cols - 1)
+                vertex.x = parabolaVertex({gridValue(bestPixel - cv::Point(1, 0)), gridValue(bestPixel),
+                                           gridValue(bestPixel + cv::Point(1, 0))});
+            if (bestPixel.y > 0 && bestPixel.y < realGrid.rows - 1)
+                vertex.y = parabolaVertex({gridValue(bestPixel - cv::Point(0, 1)), gridValue(bestPixel),
+                                           gridValue(bestPixel + cv::Point(0, 1))});
+            return {gridStartX + (bestPixel.x + vertex.x) * gridStep, gridStartY + (bestPixel.y + vertex.y) * gridStep};
         }
 
         // Translation (shiftY, shiftX) telle que a(y, x) ≈ b(y - shiftY, x - shiftX), pour deux images de même taille.
@@ -199,15 +227,16 @@ namespace PhaseCorrelationNs {
 
         // Hauteur du pic `peakPixel` de la surface / celle du second, cherché parmi les décalages |dx|, |dy| ≤
         // ambiguityMargin (NO_MARGIN : partout), hors d'un carré de ±PEAK_RADIUS px autour du premier.
+        // Paramètres : la zone de recherche (surface, marge), puis le pic, puis le lissage de la surface.
         // Le carré est réduit à ±ambiguityMargin/2 pour laisser une zone où chercher ; vide si ce rayon est plus petit
         // que smoothingSigma : le « second pic » serait le flanc du premier, élargi par le lissage, et le test n'aurait
         // pas de sens (il rejetterait des mesures justes).
-        std::optional<double> computePeakRatio(const cv::Mat& surface, cv::Point peakPixel, double ambiguityMargin,
+        std::optional<double> computePeakRatio(const cv::Mat& surface, double ambiguityMargin, cv::Point peakPixel,
                                                double smoothingSigma) {
             // Proche de 1 : deux positions se valent, la mesure est ambiguë. Nettement au-dessus de 1 : pic franc.
-            const int peakRadius = std::isfinite(ambiguityMargin) ? std::min(PEAK_RADIUS, static_cast<int>(ambiguityMargin / 2))
-                                                                  : PEAK_RADIUS;
-            if (peakRadius < std::max(1.0, smoothingSigma)) return std::nullopt;
+            const double radius = std::min(static_cast<double>(PEAK_RADIUS), std::floor(ambiguityMargin / 2));   // NO_MARGIN : PEAK_RADIUS
+            if (radius < std::max(1.0, smoothingSigma)) return std::nullopt;
+            const auto peakRadius = static_cast<int>(radius);
             const int height = surface.rows, width = surface.cols;
             const float peakHeight = surface.at<float>(peakPixel);
 
@@ -281,7 +310,7 @@ namespace PhaseCorrelationNs {
             if (std::abs(localTranslation.x - globalMeasurement.translationX) > parameters.maximumLocalDeviation ||
                 std::abs(localTranslation.y - globalMeasurement.translationY) > parameters.maximumLocalDeviation)
                 return std::nullopt;
-            const auto peakRatio = computePeakRatio(localCorrelation.surface, localCorrelation.peakPixel, NO_MARGIN,
+            const auto peakRatio = computePeakRatio(localCorrelation.surface, NO_MARGIN, localCorrelation.peakPixel,
                                                     parameters.localSmoothingSigma);
             if (peakRatio && *peakRatio < parameters.minimumPeakRatio) return std::nullopt;
 
@@ -297,7 +326,7 @@ namespace PhaseCorrelationNs {
     std::optional<Measurement> AlgorithmClass::measureGlobalTranslation(const Strips& strips, const Parameters& parameters) {
         const Correlation correlation = correlatePhase(strips.stripA, strips.stripB, parameters.smoothingSigma, strips.searchMargin,
                                                        parameters.upsamplingFactor);
-        const auto peakRatio = computePeakRatio(correlation.surface, correlation.peakPixel, strips.ambiguityMargin,
+        const auto peakRatio = computePeakRatio(correlation.surface, strips.ambiguityMargin, correlation.peakPixel,
                                                 parameters.smoothingSigma);
         if (peakRatio && *peakRatio < parameters.minimumPeakRatio) return std::nullopt;   // deux positions se valent : ambiguë
         return Measurement{strips.origin.x + correlation.shiftX, strips.origin.y + correlation.shiftY,
@@ -319,7 +348,7 @@ namespace PhaseCorrelationNs {
         // de la recherche (ce ne serait que le flanc du pic). La position a pu être mesurée par overlap-estimation, avec
         // d'autres réglages : ce contrôle applique ceux de l'appelant, sur la zone commune réelle. Le rapport est
         // seulement mesuré ici : c'est l'appelant qui le compare à minimumPeakRatio, pour expliquer un refus.
-        const auto peakRatio = computePeakRatio(correlation.surface, peakPixel, commonArea.ambiguityMargin,
+        const auto peakRatio = computePeakRatio(correlation.surface, commonArea.ambiguityMargin, peakPixel,
                                                 parameters.smoothingSigma);
         return Measurement{commonArea.origin.x + correlation.shiftX, commonArea.origin.y + correlation.shiftY,
                            peakRatio.value_or(std::numeric_limits<double>::infinity()), !peakRatio};
@@ -339,9 +368,9 @@ namespace PhaseCorrelationNs {
         const double sigma = parameters.smoothingSigma;
         Diagnostic diagnostic;
         diagnostic.peakRatioInMargin =
-            computePeakRatio(smoothedSurface, locatePeak(smoothedSurface, marginMask), strips.ambiguityMargin, sigma).value_or(0.0);
+            computePeakRatio(smoothedSurface, strips.ambiguityMargin, locatePeak(smoothedSurface, marginMask), sigma).value_or(0.0);
         diagnostic.unconstrainedPeak = unconstrainedPeak;
-        diagnostic.unconstrainedPeakRatio = computePeakRatio(smoothedSurface, peakPixel, NO_MARGIN, sigma).value_or(0.0);
+        diagnostic.unconstrainedPeakRatio = computePeakRatio(smoothedSurface, NO_MARGIN, peakPixel, sigma).value_or(0.0);
         diagnostic.isOutsideMargin = std::max(std::abs(unconstrainedPeak.x), std::abs(unconstrainedPeak.y)) > strips.searchMargin;
         return diagnostic;
     }

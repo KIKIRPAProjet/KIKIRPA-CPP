@@ -4,9 +4,12 @@
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -24,7 +27,9 @@ namespace PhaseCorrelationNs {
         constexpr int MINIMUM_CONTENT_SIDE = 32;      // px : zone commune plus petite = mesure peu fiable
         constexpr double MINIMUM_RAIL_MARGIN = 48.0;  // px : marge du rail par défaut minimale
         constexpr double MAXIMUM_AUTOMATIC_MARGIN_FRACTION = 0.5;   // au-delà, la marge dépasse la moitié de la tuile
-        constexpr double SATURATION_FRACTION = 0.998; // gris ≥ cette part du maximum de la zone : pixel saturé (reflet)
+        constexpr double SATURATION_FRACTION = 0.998; // gris ≥ cette part du plafond du capteur : pixel saturé (reflet)
+        // Valeur maximale d'un capteur 8, 10, 12, 14 ou 16 bits
+        constexpr std::array<double, 5> SENSOR_MAXIMA = {255, 1023, 4095, 16383, 65535};
         constexpr int EROSION_RADIUS = 4;             // px rognés autour des pixels vides ou saturés
         constexpr double SECOND_PASS_MARGIN = 4.0;    // px : écart maximal permis à la translation de la première passe
 
@@ -83,6 +88,15 @@ namespace PhaseCorrelationNs {
             return emptyMask == 128;
         }
 
+        // Plafond d'écrêtage d'une zone de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1
+        // pour une tuile flottante) au moins égale au pixel le plus clair de la zone ; 0 si aucune.
+        double clippingCeiling(const cv::Mat& tile, double brightestValue) {
+            if (tile.depth() == CV_32F || tile.depth() == CV_64F) return brightestValue <= 1.0 ? 1.0 : 0.0;
+            for (const double sensorMaximum : SENSOR_MAXIMA)
+                if (brightestValue <= sensorMaximum) return sensorMaximum;
+            return 0.0;
+        }
+
         // Gris float32 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
         // EROSION_RADIUS px ; zone uniforme → tout NaN.
         cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask) {
@@ -99,16 +113,17 @@ namespace PhaseCorrelationNs {
             luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
 
             // Pixels saturés (reflets) : l'écrêtage efface la texture, et la tache claire n'est pas au même endroit
-            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Le seuil est relatif au maximum
-            // présent dans la zone, et non au maximum du type : un capteur 12 ou 14 bits rangé en 16 bits n'atteint
-            // jamais 65 535. Un reflet écrêté forme une plaque ; sans reflet, les pixels les plus clairs sont épars (bruit
-            // du capteur) : l'ouverture 3 × 3 les écarte, sinon leurs trous, différents dans A et B, biaiseraient le
-            // sous-pixel (0,02 px mesuré).
+            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Le seuil suit le plafond du capteur
+            // (8, 10, 12, 14 ou 16 bits) et non celui du type : un capteur 12 bits rangé en 16 bits écrête à 4095.
+            // Une zone claire qui n'atteint pas ce plafond (papier blanc, ciel) n'est pas retirée.
+            // Un reflet forme une plaque ; des pixels isolés au plafond (bruit d'une zone presque écrêtée) sont écartés
+            // par l'ouverture 3 × 3 : leurs trous, différents dans A et B, biaiseraient le sous-pixel.
             const cv::Mat insideMask = ~outsideMask;
             double brightestValue = 0;
             if (cv::countNonZero(insideMask) > 0) cv::minMaxLoc(luminance, nullptr, &brightestValue, nullptr, nullptr, insideMask);
-            if (brightestValue > 0) {
-                cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * brightestValue;
+            const double ceiling = clippingCeiling(tile, brightestValue);
+            if (ceiling > 0) {
+                cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * ceiling;
                 cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
                 luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
             }

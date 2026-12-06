@@ -7,9 +7,14 @@
 
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_matcher.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
+#include "algorithms/stitching/phase_correlation/preparation.h"
 #include "core/data/algorithm_types.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -17,9 +22,11 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -30,9 +37,9 @@ using DataNs::PairContext;
 using OverlapEstimationNs::OverlapEstimatorClass;
 using PhaseCorrelationNs::PhaseCorrelationMatcherClass;
 
-constexpr double TOLERANCE_TRANSLATION = 0.06;  // px : écart maximal à la vérité pour la translation globale (demi-pas
-                                                // de la grille de raffinement, 1/10 px par défaut, + 0,01 px)
-constexpr double TOLERANCE_FACTEUR_100 = 0.01;  // px : même écart avec upsamplingFactor = 100 (précision du calcul en float32)
+constexpr double TOLERANCE_TRANSLATION = 0.05;  // px : écart maximal à la vérité pour la translation globale
+constexpr double TOLERANCE_SOUS_PIXEL  = 0.01;  // px : même écart sur la paire du test de précision, au facteur 10
+                                                // (grille au 1/10 px et parabole) comme au facteur 100
 constexpr double TOLERANCE_POINTS      = 0.5;   // px : écart maximal de pointsA − pointsB à la vérité
 constexpr int    COTE_TUILE            = 1000;  // px : tuiles carrées découpées dans la source
 constexpr double RECOUVREMENT          = 0.2;
@@ -42,6 +49,30 @@ constexpr double PART_MOTIF            = 0.85;  // part du motif répété mêl�
 constexpr int    COTE_REDUIT           = 900;   // px : côté de la tuile B quand les deux tuiles n'ont pas la même taille
 constexpr double MARGE_PETITE          = 4;     // px : marge du rail trop petite pour chercher un second pic
 constexpr int    MAXIMUM_12_BITS       = 4095;
+constexpr int    MAXIMUM_16_BITS       = 65535;
+constexpr int    CLAIR_12_BITS         = 3000;  // plaque claire non saturée d'une tuile 12 bits
+constexpr int    CLAIR_16_BITS         = 60000; // plaque claire non saturée d'une tuile 16 bits
+constexpr double PASSAGE_12_BITS_SOMBRE = 1.0 / 32;  // texture 16 bits ramenée sous 2000 : la plaque est le plus clair
+constexpr int    COTE_PLAQUE           = 100;   // px : plaque claire posée dans la bande du bas de A
+constexpr double PART_SATUREE          = 0.8;   // part de la largeur de B saturée
+constexpr int    FACTEUR_FIN           = 100;   // upsamplingFactor de comparaison
+constexpr int    NB_DECALAGES          = 8;     // décalages fractionnaires du test de précision
+constexpr double PAS_FRACTION          = 0.13;  // px : pas entre deux décalages fractionnaires
+constexpr double RESIDU_PRECISION[]    = {3.03, -4.09};   // px : premier résidu (x, y) au recouvrement nominal
+constexpr double RESIDUS_TAILLES[][2]  = {{6.3721, 4.4187}, {-7.2913, -3.1834}, {2.6183, 4.7291}};
+constexpr int    COTE_PREMIER          = 997;   // px : largeur première, pas une taille rapide pour la DFT
+constexpr double RESIDU_PETITE_MARGE[] = {1.37, 2.21};
+constexpr double RESIDU_12_BITS[]      = {7.373, 12.8167};
+constexpr double RESIDU_MOTIF[]        = {5.0, 20.0};
+constexpr double ECART_NUL             = 1e-6;  // px : translations égales au calcul près
+constexpr int    COTE_SOURCE           = 2400;  // px : texture dans laquelle les tuiles sont découpées
+constexpr int    COIN_A_X              = 300;   // px : coin de A dans la source
+constexpr int    COIN_A_Y              = 400;
+constexpr unsigned GRAINE_PRECISION    = 4;     // graines des textures générées
+constexpr unsigned GRAINE_TAILLES      = 5;
+constexpr unsigned GRAINE_PETITE_MARGE = 6;
+constexpr unsigned GRAINE_12_BITS      = 8;
+constexpr unsigned GRAINE_MOTIF        = 9;
 constexpr double PASSAGE_12_BITS       = 1.0 / 16;   // texture 16 bits ramenée à 12 bits
 constexpr int    MARGE_FOURIER         = 200;   // px : bord ajouté autour de B pour le décalage par FFT
 constexpr double RECOUVREMENT_HORS_MARGE = 0.27; // recouvrement réel d'une paire annoncée à 20 % : 70 px hors marge
@@ -51,6 +82,11 @@ constexpr double ERREUR_PREMIERE_PASSE = 1.0;   // px : écart maximal de la pre
 const cv::Point2d ERREUR_PIPELINE(2, -2);       // px : translation du pipeline un peu fausse, dans la marge (4 px)
 const cv::Point2d ERREUR_HORS_MARGE(0, 10);     // px : translation du pipeline trop fausse pour la deuxième passe
 const cv::Point2d SANS_RECOUVREMENT(0, 2000);   // px : B placée hors de A
+
+// Coin de A dans la source
+cv::Point coinA() {
+    return {COIN_A_X, COIN_A_Y};
+}
 
 // Vérification non bloquante : en cas d'échec, GoogleTest affiche le message
 void verifier(bool condition, const std::string& message) {
@@ -373,55 +409,60 @@ void testerCasLimites(const cv::Mat& source) {
              format("motif de période 75 px, vérité (5, 820) : dx = %.2f, dy = %.2f", m.translationX, m.translationY));
 }
 
-// Précision sous-pixel sur des décalages fractionnaires répartis dans [0, 1[ : au facteur 10 (défaut), l'écart reste
-// sous le demi-pas de la grille ; au facteur 100, il montre la précision du calcul lui-même (float32, DFT agrandie)
+// Précision sous-pixel sur des décalages fractionnaires répartis dans [0, 1[ : au facteur 10 (défaut, avec la
+// parabole entre deux points de la grille) comme au facteur 100
 void testerPrecisionSousPixel(const cv::Mat& source) {
     std::cout << "\n=== Précision sous-pixel ===\n";
     const double pas = COTE_TUILE * (1 - RECOUVREMENT);
-    const cv::Point coinA(300, 400);
-    PhaseCorrelationNs::Parameters facteur100;
-    facteur100.upsamplingFactor = 100;
-    facteur100.maximumPointCount = 0;
-    PhaseCorrelationMatcherClass cp, cp100(facteur100);
-    double pireDefaut = 0, pire100 = 0;
-    for (int index = 0; index < 8; ++index) {
+    PhaseCorrelationNs::Parameters facteurFin;
+    facteurFin.upsamplingFactor = FACTEUR_FIN;
+    facteurFin.maximumPointCount = 0;
+    PhaseCorrelationMatcherClass cp, cpFin(facteurFin);
+    double pireDefaut = 0, pireFin = 0;
+    for (int index = 0; index < NB_DECALAGES; ++index) {
         // Fractions 0,03 ; 0,16 ; 0,29… en x, 0,91 ; 0,78… en y : tous les écarts à la grille de 1/10 px
-        const cv::Point2d vrai(3 + 0.03 + index * 0.13, pas - 5 + 0.91 - index * 0.13);
-        const auto [A, B] = decouperPaire(source, coinA, vrai);
-        Matches m, m100;
+        const cv::Point2d vrai(RESIDU_PRECISION[0] + index * PAS_FRACTION, pas + RESIDU_PRECISION[1] - index * PAS_FRACTION);
+        const auto [imageA, imageB] = decouperPaire(source, coinA(), vrai);
+        Matches m, mFin;
         const PairContext bas{Direction::Bottom, static_cast<float>(RECOUVREMENT)};
-        verifier(cp.match(A, B, bas, m) && cp100.match(A, B, bas, m100), "match renvoie true : " + cp.getFailureReason());
+        verifier(cp.match(imageA, imageB, bas, m) && cpFin.match(imageA, imageB, bas, mFin),
+                 "match renvoie true : " + cp.getFailureReason());
         pireDefaut = std::max({pireDefaut, std::abs(m.translationX - vrai.x), std::abs(m.translationY - vrai.y)});
-        pire100 = std::max({pire100, std::abs(m100.translationX - vrai.x), std::abs(m100.translationY - vrai.y)});
+        pireFin = std::max({pireFin, std::abs(mFin.translationX - vrai.x), std::abs(mFin.translationY - vrai.y)});
     }
-    verifier(pireDefaut <= TOLERANCE_TRANSLATION, format("facteur 10 : écart maximal %.4f px", pireDefaut));
-    verifier(pire100 <= TOLERANCE_FACTEUR_100, format("facteur 100 : écart maximal %.4f px", pire100));
+    std::cout << format("écart maximal : facteur 10 %.4f px, facteur 100 %.4f px\n", pireDefaut, pireFin);
+    verifier(pireDefaut <= TOLERANCE_SOUS_PIXEL, format("facteur 10 : écart maximal %.4f px", pireDefaut));
+    verifier(pireFin <= TOLERANCE_SOUS_PIXEL, format("facteur 100 : écart maximal %.4f px", pireFin));
 }
 
-// Tuiles de tailles différentes (tuile de bord recadrée) : B plus petite en travers du déplacement
+// Tuiles de tailles différentes (tuile de bord recadrée) : B plus petite en travers du déplacement. Le dernier cas a
+// une largeur première : les images sont recadrées à une taille rapide pour la DFT, l'origine doit rester juste.
 void testerTaillesDifferentes(const cv::Mat& source) {
     std::cout << "\n=== Tailles différentes ===\n";
     const double pas = COTE_TUILE * (1 - RECOUVREMENT);
-    const cv::Point coinA(300, 400);
     const std::vector<std::tuple<std::string, cv::Point2d, cv::Size, Direction>> cas = {
-        {"Right, B moins haute", {pas + 6.3721, 4.4187}, {COTE_TUILE, COTE_REDUIT}, Direction::Right},
-        {"Bottom, B moins large", {-7.2913, pas - 3.1834}, {COTE_REDUIT, COTE_TUILE}, Direction::Bottom},
+        {"Right, B moins haute", {pas + RESIDUS_TAILLES[0][0], RESIDUS_TAILLES[0][1]}, {COTE_TUILE, COTE_REDUIT},
+         Direction::Right},
+        {"Bottom, B moins large", {RESIDUS_TAILLES[1][0], pas + RESIDUS_TAILLES[1][1]}, {COTE_REDUIT, COTE_TUILE},
+         Direction::Bottom},
+        {"Bottom, B de largeur première", {RESIDUS_TAILLES[2][0], pas + RESIDUS_TAILLES[2][1]}, {COTE_PREMIER, COTE_TUILE},
+         Direction::Bottom},
     };
     PhaseCorrelationMatcherClass cp;
     for (const auto& [nom, vrai, tailleB, dir] : cas) {
-        const auto [A, B] = decouperPaire(source, coinA, vrai, tailleB);
+        const auto [imageA, imageB] = decouperPaire(source, coinA(), vrai, tailleB);
         Matches m;
-        const bool ok = cp.match(A, B, {dir, static_cast<float>(RECOUVREMENT)}, m);
+        const bool ok = cp.match(imageA, imageB, {dir, static_cast<float>(RECOUVREMENT)}, m);
         verifier(ok && std::abs(m.translationX - vrai.x) <= TOLERANCE_TRANSLATION &&
                      std::abs(m.translationY - vrai.y) <= TOLERANCE_TRANSLATION && !m.pointsInA.empty(),
                  nom + format(" : dx = %.4f, dy = %.4f (vérité %.4f, %.4f), ", m.translationX, m.translationY, vrai.x, vrai.y) +
                      std::to_string(m.pointsInA.size()) + " points " + cp.getFailureReason());
         // Même paire vue depuis B : résultat opposé
         Matches inverse;
-        const bool okInverse = cp.match(B, A, {dir == Direction::Right ? Direction::Left : Direction::Top,
-                                               static_cast<float>(RECOUVREMENT)}, inverse);
-        verifier(okInverse && std::abs(inverse.translationX + m.translationX) < 1e-6 &&
-                     std::abs(inverse.translationY + m.translationY) < 1e-6,
+        const bool okInverse = cp.match(imageB, imageA, {dir == Direction::Right ? Direction::Left : Direction::Top,
+                                                         static_cast<float>(RECOUVREMENT)}, inverse);
+        verifier(okInverse && std::abs(inverse.translationX + m.translationX) < ECART_NUL &&
+                     std::abs(inverse.translationY + m.translationY) < ECART_NUL,
                  nom + " : la paire inversée donne la translation opposée");
     }
 }
@@ -431,18 +472,18 @@ void testerTaillesDifferentes(const cv::Mat& source) {
 void testerPetiteMarge(const cv::Mat& source) {
     std::cout << "\n=== Marge du rail de 4 px ===\n";
     const double pas = COTE_TUILE * (1 - RECOUVREMENT);
-    const cv::Point2d vrai(1.37, pas + 2.21);
-    const auto [A, B] = decouperPaire(source, cv::Point(300, 400), vrai);
+    const cv::Point2d vrai(RESIDU_PETITE_MARGE[0], pas + RESIDU_PETITE_MARGE[1]);
+    const auto [imageA, imageB] = decouperPaire(source, coinA(), vrai);
     const PairContext bas{Direction::Bottom, static_cast<float>(RECOUVREMENT)};
     PhaseCorrelationNs::Parameters petiteMarge;
     petiteMarge.railMargin = MARGE_PETITE;
     PhaseCorrelationMatcherClass cpPetiteMarge(petiteMarge), cp;
     Matches m;
-    verifier(cpPetiteMarge.match(A, B, bas, m) && std::abs(m.translationX - vrai.x) <= TOLERANCE_TRANSLATION &&
+    verifier(cpPetiteMarge.match(imageA, imageB, bas, m) && std::abs(m.translationX - vrai.x) <= TOLERANCE_TRANSLATION &&
                  std::abs(m.translationY - vrai.y) <= TOLERANCE_TRANSLATION,
              "marge de 4 px : mesure juste " + cpPetiteMarge.getFailureReason());
     verifier(cpPetiteMarge.isAmbiguityTestSkipped(), "marge de 4 px : isAmbiguityTestSkipped");
-    verifier(cp.match(A, B, bas, m) && !cp.isAmbiguityTestSkipped(), "marge par défaut : le second pic est contrôlé");
+    verifier(cp.match(imageA, imageB, bas, m) && !cp.isAmbiguityTestSkipped(), "marge par défaut : le second pic est contrôlé");
 }
 
 // Capteur 12 bits rangé en 16 bits : un reflet à 4095 est bien saturé, même si 4095 est loin de 65 535
@@ -451,18 +492,53 @@ void testerSaturation12Bits(const cv::Mat& source) {
     cv::Mat source12;
     source.convertTo(source12, CV_16U, PASSAGE_12_BITS);
     const double pas = COTE_TUILE * (1 - RECOUVREMENT);
-    const cv::Point2d vrai(7.373, pas + 12.8167);
-    const auto [A, B] = decouperPaire(source12, cv::Point(300, 400), vrai);
+    const cv::Point2d vrai(RESIDU_12_BITS[0], pas + RESIDU_12_BITS[1]);
+    const auto [imageA, imageB] = decouperPaire(source12, coinA(), vrai);
     const PairContext bas{Direction::Bottom, static_cast<float>(RECOUVREMENT)};
     PhaseCorrelationMatcherClass cp;
     Matches m;
-    verifier(cp.match(A, B, bas, m) && std::abs(m.translationY - vrai.y) <= TOLERANCE_TRANSLATION,
+    verifier(cp.match(imageA, imageB, bas, m) && std::abs(m.translationY - vrai.y) <= TOLERANCE_TRANSLATION,
              "12 bits sans reflet : mesure juste " + cp.getFailureReason());
     // Comme le cas limite 16 bits : bande de B saturée à 80 %, moins de 25 % de pixels exploitables
-    cv::Mat Bsaturee = B.clone();
-    Bsaturee.rowRange(0, COTE_TUILE / 2).colRange(0, COTE_TUILE * 8 / 10).setTo(cv::Scalar::all(MAXIMUM_12_BITS));
-    verifier(!cp.match(A, Bsaturee, bas, m) && cp.getFailureReason().find("not enough common content") != std::string::npos,
+    cv::Mat imageBSaturee = imageB.clone();
+    imageBSaturee.rowRange(0, COTE_TUILE / 2).colRange(0, static_cast<int>(COTE_TUILE * PART_SATUREE))
+        .setTo(cv::Scalar::all(MAXIMUM_12_BITS));
+    verifier(!cp.match(imageA, imageBSaturee, bas, m) &&
+                 cp.getFailureReason().find("not enough common content") != std::string::npos,
              "bande de B saturée à 80 % (4095) -> false : " + cp.getFailureReason());
+}
+
+// Plafond de saturation : seule une plaque au maximum d'un capteur (4095 en 12 bits, 65 535 en 16 bits) est retirée.
+// Une plaque claire qui n'atteint pas ce plafond (papier blanc, ciel) reste une donnée, même si c'est le plus clair
+// de la bande.
+void testerPlafondSaturation(const cv::Mat& source) {
+    std::cout << "\n=== Plafond de saturation ===\n";
+    cv::Mat source12;
+    source.convertTo(source12, CV_16U, PASSAGE_12_BITS_SOMBRE);   // texture sous 2000 : la plaque est le plus clair
+    const cv::Rect plaque(COTE_TUILE / 2, COTE_TUILE - COTE_PLAQUE - COTE_PLAQUE / 2, COTE_PLAQUE, COTE_PLAQUE);
+    const std::vector<std::tuple<std::string, cv::Mat, int, bool>> cas = {
+        {"12 bits, plaque à 4095", source12, MAXIMUM_12_BITS, true},
+        {"12 bits, plaque à 3000", source12, CLAIR_12_BITS, false},
+        {"16 bits, plaque à 65535", source, MAXIMUM_16_BITS, true},
+        {"16 bits, plaque à 60000", source, CLAIR_16_BITS, false},
+    };
+    for (const auto& [nom, image, valeur, retiree] : cas) {
+        cv::Mat imageA = image(cv::Rect(coinA(), cv::Size(COTE_TUILE, COTE_TUILE))).clone();
+        imageA(plaque).setTo(cv::Scalar::all(valeur));
+        const cv::Mat imageB = image(cv::Rect(coinA() + cv::Point(0, COTE_TUILE - COTE_PLAQUE * 2), imageA.size())).clone();
+        const auto pair = PhaseCorrelationNs::PreparationClass::orientPair(imageA, imageB,
+                                                                           {Direction::Bottom, static_cast<float>(RECOUVREMENT)});
+        const auto strips = pair ? PhaseCorrelationNs::PreparationClass::extractNominalStrips(*pair, RECOUVREMENT, {})
+                                 : std::nullopt;
+        if (!strips) {
+            verifier(false, nom + " : bandes non extraites");
+            continue;
+        }
+        const cv::Mat validMask = PhaseCorrelationNs::PreparationClass::computeValidMask(strips->stripA);
+        const auto emptyCount = static_cast<int>(validMask.total()) - cv::countNonZero(validMask);
+        verifier(retiree ? emptyCount >= plaque.area() : emptyCount == 0,
+                 nom + " : " + std::to_string(emptyCount) + (retiree ? " px retirés (plaque saturée)" : " px retirés (aucun attendu)"));
+    }
 }
 
 // Deuxième passe : le second pic est contrôlé comme à la première, même quand celle-ci a été faite ailleurs
@@ -474,16 +550,16 @@ void testerSecondPicDeuxiemePasse(const cv::Mat& source) {
     cv::Mat melange;
     cv::addWeighted(motifPeriodique(source.size(), PERIODE_COURTE), PART_MOTIF, source, 1 - PART_MOTIF, 0, melange);
     const double pas = COTE_TUILE * (1 - RECOUVREMENT);
-    const cv::Point2d vrai(5.0, pas + 20.0);
-    const auto [A, B] = decouperPaire(melange, cv::Point(300, 400), vrai);
+    const cv::Point2d vrai(RESIDU_MOTIF[0], pas + RESIDU_MOTIF[1]);
+    const auto [imageA, imageB] = decouperPaire(melange, coinA(), vrai);
     PhaseCorrelationMatcherClass cp;
     Matches m;
     const cv::Point2d faussePeriode = vrai + cv::Point2d(0, PERIODE_COURTE);
-    const bool ok = cp.match(A, B, {Direction::Bottom, static_cast<float>(RECOUVREMENT), faussePeriode}, m);
+    const bool ok = cp.match(imageA, imageB, {Direction::Bottom, static_cast<float>(RECOUVREMENT), faussePeriode}, m);
     verifier(!ok && cp.getFailureReason().find("second pass: ambiguous") != std::string::npos,
              format("position fournie fausse d'une période (dy = %.2f) -> false : ", m.translationY) + cp.getFailureReason());
     // Position juste : la mesure passe
-    verifier(cp.match(A, B, {Direction::Bottom, static_cast<float>(RECOUVREMENT), vrai}, m) &&
+    verifier(cp.match(imageA, imageB, {Direction::Bottom, static_cast<float>(RECOUVREMENT), vrai}, m) &&
                  std::abs(m.translationY - vrai.y) <= TOLERANCE_TRANSLATION,
              "position fournie juste -> true : " + cp.getFailureReason());
 }
@@ -491,10 +567,11 @@ void testerSecondPicDeuxiemePasse(const cv::Mat& source) {
 TEST(PhaseCorrelation, QuatreDirections) { testerDirections("texture générée", textureGeneree({2400, 2400}, 1)); }
 TEST(PhaseCorrelation, DeuxPasses) { testerDeuxPasses(textureGeneree({2400, 2400}, 3)); }
 TEST(PhaseCorrelation, CasLimites) { testerCasLimites(textureGeneree({2400, 2400}, 2)); }
-TEST(PhaseCorrelation, PrecisionSousPixel) { testerPrecisionSousPixel(textureGeneree({2400, 2400}, 4)); }
-TEST(PhaseCorrelation, TaillesDifferentes) { testerTaillesDifferentes(textureGeneree({2400, 2400}, 5)); }
-TEST(PhaseCorrelation, PetiteMarge) { testerPetiteMarge(textureGeneree({2400, 2400}, 6)); }
-TEST(PhaseCorrelation, Saturation12Bits) { testerSaturation12Bits(textureGeneree({2400, 2400}, 8)); }
-TEST(PhaseCorrelation, SecondPicDeuxiemePasse) { testerSecondPicDeuxiemePasse(textureGeneree({2400, 2400}, 9)); }
+TEST(PhaseCorrelation, PrecisionSousPixel) { testerPrecisionSousPixel(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_PRECISION)); }
+TEST(PhaseCorrelation, TaillesDifferentes) { testerTaillesDifferentes(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_TAILLES)); }
+TEST(PhaseCorrelation, PetiteMarge) { testerPetiteMarge(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_PETITE_MARGE)); }
+TEST(PhaseCorrelation, Saturation12Bits) { testerSaturation12Bits(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_12_BITS)); }
+TEST(PhaseCorrelation, PlafondSaturation) { testerPlafondSaturation(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_12_BITS)); }
+TEST(PhaseCorrelation, SecondPicDeuxiemePasse) { testerSecondPicDeuxiemePasse(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_MOTIF)); }
 
 }

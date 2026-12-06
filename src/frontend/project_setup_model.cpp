@@ -245,7 +245,7 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
     replaceParameter(stepJson, "level", setup.pyramidLevel);
     // La marge de ce step est en px du niveau analysé : celle du projet est en px de pleine résolution.
-    replaceParameter(stepJson, "railMargin", setup.railMargin / static_cast<double>(1 << setup.pyramidLevel));
+    replaceParameter(stepJson, "railMargin", setup.railMargin / std::pow(2.0, setup.pyramidLevel));
   } else if (stepName == "overlap-estimation" || stepName == "sift") {
     replaceParameter(stepJson, "overlap", setup.overlap);
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);

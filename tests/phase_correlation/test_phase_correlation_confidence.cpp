@@ -4,6 +4,7 @@
 // GoogleTest, ctest -L unit : décision de checkConfidence sur des mesures construites, auto-similarité sur une texture
 // et sur un motif répété, indicateurs en JSON, puis le step complet sur deux tuiles générées.
 
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
 #include "core/step/data_store.h"
@@ -54,6 +55,8 @@ namespace {
     constexpr double SMALL_RAIL_MARGIN = 4.0;  // px : trop petite pour chercher un second pic (lissage de 3 px)
     constexpr double OLD_NAME_SIGMA = 2.5;
     constexpr int OLD_NAME_LEVEL = 1;
+    constexpr int OLD_DEFAULT_UPSAMPLING = 100;   // ancien défaut de facteurDft, écrit dans les projets enregistrés
+    constexpr int CHOSEN_UPSAMPLING = 50;         // valeur choisie par l'utilisateur : gardée
 
     cv::Mat createTexture(cv::Size size) {
         cv::Mat texture(size, CV_8UC1);
@@ -231,6 +234,23 @@ namespace {
         EXPECT_THROW(step.importConfig({{"name", "phase-correlation"},
                                         {"parameters", {{{"valueType", "float"}, {"name", "inconnu"}, {"value", 1.0}}}}}),
                      std::invalid_argument);
+    }
+
+    // Paramètre facteurDft (ancien nom) du step, relu par importConfig, puis réécrit sous le nom upsamplingFactor
+    int upsamplingFactorAfterImport(const std::string& name, int value) {
+        PhaseCorrelationStepClass step;
+        step.importConfig({{"name", "phase-correlation"},
+                           {"parameters", {{{"valueType", "int"}, {"name", name}, {"value", value}}}}});
+        for (const auto& parameter : step.getConfigJson().at("parameters"))
+            if (parameter.at("name") == "upsamplingFactor") return parameter.at("value").get<int>();
+        return 0;
+    }
+
+    TEST(PhaseCorrelationConfidence, OldDefaultUpsamplingFactorBecomesNewDefault) {
+        // Ancien nom à l'ancien défaut : nouveau défaut (×10). Valeur choisie, ou nouveau nom : gardés.
+        EXPECT_EQ(upsamplingFactorAfterImport("facteurDft", OLD_DEFAULT_UPSAMPLING), PhaseCorrelationNs::Parameters{}.upsamplingFactor);
+        EXPECT_EQ(upsamplingFactorAfterImport("facteurDft", CHOSEN_UPSAMPLING), CHOSEN_UPSAMPLING);
+        EXPECT_EQ(upsamplingFactorAfterImport("upsamplingFactor", OLD_DEFAULT_UPSAMPLING), OLD_DEFAULT_UPSAMPLING);
     }
 
     TEST(PhaseCorrelationConfidence, StepReportsRejectedPairInFailures) {
