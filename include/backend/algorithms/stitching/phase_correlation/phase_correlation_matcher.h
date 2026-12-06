@@ -6,7 +6,8 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <optional>
 #include <string>
@@ -69,6 +70,15 @@ namespace PhaseCorrelationNs {
             std::string failureReason;                                 // message du dernier échec de match()
             std::optional<OutOfMarginPeak> outOfMarginPeak;            // pic franc hors marge du dernier échec
             bool ambiguityTestSkipped = false;                         // second pic non contrôlé au dernier match()
+
+            // Première passe de match() : position de B dans A au pixel près (context.estimatedTranslation si elle est
+            // fournie). Vide en cas d'échec, raison dans failureReason (et outOfMarginPeak).
+            std::optional<cv::Point2d> measureFirstPass(const cv::Mat& imageA, const cv::Mat& imageB,
+                                                        const DataNs::PairContext& context);
+
+            // Deuxième passe de match() : translation au sous-pixel sur la zone commune réelle, B placée à `translation`
+            // (première passe, repère des tuiles d'origine). Vide en cas d'échec, raison dans failureReason.
+            std::optional<Measurement> measureSecondPass(const OrientedPair& pair, cv::Point2d translation);
 
     };
 

@@ -201,7 +201,7 @@ namespace StepsNs {
         }
 
         std::string checkInput(const PhaseCorrelationInput& input) {
-            const std::string overlapError = checkOverlaps(input.overlap, input.verticalOverlap);
+            std::string overlapError = checkOverlaps(input.overlap, input.verticalOverlap);
             if (!overlapError.empty()) return overlapError;
             if (input.level < 0 || input.level >= DataNs::LEVEL_COUNT) {
                 return "level must be in [0, " + std::to_string(DataNs::LEVEL_COUNT - 1) + "], got " + std::to_string(input.level);
@@ -209,8 +209,32 @@ namespace StepsNs {
             return {};
         }
 
+        // Après une mesure réussie (record.pair.featureMatches, au niveau analysé) : contrôles de confiance, recouvrement
+        // observé (record.observation) et conversion en pleine résolution. Renvoie la confiance de la paire.
+        PairConfidence checkMeasuredPair(const MeasureContext& context, const cv::Mat& imageA, float overlap, PairRecord& record) {
+            const PhaseCorrelationInput& input = context.input;
+            DataNs::PairMatches& pair = record.pair;
+            const ConfidenceContext confidenceContext{pair.direction, overlap, input.parameters, input.confiance};
+            PairConfidence confidence = PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, confidenceContext);
+            confidence.ambiguityTestSkipped = context.matcher.isAmbiguityTestSkipped();
+            // Seule une paire gardée témoigne du recouvrement réel (une paire ambiguë peut être fausse d'une période)
+            if (confidence.reason.empty()) {
+                const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
+                record.observation = OverlapObservation{
+                    pair.direction, measuredOverlapFraction(pair.direction, imageA.size(), translation), false};
+            }
+            PhaseCorrelationStepClass::scaleToFullResolution(pair.featureMatches, input.level);
+            if (confidence.dispersion) *confidence.dispersion *= static_cast<double>(1 << input.level);
+            const DataNs::Matches& matches = pair.featureMatches;
+            for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
+                confidence.points.push_back({matches.pointsInA[index], matches.pointsInB[index], matches.confidenceScores[index]});
+            }
+            return confidence;
+        }
+
         // Mesure sur les images du niveau analysé, au recouvrement nominal `overlap`, contrôles de confiance, puis
         // conversion en pleine résolution. Remplit record.pair.featureMatches, record.confidence et record.observation.
+        // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, le contexte, la paire d'images et son résultat
         void measurePair(const MeasureContext& context, const cv::Mat& imageA, const cv::Mat& imageB, float overlap,
                          PairRecord& record) {
             const PhaseCorrelationInput& input = context.input;
@@ -225,21 +249,7 @@ namespace StepsNs {
             if (estimatedTranslation) *estimatedTranslation /= static_cast<double>(1 << input.level);
             if (context.matcher.match(imageA, imageB, DataNs::PairContext{pair.direction, overlap, estimatedTranslation},
                                       pair.featureMatches)) {
-                const ConfidenceContext confidenceContext{pair.direction, overlap, input.parameters, input.confiance};
-                confidence = PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, confidenceContext);
-                confidence.ambiguityTestSkipped = context.matcher.isAmbiguityTestSkipped();
-                // Seule une paire gardée témoigne du recouvrement réel (une paire ambiguë peut être fausse d'une période)
-                if (confidence.reason.empty()) {
-                    const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
-                    record.observation = OverlapObservation{
-                        pair.direction, measuredOverlapFraction(pair.direction, imageA.size(), translation), false};
-                }
-                PhaseCorrelationStepClass::scaleToFullResolution(pair.featureMatches, input.level);
-                if (confidence.dispersion) *confidence.dispersion *= static_cast<double>(1 << input.level);
-                const DataNs::Matches& matches = pair.featureMatches;
-                for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
-                    confidence.points.push_back({matches.pointsInA[index], matches.pointsInB[index], matches.confidenceScores[index]});
-                }
+                confidence = checkMeasuredPair(context, imageA, overlap, record);
             } else {
                 confidence.state = ConfidenceState::Rejected;
                 confidence.reason = context.matcher.getFailureReason();
@@ -277,6 +287,22 @@ namespace StepsNs {
             return {};
         }
 
+        // Mesure une seconde fois la paire `record` (refusée) au recouvrement recalé `overlap`, et garde ce résultat s'il
+        // passe (++recoveredCount). Renvoie l'erreur qui arrête le step, vide sinon.
+        std::string retryPair(const MeasureContext& context, float overlap, PairRecord& record, int& recoveredCount) {
+            const cv::Mat imageA = PhaseCorrelationStepClass::readPixels(*record.tileA, context.input.level);
+            if (imageA.empty()) return "cannot read " + IONs::pathToUtf8(record.tileA->getSource());
+            const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*record.tileB, context.input.level);
+            if (imageB.empty()) return "cannot read " + IONs::pathToUtf8(record.tileB->getSource());
+            PairRecord retry = record;
+            measurePair(context, imageA, imageB, overlap, retry);
+            if (retry.confidence.reason.empty()) {
+                record = std::move(retry);
+                ++recoveredCount;
+            }
+            return {};
+        }
+
         // Recalage du recouvrement nominal (voir calibrateOverlap) : pour chaque direction recalée, les paires refusées
         // sont mesurées une seconde fois au recouvrement recalé. Une paire qui échoue encore garde sa première raison.
         // Le détail va dans result["overlapCalibration"]. Renvoie l'erreur qui arrête le step, vide sinon.
@@ -292,16 +318,8 @@ namespace StepsNs {
                 int recoveredCount = 0;
                 for (PairRecord& record : records) {
                     if (record.pair.direction != direction || record.confidence.reason.empty()) continue;
-                    const cv::Mat imageA = PhaseCorrelationStepClass::readPixels(*record.tileA, input.level);
-                    if (imageA.empty()) return "cannot read " + IONs::pathToUtf8(record.tileA->getSource());
-                    const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*record.tileB, input.level);
-                    if (imageB.empty()) return "cannot read " + IONs::pathToUtf8(record.tileB->getSource());
-                    PairRecord retry = record;
-                    measurePair(context, imageA, imageB, static_cast<float>(*calibrated), retry);
-                    if (retry.confidence.reason.empty()) {
-                        record = std::move(retry);
-                        ++recoveredCount;
-                    }
+                    std::string error = retryPair(context, static_cast<float>(*calibrated), record, recoveredCount);
+                    if (!error.empty()) return error;
                 }
                 result["overlapCalibration"].push_back(
                     {{"dir", directionName(direction)},
@@ -310,6 +328,36 @@ namespace StepsNs {
                      {"recoveredPairs", recoveredCount}});
             }
             return {};
+        }
+
+        // Mesure toutes les paires voisines de `tiles`, puis reprend les paires refusées si le recalage du recouvrement
+        // est demandé (détail dans result["overlapCalibration"]). Renvoie l'erreur qui arrête le step, vide sinon.
+        std::string measureAllPairs(const MeasureContext& context, const DataNs::TileList& tiles,
+                                    std::vector<PairRecord>& records, Json& result) {
+            for (const auto& tile : tiles) {
+                std::string error = measureTile(*tile, context, records);
+                if (!error.empty()) return error;
+            }
+            if (context.input.overlapCalibration) return retryWithCalibratedOverlaps(context, records, result);
+            return {};
+        }
+
+        // Range chaque paire dans output (paires gardées, confiance de toutes) et dans result : "failures" (paires
+        // refusées, avec leur raison ; absent s'il n'y en a pas) et "confidence" (confiance de toutes).
+        void publishRecords(std::vector<PairRecord>& records, PhaseCorrelationOutput& output, Json& result) {
+            Json failures = Json::array();
+            Json confidences = Json::array();
+            for (PairRecord& record : records) {
+                confidences.push_back(PhaseCorrelationStepClass::toJson(record.confidence));
+                if (record.confidence.reason.empty()) {
+                    output.pairs.push_back(std::move(record.pair));
+                } else {
+                    failures.push_back({{"idA", record.pair.tileIdA}, {"idB", record.pair.tileIdB}, {"reason", record.confidence.reason}});
+                }
+                output.confidence.push_back(std::move(record.confidence));
+            }
+            if (!failures.empty()) result["failures"] = failures;
+            result["confidence"] = confidences;
         }
 
         // Anciens noms des paramètres (français, avant l'issue #321) et leur nom actuel
@@ -529,37 +577,15 @@ namespace StepsNs {
                                                     PhaseCorrelationNs::PhaseCorrelationMatcherClass& matcher) {
         const MeasureContext context{input, matcher, findOverlapEstimates(*dataStore)};
         std::vector<PairRecord> records;
-        for (const auto& tile : dataStore->get<DataNs::TileList>("tiles")) {
-            const std::string error = measureTile(*tile, context, records);
-            if (!error.empty()) {
-                result["error"] = error;
-                return false;
-            }
-        }
-        if (input.overlapCalibration) {
-            const std::string error = retryWithCalibratedOverlaps(context, records, result);
-            if (!error.empty()) {
-                result["error"] = error;
-                return false;
-            }
+        const std::string error = measureAllPairs(context, dataStore->get<DataNs::TileList>("tiles"), records, result);
+        if (!error.empty()) {
+            result["error"] = error;
+            return false;
         }
 
-        Json failures = Json::array();
-        Json confidences = Json::array();
-        for (PairRecord& record : records) {
-            confidences.push_back(toJson(record.confidence));
-            if (record.confidence.reason.empty()) {
-                output.pairs.push_back(std::move(record.pair));
-            } else {
-                failures.push_back({{"idA", record.pair.tileIdA}, {"idB", record.pair.tileIdB}, {"reason", record.confidence.reason}});
-            }
-            output.confidence.push_back(std::move(record.confidence));
-        }
-
+        publishRecords(records, output, result);
         result["level"] = input.level;
         result["pairs"] = output.pairs.size();
-        if (!failures.empty()) result["failures"] = failures;
-        result["confidence"] = confidences;
         if (output.pairs.empty()) {
             result["error"] = "no pair could be measured";
             return false;

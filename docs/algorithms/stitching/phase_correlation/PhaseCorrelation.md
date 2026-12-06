@@ -107,8 +107,8 @@ Toutes les structures sont regroupées dans `phase_correlation/phase_correlation
 
 | Module | Rôle | Public | Interne au `.cpp` |
 |---|---|---|---|
-| **`PreparationClass`** | Des tuiles brutes aux images de travail (gris float32, NaN = vide) | `validateParameters`, `orientPair`, `orientTranslation`, `extractNominalStrips`, `extractCommonArea`, `extractOverlap`, `computeValidMask`, `fillEmptyPixels` | `oppositeDirection`, `prepareStrips`, `stripRectangle`, `computeRailMargin`, `computeOutsideMask`, `convertToGrey`, `findContentRectangle` |
-| **`AlgorithmClass`** | Uniquement du calcul sur des images préparées | `measureGlobalTranslation`, `refineGlobalTranslation`, `diagnoseGlobalTranslation`, `measureLocalPoints` | corrélation : `correlatePhase`, `computeCrossSpectrum`, `computeSmoothedSurface`, `computeSpectrum`, `normalizeCrossSpectrum`, `buildGaussianFilter`, `inverseRealPart`, `buildAllowedMask`, `locatePeak`, `refinePeak`, `buildDftKernel`, `signedShift`, `frequencyOf`, `computePeakRatio` — local : `findCandidates`, `measurePoint`, `computeNormalizedCrossCorrelation` |
+| **`PreparationClass`** | Des tuiles brutes aux images de travail (gris float32, NaN = vide) | `validateParameters`, `orientPair`, `orientTranslation`, `extractNominalStrips`, `extractCommonArea`, `extractOverlap`, `computeValidMask`, `fillEmptyPixels` | `oppositeDirection`, `prepareStrips`, `stripRectangle`, `computeRailMargin`, `computeOutsideMask`, `convertToGrey` (avec `removeSaturatedPixels`, `erodeAroundEmptyPixels`), `findContentRectangle` (avec `findFilledRows`, `findFilledColumns`) |
+| **`AlgorithmClass`** | Uniquement du calcul sur des images préparées | `measureGlobalTranslation`, `refineGlobalTranslation`, `diagnoseGlobalTranslation`, `measureLocalPoints` | corrélation : `correlatePhase`, `computeCrossSpectrum`, `computeSmoothedSurface`, `computeSpectrum`, `normalizeCrossSpectrum`, `buildGaussianFilter`, `inverseRealPart`, `buildAllowedMask`, `locatePeak`, `refinePeak`, `evaluateUpsampledGrid`, `buildDftKernel`, `signedShift`, `frequencyOf`, `computePeakRatio` — local : `findCandidates`, `measurePoint`, `computeNormalizedCrossCorrelation` |
 | **`OutputClass`** | Mise en forme au format commun `Matches`, ou message d'échec | `buildMatches`, `describePairFailure`, `describeStripsFailure`, `describeGlobalFailure`, `describeCommonAreaFailure`, `describeAmbiguousRefinement`, `describeRefinementFailure` | `formatNumber`, `sortAndLimit`, `toTileCoordinates`, `undoOrientation` |
 
 `AlgorithmClass` utilise deux outils publics de `PreparationClass` (`computeValidMask`, `fillEmptyPixels`) pour traiter les pixels vides de ses patchs.
@@ -133,7 +133,7 @@ La première passe est dans une classe à part, **`OverlapEstimationNs::OverlapE
 ```
 match(imageA, imageB, context)
  │
- ├─ 1. Première passe, si context.estimatedTranslation est absente : OverlapEstimatorClass::estimate
+ ├─ 1. Première passe (measureFirstPass), si context.estimatedTranslation est absente : OverlapEstimatorClass::estimate
  │   ├─ PreparationClass::orientPair ── vérifie la paire ; si B est en haut / à gauche, échange A et B
  │   │      └─ computeOutsideMask ×2   pixels noirs reliés au bord de la tuile → « vides »
  │   ├─ PreparationClass::extractNominalStrips ── bande du bas/de droite de A, du haut/de gauche de B
@@ -148,7 +148,7 @@ match(imageA, imageB, context)
  │   └─ en cas d'échec seulement : OutputClass::describe…Failure → getFailureReason()
  │          └─ diagnoseGlobalTranslation   meilleur pic sans marge : franc et hors marge → « increase the rail margin »
  │
- ├─ 2. Deuxième passe
+ ├─ 2. Deuxième passe (PreparationClass::orientPair, puis measureSecondPass)
  │   ├─ PreparationClass::orientPair
  │   ├─ PreparationClass::extractCommonArea   zone commune réelle à la position de la passe 1  (sinon → false)
  │   │      └─ OverlapEstimatorClass::computeCommonAreas, convertToGrey, fraction valide, findContentRectangle

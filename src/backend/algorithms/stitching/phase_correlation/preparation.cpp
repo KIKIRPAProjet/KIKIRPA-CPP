@@ -2,6 +2,8 @@
 #include "algorithms/stitching/phase_correlation/preparation.h"
 
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
+#include "core/data/algorithm_types.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -12,7 +14,9 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace PhaseCorrelationNs {
@@ -32,6 +36,9 @@ namespace PhaseCorrelationNs {
         constexpr std::array<double, 5> SENSOR_MAXIMA = {255, 1023, 4095, 16383, 65535};
         constexpr int EROSION_RADIUS = 4;             // px rognés autour des pixels vides ou saturés
         constexpr double SECOND_PASS_MARGIN = 4.0;    // px : écart maximal permis à la translation de la première passe
+        constexpr int MINIMUM_PATCH_SIZE = 8;         // px : plus petit côté de patch accepté par validateParameters
+        constexpr int MASK_ON = 255;                  // pixel retenu dans un masque 8 bits OpenCV
+        constexpr int BORDER_CONNECTED = 128;         // computeOutsideMask : pixel vide relié au bord (marque provisoire)
 
         // Côté opposé (Top ↔ Bottom, Left ↔ Right).
         Direction oppositeDirection(Direction direction) {
@@ -76,16 +83,17 @@ namespace PhaseCorrelationNs {
             cv::inRange(tile, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
             const int height = emptyMask.rows, width = emptyMask.cols;
 
-            // Remplissage (connexité 4) depuis chaque pixel vide du bord : les zones reliées au bord passent à 128
+            // Remplissage (connexité 4) depuis chaque pixel vide du bord : les zones reliées au bord passent à
+            // BORDER_CONNECTED
             for (int column = 0; column < width; ++column)
                 for (int row : {0, height - 1})
-                    if (emptyMask.at<uchar>(row, column) == 255)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
+                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
+                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
             for (int row = 0; row < height; ++row)
                 for (int column : {0, width - 1})
-                    if (emptyMask.at<uchar>(row, column) == 255)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            return emptyMask == 128;
+                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
+                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
+            return emptyMask == BORDER_CONNECTED;
         }
 
         // Plafond d'écrêtage d'une zone de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1
@@ -97,21 +105,9 @@ namespace PhaseCorrelationNs {
             return 0.0;
         }
 
-        // Gris float32 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
-        // EROSION_RADIUS px ; zone uniforme → tout NaN.
-        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask) {
-            // Pas de normalisation par percentiles comme dans le Python : la corrélation de phase (phase seule)
-            // et la NCC sont insensibles à une transformation affine de l'intensité.
-            cv::Mat luminance;
-            tile.convertTo(luminance, CV_32F);   // pas de mise à l'échelle : la dynamique 16 bits est conservée (24 bits de
-                                                 // mantisse)
-            if (luminance.channels() > 1) {      // tuile couleur : moyenne des canaux
-                cv::Mat grey;
-                cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_32F, cv::Scalar(1.0 / luminance.channels())));
-                luminance = grey;
-            }
-            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
-
+        // Pixels saturés (reflets) de `luminance` (gris de `tile`) → NaN.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'image modifiée, puis la tuile et son masque extérieur
+        void removeSaturatedPixels(cv::Mat& luminance, const cv::Mat& tile, const cv::Mat& outsideMask) {
             // Pixels saturés (reflets) : l'écrêtage efface la texture, et la tache claire n'est pas au même endroit
             // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Le seuil suit le plafond du capteur
             // (8, 10, 12, 14 ou 16 bits) et non celui du type : un capteur 12 bits rangé en 16 bits écrête à 4095.
@@ -127,7 +123,10 @@ namespace PhaseCorrelationNs {
                 cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
                 luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
             }
+        }
 
+        // NaN de `luminance` étendu de EROSION_RADIUS px ; renvoie le masque des pixels restés valides.
+        cv::Mat erodeAroundEmptyPixels(cv::Mat& luminance) {
             // La transition entre une zone retirée et la peinture (quelques px sombres ou très clairs, non retirés)
             // est au même endroit dans les deux tuiles : elle formerait un faux détail commun, de décalage nul.
             // On la rogne. Le bord de l'image n'est pas érodé (valeur de bord par défaut de cv::erode).
@@ -137,8 +136,28 @@ namespace PhaseCorrelationNs {
                 cv::erode(validMask, erodedMask,
                           cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2 * EROSION_RADIUS + 1, 2 * EROSION_RADIUS + 1)));
                 luminance.setTo(std::numeric_limits<float>::quiet_NaN(), ~erodedMask);
-                validMask = erodedMask;
+                validMask = std::move(erodedMask);
             }
+            return validMask;
+        }
+
+        // Gris float32 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
+        // EROSION_RADIUS px ; zone uniforme → tout NaN.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : la tuile, puis son masque extérieur
+        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask) {
+            // Pas de normalisation par percentiles comme dans le Python : la corrélation de phase (phase seule)
+            // et la NCC sont insensibles à une transformation affine de l'intensité.
+            cv::Mat luminance;
+            tile.convertTo(luminance, CV_32F);   // pas de mise à l'échelle : la dynamique 16 bits est conservée (24 bits de
+                                                 // mantisse)
+            if (luminance.channels() > 1) {      // tuile couleur : moyenne des canaux
+                cv::Mat grey;
+                cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_32F, cv::Scalar(1.0 / luminance.channels())));
+                luminance = std::move(grey);
+            }
+            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
+            removeSaturatedPixels(luminance, tile, outsideMask);
+            const cv::Mat validMask = erodeAroundEmptyPixels(luminance);
 
             // Zone vide ou uniforme : aucune information de position
             double lowestValue = 0, highestValue = 0;
@@ -147,14 +166,40 @@ namespace PhaseCorrelationNs {
             return luminance;
         }
 
+        // Lignes de `filledFraction` remplies à plus de MINIMUM_LINE_FILL sur les colonnes `columns` (non vides).
+        std::vector<int> findFilledRows(const cv::Mat& filledFraction, const std::vector<int>& columns) {
+            std::vector<int> keptRows;
+            for (int row = 0; row < filledFraction.rows; ++row) {
+                const double* rowValues = filledFraction.ptr<double>(row);
+                double rowSum = 0;
+                for (int column : columns) rowSum += rowValues[column];
+                if (rowSum / static_cast<double>(columns.size()) > MINIMUM_LINE_FILL) keptRows.push_back(row);
+            }
+            return keptRows;
+        }
+
+        // Colonnes de `filledFraction` remplies à plus de MINIMUM_LINE_FILL sur les lignes `rows` (non vides).
+        std::vector<int> findFilledColumns(const cv::Mat& filledFraction, const std::vector<int>& rows) {
+            const int width = filledFraction.cols;
+            std::vector<double> columnSums(width, 0.0);
+            for (int row : rows) {
+                const double* rowValues = filledFraction.ptr<double>(row);
+                for (int column = 0; column < width; ++column) columnSums[column] += rowValues[column];
+            }
+            std::vector<int> keptColumns;
+            for (int column = 0; column < width; ++column)
+                if (columnSums[column] / static_cast<double>(rows.size()) > MINIMUM_LINE_FILL) keptColumns.push_back(column);
+            return keptColumns;
+        }
+
         // Rectangle où les deux images ont du contenu ; vide si moins de MINIMUM_CONTENT_SIDE px de côté.
         std::optional<cv::Rect> findContentRectangle(const cv::Mat& imageA, const cv::Mat& imageB) {
             // Le bord d'une zone vide est au même endroit dans les deux bandes : on le coupe,
             // sinon il crée un faux pic à décalage nul.
             cv::Mat filledFraction;
             cv::Mat(PreparationClass::computeValidMask(imageA) & PreparationClass::computeValidMask(imageB))
-                .convertTo(filledFraction, CV_64F, 1.0 / 255);
-            const int height = filledFraction.rows, width = filledFraction.cols;
+                .convertTo(filledFraction, CV_64F, 1.0 / MASK_ON);
+            const int width = filledFraction.cols;
             std::vector<int> keptColumns, keptRows;
 
             // 1. Colonnes presque vides
@@ -164,26 +209,10 @@ namespace PhaseCorrelationNs {
                 if (columnMeans.at<double>(0, column) > MINIMUM_COLUMN_FILL) keptColumns.push_back(column);
 
             // 2. Lignes à moitié vides (sur les colonnes gardées)
-            if (!keptColumns.empty()) {
-                for (int row = 0; row < height; ++row) {
-                    const double* rowValues = filledFraction.ptr<double>(row);
-                    double rowSum = 0;
-                    for (int column : keptColumns) rowSum += rowValues[column];
-                    if (rowSum / keptColumns.size() > MINIMUM_LINE_FILL) keptRows.push_back(row);
-                }
-            }
+            if (!keptColumns.empty()) keptRows = findFilledRows(filledFraction, keptColumns);
 
             // 3. Colonnes à moitié vides (sur les lignes gardées)
-            if (!keptRows.empty()) {
-                std::vector<double> columnSums(width, 0.0);
-                for (int row : keptRows) {
-                    const double* rowValues = filledFraction.ptr<double>(row);
-                    for (int column = 0; column < width; ++column) columnSums[column] += rowValues[column];
-                }
-                keptColumns.clear();
-                for (int column = 0; column < width; ++column)
-                    if (columnSums[column] / keptRows.size() > MINIMUM_LINE_FILL) keptColumns.push_back(column);
-            }
+            if (!keptRows.empty()) keptColumns = findFilledColumns(filledFraction, keptRows);
 
             if (keptRows.empty() || keptColumns.empty()) return std::nullopt;
             if (keptRows.back() - keptRows.front() < MINIMUM_CONTENT_SIDE ||
@@ -196,6 +225,7 @@ namespace PhaseCorrelationNs {
         // Zones `rectangleA` de A et `rectangleB` de B (même taille) en gris ; Strips découpées sur leur zone avec
         // contenu. Vide si moins de parameters.minimumValidFraction pixels exploitables communs ou zone avec contenu
         // trop petite.
+        // NOLINTNEXTLINE(readability-function-size) : 6 paramètres, les deux zones et ce que les deux passes y ajoutent
         std::optional<Strips> prepareStrips(const OrientedPair& pair, cv::Rect rectangleA, cv::Rect rectangleB,
                                             cv::Point2d origin, double searchMargin, const Parameters& parameters) {
             if (rectangleA.width < 2 || rectangleA.height < 2) return std::nullopt;
@@ -226,7 +256,7 @@ namespace PhaseCorrelationNs {
     void PreparationClass::validateParameters(const Parameters& parameters) {
         // Vérifié une fois à la construction : une valeur hors domaine est une erreur de configuration,
         // pas un échec de mesure, d'où l'exception plutôt qu'un false dans match()
-        if (parameters.maximumPointCount < 0 || parameters.patchSize < 8 || parameters.smoothingSigma < 0 ||
+        if (parameters.maximumPointCount < 0 || parameters.patchSize < MINIMUM_PATCH_SIZE || parameters.smoothingSigma < 0 ||
             parameters.localSmoothingSigma < 0 || parameters.maximumLocalDeviation < 0 || parameters.minimumPointSpacing < 0 ||
             parameters.railMargin < 0 || parameters.minimumValidFraction < 0 || parameters.minimumValidFraction > 1 ||
             parameters.upsamplingFactor < 1 || !(parameters.automaticRailMarginFraction > 0) ||

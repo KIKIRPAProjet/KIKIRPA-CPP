@@ -1,9 +1,11 @@
 // src/backend/algorithms/stitching/phase_correlation/algorithm.cpp
 #include "algorithms/stitching/phase_correlation/algorithm.h"
 
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "algorithms/stitching/phase_correlation/preparation.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
@@ -14,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace PhaseCorrelationNs {
 
@@ -27,6 +30,7 @@ namespace PhaseCorrelationNs {
         constexpr double MINIMUM_VALID_PATCH_FRACTION = 0.5;   // part minimale de pixels non vides dans un patch
         constexpr double UPSAMPLED_GRID_EXTENT = 1.5;       // px : côté de la grille suréchantillonnée autour du pic entier
         constexpr double NO_MARGIN = std::numeric_limits<double>::infinity();   // pic cherché partout
+        constexpr uchar MASK_ON = 255;                      // pixel retenu dans un masque 8 bits OpenCV
 
         // Indice frequencyIndex ramené dans ]-sampleCount/2, sampleCount/2] (décalage signé, comme
         // np.fft.fftfreq(n) · n).
@@ -41,6 +45,7 @@ namespace PhaseCorrelationNs {
         }
 
         // Spectre d'une image : vides remplis, moyenne retirée, fenêtre de Hann, DFT complexe.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'image, puis la fenêtre qui lui est appliquée
         cv::Mat computeSpectrum(const cv::Mat& image, const cv::Mat& hannWindow) {
             const cv::Mat filledImage = PreparationClass::fillEmptyPixels(image);
             cv::Mat spectrum;
@@ -126,7 +131,7 @@ namespace PhaseCorrelationNs {
                 auto* rowValues = allowedMask.ptr<uchar>(row);
                 const bool isRowInMargin = std::abs(signedShift(row, size.height)) <= searchMargin;
                 for (int column = 0; column < size.width; ++column)
-                    rowValues[column] = isRowInMargin && std::abs(signedShift(column, size.width)) <= searchMargin ? 255 : 0;
+                    rowValues[column] = isRowInMargin && std::abs(signedShift(column, size.width)) <= searchMargin ? MASK_ON : 0;
             }
             return allowedMask;
         }
@@ -140,6 +145,7 @@ namespace PhaseCorrelationNs {
 
         // Noyau complexe (gridSize × sampleCount) : exp(2iπ · k · s_j / n), k fréquence signée, s_j = gridStart + j · step.
         // Multiplier un spectre par ce noyau évalue sa transformée inverse aux décalages s_j le long d'un axe.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'axe (sampleCount), puis la grille (début, pas, taille)
         cv::Mat buildDftKernel(int sampleCount, double gridStart, double gridStep, int gridSize) {
             // Fréquences signées : pour un décalage non entier, c'est l'interpolation de Fourier (la même que np.fft)
             cv::Mat kernel(gridSize, sampleCount, CV_32FC2);
@@ -161,27 +167,34 @@ namespace PhaseCorrelationNs {
             return curvature < 0 ? (values[0] - values[2]) / (2 * curvature) : 0.0;
         }
 
+        // Partie réelle de la transformée inverse du spectre croisé, évaluée sur la grille gridSize × gridSize de pas
+        // gridStep qui commence en gridStart (dx, dy), au facteur 1/N près.
+        cv::Mat evaluateUpsampledGrid(const cv::Mat& crossSpectrum, cv::Point2d gridStart, double gridStep, int gridSize) {
+            // Suréchantillonner toute la surface (zéro-padding ×facteur) serait hors de portée sur des bandes de plusieurs
+            // milliers de px. On évalue exactement la transformée inverse sur une petite grille autour du pic entier, par
+            // deux produits matriciels : grille = Ky · croisé · Kxᵀ, coût proportionnel à (taille de la grille) × pixels.
+            cv::Mat rowProducts, grid;
+            cv::gemm(buildDftKernel(crossSpectrum.rows, gridStart.y, gridStep, gridSize), crossSpectrum, 1.0, cv::noArray(), 0.0,
+                     rowProducts);
+            cv::gemm(rowProducts, buildDftKernel(crossSpectrum.cols, gridStart.x, gridStep, gridSize).t(), 1.0, cv::noArray(), 0.0,
+                     grid);
+            cv::Mat realGrid;
+            cv::extractChannel(grid, realGrid, 0);
+            return realGrid;
+        }
+
         // Décalage (dx, dy) sous-pixel du maximum de la surface brute, cherché à ±UPSAMPLED_GRID_EXTENT/2 px autour du
         // pic entier par DFT suréchantillonnée du spectre croisé (Guizar-Sicairos 2008), au pas de 1/upsamplingFactor px,
         // puis entre deux pas par une parabole.
         cv::Point2d refinePeak(const cv::Mat& crossSpectrum, cv::Point2d integerPeak, int upsamplingFactor) {
-            // Suréchantillonner toute la surface (zéro-padding ×facteur) serait hors de portée sur des bandes de plusieurs
-            // milliers de px. On évalue exactement la transformée inverse sur une petite grille autour du pic entier, par
-            // deux produits matriciels : grille = Ky · croisé · Kxᵀ, coût proportionnel à (taille de la grille) × pixels.
             const int gridSize = static_cast<int>(std::ceil(UPSAMPLED_GRID_EXTENT * upsamplingFactor));
             const double gridStep = 1.0 / upsamplingFactor;
-            const double gridStartX = integerPeak.x - (gridSize / 2) * gridStep;
-            const double gridStartY = integerPeak.y - (gridSize / 2) * gridStep;
-
-            cv::Mat rowProducts, grid;
-            cv::gemm(buildDftKernel(crossSpectrum.rows, gridStartY, gridStep, gridSize), crossSpectrum, 1.0, cv::noArray(), 0.0,
-                     rowProducts);
-            cv::gemm(rowProducts, buildDftKernel(crossSpectrum.cols, gridStartX, gridStep, gridSize).t(), 1.0, cv::noArray(), 0.0,
-                     grid);
+            const int halfGridSize = gridSize / 2;   // division entière voulue : le pic entier est un point de la grille
+            const double gridStartX = integerPeak.x - halfGridSize * gridStep;
+            const double gridStartY = integerPeak.y - halfGridSize * gridStep;
 
             // Le facteur 1/N de la transformée inverse ne change pas la position du maximum
-            cv::Mat realGrid;
-            cv::extractChannel(grid, realGrid, 0);
+            const cv::Mat realGrid = evaluateUpsampledGrid(crossSpectrum, {gridStartX, gridStartY}, gridStep, gridSize);
             cv::Point bestPixel;
             cv::minMaxLoc(realGrid, nullptr, nullptr, nullptr, &bestPixel);
             // Entre deux points de la grille : parabole sur le meilleur point et ses deux voisins, sur chaque axe
@@ -201,6 +214,7 @@ namespace PhaseCorrelationNs {
         // Translation (shiftY, shiftX) telle que a(y, x) ≈ b(y - shiftY, x - shiftX), pour deux images de même taille.
         // Le pic est cherché parmi les décalages |dx|, |dy| ≤ searchMargin (NO_MARGIN : partout), précision
         // 1/upsamplingFactor px (upsamplingFactor = 1 : pic entier de la surface lissée, sans raffinement).
+        // NOLINTNEXTLINE(readability-function-size,bugprone-easily-swappable-parameters) : les images, puis les réglages
         Correlation correlatePhase(const cv::Mat& imageA, const cv::Mat& imageB, double smoothingSigma, double searchMargin,
                                    int upsamplingFactor) {
             const cv::Mat crossSpectrum = computeCrossSpectrum(imageA, imageB);

@@ -3,13 +3,23 @@
 
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
 // Structures échangées entre les étapes de la corrélation de phase :
 // PreparationClass → AlgorithmClass → OutputClass (voir phase_correlation_matcher.cpp pour l'enchaînement).
 namespace PhaseCorrelationNs {
 
+    // Valeurs par défaut des champs de Parameters (leur rôle est décrit dans la structure)
+    constexpr double DEFAULT_SMOOTHING_SIGMA = 3.0;
+    constexpr double DEFAULT_MINIMUM_PEAK_RATIO = 1.5;
+    constexpr double DEFAULT_LOCAL_SMOOTHING_SIGMA = 1.5;
+    constexpr double DEFAULT_MAXIMUM_LOCAL_DEVIATION = 3.0;
+    constexpr double DEFAULT_MINIMUM_POINT_SPACING = 16.0;
+    constexpr double DEFAULT_AUTOMATIC_RAIL_MARGIN_FRACTION = 0.05;
+    constexpr double DEFAULT_MINIMUM_VALID_FRACTION = 0.25;
+    constexpr int DEFAULT_MAXIMUM_POINT_COUNT = 10;
+    constexpr int DEFAULT_PATCH_SIZE = 64;
     // Valeur par défaut de Parameters::upsamplingFactor : 0,1 px suffit, la fusion arrondit les positions au pixel
     constexpr int DEFAULT_UPSAMPLING_FACTOR = 10;
 
@@ -17,22 +27,31 @@ namespace PhaseCorrelationNs {
     // Le step phase-correlation les expose sous le même nom (sauf automaticRailMarginFraction). Entre parenthèses :
     // l'ancien nom du paramètre dans ce step (avant l'issue #321), encore lu.
     struct Parameters {
-        double smoothingSigma = 3.0;          // (lissage) sigma (px) du flou gaussien de la surface de corrélation globale
-        double minimumPeakRatio = 1.5;        // (seuilRapport) rapport minimal pic / second pic pour accepter une mesure
-        double localSmoothingSigma = 1.5;     // (lissageLocal) sigma (px) du flou gaussien des surfaces locales
-        double maximumLocalDeviation = 3.0;   // (ecartMax) écart maximal (px) entre la translation locale et la globale
-        double minimumPointSpacing = 16.0;    // (espacementMin) distance minimale (px) entre deux points
-        double railMargin = 0.0;              // (marge) écart maximal (px) entre la translation globale et le recouvrement
-                                              // nominal (incertitude du rail, première passe) ; 0 = automatique
-                                              // (voir computeRailMargin dans preparation.cpp)
-        double automaticRailMarginFraction = 0.05;   // (pas de paramètre) marge automatique (railMargin = 0) : part de la
-                                                     // tuile dans le sens du déplacement, dans ]0, 0,5] ; 0,10 pour le
-                                                     // step overlap-estimation
-        double minimumValidFraction = 0.25;   // (fractionValideMin) part minimale de pixels exploitables, communs aux deux bandes
-        int maximumPointCount = 10;           // (nbPoints) nombre maximal de points renvoyés (0 = translation seule)
-        int patchSize = 64;                   // (fenetre) côté (px) des patchs de corrélation locale
-        int upsamplingFactor = DEFAULT_UPSAMPLING_FACTOR;   // (facteurDft) précision du sous-pixel : 1/upsamplingFactor px,
-                                                            // affinée par une parabole (1 = au pixel, sans raffinement)
+        // (lissage) sigma (px) du flou gaussien de la surface de corrélation globale
+        double smoothingSigma = DEFAULT_SMOOTHING_SIGMA;
+        // (seuilRapport) rapport minimal pic / second pic pour accepter une mesure
+        double minimumPeakRatio = DEFAULT_MINIMUM_PEAK_RATIO;
+        // (lissageLocal) sigma (px) du flou gaussien des surfaces locales
+        double localSmoothingSigma = DEFAULT_LOCAL_SMOOTHING_SIGMA;
+        // (ecartMax) écart maximal (px) entre la translation locale et la globale
+        double maximumLocalDeviation = DEFAULT_MAXIMUM_LOCAL_DEVIATION;
+        // (espacementMin) distance minimale (px) entre deux points
+        double minimumPointSpacing = DEFAULT_MINIMUM_POINT_SPACING;
+        // (marge) écart maximal (px) entre la translation globale et le recouvrement nominal (incertitude du rail,
+        // première passe) ; 0 = automatique (voir computeRailMargin dans preparation.cpp)
+        double railMargin = 0.0;
+        // (pas de paramètre) marge automatique (railMargin = 0) : part de la tuile dans le sens du déplacement, dans
+        // ]0, 0,5] ; 0,10 pour le step overlap-estimation
+        double automaticRailMarginFraction = DEFAULT_AUTOMATIC_RAIL_MARGIN_FRACTION;
+        // (fractionValideMin) part minimale de pixels exploitables, communs aux deux bandes
+        double minimumValidFraction = DEFAULT_MINIMUM_VALID_FRACTION;
+        // (nbPoints) nombre maximal de points renvoyés (0 = translation seule)
+        int maximumPointCount = DEFAULT_MAXIMUM_POINT_COUNT;
+        // (fenetre) côté (px) des patchs de corrélation locale
+        int patchSize = DEFAULT_PATCH_SIZE;
+        // (facteurDft) précision du sous-pixel : 1/upsamplingFactor px, affinée par une parabole (1 = au pixel, sans
+        // raffinement)
+        int upsamplingFactor = DEFAULT_UPSAMPLING_FACTOR;
     };
 
     // Paire de tuiles ramenée au cas « B en bas ou à droite de A ».
