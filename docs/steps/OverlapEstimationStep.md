@@ -47,7 +47,7 @@ Les paires **non** mesurées sont absentes de la sortie : elles ne sont pas publ
 
 Le type `"float"` d'un paramètre vaut `double` en C++ ([`core/config/pipeline_config.h`](../../include/backend/core/config/pipeline_config.h)) : les quatre derniers sont transmis tels quels à `PhaseCorrelationNs::Parameters`.
 
-Ces quatre réglages sont ceux de la corrélation de phase, et portent ici leurs **noms anglais**, alors que le step `phase-correlation` expose les mêmes sous des noms français (`lissage`, `seuilRapport`, `marge`, `fractionValideMin`). Les deux steps ne se configurent donc pas avec les mêmes clés.
+Ces quatre réglages sont ceux de la corrélation de phase, avec les mêmes noms que dans le step `phase-correlation` (depuis l'issue #321 ; avant, ce dernier les appelait `lissage`, `seuilRapport`, `marge`, `fractionValideMin`).
 
 ## Fonctionnement
 
@@ -109,7 +109,7 @@ Non couvert : données réelles, mesure à un niveau réduit, tuiles de taille r
 
 Quand `overlap-estimation` est placé avant l'appariement, les trois steps d'appariement partent de la translation mesurée, paire par paire (fonctions `findOverlapEstimates` et `findEstimatedTranslation` de `steps/matching_step_utils`) :
 
-- `phase-correlation` la ramène au niveau `niveau`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
+- `phase-correlation` la ramène au niveau `level`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
 - `sift` et `lightglue` prennent la zone commune qu'elle donne, au lieu de refaire leur propre première passe.
 
 Une paire absente de `overlapEstimates` (non mesurée) garde l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
