@@ -573,6 +573,61 @@ TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
 
 }
 
+// Hors de l'espace anonyme : ArtworkCanvas déclare cette classe amie pour lire son cache d'aperçus.
+class ArtworkCanvasCacheTest : public ::testing::Test {
+protected:
+    static int cachedImageCount(const ArtworkCanvas &canvas) { return canvas.m_imageCache.size(); }
+
+    // Dessine la grille jusqu'à ce que `expected` aperçus soient en cache : le canvas n'en lit qu'un à la fois.
+    static bool paintUntilCached(ArtworkCanvas &canvas, int expected)
+    {
+        QElapsedTimer timer;
+        timer.start();
+        while (cachedImageCount(canvas) < expected && timer.elapsed() < 10000) {
+            canvas.grab();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        return cachedImageCount(canvas) >= expected;
+    }
+};
+
+// Une mise à jour de la grille (sélection, permutation, annulation) repasse la même liste de tuiles : les aperçus
+// déjà lus doivent rester en cache. Avec 9 × 9 tuiles, chaque déplacement relisait les 81 aperçus un par un.
+TEST_F(ArtworkCanvasCacheTest, GridUpdateWithSamePathsKeepsPreviews) {
+    const fs::path tempDir = fs::temp_directory_path() / "kikirpa_canvas_cache_test";
+    std::error_code ec;
+    fs::remove_all(tempDir, ec);
+    fs::create_directories(tempDir);
+    QStringList paths;
+    for (int index = 0; index < 2; ++index) {
+        const fs::path path = tempDir / ("tile_" + std::to_string(index) + ".tif");
+        ASSERT_TRUE(IONs::writeImage(path, cv::Mat(48, 64, CV_8UC3, cv::Scalar(40 * index, 80, 120))));
+        paths.append(QString::fromStdString(IONs::pathToUtf8(path)));
+    }
+
+    ArtworkCanvas canvas;
+    canvas.resize(800, 600);
+    canvas.setMode(FrontendUtils::kModeGrid);
+    QVector<GridTile> tiles(2);
+    tiles[0].path = paths.at(0);
+    tiles[1].path = paths.at(1);
+    canvas.setImagePaths(paths);
+    canvas.setGridState(1, 2, tiles, 0);
+    ASSERT_TRUE(paintUntilCached(canvas, 2));
+
+    // Permutation : même liste de chemins, cases échangées. Le cache, indexé par chemin, reste valable.
+    qSwap(tiles[0], tiles[1]);
+    canvas.setImagePaths(paths);
+    canvas.setGridState(1, 2, tiles, 1);
+    EXPECT_EQ(cachedImageCount(canvas), 2);
+
+    // Une autre liste de tuiles (nouveau projet, import) repart d'un cache vide.
+    canvas.setImagePaths({paths.at(0)});
+    EXPECT_EQ(cachedImageCount(canvas), 0);
+
+    fs::remove_all(tempDir, ec);
+}
+
 int main(int argc, char **argv) {
     // Détruire Qt avant les objets statiques de la plateforme, notamment après les événements souris.
     const auto application = ensureQApplication(argc, argv);

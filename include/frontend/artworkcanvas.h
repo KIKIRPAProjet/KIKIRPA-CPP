@@ -43,6 +43,7 @@ class ArtworkCanvas final : public QWidget
 {
     Q_OBJECT
     friend class UndoRedoTestFixture;
+    friend class ArtworkCanvasCacheTest;
 
 public:
     struct PointPickingState
@@ -350,7 +351,7 @@ private:
     QVector<ImageLayer> imageLayers;
     QRectF imageLayerBounds;
     qreal globalImageLayerOpacity = 1.0;
-    bool fusedMosaicVisible = false;
+    bool fusedMosaicVisible = true;
     QVector<GridTile> gridTiles;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;

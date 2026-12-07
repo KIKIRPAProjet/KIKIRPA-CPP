@@ -1506,11 +1506,13 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
 
     auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
+    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
     auto *global = window.findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
     auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
     auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
     auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
     ASSERT_NE(assembly, nullptr);
+    ASSERT_NE(fused, nullptr);
     ASSERT_NE(global, nullptr);
     ASSERT_NE(individual, nullptr);
     ASSERT_NE(selector, nullptr);
@@ -1518,6 +1520,8 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
 
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
+    ASSERT_TRUE(fused->isChecked());
+    fused->click();   // passe aux calques superposés pour tester leurs contrôles d'opacité/visibilité
     canvas->setFixedSize(768, 400);
     canvas->fitToWindow();
     window.show();
@@ -1599,20 +1603,21 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
         ASSERT_TRUE(button->isEnabled());
         button->click();
     };
-    selectMode("mode4");   // Image finale, calques superposés : lignes de couture masquées par défaut
+    selectMode("mode4");   // Image finale, mosaïque fusionnée active par défaut : lignes de couture masquées par défaut
     EXPECT_FALSE(canvas->isSeamVisible());
+    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
+    ASSERT_NE(fused, nullptr);
+    EXPECT_TRUE(fused->isChecked());
+    const QImage fusedWithoutSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
+    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    canvas->setSeamVisible(false);
+
+    fused->click();   // passe aux calques superposés
     const QImage withoutSeams = canvas->grab().toImage();
     canvas->setSeamVisible(true);
     const QImage withSeams = canvas->grab().toImage();
     EXPECT_NE(withSeams, withoutSeams);
-    canvas->setSeamVisible(false);
-
-    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
-    ASSERT_NE(fused, nullptr);
-    fused->click();
-    const QImage fusedWithoutSeams = canvas->grab().toImage();
-    canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
-    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
     canvas->setSeamVisible(false);
     selectMode("mode3");   // Ligne de couture
     const QImage seamViewBeforeCrop = canvas->grab().toImage();
