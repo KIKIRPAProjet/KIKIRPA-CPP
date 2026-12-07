@@ -118,6 +118,24 @@ namespace PositioningNs {
             return isReached;
         }
 
+        // Vrai si l'écart de cette mesure la désigne, elle : elle ne coupe pas sa composante, et aucune autre mesure
+        // rejetable ne devient indispensable sans elle. Sinon les deux (deux paires d'une boucle seule, les deux paires
+        // d'une tuile de coin, deux mesures d'une même paire) ferment exactement les mêmes boucles : l'écart dit que
+        // l'une est fausse, ou que les tuiles ne tiennent pas en simple translation, pas laquelle. Une mesure non
+        // rejetable (saisie à la main) fait foi : face à elle, l'autre est désignée.
+        bool isIdentifiable(MeasurementGraph& graph, std::size_t offsetIndex) {
+            if (!isRedundant(graph, offsetIndex)) return false;
+            bool hasTwin = false;
+            for (std::size_t otherIndex = 0; otherIndex < graph.offsets.size() && !hasTwin; ++otherIndex) {
+                if (otherIndex == offsetIndex || !graph.isKept[otherIndex] || !graph.offsets[otherIndex].isRejectable) continue;
+                if (!isRedundant(graph, otherIndex)) continue;   // déjà indispensable avec elle : sans lien avec ses boucles
+                graph.isKept[offsetIndex] = false;
+                hasTwin = !isRedundant(graph, otherIndex);
+                graph.isKept[offsetIndex] = true;
+            }
+            return !hasTwin;
+        }
+
         // Une inconnue (x, y) par tuile, sauf les ancres de composante, fixées en (0, 0).
         struct Unknowns {
             std::vector<int> variableIndices;   // -1 pour une ancre
@@ -231,11 +249,11 @@ namespace PositioningNs {
             return candidates;
         }
 
-        // Retire une seule paire, la première candidate qui ne coupe pas sa composante : les résidus des autres changent
-        // sans elle, ils sont recalculés avant d'en choisir une autre. Faux si aucune ne peut l'être.
+        // Retire une seule paire, la première candidate que son écart désigne (isIdentifiable) : les résidus des autres
+        // changent sans elle, ils sont recalculés avant d'en choisir une autre. Faux si aucune ne peut l'être.
         bool rejectWorstCandidate(MeasurementGraph& graph, const std::vector<std::size_t>& candidates, std::vector<bool>& rejected) {
             for (const std::size_t offsetIndex : candidates) {
-                if (!isRedundant(graph, offsetIndex)) continue;
+                if (!isIdentifiable(graph, offsetIndex)) continue;
                 graph.isKept[offsetIndex] = false;
                 rejected[offsetIndex] = true;
                 return true;
@@ -344,8 +362,8 @@ namespace PositioningNs {
         const Unknowns unknowns = numberUnknowns(isAnchor);
 
         // Chaque tour retire une paire, ou s'arrête : au plus offsets.size() tours. Une paire seule à relier
-        // deux parties a un résidu nul ; une paire dont le retrait couperait une composante (cas de deux paires
-        // contradictoires seules à relier une tuile) est gardée pour que la tuile reste placée par une mesure.
+        // deux parties a un résidu nul ; une paire que son écart ne désigne pas seule (boucle unique, tuile de coin,
+        // deux mesures contradictoires seules à relier une tuile) est gardée : son écart reste réparti.
         solution.rejected.assign(offsets.size(), false);
         do {
             solution.positions = solveRobust(graph, unknowns, settings);

@@ -283,7 +283,7 @@ namespace {
     // Grille 4 × 4, bruit de 0,3 px et une paire fausse de 200 px, à chaque place possible hors des coins : la paire
     // est retirée et listée, les autres gardent un résidu médian sous 1 px, et les positions restent à moins d'1 px de
     // la vérité. Une tuile de coin n'a que deux paires : si l'une est fausse, rien ne dit laquelle (une mesure contre
-    // une), le solveur en garde une sans pouvoir choisir la bonne ; ce cas est exclu.
+    // une), le solveur garde les deux ; ce cas est exclu.
     TEST(AbsolutePosStep, RejectsWrongPairAndKeepsMedianResidualBelowOnePixel) {
         constexpr int SIZE = 4;
         constexpr float WRONG_SHIFT = 200.0f;
@@ -363,7 +363,8 @@ namespace {
     }
 
     // Deux mesures contradictoires de la même paire : 32 points de confiance 0,9 (10 px) contre 2 points de confiance
-    // 0,3 (50 px). La paire sûre l'emporte, la faible est retirée.
+    // 0,3 (50 px). Rien d'autre ne dit laquelle est fausse : aucune n'est retirée, mais la paire sûre l'emporte (la
+    // faible, de poids 0,1, perd encore son influence par Huber : la tuile reste à moins d'1 px de 10 px).
     TEST(AbsolutePosStep, ConfidentPairWinsOverContradictoryWeakPair) {
         StepNs::DataStoreClass store;
         store.replace("tiles", makeTiles(2));
@@ -373,9 +374,8 @@ namespace {
         StepsNs::AbsolutePosStepClass step;
         step.setDataStore(store);
         ASSERT_TRUE(step.execute()) << step.getResult();
-        EXPECT_NEAR(step.getOutput().value[1].position.x, SHIFT, TOLERANCE);
-        ASSERT_EQ(step.getResult()["rejectedPairs"].size(), 1U);
-        EXPECT_NEAR(step.getResult()["rejectedPairs"][0]["residual"].get<double>(), 40.0, TOLERANCE);
+        EXPECT_NEAR(step.getOutput().value[1].position.x, SHIFT, 1.0);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
     }
 
     // Une paire sans point (corrélation de phase non vérifiée) prend le poids médian des paires qui ont des points, pas
@@ -536,14 +536,57 @@ namespace {
         EXPECT_EQ(solution.rejected, (std::vector<bool>{true, false}));
     }
 
-    // Deux mesures contradictoires (10 et 50 px) seules à relier la tuile 2 : l'une est retirée, jamais les deux,
-    // et la tuile reste reliée à la référence.
-    TEST(PositionSolver, NeverDisconnectsATileWhenRejectingPairs) {
+    // Deux mesures contradictoires (10 et 50 px, même poids) seules à relier la tuile 2 : rien ne dit laquelle est
+    // fausse, aucune n'est retirée et la tuile reste reliée à la référence, entre les deux (30 px).
+    TEST(PositionSolver, KeepsTwoContradictoryMeasurementsThatNothingSeparates) {
         const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {SHIFT, 0.0}}, {1, 2, {SHIFT, 0.0}}, {1, 2, {50.0, 0.0}}};
         const auto solution = PositioningNs::solveRelativePositions(3, offsets);
         EXPECT_TRUE(solution.connected[2]);
-        EXPECT_FALSE(solution.rejected[0]);
-        EXPECT_NE(solution.rejected[1], solution.rejected[2]);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>{false, false, false}));
+        EXPECT_NEAR(solution.positions[2].x - solution.positions[1].x, 30.0, TOLERANCE);
+    }
+
+    // Boucle seule de 4 tuiles (grille 2 × 2) qui ne se ferme pas à 23 px, comme deux tuiles un peu tournées l'une par
+    // rapport à l'autre : chaque paire n'est vérifiée que par les trois autres, ensemble. L'écart dit qu'une mesure est
+    // fausse ou que les tuiles ne tiennent pas en translation, pas laquelle : aucune n'est retirée, même la plus faible
+    // (poids 0,25), et l'écart est réparti au lieu de tomber sur une seule couture.
+    TEST(PositionSolver, NeverRejectsAPairOfASingleLoop) {
+        constexpr double STEP = 4000.0;
+        constexpr double MISCLOSURE = 23.0;
+        constexpr double WEAK_WEIGHT = 0.25;   // un seul point local : sqrt(1 / 16)
+        std::vector<PositioningNs::RelativeTilePosition> offsets = {
+            {0, 1, {STEP, 0.0}}, {0, 2, {0.0, STEP}, WEAK_WEIGHT}, {1, 3, {0.0, STEP}}, {2, 3, {STEP + MISCLOSURE, 0.0}}};
+        const auto solution = PositioningNs::solveRelativePositions(4, offsets);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>(4, false)));
+        for (const auto& offset : offsets) {
+            const cv::Point2d residual = offset.translation - (solution.positions[offset.tileIndexB] - solution.positions[offset.tileIndexA]);
+            EXPECT_LT(std::hypot(residual.x, residual.y), MISCLOSURE) << offset.tileIndexA << "-" << offset.tileIndexB;
+        }
+    }
+
+    // Grille 3 × 2 (deux boucles qui partagent la paire 1-4) : une erreur de 200 px sur 1-4 contredit les deux boucles,
+    // elle est retirée ; la même erreur sur 0-1, que seule la boucle de gauche vérifie avec 0-3 (tuile de coin), ne
+    // désigne aucune paire : rien n'est retiré.
+    TEST(PositionSolver, RejectsOnlyAPairThatTwoLoopsContradict) {
+        constexpr double STEP = 100.0;
+        constexpr double WRONG = 200.0;
+        constexpr std::size_t TILE_COUNT = 6;
+        const std::vector<PositioningNs::RelativeTilePosition> correct = {
+            {0, 1, {STEP, 0.0}}, {1, 2, {STEP, 0.0}}, {3, 4, {STEP, 0.0}}, {4, 5, {STEP, 0.0}},
+            {0, 3, {0.0, STEP}}, {1, 4, {0.0, STEP}}, {2, 5, {0.0, STEP}}};
+        constexpr std::size_t MIDDLE_PAIR = 5;   // 1-4
+        constexpr std::size_t CORNER_PAIR = 0;   // 0-1
+        auto offsets = correct;
+        offsets[MIDDLE_PAIR].translation.x += WRONG;
+        auto solution = PositioningNs::solveRelativePositions(TILE_COUNT, offsets);
+        std::vector<bool> expected(correct.size(), false);
+        expected[MIDDLE_PAIR] = true;
+        EXPECT_EQ(solution.rejected, expected);
+        EXPECT_NEAR(solution.positions[4].x, STEP, TOLERANCE);
+        offsets = correct;
+        offsets[CORNER_PAIR].translation.x += WRONG;
+        solution = PositioningNs::solveRelativePositions(TILE_COUNT, offsets);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>(correct.size(), false)));
     }
 
     // Une paire retirée par tour : sans Huber, 10, 12 et 200 px donnent d'abord 74 px. Retirer 200 puis 10 d'après ces

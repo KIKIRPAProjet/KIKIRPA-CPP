@@ -53,9 +53,10 @@ namespace PositioningNs {
     // rendus robustes par une IRLS de Huber. Les paires dont le résidu final dépasse settings.rejectionThresholdPixels
     // sont retirées une à une, la plus forte d'abord, le calcul étant refait après chaque retrait, jusqu'à ce qu'il
     // n'en reste plus.
-    // Une paire n'est jamais retirée si elle n'est pas isRejectable, ni si cela sépare une composante en deux (la tuile
-    // serait sinon déconnectée) :
-    // les composantes de solution.components sont celles du graphe complet des mesures.
+    // Une paire n'est retirée que si son écart la désigne : jamais si elle n'est pas isRejectable, ni si cela sépare une
+    // composante en deux, ni si une autre paire rejetable ferme exactement les mêmes boucles qu'elle (boucle unique,
+    // tuile de coin : l'écart ne dit pas laquelle est fausse, il reste réparti). Les composantes de
+    // solution.components sont celles du graphe complet des mesures.
     // Lève std::invalid_argument si les indices, les mesures, les poids ou les réglages sont invalides, et
     // std::runtime_error si la résolution échoue.
     PositionSolution solveRelativePositions(std::size_t tileCount, const std::vector<RelativeTilePosition>& offsets,
