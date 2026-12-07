@@ -22,6 +22,7 @@
 #include <system_error>
 #include <vector>
 
+class QAbstractSpinBox;
 class QFormLayout;
 class QLabel;
 class QPushButton;
@@ -133,6 +134,9 @@ QLabel *mutedLabel(const QString &text, QWidget *parent);
 QFormLayout *makePanelFormLayout(QWidget *parent = nullptr);
 // Masque automatiquement les poignées des QScrollBar enfants quand le curseur quitte `container`.
 void installAutoHideScrollBars(QWidget *container);
+// Ajoute une marge interne horizontale au QLineEdit d'un QSpinBox / QDoubleSpinBox : QStyleSheetStyle ignore
+// `padding-left` sur SC_SpinBoxEditField dès que ::up-button / ::down-button sont stylés.
+void applySpinBoxTextMargins(QAbstractSpinBox *spinBox);
 // Logo du projet dans un carré de sideInPixels pixels logiques, net sur écran haute densité.
 // resourcePath : ":/logo/logo.png" (avec fond, en-têtes) ou ":/logo/logo_home.png" (gris sans fond, accueil).
 // Sans la ressource (cible qui n'embarque pas resources.qrc, comme les tests), le label est vide et caché.

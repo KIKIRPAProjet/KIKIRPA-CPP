@@ -207,6 +207,11 @@ void MainWindow::applyStyleSheet()
         " color:#dedede; border:1px solid #4a4a4a; border-radius:3px; padding:5px 8px; }"
         // Flèches des listes et champs numériques unifiées macOS/Windows/Linux (chevrons PNG via resources.qrc).
         "QComboBox,QSpinBox,QDoubleSpinBox { padding-right:24px; }"
+        // Désactive le popup natif macOS (QComboBoxPrivateContainer) qui affiche des bandes blanches en thème sombre.
+        "QComboBox { combobox-popup:0; }"
+        "QComboBox QAbstractItemView { background:#2b2b2b; color:#dedede; border:1px solid #4a4a4a;"
+        " selection-background-color:#3d6e9d; selection-color:#ffffff; outline:0; }"
+        "QComboBox QAbstractItemView::item { padding:5px 8px; }"
         "QComboBox::drop-down { subcontrol-origin:border; subcontrol-position:top right; width:20px;"
         " margin:1px 1px 1px 0; border-left:1px solid #4a4a4a; border-top-right-radius:2px;"
         " border-bottom-right-radius:2px; background:#343434; }"

@@ -36,6 +36,7 @@
 #include <system_error>
 #include <vector>
 
+#include <QAbstractSpinBox>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFileInfo>
@@ -43,6 +44,7 @@
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QLabel>
+#include <QLineEdit>
 #include <QObject>
 #include <QPixmap>
 #include <QPushButton>
@@ -172,6 +174,16 @@ void installAutoHideScrollBars(QWidget *container)
         return;
     setScrollBarHoverState(container, container->underMouse());
     container->installEventFilter(new AutoHideScrollBarFilterClass(container));
+}
+
+void applySpinBoxTextMargins(QAbstractSpinBox *spinBox)
+{
+    if (!spinBox)
+        return;
+    constexpr int kSpinBoxLeftTextMarginPx = 6;
+    constexpr int kSpinBoxRightTextMarginPx = 4;
+    if (auto *edit = spinBox->findChild<QLineEdit *>())
+        edit->setTextMargins(kSpinBoxLeftTextMarginPx, 0, kSpinBoxRightTextMarginPx, 0);
 }
 
 QLabel *logoLabel(int sideInPixels, QWidget *parent, const QString &resourcePath)

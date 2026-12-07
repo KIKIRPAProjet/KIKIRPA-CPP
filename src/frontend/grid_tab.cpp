@@ -103,9 +103,9 @@ void GridTab::createTileActions(QVBoxLayout *layout)
     tileEditLayout->addWidget(m_addTileButton);
     tileEditLayout->addWidget(m_removeTileButton);
     layout->addLayout(tileEditLayout);
-    m_emptyCellButton = FrontendUtils::makeButton(tr("Cases vides non prises en charge"), m_gridTabPage);
-    m_emptyCellButton->setEnabled(false);
-    m_emptyCellButton->setToolTip(tr("Le calcul exige une tuile dans chaque case."));
+    m_emptyCellButton = FrontendUtils::makeButton(tr("Restaurer la tuile"), m_gridTabPage);
+    m_emptyCellButton->setToolTip(tr("Restaurer cette tuile dans la grille."));
+    m_emptyCellButton->setVisible(false);
     layout->addWidget(m_emptyCellButton);
 }
 
@@ -120,6 +120,8 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 
     m_importReferenceButton = FrontendUtils::makeButton(tr("Importer une image de référence…"), m_gridTabPage);
     m_compareReferenceButton = FrontendUtils::makeButton(tr("Comparer à l'image de référence"), m_gridTabPage);
+    m_compareReferenceButton->setEnabled(false);
+    m_compareReferenceButton->setToolTip(tr("Importez d'abord une image de référence."));
     m_validateGridButton = FrontendUtils::makeButton(tr("Valider la grille"), m_gridTabPage, true);
 
     layout->addWidget(m_importReferenceButton);
@@ -336,6 +338,7 @@ void GridTab::setupConnections()
           static_cast<QAbstractSpinBox *>(m_verticalOverlapSpin),
           static_cast<QAbstractSpinBox *>(m_uncertaintySpin)}) {
         FrontendNs::installSpinBoxUndoForwarder(spinBox);
+        FrontendUtils::applySpinBoxTextMargins(spinBox);
     }
 
     // Dimensions de la grille
@@ -514,10 +517,8 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
     }
 
     const bool canRestore = hasSelection && tile.empty && !tile.path.isEmpty();
+    m_emptyCellButton->setVisible(canRestore);
     m_emptyCellButton->setEnabled(canRestore);
-    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Cases vides non prises en charge"));
-    m_emptyCellButton->setToolTip(canRestore ? tr("Restaurer cette tuile dans la grille.")
-                                             : tr("Le calcul exige une tuile dans chaque case."));
     m_addTileButton->setEnabled(selected >= 0 && selected < gridState.gridRows * gridState.gridColumns);
     m_removeTileButton->setEnabled(hasSelection && (!tile.path.isEmpty() || tile.empty));
 }
@@ -527,9 +528,23 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
  */
 void GridTab::updateReferenceLabel(const ProjectGrid::State &gridState)
 {
-    m_referencePathLabel->setText(gridState.referenceImagePath.isEmpty()
-            ? tr("Aucune image de référence")
-            : tr("Référence : %1").arg(QFileInfo(gridState.referenceImagePath).fileName()));
+    const bool hasReference = !gridState.referenceImagePath.isEmpty();
+    m_referencePathLabel->setText(hasReference
+            ? tr("Référence : %1").arg(QFileInfo(gridState.referenceImagePath).fileName())
+            : tr("Aucune image de référence"));
+
+    const int selected = gridState.selectedGridCell;
+    const bool hasActiveSelectedTile = selected >= 0 && selected < gridState.gridTiles.size()
+            && !gridState.gridTiles.at(selected).path.isEmpty()
+            && !gridState.gridTiles.at(selected).empty;
+    m_compareReferenceButton->setEnabled(hasReference && hasActiveSelectedTile);
+    if (!hasReference) {
+        m_compareReferenceButton->setToolTip(tr("Importez d'abord une image de référence."));
+    } else if (!hasActiveSelectedTile) {
+        m_compareReferenceButton->setToolTip(tr("Sélectionnez une tuile non vide dans la grille."));
+    } else {
+        m_compareReferenceButton->setToolTip(tr("Compare la tuile sélectionnée à l'image de référence."));
+    }
 }
 
 void GridTab::updateState(const ProjectGrid::State &gridState)

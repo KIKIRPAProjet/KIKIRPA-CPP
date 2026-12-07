@@ -633,6 +633,7 @@ void AlignmentTab::showManualAdjustmentDialog()
     for (QDoubleSpinBox *spin : {dx, dy}) {
         spin->setRange(-MAXIMUM_OFFSET_PX, MAXIMUM_OFFSET_PX);
         spin->setDecimals(1);
+        FrontendUtils::applySpinBoxTextMargins(spin);
     }
     dx->setValue(pair.dx);
     dy->setValue(pair.dy);
