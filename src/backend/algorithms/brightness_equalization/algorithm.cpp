@@ -1,13 +1,20 @@
 // src/backend/algorithms/brightness_equalization/algorithm.cpp
 #include "algorithms/brightness_equalization/algorithm.h"
+#include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <random>
+#include <vector>
 
 namespace BrightnessEqualizationNs {
 
@@ -21,9 +28,19 @@ namespace BrightnessEqualizationNs {
         constexpr int LOW_FREQUENCY_KERNEL_SIZE = 51;          // px : flou de la variation basse fréquence
         constexpr double LOW_FREQUENCY_SIGMA = 12.0;
         constexpr double LOW_FREQUENCY_MINIMUM_WEIGHT = 0.3;   // part minimale de pixels valides sous le noyau
-        constexpr std::size_t MAXIMUM_SAMPLES_PER_PAIR = 10000;
+        constexpr int RANDOM_SEED_TILE_A_FACTOR = 1009;
+        constexpr int RANDOM_SEED_TILE_B_FACTOR = 9176;
+        constexpr int RANDOM_SEED_COLUMN_FACTOR = 37;
+        constexpr double MEDIAN_PERCENTILE = 50.0;
+        constexpr double MINIMUM_LUMINANCE = 1e-6;
+        constexpr float MINIMUM_LUMINANCE_FLOAT = 1e-6F;
+        constexpr double VALID_MASK_SCALE = 1.0 / 255.0;
+        constexpr double PIXEL_CENTER_OFFSET = 0.5;
+        constexpr double LOW_PERCENTILE = 5.0;
+        constexpr double HIGH_PERCENTILE = 95.0;
 
         // r² d'un point (x, y) en pleine résolution, dans une tuile de taille `tileSize`
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- x and y are Cartesian coordinates.
         double squaredRadius(double x, double y, cv::Size tileSize) {
             const double normalizedX = 2.0 * x / tileSize.width - 1.0;
             const double normalizedY = 2.0 * y / tileSize.height - 1.0;
@@ -34,18 +51,21 @@ namespace BrightnessEqualizationNs {
         double computePercentile(std::vector<double>& values, double percentile) {
             if (values.empty()) return 0.0;
             // Interpolation linéaire entre les deux rangs voisins, comme np.percentile
-            const double rank = percentile / 100.0 * (values.size() - 1);
+            const double rank = percentile / 100.0 * static_cast<double>(values.size() - 1);
             const std::size_t lowerIndex = static_cast<std::size_t>(std::floor(rank));
             const std::size_t upperIndex = std::min(lowerIndex + 1, values.size() - 1);
-            std::nth_element(values.begin(), values.begin() + lowerIndex, values.end());
+            const auto lowerIterator = values.begin() + static_cast<std::ptrdiff_t>(lowerIndex);
+            std::nth_element(values.begin(), lowerIterator, values.end());
             const double lowerValue = values[lowerIndex];
             if (upperIndex == lowerIndex) return lowerValue;
-            const double upperValue = *std::min_element(values.begin() + lowerIndex + 1, values.end());
-            return lowerValue + (rank - lowerIndex) * (upperValue - lowerValue);
+            const auto upperIterator = values.begin() + static_cast<std::ptrdiff_t>(lowerIndex + 1);
+            const double upperValue = *std::min_element(upperIterator, values.end());
+            return lowerValue + (rank - static_cast<double>(lowerIndex)) * (upperValue - lowerValue);
         }
 
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- parcours géométrique et réservoir conservés ensemble.
     PairSamples AlgorithmClass::collectSamples(const ReducedTile& tileA, const ReducedTile& tileB, const NeighbourPair& pair,
                                                const Parameters& parameters) {
         PairSamples samples;
@@ -63,12 +83,14 @@ namespace BrightnessEqualizationNs {
         const float lowThreshold = static_cast<float>(parameters.lowThreshold);
         const float highThreshold = static_cast<float>(parameters.highThreshold);
         std::mt19937 generator(static_cast<std::mt19937::result_type>(
-            pair.tileIndexA * 1009 + pair.tileIndexB * 9176 + luminanceA.cols * 37 + luminanceA.rows));
+            pair.tileIndexA * RANDOM_SEED_TILE_A_FACTOR + pair.tileIndexB * RANDOM_SEED_TILE_B_FACTOR +
+            luminanceA.cols * RANDOM_SEED_COLUMN_FACTOR + luminanceA.rows));
         std::size_t validSampleCount = 0;
 
         auto appendSample = [&](float squaredRadiusA, float squaredRadiusB, float logDifference) {
             ++validSampleCount;
-            if (samples.logDifferences.size() < MAXIMUM_SAMPLES_PER_PAIR) {
+            if (parameters.maxSamplesPerPair == 0 ||
+                samples.logDifferences.size() < parameters.maxSamplesPerPair) {
                 samples.squaredRadiiA.push_back(squaredRadiusA);
                 samples.squaredRadiiB.push_back(squaredRadiusB);
                 samples.logDifferences.push_back(logDifference);
@@ -76,7 +98,7 @@ namespace BrightnessEqualizationNs {
             }
             std::uniform_int_distribution<std::size_t> distribution(0, validSampleCount - 1);
             const std::size_t replacementIndex = distribution(generator);
-            if (replacementIndex < MAXIMUM_SAMPLES_PER_PAIR) {
+            if (replacementIndex < parameters.maxSamplesPerPair) {
                 samples.squaredRadiiA[replacementIndex] = squaredRadiusA;
                 samples.squaredRadiiB[replacementIndex] = squaredRadiusB;
                 samples.logDifferences[replacementIndex] = logDifference;
@@ -85,12 +107,12 @@ namespace BrightnessEqualizationNs {
 
         for (int row = 0; row < luminanceA.rows; ++row) {
             // Centre du pixel réduit, en pleine résolution dans A, puis le même point dans B
-            const double positionYInA = (row + 0.5) * scaleYA;
+            const double positionYInA = (row + PIXEL_CENTER_OFFSET) * scaleYA;
             const double positionYInB = positionYInA - pair.translation.y;
             if (positionYInA <= margin || positionYInA >= tileA.fullSize.height - margin || positionYInB <= margin ||
                 positionYInB >= tileB.fullSize.height - margin)
                 continue;
-            const double reducedRowB = positionYInB / scaleYB - 0.5;   // ligne (fractionnaire) dans l'image réduite de B
+            const double reducedRowB = positionYInB / scaleYB - PIXEL_CENTER_OFFSET;   // ligne (fractionnaire) dans l'image réduite de B
             const int upperRowB = static_cast<int>(std::floor(reducedRowB));
             if (upperRowB < 0 || upperRowB + 1 >= luminanceB.rows) continue;
             const float fractionY = static_cast<float>(reducedRowB - upperRowB);
@@ -99,16 +121,24 @@ namespace BrightnessEqualizationNs {
             const float* lowerRowValuesB = luminanceB.ptr<float>(upperRowB + 1);
 
             for (int column = 0; column < luminanceA.cols; ++column) {
+                if (tileA.validMask.at<unsigned char>(row, column) == 0)
+                    continue;
                 const float intensityA = rowValuesA[column];
                 if (intensityA <= lowThreshold || intensityA >= highThreshold) continue;   // trop sombre ou saturé (reflet)
-                const double positionXInA = (column + 0.5) * scaleXA;
+                const double positionXInA = (column + PIXEL_CENTER_OFFSET) * scaleXA;
                 const double positionXInB = positionXInA - pair.translation.x;
                 if (positionXInA <= margin || positionXInA >= tileA.fullSize.width - margin || positionXInB <= margin ||
                     positionXInB >= tileB.fullSize.width - margin)
                     continue;
-                const double reducedColumnB = positionXInB / scaleXB - 0.5;
+                const double reducedColumnB = positionXInB / scaleXB - PIXEL_CENTER_OFFSET;
                 const int leftColumnB = static_cast<int>(std::floor(reducedColumnB));
                 if (leftColumnB < 0 || leftColumnB + 1 >= luminanceB.cols) continue;
+                // Les quatre pixels utilisés par l'interpolation doivent être valides.
+                if (tileB.validMask.at<unsigned char>(upperRowB, leftColumnB) == 0 ||
+                    tileB.validMask.at<unsigned char>(upperRowB, leftColumnB + 1) == 0 ||
+                    tileB.validMask.at<unsigned char>(upperRowB + 1, leftColumnB) == 0 ||
+                    tileB.validMask.at<unsigned char>(upperRowB + 1, leftColumnB + 1) == 0)
+                    continue;
                 const float fractionX = static_cast<float>(reducedColumnB - leftColumnB);
                 // Interpolation bilinéaire dans B (comme cv::remap INTER_LINEAR dans le notebook)
                 const float intensityB =
@@ -123,6 +153,7 @@ namespace BrightnessEqualizationNs {
         return samples;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- IRLS accumulation must remain together with its solve step.
     std::optional<Solution> AlgorithmClass::solveGains(const std::vector<PairSamples>& pairSamples, int tileCount,
                                                        bool withField, const Parameters& parameters) {
         const int unknownCount = tileCount + (withField ? 1 : 0);   // inconnues : log g_0 … log g_(n−1) [, c]
@@ -225,7 +256,7 @@ namespace BrightnessEqualizationNs {
                          solution.fieldStrength * squaredRadiusDifference));
                 }
             std::vector<double> sortedResiduals(absoluteResiduals);
-            const double robustScale = computePercentile(sortedResiduals, 50.0) * MAD_TO_STANDARD_DEVIATION;
+            const double robustScale = computePercentile(sortedResiduals, MEDIAN_PERCENTILE) * MAD_TO_STANDARD_DEVIATION;
             if (robustScale <= 0) break;   // données exactes : rien à repondérer
             for (std::size_t index = 0; index < totalSampleCount; ++index)
                 weights[index] = std::min(1.0, parameters.huberThreshold * robustScale /
@@ -250,10 +281,11 @@ namespace BrightnessEqualizationNs {
                 absolutePercentages.push_back(std::abs(percentage));
             }
         if (absolutePercentages.empty()) return;
-        report.residualRms = std::sqrt(sumOfSquares / absolutePercentages.size());
-        report.medianResidual = computePercentile(absolutePercentages, 50.0);
+        report.residualRms = std::sqrt(sumOfSquares / static_cast<double>(absolutePercentages.size()));
+        report.medianResidual = computePercentile(absolutePercentages, MEDIAN_PERCENTILE);
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- overlap measurement contains the complete image comparison pipeline.
     void AlgorithmClass::measureOverlaps(const std::vector<ReducedTile>& tiles, const std::vector<NeighbourPair>& pairs,
                                          const Solution& solution, QualityReport& report) {
         std::vector<cv::Mat> luminances(tiles.size());
@@ -283,6 +315,23 @@ namespace BrightnessEqualizationNs {
 
             cv::Mat validMask = (luminanceBInA > MEASUREMENT_LOW_THRESHOLD) & (luminanceBInA < MEASUREMENT_HIGH_THRESHOLD) &
                                 (luminanceA > MEASUREMENT_LOW_THRESHOLD) & (luminanceA < MEASUREMENT_HIGH_THRESHOLD);
+            cv::Mat weightsB;
+            tiles[pair.tileIndexB].validMask.convertTo(
+                weightsB, CV_32F, VALID_MASK_SCALE);
+
+            cv::Mat weightsBInA;
+            cv::warpAffine(
+                weightsB, weightsBInA,
+                affineTransform, luminanceA.size(),
+                cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+
+            cv::Mat sourceValidBInA;
+            cv::compare(weightsBInA, 1.0, sourceValidBInA, cv::CMP_GE);
+
+            cv::bitwise_and(
+                validMask, tiles[pair.tileIndexA].validMask, validMask);
+            cv::bitwise_and(
+                validMask, sourceValidBInA, validMask);
             cv::erode(validMask, validMask, erosionKernel);
             if (cv::countNonZero(validMask) == 0) continue;
 
@@ -294,28 +343,29 @@ namespace BrightnessEqualizationNs {
 
             // Variation basse fréquence : rapport log lissé sur une grande échelle, écart entre 5e et 95e centiles
             cv::Mat logA, logB, logRatio;
-            cv::log(cv::max(luminanceA, 1e-6), logA);
-            cv::log(cv::max(luminanceBInA, 1e-6), logB);
+            cv::log(cv::max(luminanceA, MINIMUM_LUMINANCE), logA);
+            cv::log(cv::max(luminanceBInA, MINIMUM_LUMINANCE), logB);
             logRatio = logA - logB;
             logRatio.setTo(0, ~validMask);
             cv::Mat validWeights, smoothedNumerator, smoothedDenominator;
-            validMask.convertTo(validWeights, CV_32F, 1.0 / 255);
+            validMask.convertTo(validWeights, CV_32F, VALID_MASK_SCALE);
             cv::GaussianBlur(logRatio, smoothedNumerator, cv::Size(LOW_FREQUENCY_KERNEL_SIZE, LOW_FREQUENCY_KERNEL_SIZE),
                              LOW_FREQUENCY_SIGMA);
             cv::GaussianBlur(validWeights, smoothedDenominator,
                              cv::Size(LOW_FREQUENCY_KERNEL_SIZE, LOW_FREQUENCY_KERNEL_SIZE), LOW_FREQUENCY_SIGMA);
             std::vector<double> smoothedRatios;
             for (int row = 0; row < validMask.rows; ++row) {
-                const uchar* validRow = validMask.ptr<uchar>(row);
+                const unsigned char* validRow =
+                    validMask.ptr<unsigned char>(row);
                 const float* numeratorRow = smoothedNumerator.ptr<float>(row);
                 const float* denominatorRow = smoothedDenominator.ptr<float>(row);
                 for (int column = 0; column < validMask.cols; ++column)
                     if (validRow[column] && denominatorRow[column] > LOW_FREQUENCY_MINIMUM_WEIGHT)
-                        smoothedRatios.push_back(numeratorRow[column] / std::max(denominatorRow[column], 1e-6f));
+                        smoothedRatios.push_back(numeratorRow[column] / std::max(denominatorRow[column], MINIMUM_LUMINANCE_FLOAT));
             }
             if (!smoothedRatios.empty()) {
-                const double percentile5 = computePercentile(smoothedRatios, 5.0);
-                const double percentile95 = computePercentile(smoothedRatios, 95.0);
+                const double percentile5 = computePercentile(smoothedRatios, LOW_PERCENTILE);
+                const double percentile95 = computePercentile(smoothedRatios, HIGH_PERCENTILE);
                 rangeSum += 100.0 * (std::exp(percentile95) - std::exp(percentile5));
             }
             ++rangeCount;
@@ -329,11 +379,11 @@ namespace BrightnessEqualizationNs {
         const int width = luminance.cols, height = luminance.rows;
         std::vector<double> squaredNormalizedX(width);
         for (int column = 0; column < width; ++column) {
-            const double normalizedX = 2.0 * (column + 0.5) / width - 1.0;
+            const double normalizedX = 2.0 * (column + PIXEL_CENTER_OFFSET) / width - 1.0;
             squaredNormalizedX[column] = normalizedX * normalizedX;
         }
         for (int row = 0; row < height; ++row) {
-            const double normalizedY = 2.0 * (row + 0.5) / height - 1.0;
+            const double normalizedY = 2.0 * (row + PIXEL_CENTER_OFFSET) / height - 1.0;
             const float* sourceRow = luminance.ptr<float>(row);
             float* correctedRow = corrected.ptr<float>(row);
             for (int column = 0; column < width; ++column)

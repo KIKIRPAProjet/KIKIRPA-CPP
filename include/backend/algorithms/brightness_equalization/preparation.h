@@ -3,7 +3,7 @@
 
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
-
+#include <functional>
 #include <string>
 #include <vector>
 #include <opencv2/core/mat.hpp>
@@ -13,6 +13,8 @@ namespace BrightnessEqualizationNs {
 
     // Étape 1 : des tuiles brutes (8 ou 16 bits, gris ou couleur) aux luminances réduites de l'estimation.
     // Les tuiles ne sont jamais modifiées.
+
+    using RegionReader = std::function<cv::Mat(const cv::Rect&)>;
     class PreparationClass {
 
         public:
@@ -42,6 +44,13 @@ namespace BrightnessEqualizationNs {
 
             // Plus grande valeur d'un pixel pour la profondeur OpenCV `depth` (255, 65535… ; 1 pour un flottant)
             static double maximumValueOfDepth(int depth);
+
+            // Réduction avec lecture par bandes de l'image source.
+            // readRegion doit fournir des pixels RGB, sans normalisation préalable.
+            static ReducedTile reduceTile(
+                cv::Size fullSize,
+                const RegionReader& readRegion,
+                const Parameters& parameters);
 
     };
 

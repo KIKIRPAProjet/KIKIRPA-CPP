@@ -3,7 +3,7 @@
 
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include <optional>
 #include <vector>

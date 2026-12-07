@@ -32,12 +32,15 @@ namespace BrightnessEqualizationNs {
         int iterationCount = 6;       // itérations des moindres carrés repondérés (IRLS)
         double huberThreshold = 1.5;  // seuil des poids de Huber, en écarts-types robustes (MAD × 1,4826)
         double gaugeWeight = 1e3;     // poids de la contrainte « moyenne des log g = 0 »
+        // 0 : tous les échantillons, pour la comparaison dans les tests.
+        std::size_t maxSamplesPerPair = 10000;
     };
 
     // Ce que l'estimation garde d'une tuile : sa luminance réduite (quelques Mo au lieu de plusieurs centaines)
     struct ReducedTile {
-        cv::Mat luminance;   // luminance dans [0, 1], CV_32F, réduite puis floutée
-        cv::Size fullSize;   // taille de la tuile en pleine résolution
+        cv::Mat luminance;   // CV_32F
+        cv::Size fullSize;
+        cv::Mat validMask;   // CV_8U : 255 = utilisable, 0 = exclu
     };
 
     // Paire de tuiles voisines, avec la translation mesurée par le stitching (corrélation de phase, SIFT…)

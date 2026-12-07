@@ -9,6 +9,8 @@
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 #include "steps/phase_correlation_step.h"
+#include "algorithms/brightness_equalization/preparation.h"
+#include "core/io/tile_pixel_reader.h"
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
@@ -50,21 +52,56 @@ namespace StepsNs {
             return std::nullopt;
         }
 
-        // Lit puis réduit chaque tuile, dans l'ordre de la liste. Une tuile illisible est une erreur de données :
-        // la cause est écrite dans errorMessage (qui reste vide si tout s'est bien passé).
-        std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles, const BrightnessEqualizerClass& equalizer, std::string& errorMessage) {
+        // NOLINTNEXTLINE(readability-function-size) -- source selection and error reporting stay together.
+        std::vector<ReducedTile> reduceTiles(
+            const DataNs::TileList& tiles,
+            const BrightnessEqualizationNs::Parameters& parameters,
+            std::string& errorMessage) {
             std::vector<ReducedTile> reducedTiles;
             reducedTiles.reserve(tiles.size());
+
             for (const auto& tile : tiles) {
-                const cv::Mat pixels = PhaseCorrelationStepClass::readPixels(*tile, ANALYSIS_LEVEL);
-                if (pixels.empty()) {
-                    errorMessage = "cannot read " + IONs::pathToUtf8(tile->getSource());
+                try {
+                    // Les tuiles sans cache restent acceptées, notamment dans les tests.
+                    if (tile->getTiff().empty()) {
+                        const cv::Mat pixels =
+                            PhaseCorrelationStepClass::readPixels(*tile, 0);
+
+                        if (pixels.empty())
+                            throw std::runtime_error("cannot read source image");
+
+                        reducedTiles.push_back(
+                            BrightnessEqualizationNs::PreparationClass::reduceTile(
+                                pixels, parameters));
+                        continue;
+                    }
+
+                    const DataNs::Level& fullResolution = tile->getLevel(0);
+                    const IONs::TilePixelReaderClass reader(
+                        tile->getSource(), tile->getTiff());
+
+                    const BrightnessEqualizationNs::RegionReader readRegion =
+                        [&reader](const cv::Rect& region) -> cv::Mat {
+                        cv::Mat pixels;
+                        std::string readError;
+                        if (!reader.readRegion(0, region, pixels, readError))
+                            throw std::runtime_error(readError);
+                        return pixels;
+                        };
+
+                    reducedTiles.push_back(
+                        BrightnessEqualizationNs::PreparationClass::reduceTile(
+                            cv::Size(fullResolution.width, fullResolution.height),
+                            readRegion, parameters));
+                }
+                catch (const std::exception& exception) {
+                    errorMessage =
+                        "cannot prepare " + IONs::pathToUtf8(tile->getSource()) +
+                        ": " + exception.what();
                     return {};
                 }
-                // L'algorithme a besoin de la taille pleine résolution pour ramener les translations à l'échelle réduite.
-                const DataNs::Level& fullResolution = tile->getLevel(0);
-                reducedTiles.push_back(equalizer.reduceTile(pixels, cv::Size(fullResolution.width, fullResolution.height)));
             }
+
             return reducedTiles;
         }
 
@@ -125,6 +162,7 @@ namespace StepsNs {
 
         // Étapes : 1. créer l'algorithme ; 2. lire et réduire les tuiles ; 3. convertir les appariements en paires ;
         // 4. estimer. Vide, avec la cause dans errorMessage, au premier échec.
+        // NOLINTNEXTLINE(readability-function-size) -- the step keeps its ordered pipeline stages together.
         std::optional<DataNs::IntensityCorrection> estimateCorrection(IntensityCorrectionInput input, StepNs::DataStoreClass& dataStore,
             std::string& errorMessage) {
             const std::optional<CorrectionMethod> method = parseMethod(input.method);
@@ -132,7 +170,8 @@ namespace StepsNs {
                 errorMessage = "unknown method '" + input.method + "'";
                 return std::nullopt;
             }
-            // reduction suit le niveau de pyramide lu : la même valeur ne doit pas être écrite à deux endroits.
+            // L'estimation reste à l'échelle 1/8 ; la source est lue par bandes
+// au niveau 0 pour détecter les saturations avant réduction.
             input.parameters.reductionFactor = 1 << ANALYSIS_LEVEL;
             // L'algorithme valide ses réglages à la construction (std::invalid_argument si l'un est incohérent).
             std::optional<BrightnessEqualizerClass> equalizer;
@@ -144,7 +183,8 @@ namespace StepsNs {
                 return std::nullopt;
             }
             const auto& tiles = dataStore.get<DataNs::TileList>("tiles");
-            const std::vector<ReducedTile> reducedTiles = reduceTiles(tiles, *equalizer, errorMessage);
+            const std::vector<ReducedTile> reducedTiles =
+                reduceTiles(tiles, input.parameters, errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
             const std::vector<NeighbourPair> neighbourPairs =
                 buildNeighbourPairs(tiles, dataStore.get<std::vector<DataNs::PairMatches>>("matches"),

@@ -2,26 +2,38 @@
 #include "algorithms/brightness_equalization/brightness_equalizer.h"
 
 #include "algorithms/brightness_equalization/algorithm.h"
+#include "algorithms/brightness_equalization/brightness_equalization_types.h"
 #include "algorithms/brightness_equalization/output.h"
 #include "algorithms/brightness_equalization/preparation.h"
 
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+
 #include <cmath>
 #include <cstddef>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace BrightnessEqualizationNs {
 
     namespace {
 
+        // NOLINTNEXTLINE(readability-function-size) -- graph traversal is kept as one component computation.
         std::vector<std::vector<int>> findDisconnectedComponents(const std::vector<PairSamples>& pairSamples, int tileCount) {
             std::vector<std::vector<int>> neighbours(static_cast<std::size_t>(tileCount));
             for (const PairSamples& samples : pairSamples) {
-                neighbours[static_cast<std::size_t>(samples.tileIndexA)].push_back(samples.tileIndexB);
-                neighbours[static_cast<std::size_t>(samples.tileIndexB)].push_back(samples.tileIndexA);
+                if (samples.logDifferences.empty()) continue;
+
+                neighbours[static_cast<std::size_t>(samples.tileIndexA)]
+                    .push_back(samples.tileIndexB);
+                neighbours[static_cast<std::size_t>(samples.tileIndexB)]
+                    .push_back(samples.tileIndexA);
             }
 
-            std::vector<bool> visited(static_cast<std::size_t>(tileCount), false);
-            std::vector<std::vector<int>> components;
+        std::vector<bool> visited(static_cast<std::size_t>(tileCount), false);
+        std::vector<std::vector<int>> components;
+        components.reserve(static_cast<std::size_t>(tileCount));
             for (int startTileIndex = 0; startTileIndex < tileCount; ++startTileIndex) {
                 if (visited[static_cast<std::size_t>(startTileIndex)]) continue;
                 std::vector<int> component;
@@ -38,6 +50,10 @@ namespace BrightnessEqualizationNs {
                 }
                 if (component.size() > 1) components.push_back(std::move(component));
             }
+            // Les tuiles isolées sont déjà signalées dans isolatedTiles.
+            // Il faut au moins deux groupes non triviaux pour signaler une déconnexion.
+            if (components.size() < 2)
+                components.clear();
             return components;
         }
 
@@ -55,6 +71,7 @@ namespace BrightnessEqualizationNs {
         return PreparationClass::prepareReducedTile(reducedImage, fullSize, parameters);
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- orchestration des estimations A/B et de leur bilan.
     std::optional<EqualizationResult> BrightnessEqualizerClass::estimate(const std::vector<ReducedTile>& tiles,
                                                                          const std::vector<NeighbourPair>& pairs) {
         failureReason = PreparationClass::validateInputs(tiles, pairs);
@@ -63,6 +80,7 @@ namespace BrightnessEqualizationNs {
         // 1. Échantillons de chaque paire : écarts log dans les recouvrements
         EqualizationResult result;
         std::vector<PairSamples> pairSamples;
+        pairSamples.reserve(pairs.size());
         for (std::size_t pairIndex = 0; pairIndex < pairs.size(); ++pairIndex) {
             auto samples = AlgorithmClass::collectSamples(tiles[pairs[pairIndex].tileIndexA], tiles[pairs[pairIndex].tileIndexB],
                                                           pairs[pairIndex], parameters);
@@ -86,6 +104,8 @@ namespace BrightnessEqualizationNs {
             failureReason = "brightness equalization: unable to solve the gain system";
             return std::nullopt;
         }
+        result.gainsA.reserve(tiles.size());
+        result.gainsB.reserve(tiles.size());
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
             result.gainsA.push_back(std::exp(solutionA->logGains[tileIndex]));
             result.gainsB.push_back(std::exp(solutionB->logGains[tileIndex]));
@@ -115,6 +135,7 @@ namespace BrightnessEqualizationNs {
     std::vector<NeighbourPair> BrightnessEqualizerClass::buildPairsFromPositions(
         const std::vector<cv::Point2d>& positions, const std::vector<std::pair<int, int>>& neighbours) {
         std::vector<NeighbourPair> pairs;
+        pairs.reserve(neighbours.size());
         for (const auto& [tileIndexA, tileIndexB] : neighbours)
             pairs.push_back({tileIndexA, tileIndexB, positions.at(tileIndexB) - positions.at(tileIndexA)});
         return pairs;

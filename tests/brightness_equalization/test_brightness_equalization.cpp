@@ -10,7 +10,10 @@
 #include "algorithms/brightness_equalization/output.h"
 #include "algorithms/brightness_equalization/preparation.h"
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
+#include "algorithms/brightness_equalization/algorithm.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <gtest/gtest.h>
 #include <opencv2/imgproc.hpp>
 
@@ -28,6 +31,8 @@
 #include <algorithm>
 #include <utility>
 
+
+// NOLINTBEGIN(readability-magic-numbers, readability-function-size)
 namespace {
 
 using BrightnessEqualizationNs::BrightnessEqualizerClass;
@@ -90,12 +95,16 @@ struct Jeu {
     std::vector<std::pair<int, int>> voisins; // (gauche, droite) et (haut, bas)
 };
 
-// Grille LIGNES × COLONNES ; tuile i = ligne * COLONNES + colonne. Tuiles d'indice pair en 8 bits.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- ordre fixé : nombre de canaux, puis graine.
 Jeu genererJeu(int canaux, int graine) {
     const cv::Size scene(PAS * (COLONNES - 1) + COTE + 100, PAS * (LIGNES - 1) + COTE + SURPLUS_HAUTEUR + 100);
     const cv::Mat texture = textureGeneree(scene, graine);
     cv::RNG rng(graine + 100);
     Jeu jeu;
+    jeu.tuiles.reserve(LIGNES * COLONNES);
+    jeu.positions.reserve(LIGNES * COLONNES);
+    jeu.voisins.reserve(
+        LIGNES * (COLONNES - 1) + (LIGNES - 1) * COLONNES);
     for (int l = 0; l < LIGNES; ++l)
         for (int c = 0; c < COLONNES; ++c) {
             const int i = l * COLONNES + c;
@@ -114,6 +123,7 @@ Jeu genererJeu(int canaux, int graine) {
             if (canaux == 3) {
                 // Couleur : même luminance répartie avec une teinte fixe, canaux dans l'ordre du fichier
                 std::vector<cv::Mat> plans;
+                plans.reserve(3);
                 for (double teinte : {0.6, 0.85, 1.0}) {
                     cv::Mat p;
                     sortie.convertTo(p, sortie.type(), teinte);
@@ -138,6 +148,7 @@ std::vector<double> gainsVrais() {
     double somme = 0;
     for (double g : GAINS) somme += std::log(g);
     std::vector<double> g;
+    g.reserve(LIGNES * COLONNES);
     for (double x : GAINS) g.push_back(x / std::exp(somme / (LIGNES * COLONNES)));
     return g;
 }
@@ -147,30 +158,36 @@ void testerJeu(const std::string& nom, int canaux) {
     const Jeu jeu = genererJeu(canaux, canaux == 1 ? 7 : 11);
     BrightnessEqualizerClass eg;
     std::vector<ReducedTile> reduites;
+    reduites.reserve(jeu.tuiles.size());
     for (const auto& t : jeu.tuiles) reduites.push_back(eg.reduceTile(t));
     const auto paires = BrightnessEqualizerClass::buildPairsFromPositions(jeu.positions, jeu.voisins);
     const auto r = eg.estimate(reduites, paires);
-    verifier(r.has_value(), "estimation réussie" + (r ? std::string() : " : " + eg.getFailureReason()));
-    if (!r) return;
-    std::cout << BrightnessEqualizationNs::OutputClass::buildReport(*r);
+    if (!r.has_value()) {
+        ADD_FAILURE() << "Échec de l'estimation : " << eg.getFailureReason();
+        return;
+    }
+
+    const EqualizationResult estimation = r.value();
+    EXPECT_TRUE(estimation.disconnectedComponents.empty());
+    std::cout << BrightnessEqualizationNs::OutputClass::buildReport(estimation);
 
     const auto vrais = gainsVrais();
     double pireA = 0, pireB = 0;
     for (int i = 0; i < LIGNES * COLONNES; ++i) {
-        pireA = std::max(pireA, std::abs(r->gainsA[i] / vrais[i] - 1));
-        pireB = std::max(pireB, std::abs(r->gainsB[i] / vrais[i] - 1));
+        pireA = std::max(pireA, std::abs(estimation.gainsA[i] / vrais[i] - 1));
+        pireB = std::max(pireB, std::abs(estimation.gainsB[i] / vrais[i] - 1));
     }
     verifier(pireB < TOLERANCE_GAIN_B, format("gains B à %.2f %% près de la vérité (tolérance %.1f %%)", 100 * pireB, 100 * TOLERANCE_GAIN_B));
     verifier(pireA < TOLERANCE_GAIN_A, format("gains A à %.2f %% près de la vérité (tolérance %.1f %%)", 100 * pireA, 100 * TOLERANCE_GAIN_A));
-    verifier(std::abs(r->fieldStrength - CHAMP) < TOLERANCE_CHAMP, format("champ c = %.4f (vrai %.4f)", r->fieldStrength, CHAMP));
-    verifier(r->afterB.meanDifference < ECART_MAX_APRES && r->afterB.meanDifference < r->afterA.meanDifference
-             && r->afterA.meanDifference < r->before.meanDifference,
-             format("écart moyen : avant %.2f %% > A %.2f %% > B %.2f %%", r->before.meanDifference, r->afterA.meanDifference, r->afterB.meanDifference));
-    verifier(r->isolatedTiles.empty() && r->emptyPairs.empty(), "toutes les tuiles et paires sont utilisées");
+    verifier(std::abs(estimation.fieldStrength - CHAMP) < TOLERANCE_CHAMP, format("champ c = %.4f (vrai %.4f)", estimation.fieldStrength, CHAMP));
+    verifier(estimation.afterB.meanDifference < ECART_MAX_APRES && estimation.afterB.meanDifference < estimation.afterA.meanDifference
+             && estimation.afterA.meanDifference < estimation.before.meanDifference,
+             format("écart moyen : avant %.2f %% > A %.2f %% > B %.2f %%", estimation.before.meanDifference, estimation.afterA.meanDifference, estimation.afterB.meanDifference));
+    verifier(estimation.isolatedTiles.empty() && estimation.emptyPairs.empty(), "toutes les tuiles et paires sont utilisées");
 
     // Tuile corrigée : type, taille, teinte conservée, et même luminosité que sa voisine dans le recouvrement
-    const cv::Mat c0 = BrightnessEqualizerClass::correctTile(jeu.tuiles[0], *r, 0, CorrectionMethod::GainAndField);
-    const cv::Mat c1 = BrightnessEqualizerClass::correctTile(jeu.tuiles[1], *r, 1, CorrectionMethod::GainAndField);
+    const cv::Mat c0 = BrightnessEqualizerClass::correctTile(jeu.tuiles[0], estimation, 0, CorrectionMethod::GainAndField);
+    const cv::Mat c1 = BrightnessEqualizerClass::correctTile(jeu.tuiles[1], estimation, 1, CorrectionMethod::GainAndField);
     verifier(c0.depth() == CV_16U && c0.channels() == canaux && c0.size() == jeu.tuiles[0].size(),
              "tuile corrigée en 16 bits, même taille et mêmes canaux (entrée 8 bits)");
     const cv::Point t = jeu.positions[1] - jeu.positions[0];
@@ -199,6 +216,7 @@ void testerCasLimites() {
     BrightnessEqualizerClass eg;
     const Jeu jeu = genererJeu(1, 3);
     std::vector<ReducedTile> reduites;
+    reduites.reserve(jeu.tuiles.size());
     for (const auto& t : jeu.tuiles) reduites.push_back(eg.reduceTile(t));
 
     // estimate() d'abord, puis le message : dans une même expression, l'ordre d'évaluation n'est pas garanti
@@ -213,6 +231,7 @@ void testerCasLimites() {
     // Tuile 5 retirée de toutes les paires : gain exactement 1, signalée
     auto paires = BrightnessEqualizerClass::buildPairsFromPositions(jeu.positions, jeu.voisins);
     std::vector<NeighbourPair> sans5;
+    sans5.reserve(paires.size() + 1);
     for (const auto& p : paires)
         if (p.tileIndexA != 5 && p.tileIndexB != 5) sans5.push_back(p);
     sans5.push_back({0, 1, {50000, 0}});   // paire sans recouvrement : ignorée, signalée
@@ -221,8 +240,12 @@ void testerCasLimites() {
              "tuile sans paire : gain 1, signalée dans isolatedTiles");
     verifier(r && r->emptyPairs == std::vector<int>{static_cast<int>(sans5.size()) - 1},
              "paire sans recouvrement : ignorée, signalée dans emptyPairs");
+    if (r.has_value()) {
+        EXPECT_TRUE(r.value().disconnectedComponents.empty());
+    }
 
     std::vector<NeighbourPair> disconnectedPairs;
+    disconnectedPairs.reserve(paires.size());
     for (const auto& pair : paires)
         if ((pair.tileIndexA < 3 && pair.tileIndexB < 3) || (pair.tileIndexA >= 3 && pair.tileIndexB >= 3))
             disconnectedPairs.push_back(pair);
@@ -230,12 +253,29 @@ void testerCasLimites() {
     verifier(disconnectedResult && disconnectedResult->disconnectedComponents.size() == 2,
              "groupes sans recouvrement : composantes distinctes signalées");
 
-    // Réduction depuis un niveau de pyramide : même résultat que depuis la pleine résolution
-    cv::Mat petite;
-    cv::resize(jeu.tuiles[1], petite, cv::Size(), 1.0 / 8, 1.0 / 8, cv::INTER_AREA);
-    const ReducedTile a = eg.reduceTile(jeu.tuiles[1]), b = eg.reduceTile(petite, jeu.tuiles[1].size());
-    double ecart = cv::norm(a.luminance, b.luminance, cv::NORM_INF);
-    verifier(a.luminance.size() == b.luminance.size() && ecart < 1e-3, format("réduction depuis un niveau 1/8 : écart max %.1e", ecart));
+    // La lecture par régions doit donner le même résultat qu'une image en mémoire.
+    const cv::Mat& source = jeu.tuiles[1];
+    BrightnessEqualizationNs::Parameters parameters;
+    int largestReadHeight = 0;
+
+    const ReducedTile direct =
+        PreparationClass::reduceTile(source, parameters);
+
+    const ReducedTile streamed = PreparationClass::reduceTile(
+        source.size(),
+        [&source, &largestReadHeight](const cv::Rect& region) -> cv::Mat {
+            largestReadHeight = std::max(largestReadHeight, region.height);
+            return source(region).clone();
+        },
+        parameters);
+
+    EXPECT_LT(largestReadHeight, source.rows);
+    ASSERT_EQ(direct.luminance.size(), streamed.luminance.size());
+    EXPECT_EQ(
+        cv::countNonZero(direct.validMask != streamed.validMask), 0);
+    EXPECT_LT(
+        cv::norm(direct.luminance, streamed.luminance, cv::NORM_INF),
+        1e-6);
 }
 
 // Les poids de la luminance ne sont pas symétriques : 0,299 pour le rouge, 0,114 pour le bleu. Un pixel rouge
@@ -259,4 +299,122 @@ TEST(BrightnessEqualization, TuilesEnNiveauxDeGris) { testerJeu("Tuiles en nivea
 TEST(BrightnessEqualization, TuilesCouleur) { testerJeu("Tuiles couleur RGB (8 et 16 bits)", 3); }
 TEST(BrightnessEqualization, CasLimites) { testerCasLimites(); }
 
+TEST(BrightnessEqualization, ExclutLesSaturationsAvantReductionEtFloutage) {
+    using BrightnessEqualizationNs::AlgorithmClass;
+    using BrightnessEqualizationNs::Parameters;
+
+    for (const int channelCount : {1, 3}) {
+        Parameters parameters;
+        parameters.effectiveBitDepth = 12;
+        parameters.borderMargin = 0;
+
+        const cv::Mat clean(
+            256, 256, CV_MAKETYPE(CV_16U, channelCount),
+            cv::Scalar::all(1024));
+
+        cv::Mat saturated = clean.clone();
+
+        // En couleur, seul le rouge sature : la luminance reste sous le seuil.
+        saturated.ptr<std::uint16_t>(32)[32 * channelCount] = 4095;
+
+        const ReducedTile cleanTile =
+            PreparationClass::reduceTile(clean, parameters);
+        const ReducedTile saturatedTile =
+            PreparationClass::reduceTile(saturated, parameters);
+
+        ASSERT_FALSE(saturatedTile.validMask.empty());
+        EXPECT_EQ(
+            saturatedTile.validMask.at<unsigned char>(4, 4), 0);
+
+        const NeighbourPair pair{ 0, 1, {0, 0} };
+        const auto cleanSamples = AlgorithmClass::collectSamples(
+            cleanTile, cleanTile, pair, parameters);
+        const auto saturatedSamples = AlgorithmClass::collectSamples(
+            saturatedTile, cleanTile, pair, parameters);
+
+        ASSERT_FALSE(saturatedSamples.logDifferences.empty());
+        EXPECT_LT(
+            saturatedSamples.logDifferences.size(),
+            cleanSamples.logDifferences.size());
+
+        // Le pixel saturé ne doit pas contaminer les voisins via le flou.
+        for (const float difference : saturatedSamples.logDifferences)
+            EXPECT_NEAR(difference, 0.0F, 1e-5F);
+    }
 }
+
+TEST(BrightnessEqualization, EchantillonnageProcheDuCalculExhaustif) {
+    using BrightnessEqualizationNs::Parameters;
+
+    for (const int channelCount : {1, 3}) {
+        const Jeu jeu = genererJeu(channelCount, 17);
+
+        Parameters sampledParameters;
+
+        // À 1/4, les recouvrements dépassent réellement 10 000 pixels.
+        sampledParameters.reductionFactor = 4;
+        BrightnessEqualizerClass sampledEqualizer(sampledParameters);
+
+        std::vector<ReducedTile> tiles;
+        tiles.reserve(jeu.tuiles.size());
+        for (const auto& tile : jeu.tuiles)
+            tiles.push_back(sampledEqualizer.reduceTile(tile));
+
+        const auto pairs = BrightnessEqualizerClass::buildPairsFromPositions(
+            jeu.positions, jeu.voisins);
+
+        const auto sampled = sampledEqualizer.estimate(tiles, pairs);
+        if (!sampled.has_value()) {
+            FAIL() << sampledEqualizer.getFailureReason();
+        }
+
+        Parameters exhaustiveParameters = sampledParameters;
+        exhaustiveParameters.maxSamplesPerPair = 0;
+        BrightnessEqualizerClass exhaustiveEqualizer(exhaustiveParameters);
+
+        const auto exhaustive = exhaustiveEqualizer.estimate(tiles, pairs);
+        if (!exhaustive.has_value()) {
+            FAIL() << exhaustiveEqualizer.getFailureReason();
+        }
+
+        const EqualizationResult sampledResult = sampled.value();
+        const EqualizationResult exhaustiveResult = exhaustive.value();
+
+        // Empêche un test qui comparerait deux calculs tous deux exhaustifs.
+        ASSERT_GT(
+            exhaustiveResult.sampleCount, sampledResult.sampleCount);
+        EXPECT_LE(
+            sampledResult.sampleCount,
+            pairs.size() * sampledParameters.maxSamplesPerPair);
+
+        ASSERT_EQ(
+            sampledResult.gainsA.size(), exhaustiveResult.gainsA.size());
+        ASSERT_EQ(
+            sampledResult.gainsB.size(), exhaustiveResult.gainsB.size());
+
+        for (std::size_t index = 0;
+            index < sampledResult.gainsA.size(); ++index) {
+            EXPECT_LT(
+                std::abs(sampledResult.gainsA[index] /
+                    exhaustiveResult.gainsA[index] - 1.0),
+                0.005);
+            EXPECT_LT(
+                std::abs(sampledResult.gainsB[index] /
+                    exhaustiveResult.gainsB[index] - 1.0),
+                0.005);
+        }
+
+        const auto repeated = sampledEqualizer.estimate(tiles, pairs);
+        if (!repeated.has_value()) {
+            FAIL() << sampledEqualizer.getFailureReason();
+        }
+
+        EXPECT_EQ(sampledResult.gainsA, repeated.value().gainsA);
+        EXPECT_EQ(sampledResult.gainsB, repeated.value().gainsB);
+        EXPECT_DOUBLE_EQ(
+            sampledResult.fieldStrength, repeated.value().fieldStrength);
+    }
+}
+
+}
+// NOLINTEND(readability-magic-numbers, readability-function-size)
