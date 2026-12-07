@@ -3,31 +3,49 @@
 
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 // Structures échangées entre les étapes de la corrélation de phase :
 // PreparationClass → AlgorithmClass → OutputClass (voir phase_correlation_matcher.cpp pour l'enchaînement).
 namespace PhaseCorrelationNs {
 
+    inline constexpr double DEFAULT_SMOOTHING_SIGMA = 3.0;
+    inline constexpr double DEFAULT_MINIMUM_PEAK_RATIO = 1.5;
+    inline constexpr double DEFAULT_LOCAL_SMOOTHING_SIGMA = 1.5;
+    inline constexpr double DEFAULT_MAXIMUM_LOCAL_DEVIATION = 3.0;
+    inline constexpr double DEFAULT_MINIMUM_POINT_SPACING = 16.0;
+    inline constexpr double DEFAULT_AUTOMATIC_RAIL_MARGIN_FRACTION = 0.05;
+    inline constexpr double DEFAULT_MINIMUM_VALID_FRACTION = 0.25;
+    inline constexpr int DEFAULT_MAXIMUM_POINT_COUNT = 10;
+    inline constexpr int DEFAULT_PATCH_SIZE = 64;
+    inline constexpr int DEFAULT_UPSAMPLING_FACTOR = 100;
+
     // Réglages de l'algorithme, remplis par l'appelant (vérifiés par PreparationClass::validateParameters).
     // Entre parenthèses : nom du paramètre dans le step phase-correlation.
     struct Parameters {
-        double smoothingSigma = 3.0;          // (lissage) sigma (px) du flou gaussien de la surface de corrélation globale
-        double minimumPeakRatio = 1.5;        // (seuilRapport) rapport minimal pic / second pic pour accepter une mesure
-        double localSmoothingSigma = 1.5;     // (lissageLocal) sigma (px) du flou gaussien des surfaces locales
-        double maximumLocalDeviation = 3.0;   // (ecartMax) écart maximal (px) entre la translation locale et la globale
-        double minimumPointSpacing = 16.0;    // (espacementMin) distance minimale (px) entre deux points
+        double smoothingSigma = DEFAULT_SMOOTHING_SIGMA;    // (lissage) sigma (px) du flou gaussien de la surface de corrélation globale
+        double minimumPeakRatio = DEFAULT_MINIMUM_PEAK_RATIO;   // (seuilRapport) rapport minimal pic / second pic pour accepter une mesure
+        double localSmoothingSigma = DEFAULT_LOCAL_SMOOTHING_SIGMA;   // (lissageLocal) sigma (px) du flou gaussien des surfaces locales
+        double maximumLocalDeviation = DEFAULT_MAXIMUM_LOCAL_DEVIATION;   // (ecartMax) écart maximal (px) entre la translation locale et la globale
+        double minimumPointSpacing = DEFAULT_MINIMUM_POINT_SPACING;    // (espacementMin) distance minimale (px) entre deux points
         double railMargin = 0.0;              // (marge) écart maximal (px) entre la translation globale et le recouvrement
                                               // nominal (incertitude du rail, première passe) ; 0 = automatique
                                               // (voir computeRailMargin dans preparation.cpp)
-        double automaticRailMarginFraction = 0.05;   // (pas de paramètre) marge automatique (railMargin = 0) : part de la
+        double automaticRailMarginFraction = DEFAULT_AUTOMATIC_RAIL_MARGIN_FRACTION;   // (pas de paramètre) marge automatique (railMargin = 0) : part de la
                                                      // tuile dans le sens du déplacement, dans ]0, 0,5] ; 0,10 pour le
                                                      // step overlap-estimation
-        double minimumValidFraction = 0.25;   // (fractionValideMin) part minimale de pixels exploitables, communs aux deux bandes
-        int maximumPointCount = 10;           // (nbPoints) nombre maximal de points renvoyés (0 = translation seule)
-        int patchSize = 64;                   // (fenetre) côté (px) des patchs de corrélation locale
-        int upsamplingFactor = 100;           // (facteurDft) précision du sous-pixel : 1/upsamplingFactor px
+        double minimumValidFraction = DEFAULT_MINIMUM_VALID_FRACTION;   // (fractionValideMin) part minimale de pixels exploitables, communs aux deux bandes
+        int maximumPointCount = DEFAULT_MAXIMUM_POINT_COUNT;   // (nbPoints) nombre maximal de points renvoyés (0 = translation seule)
+        int patchSize = DEFAULT_PATCH_SIZE;    // (fenetre) côté (px) des patchs de corrélation locale
+        int upsamplingFactor = DEFAULT_UPSAMPLING_FACTOR;   // (facteurDft) précision du sous-pixel : 1/upsamplingFactor px
                                               // (1 = au pixel, sans raffinement)
+    };
+
+    // Place de deux régions lues dans leurs tuiles d'origine (de même taille).
+    struct RegionGeometry {
+        cv::Size tileSize;             // taille des tuiles d'origine
+        cv::Point originA, originB;    // coin de chaque région dans sa tuile
     };
 
     // Paire (ou régions de paire) ramenée au cas « B en bas ou à droite de A ».
@@ -38,6 +56,9 @@ namespace PhaseCorrelationNs {
         cv::Point originA, originB;            // origine de chaque région dans sa tuile d'origine
         DataNs::Direction direction;          // Bottom ou Right
         bool isSwapped;                       // true si A et B ont été échangées (B était en haut ou à gauche)
+        bool isOutsideMaskComplete;           // false si une zone noire touche un bord de découpe d'une région : elle
+                                              // peut rejoindre un bord réel de la tuile hors de la lecture, et seule
+                                              // la tuile entière dit alors si elle est hors de l'œuvre
     };
 
     // Rectangles pleine tuile à lire et bandes nominales à corréler, plus le repère nominal de la translation.

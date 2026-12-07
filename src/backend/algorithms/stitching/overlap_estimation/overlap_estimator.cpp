@@ -4,10 +4,16 @@
 #include "algorithms/stitching/phase_correlation/algorithm.h"
 #include "algorithms/stitching/phase_correlation/output.h"
 #include "algorithms/stitching/phase_correlation/preparation.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
+#include "core/data/algorithm_types.h"
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <utility>
+
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace OverlapEstimationNs {
 
@@ -38,6 +44,15 @@ namespace OverlapEstimationNs {
             return overlapEstimate;
         }
 
+        // Bandes nominales dans le repère des régions lues, A et B échangées comme dans la paire orientée.
+        PhaseCorrelationNs::NominalBandRects orientRectangles(const PhaseCorrelationNs::OrientedPair& pair,
+                                                              const PhaseCorrelationNs::NominalBandRects& rectangles) {
+            cv::Rect stripA = rectangles.stripA - rectangles.readA.tl();
+            cv::Rect stripB = rectangles.stripB - rectangles.readB.tl();
+            if (pair.isSwapped) std::swap(stripA, stripB);
+            return {rectangles.readA, rectangles.readB, stripA, stripB, stripA.tl() - stripB.tl()};
+        }
+
     }
 
     OverlapEstimatorClass::OverlapEstimatorClass(const PhaseCorrelationNs::Parameters& initialParameters)
@@ -52,48 +67,19 @@ namespace OverlapEstimationNs {
                                                                            const DataNs::PairContext& context) {
         failureReason.clear();
         outOfMarginPeak.reset();
+        isFullTileReadRequired = false;
         const auto pair = PreparationClass::orientPair(imageA, imageB, context);
         if (!pair) {
             failureReason = OutputClass::describePairFailure(imageA, imageB, context);
             return std::nullopt;
         }
         const auto strips = PreparationClass::extractNominalStrips(*pair, context.overlapFraction, parameters);
-        if (!strips) {
-            failureReason = OutputClass::describeStripsFailure(context, parameters);
-            return std::nullopt;
-        }
-        const auto measurement = AlgorithmClass::measureGlobalTranslation(*strips, parameters);
-        if (!measurement) {
-            const auto diagnostic = AlgorithmClass::diagnoseGlobalTranslation(*strips, parameters);
-            failureReason = OutputClass::describeGlobalFailure(diagnostic, *pair, *strips, context, parameters);
-            outOfMarginPeak = OutputClass::findOutOfMarginPeak(diagnostic, *pair, *strips, parameters);
-            return std::nullopt;
-        }
-        return toTileFrame(*pair, *measurement);
+        return estimatePreparedPair(*pair, strips, context);
     }
 
-    std::optional<DataNs::OverlapEstimate> OverlapEstimatorClass::estimateBands(
-        const cv::Mat& bandA, const cv::Mat& bandB, const DataNs::PairContext& context, cv::Size tileSize,
-        const PhaseCorrelationNs::NominalBandRects& rectangles) {
-        failureReason.clear();
-        outOfMarginPeak.reset();
-
-        const auto pair = PreparationClass::orientPair(bandA, bandB, context, tileSize,
-                                                       rectangles.readA.tl(), rectangles.readB.tl());
-        if (!pair) {
-            failureReason = OutputClass::describePairFailure(bandA, bandB, context);
-            return std::nullopt;
-        }
-
-        cv::Rect stripA = rectangles.stripA - rectangles.readA.tl();
-        cv::Rect stripB = rectangles.stripB - rectangles.readB.tl();
-        cv::Point origin = stripA.tl() - stripB.tl();
-        if (pair->isSwapped) {
-            std::swap(stripA, stripB);
-            origin = -origin;
-        }
-
-        const auto strips = PreparationClass::extractNominalStrips(*pair, stripA, stripB, origin, parameters);
+    std::optional<DataNs::OverlapEstimate> OverlapEstimatorClass::estimatePreparedPair(
+        const PhaseCorrelationNs::OrientedPair& pair, const std::optional<PhaseCorrelationNs::Strips>& strips,
+        const DataNs::PairContext& context) {
         if (!strips) {
             failureReason = OutputClass::describeStripsFailure(context, parameters);
             return std::nullopt;
@@ -101,11 +87,34 @@ namespace OverlapEstimationNs {
         const auto measurement = AlgorithmClass::measureGlobalTranslation(*strips, parameters);
         if (!measurement) {
             const auto diagnostic = AlgorithmClass::diagnoseGlobalTranslation(*strips, parameters);
-            failureReason = OutputClass::describeGlobalFailure(diagnostic, *pair, *strips, context, parameters);
-            outOfMarginPeak = OutputClass::findOutOfMarginPeak(diagnostic, *pair, *strips, parameters);
+            failureReason = OutputClass::describeGlobalFailure({diagnostic, pair, *strips}, context, parameters);
+            outOfMarginPeak = OutputClass::findOutOfMarginPeak(diagnostic, pair, *strips, parameters);
             return std::nullopt;
         }
-        return toTileFrame(*pair, *measurement);
+        return toTileFrame(pair, *measurement);
+    }
+
+    std::optional<DataNs::OverlapEstimate> OverlapEstimatorClass::estimateBands(const TileBands& bands,
+                                                                                const DataNs::PairContext& context) {
+        failureReason.clear();
+        outOfMarginPeak.reset();
+        isFullTileReadRequired = false;
+
+        const PhaseCorrelationNs::NominalBandRects& rectangles = bands.rectangles;
+        const auto pair = PreparationClass::orientPair(bands.bandA, bands.bandB, context,
+                                                       {bands.tileSize, rectangles.readA.tl(), rectangles.readB.tl()});
+        if (!pair) {
+            failureReason = OutputClass::describePairFailure(bands.bandA, bands.bandB, context);
+            return std::nullopt;
+        }
+        if (!pair->isOutsideMaskComplete) {
+            isFullTileReadRequired = true;
+            failureReason = "black area on a cut edge of the overlap bands: the full tiles are needed to tell "
+                            "whether it is outside the artwork";
+            return std::nullopt;
+        }
+        const auto strips = PreparationClass::extractNominalStrips(*pair, orientRectangles(*pair, rectangles), parameters);
+        return estimatePreparedPair(*pair, strips, context);
     }
 
     std::pair<cv::Rect, cv::Rect> OverlapEstimatorClass::computeCommonAreas(cv::Size sizeA, cv::Size sizeB,

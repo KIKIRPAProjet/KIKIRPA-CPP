@@ -1,10 +1,12 @@
 // tests/steps/test_overlap_estimation_step.cpp
 // Tests unitaires pour OverlapEstimationStepClass (steps/overlap_estimation_step.h).
 // GoogleTest, ctest -L unit : sans DataStore, paramètres invalides, paires horizontale et verticale,
-// grille 2×2, paire sans recouvrement estimable.
+// grille 2×2, paire sans recouvrement estimable, lecture des seules bandes de recouvrement (même résultat que sur les
+// tuiles entières, masque extérieur, paires de géométrie incompatible).
 
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/preparation.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/data/tile.h"
@@ -22,7 +24,6 @@
 #include <opencv2/imgproc.hpp>
 
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -37,6 +38,16 @@ namespace {
 // Constantes du banc de test
 constexpr int TILE_WIDTH  = 384;
 constexpr int TILE_SHIFT  = 307;   // 384 × (1 − 0.2) = 307 px → recouvrement nominal 20 %
+constexpr int MASK_TEST_TILE_SIDE = 64;
+constexpr int MASK_TEST_BACKGROUND_VALUE = 100;
+constexpr int MASK_TEST_EDGE_X = 16;
+constexpr int MASK_TEST_EDGE_Y = 10;
+constexpr int MASK_TEST_EDGE_HEIGHT = 10;
+constexpr int MASK_TEST_INTERIOR_X = 32;
+constexpr int MASK_TEST_INTERIOR_Y = 50;
+constexpr int MASK_TEST_INTERIOR_WIDTH = 5;
+constexpr int MASK_TEST_INTERIOR_HEIGHT = 14;
+constexpr unsigned char MASK_OUTSIDE_VALUE = 255;
 constexpr int TEXTURE_SIZE = TILE_SHIFT + TILE_WIDTH;
 constexpr int TEXTURE_SEED = 42;
 constexpr int TEXTURE_MIN = 20;
@@ -45,6 +56,12 @@ constexpr double TEXTURE_SIGMA = 1.0;
 constexpr double DEPTH_SCALE = 257.0;
 constexpr float TEST_OVERLAP = 0.2f;
 constexpr float TRANSLATION_TOLERANCE = 2.f;
+constexpr double FULL_TILE_TOLERANCE = 0.1;   // px : lecture des bandes et des tuiles entières doivent s'accorder
+constexpr int BLACK_BAR_Y = 100;              // zone noire reliée au bord gauche de A, jusque dans sa bande nominale
+constexpr int BLACK_BAR_HEIGHT = 10;
+constexpr int BLACK_BAR_END_X = 340;
+constexpr int SHORT_TILE_HEIGHT = 300;        // tuile moins haute que ses voisines
+constexpr float EMPTY_BAND_OVERLAP = 0.001f;
 constexpr int TILE_ID_A = 1;
 constexpr int TILE_ID_B = 2;
 constexpr int TILE_ID_C = 3;
@@ -75,16 +92,35 @@ cv::Mat makeTexture(int depth = CV_8U) {
     return source;
 }
 
-// Enregistre une tuile découpée dans source à la cellule (col, row), et renvoie son handle.
-std::shared_ptr<DataNs::TileClass> saveTile(const Directory& dir, const cv::Mat& source,
-                                             cv::Point cell, int tileId) {
+// Enregistre `image` (et son cache pyramidal) sous le nom de la cellule (col, row), et renvoie son handle.
+std::shared_ptr<DataNs::TileClass> saveImage(const Directory& dir, const cv::Mat& image, cv::Point cell, int tileId) {
     const auto file = dir.path / ("img_C" + std::to_string(cell.x) + "_R" + std::to_string(cell.y) + ".tif");
-    const cv::Mat image = source(cv::Rect(cell.x * TILE_SHIFT, cell.y * TILE_SHIFT, TILE_WIDTH, TILE_WIDTH)).clone();
     require(cv::imwrite(file.string(), image), "write tile fixture");
     const auto pyramid = dir.path / ("cache_" + file.filename().string());
     std::string errorMessage;
     require(IONs::createPyramidalTiledTiff(image, pyramid, errorMessage), "write tile cache: " + errorMessage);
     return std::make_shared<DataNs::TileClass>(tileId, file, pyramid, image.cols, image.rows, image.type());
+}
+
+// Enregistre une tuile découpée dans source à la cellule (col, row), et renvoie son handle.
+std::shared_ptr<DataNs::TileClass> saveTile(const Directory& dir, const cv::Mat& source,
+                                             cv::Point cell, int tileId) {
+    const cv::Mat image = source(cv::Rect(cell.x * TILE_SHIFT, cell.y * TILE_SHIFT, TILE_WIDTH, TILE_WIDTH)).clone();
+    return saveImage(dir, image, cell, tileId);
+}
+
+// Translation de B dans A mesurée sur les tuiles entières, comme avant la lecture ciblée des bandes.
+std::optional<cv::Point2d> estimateOnFullTiles(const cv::Mat& imageA, const cv::Mat& imageB,
+                                               DataNs::Direction direction) {
+    PhaseCorrelationNs::Parameters parameters;
+    parameters.automaticRailMarginFraction = StepsNs::OVERLAP_ESTIMATION_MARGIN_FRACTION;
+    OverlapEstimationNs::OverlapEstimatorClass estimator(parameters);
+    const auto estimate = estimator.estimate(imageA, imageB, {direction, TEST_OVERLAP, std::nullopt});
+    if (!estimate.has_value()) {
+        ADD_FAILURE() << estimator.getFailureReason();
+        return std::nullopt;
+    }
+    return estimate->translationBInA;
 }
 
 StepsNs::OverlapEstimationInput defaultParameters() {
@@ -150,16 +186,12 @@ TEST(OverlapEstimationStepTest, ProducesOneEstimateForHorizontalPair) {
     // La translation estimée doit être cohérente avec TILE_SHIFT.
     EXPECT_NEAR(estimates[0].estimate.translationBInA.x,
                 static_cast<double>(TILE_SHIFT), static_cast<double>(TRANSLATION_TOLERANCE));
-    PhaseCorrelationNs::Parameters parameters;
-    parameters.automaticRailMarginFraction = StepsNs::OVERLAP_ESTIMATION_MARGIN_FRACTION;
-    OverlapEstimationNs::OverlapEstimatorClass fullTileEstimator(parameters);
-    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
-    const cv::Mat imageB = source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_WIDTH));
-    const auto fullTileEstimate = fullTileEstimator.estimate(
-        imageA, imageB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt});
-    ASSERT_TRUE(fullTileEstimate) << fullTileEstimator.getFailureReason();
-    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileEstimate->translationBInA.x, 0.1);
-    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileEstimate->translationBInA.y, 0.1);
+    const auto fullTileTranslation = estimateOnFullTiles(source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)),
+                                                         source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_WIDTH)),
+                                                         DataNs::Direction::Right);
+    if (!fullTileTranslation.has_value()) return;
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileTranslation->x, FULL_TILE_TOLERANCE);
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileTranslation->y, FULL_TILE_TOLERANCE);
     // Le step doit écrire la clé dans le DataStore.
     EXPECT_EQ(step.getResult().at("pairs").get<std::size_t>(), 1u);
     const auto& stored = data.get<DataNs::OverlapEstimates>("overlapEstimates");
@@ -187,32 +219,183 @@ TEST(OverlapEstimationStepTest, ProducesOneEstimateForVerticalPair) {
     EXPECT_EQ(estimates[0].direction, DataNs::Direction::Bottom);
     EXPECT_NEAR(estimates[0].estimate.translationBInA.y,
                 static_cast<double>(TILE_SHIFT), static_cast<double>(TRANSLATION_TOLERANCE));
+    const auto fullTileTranslation = estimateOnFullTiles(source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)),
+                                                         source(cv::Rect(0, TILE_SHIFT, TILE_WIDTH, TILE_WIDTH)),
+                                                         DataNs::Direction::Bottom);
+    if (!fullTileTranslation.has_value()) return;
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileTranslation->x, FULL_TILE_TOLERANCE);
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileTranslation->y, FULL_TILE_TOLERANCE);
+}
+
+// Une zone noire reliée au bord gauche de A traverse le bord de découpe de la bande lue : seule la tuile entière
+// montre qu'elle est hors de l'œuvre. Le step doit alors mesurer sur les tuiles entières, comme avant.
+TEST(OverlapEstimationStepTest, MatchesFullTilesWhenABlackAreaCrossesTheBandCutEdge) {
+    Directory dir;
+    cv::Mat source = makeTexture();
+    source(cv::Rect(0, BLACK_BAR_Y, BLACK_BAR_END_X, BLACK_BAR_HEIGHT)).setTo(cv::Scalar(0));
+    auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
+    auto tileB = saveTile(dir, source, {1, 0}, TILE_ID_B);
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    StepsNs::OverlapEstimationStepClass step(defaultParameters());
+    step.setDataStore(data);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const auto& estimates = step.getOutput().value;
+    ASSERT_EQ(estimates.size(), 1u);
+    const auto fullTileTranslation = estimateOnFullTiles(source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)),
+                                                         source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_WIDTH)),
+                                                         DataNs::Direction::Right);
+    if (!fullTileTranslation.has_value()) return;
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileTranslation->x, FULL_TILE_TOLERANCE);
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileTranslation->y, FULL_TILE_TOLERANCE);
+}
+
+// Ce sur quoi le step s'appuie : estimateBands() refuse les bandes dont le masque extérieur est incomplet et demande
+// les tuiles entières, sur lesquelles estimate() mesure normalement.
+TEST(OverlapEstimationBandPreparationTest, EstimateBandsAsksForFullTilesWhenABlackAreaCrossesTheCutEdge) {
+    cv::Mat source = makeTexture();
+    source(cv::Rect(0, BLACK_BAR_Y, BLACK_BAR_END_X, BLACK_BAR_HEIGHT)).setTo(cv::Scalar(0));
+    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
+    const cv::Mat imageB = source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_WIDTH));
+    const cv::Size tileSize(TILE_WIDTH, TILE_WIDTH);
     PhaseCorrelationNs::Parameters parameters;
     parameters.automaticRailMarginFraction = StepsNs::OVERLAP_ESTIMATION_MARGIN_FRACTION;
-    OverlapEstimationNs::OverlapEstimatorClass fullTileEstimator(parameters);
-    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
-    const cv::Mat imageB = source(cv::Rect(0, TILE_SHIFT, TILE_WIDTH, TILE_WIDTH));
-    const auto fullTileEstimate = fullTileEstimator.estimate(
-        imageA, imageB, {DataNs::Direction::Bottom, TEST_OVERLAP, std::nullopt});
-    ASSERT_TRUE(fullTileEstimate) << fullTileEstimator.getFailureReason();
-    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileEstimate->translationBInA.x, 0.1);
-    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileEstimate->translationBInA.y, 0.1);
+    const double margin =
+        PhaseCorrelationNs::PreparationClass::computeRailMargin(tileSize, DataNs::Direction::Right, parameters);
+    const auto rectangles = PhaseCorrelationNs::PreparationClass::nominalBandRects(DataNs::Direction::Right, tileSize,
+                                                                                   TEST_OVERLAP, margin);
+    const DataNs::PairContext context{DataNs::Direction::Right, TEST_OVERLAP, std::nullopt};
+    OverlapEstimationNs::OverlapEstimatorClass estimator(parameters);
+
+    EXPECT_FALSE(estimator.estimateBands({imageA(rectangles.readA), imageB(rectangles.readB), tileSize, rectangles},
+                                         context).has_value());
+    EXPECT_TRUE(estimator.requiresFullTiles());
+    EXPECT_TRUE(estimator.estimate(imageA, imageB, context).has_value()) << estimator.getFailureReason();
+    EXPECT_FALSE(estimator.requiresFullTiles());
+}
+
+// Deux tuiles voisines de tailles différentes : seule leur paire échoue, les autres estimations sont publiées.
+TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenNeighbouringTilesHaveDifferentSizes) {
+    Directory dir;
+    const auto source = makeTexture();
+    auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
+    auto tileB = saveTile(dir, source, {1, 0}, TILE_ID_B);
+    auto tileC = saveImage(dir, source(cv::Rect(0, TILE_SHIFT, TILE_WIDTH, SHORT_TILE_HEIGHT)).clone(), {0, 1},
+                           TILE_ID_C);
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, tileC.get());
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+    tileC->setNeighbours(nullptr, nullptr, tileA.get(), nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB, tileC});
+    StepsNs::OverlapEstimationStepClass step(defaultParameters());
+    step.setDataStore(data);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    ASSERT_EQ(step.getOutput().value.size(), 1u);
+    EXPECT_EQ(step.getOutput().value[0].tileIdB, TILE_ID_B);
+    const auto result = step.getResult();
+    const auto& failures = result.at("failures");
+    ASSERT_EQ(failures.size(), 1u) << result.dump();
+    EXPECT_EQ(failures[0].at("idB").get<int>(), TILE_ID_C);
+    EXPECT_NE(failures[0].at("reason").get<std::string>().find("different sizes"), std::string::npos);
+    EXPECT_EQ(data.get<DataNs::OverlapEstimates>("overlapEstimates").size(), 1u);
+}
+
+// Un recouvrement horizontal trop petit pour donner une bande d'un pixel : les paires horizontales échouent seules,
+// les paires verticales sont publiées.
+TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenANominalBandIsEmpty) {
+    Directory dir;
+    const auto source = makeTexture();
+    auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
+    auto tileB = saveTile(dir, source, {1, 0}, TILE_ID_B);
+    auto tileC = saveTile(dir, source, {0, 1}, TILE_ID_C);
+    auto tileD = saveTile(dir, source, {1, 1}, TILE_ID_D);
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, tileC.get());
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, tileD.get());
+    tileC->setNeighbours(nullptr, tileD.get(), tileA.get(), nullptr);
+    tileD->setNeighbours(tileC.get(), nullptr, tileB.get(), nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB, tileC, tileD});
+    StepsNs::OverlapEstimationInput input = defaultParameters();
+    input.overlap = EMPTY_BAND_OVERLAP;     // 384 × 0,001 < 1 px
+    input.verticalOverlap = TEST_OVERLAP;
+    StepsNs::OverlapEstimationStepClass step(input);
+    step.setDataStore(data);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const auto& estimates = step.getOutput().value;
+    ASSERT_EQ(estimates.size(), 2u);
+    for (const auto& estimate : estimates) EXPECT_EQ(estimate.direction, DataNs::Direction::Bottom);
+    EXPECT_EQ(step.getResult().at("failures").size(), 2u);
+}
+
+// Région lue à partir de la colonne MASK_TEST_EDGE_X : son bord gauche est un bord de découpe.
+std::optional<PhaseCorrelationNs::OrientedPair> orientCutRegions(const cv::Mat& tileA, const cv::Mat& tileB) {
+    const cv::Size tileSize = tileA.size();
+    return PhaseCorrelationNs::PreparationClass::orientPair(
+        tileA(cv::Rect(MASK_TEST_EDGE_X, 0, MASK_TEST_TILE_SIDE / 2, MASK_TEST_TILE_SIDE)),
+        tileB(cv::Rect(0, 0, MASK_TEST_TILE_SIDE / 2, MASK_TEST_TILE_SIDE)),
+        {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, {tileSize, {MASK_TEST_EDGE_X, 0}, {0, 0}});
+}
+
+// Une zone noire reliée au bord gauche de la tuile seulement hors de la région lue : le masque de la région ne peut
+// pas le savoir, et doit le signaler.
+TEST(OverlapEstimationBandPreparationTest, FlagsBlackAreasReachingATileEdgeOutsideTheRead) {
+    const cv::Size tileSize(MASK_TEST_TILE_SIDE, MASK_TEST_TILE_SIDE);
+    cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    const cv::Mat tileB(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    tileA(cv::Rect(0, MASK_TEST_INTERIOR_Y, MASK_TEST_INTERIOR_X, MASK_TEST_EDGE_HEIGHT)).setTo(cv::Scalar(0));
+
+    const auto pair = orientCutRegions(tileA, tileB);
+    if (!pair.has_value()) {
+        ADD_FAILURE() << "expected valid oriented pair";
+        return;
+    }
+    EXPECT_FALSE(pair->isOutsideMaskComplete);
+}
+
+// Une zone noire qui touche le bord haut de la tuile dans la région lue : le masque de la région est complet.
+TEST(OverlapEstimationBandPreparationTest, MasksBlackAreasReachingATileEdgeInsideTheRead) {
+    const cv::Size tileSize(MASK_TEST_TILE_SIDE, MASK_TEST_TILE_SIDE);
+    cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    const cv::Mat tileB(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    tileA(cv::Rect(MASK_TEST_INTERIOR_X, 0, MASK_TEST_INTERIOR_WIDTH, MASK_TEST_EDGE_HEIGHT)).setTo(cv::Scalar(0));
+
+    const auto pair = orientCutRegions(tileA, tileB);
+    if (!pair.has_value()) {
+        ADD_FAILURE() << "expected valid oriented pair";
+        return;
+    }
+    EXPECT_TRUE(pair->isOutsideMaskComplete);
+    EXPECT_EQ(pair->outsideMaskA.at<uchar>(0, MASK_TEST_INTERIOR_X - MASK_TEST_EDGE_X), MASK_OUTSIDE_VALUE);
 }
 
 TEST(OverlapEstimationBandPreparationTest, IgnoresArtificialReadEdgesWhenMaskingOutsidePixels) {
-    const cv::Size tileSize(64, 64);
-    cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(100));
-    cv::Mat tileB(tileSize, CV_8UC1, cv::Scalar(100));
-    cv::rectangle(tileA, cv::Rect(16, 10, 1, 10), cv::Scalar(0), cv::FILLED);
-    cv::rectangle(tileA, cv::Rect(32, 50, 5, 14), cv::Scalar(0), cv::FILLED);
+    const cv::Size tileSize(MASK_TEST_TILE_SIDE, MASK_TEST_TILE_SIDE);
+    cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    cv::Mat tileB(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    cv::rectangle(tileA, cv::Rect(MASK_TEST_EDGE_X, MASK_TEST_EDGE_Y, 1, MASK_TEST_EDGE_HEIGHT), cv::Scalar(0), cv::FILLED);
+    cv::rectangle(tileA, cv::Rect(MASK_TEST_INTERIOR_X, MASK_TEST_INTERIOR_Y, MASK_TEST_INTERIOR_WIDTH,
+                                  MASK_TEST_INTERIOR_HEIGHT),
+                  cv::Scalar(0), cv::FILLED);
 
-    const auto pair = PhaseCorrelationNs::PreparationClass::orientPair(
-        tileA(cv::Rect(16, 0, 32, 64)), tileB(cv::Rect(0, 0, 32, 64)),
-        {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, tileSize, {16, 0}, {0, 0});
+    const auto pair = orientCutRegions(tileA, tileB);
 
-    ASSERT_TRUE(pair);
-    EXPECT_EQ(pair->outsideMaskA.at<uchar>(10, 0), 0);
-    EXPECT_EQ(pair->outsideMaskA.at<uchar>(50, 16), 255);
+    if (!pair.has_value()) {
+        ADD_FAILURE() << "expected valid oriented pair";
+        return;
+    }
+    EXPECT_EQ(pair->outsideMaskA.at<uchar>(MASK_TEST_EDGE_Y, 0), 0);
+    // Ce trait noir est sur le bord de découpe : la région seule ne dit pas s'il rejoint un bord réel de la tuile.
+    EXPECT_FALSE(pair->isOutsideMaskComplete);
+    EXPECT_EQ(pair->outsideMaskA.at<uchar>(MASK_TEST_INTERIOR_Y, MASK_TEST_INTERIOR_X - MASK_TEST_EDGE_X),
+              MASK_OUTSIDE_VALUE);
 }
 
 // Grille 2×2 : quatre paires voisines (deux à droite, deux en dessous), toutes doivent être estimées.

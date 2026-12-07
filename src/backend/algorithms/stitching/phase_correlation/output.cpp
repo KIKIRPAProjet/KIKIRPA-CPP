@@ -1,10 +1,19 @@
 // src/backend/algorithms/stitching/phase_correlation/output.cpp
 #include "algorithms/stitching/phase_correlation/output.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
+#include "core/data/algorithm_types.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
+
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace PhaseCorrelationNs {
 
@@ -13,11 +22,13 @@ namespace PhaseCorrelationNs {
     namespace {
 
         constexpr double SAFETY_MARGIN = 10.0;   // px ajoutés à la marge conseillée (pic diagnostiqué au pixel près)
+        constexpr std::size_t NUMBER_FORMAT_BUFFER_SIZE = 64;
+        constexpr double PERCENTAGE_MULTIPLIER = 100.0;
 
         // Nombre écrit avec `decimalCount` chiffres après la virgule.
         std::string formatNumber(double value, int decimalCount) {
-            char buffer[64];
-            std::snprintf(buffer, sizeof buffer, "%.*f", decimalCount, value);
+            char buffer[NUMBER_FORMAT_BUFFER_SIZE];
+            std::snprintf(buffer, sizeof(buffer), "%.*f", decimalCount, value);
             return buffer;
         }
 
@@ -37,6 +48,13 @@ namespace PhaseCorrelationNs {
             return {pointInA, pointInB};
         }
 
+        void appendCorrespondence(DataNs::Matches& matches, const Correspondence& correspondence, cv::Point originInA) {
+            const auto [pointInA, pointInB] = toTileCoordinates(correspondence, originInA);
+            matches.pointsInA.push_back(pointInA);
+            matches.pointsInB.push_back(pointInB);
+            matches.confidenceScores.push_back(correspondence.confidence);
+        }
+
         // A et B avaient été échangées : on inverse la translation et on échange pointsInA / pointsInB.
         void undoOrientation(DataNs::Matches& matches) {
             matches.translationX = -matches.translationX;
@@ -46,6 +64,7 @@ namespace PhaseCorrelationNs {
 
     }
 
+    // NOLINTNEXTLINE(readability-function-size) : signature publique appelée par PhaseCorrelationMatcherClass
     DataNs::Matches OutputClass::buildMatches(const OrientedPair& pair, const Measurement& measurement, cv::Point originInA,
                                               std::vector<Correspondence> points, int maximumPointCount) {
         DataNs::Matches matches;
@@ -56,12 +75,7 @@ namespace PhaseCorrelationNs {
         matches.pointsInA.reserve(points.size());
         matches.pointsInB.reserve(points.size());
         matches.confidenceScores.reserve(points.size());
-        for (const Correspondence& correspondence : points) {
-            const auto [pointInA, pointInB] = toTileCoordinates(correspondence, originInA);
-            matches.pointsInA.push_back(pointInA);
-            matches.pointsInB.push_back(pointInB);
-            matches.confidenceScores.push_back(correspondence.confidence);
-        }
+        for (const Correspondence& correspondence : points) appendCorrespondence(matches, correspondence, originInA);
 
         if (pair.isSwapped) undoOrientation(matches);
         return matches;
@@ -79,41 +93,71 @@ namespace PhaseCorrelationNs {
     }
 
     std::string OutputClass::describeStripsFailure(const DataNs::PairContext& context, const Parameters& parameters) {
-        return "not enough common content in the nominal overlap strips (" + formatNumber(context.overlapFraction * 100, 0) +
-               " %): less than " + formatNumber(parameters.minimumValidFraction * 100, 0) + " % of usable pixels (black "
+        return "not enough common content in the nominal overlap strips (" +
+               formatNumber(context.overlapFraction * PERCENTAGE_MULTIPLIER, 0) +
+               " %): less than " + formatNumber(parameters.minimumValidFraction * PERCENTAGE_MULTIPLIER, 0) + " % of usable pixels (black "
                "background, saturated reflections, uniform area) or common area too small. Also check the nominal overlap "
                "and the direction";
     }
 
-    std::string OutputClass::describeGlobalFailure(const Diagnostic& diagnostic, const OrientedPair& pair, const Strips& strips,
+    namespace {
+
+        struct FailureDescriptionContext {
+            const Diagnostic& diagnostic;
+            const OrientedPair& pair;
+            const Strips& strips;
+            const DataNs::PairContext& pairContext;
+            const Parameters& parameters;
+        };
+
+        std::string describeOutOfMarginFailure(const FailureDescriptionContext& context, double alongShift,
+                                               double acrossShift) {
+            const Diagnostic& diagnostic = context.diagnostic;
+            const std::string offsetText =
+                "the best peak is " + formatNumber(std::abs(alongShift), 0) + " px from the nominal overlap along the "
+                "motion and " + formatNumber(std::abs(acrossShift), 0) + " px across, beyond the rail margin (±" +
+                formatNumber(context.strips.searchMargin, 0) + " px)";
+            const std::string marginRatioText =
+                "peak / second peak ratio " + formatNumber(diagnostic.peakRatioInMargin, 2) + " < threshold " +
+                formatNumber(context.parameters.minimumPeakRatio, 2);
+            if (diagnostic.unconstrainedPeakRatio < context.parameters.minimumPeakRatio)
+                return "ambiguous correlation peak (" + marginRatioText + "); " + offsetText +
+                       ", but it is ambiguous too (ratio " + formatNumber(diagnostic.unconstrainedPeakRatio, 2) +
+                       "): weakly textured area, repetitive pattern or very wrong nominal overlap";
+
+            const auto actualOverlap =
+                OutputClass::findOutOfMarginPeak(diagnostic, context.pair, context.strips, context.parameters);
+            if (actualOverlap.has_value())
+                return "translation outside the rail margin: " + offsetText + " (ratio " +
+                       formatNumber(diagnostic.unconstrainedPeakRatio, 2) +
+                       "). Increase the rail margin (Parameters::railMargin, 'marge' in the step, >= " +
+                       formatNumber(std::ceil(std::max(std::abs(alongShift), std::abs(acrossShift)) + SAFETY_MARGIN), 0) +
+                       " px) or give the actual overlap (about " +
+                       formatNumber(actualOverlap->overlapFraction * PERCENTAGE_MULTIPLIER, 0) +
+                       " % instead of " +
+                       formatNumber(context.pairContext.overlapFraction * PERCENTAGE_MULTIPLIER, 0) +
+                       " %). To check: on a repetitive pattern, this peak may be wrong";
+            return "translation outside the rail margin: " + offsetText + " (ratio " +
+                   formatNumber(diagnostic.unconstrainedPeakRatio, 2) +
+                   "). Increase the rail margin or verify the nominal overlap";
+        }
+
+    }
+
+    std::string OutputClass::describeGlobalFailure(const RejectedMeasurement& rejected,
                                                    const DataNs::PairContext& context, const Parameters& parameters) {
-        // Écart au recouvrement nominal dans le sens du déplacement (il fixe le recouvrement réel) et en travers
-        const bool isBottom = pair.direction == Direction::Bottom;
+        const Diagnostic& diagnostic = rejected.diagnostic;
+        const bool isBottom = rejected.pair.direction == Direction::Bottom;
         const double alongShift = isBottom ? diagnostic.unconstrainedPeak.y : diagnostic.unconstrainedPeak.x;
         const double acrossShift = isBottom ? diagnostic.unconstrainedPeak.x : diagnostic.unconstrainedPeak.y;
-        const std::string marginRatioText = "peak / second peak ratio " + formatNumber(diagnostic.peakRatioInMargin, 2) +
-                                            " < threshold " + formatNumber(parameters.minimumPeakRatio, 2);
-
+        const std::string marginRatioText =
+            "peak / second peak ratio " + formatNumber(diagnostic.peakRatioInMargin, 2) + " < threshold " +
+            formatNumber(parameters.minimumPeakRatio, 2);
         if (!diagnostic.isOutsideMargin)
-            return "ambiguous correlation peak within the rail margin (" + marginRatioText + "): weakly textured common "
-                   "area or repetitive pattern";
-
-        const std::string offsetText = "the best peak is " + formatNumber(std::abs(alongShift), 0) + " px from the nominal "
-                                       "overlap along the motion and " + formatNumber(std::abs(acrossShift), 0) + " px across, "
-                                       "beyond the rail margin (±" + formatNumber(strips.searchMargin, 0) + " px)";
-        if (diagnostic.unconstrainedPeakRatio < parameters.minimumPeakRatio)
-            return "ambiguous correlation peak (" + marginRatioText + "); " + offsetText + ", but it is ambiguous too "
-                   "(ratio " + formatNumber(diagnostic.unconstrainedPeakRatio, 2) + "): weakly textured area, repetitive "
-                   "pattern or very wrong nominal overlap";
-
-        const double actualOverlapFraction = findOutOfMarginPeak(diagnostic, pair, strips, parameters)->overlapFraction;
-        return "translation outside the rail margin: " + offsetText + " (ratio " +
-               formatNumber(diagnostic.unconstrainedPeakRatio, 2) + "). Increase the rail margin (Parameters::railMargin, "
-               "'marge' in the step, >= " +
-               formatNumber(std::ceil(std::max(std::abs(alongShift), std::abs(acrossShift)) + SAFETY_MARGIN), 0) +
-               " px) or give the actual overlap (about " + formatNumber(actualOverlapFraction * 100, 0) + " % instead of " +
-               formatNumber(context.overlapFraction * 100, 0) + " %). To check: on a repetitive pattern, this peak may be "
-               "wrong";
+            return "ambiguous correlation peak within the rail margin (" + marginRatioText +
+                   "): weakly textured common area or repetitive pattern";
+        return describeOutOfMarginFailure({diagnostic, rejected.pair, rejected.strips, context, parameters}, alongShift,
+                                          acrossShift);
     }
 
     std::optional<OutOfMarginPeak> OutputClass::findOutOfMarginPeak(const Diagnostic& diagnostic, const OrientedPair& pair,
@@ -132,7 +176,8 @@ namespace PhaseCorrelationNs {
     std::string OutputClass::describeCommonAreaFailure(cv::Point2d translation, const Parameters& parameters) {
         return "not enough content in the actual common area, B placed at (" + formatNumber(translation.x, 0) + ", " +
                formatNumber(translation.y, 0) + ") in A: the tiles do not overlap, or less than " +
-               formatNumber(parameters.minimumValidFraction * 100, 0) + " % of usable pixels, or common area too small. "
+               formatNumber(parameters.minimumValidFraction * PERCENTAGE_MULTIPLIER, 0) +
+               " % of usable pixels, or common area too small. "
                "Check the first pass translation (PairContext::estimatedTranslation)";
     }
 

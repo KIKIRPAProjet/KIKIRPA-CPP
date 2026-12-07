@@ -4,7 +4,8 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <optional>
 
@@ -23,10 +24,11 @@ namespace PhaseCorrelationNs {
             // ou si le recouvrement n'est pas dans ]0, 1].
             static std::optional<OrientedPair> orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                           const DataNs::PairContext& context);
-            // Même préparation pour deux régions lues dans des tuiles plus grandes.
+            // Même préparation pour deux régions lues dans des tuiles plus grandes : seuls les bords de région qui sont
+            // des bords réels de la tuile servent de départ au masque extérieur (voir OrientedPair::isOutsideMaskComplete).
             static std::optional<OrientedPair> orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
-                                                          const DataNs::PairContext& context, cv::Size tileSize,
-                                                          cv::Point originA, cv::Point originB);
+                                                          const DataNs::PairContext& context,
+                                                          const RegionGeometry& geometry);
 
             // Rectangles communs aux lectures partielles et à la découpe des bandes de corrélation.
             static NominalBandRects nominalBandRects(DataNs::Direction direction, cv::Size tileSize,
@@ -46,8 +48,8 @@ namespace PhaseCorrelationNs {
             static std::optional<Strips> extractNominalStrips(const OrientedPair& pair, double overlapFraction,
                                                               const Parameters& parameters);
             // Variante pour des régions qui ne contiennent que les bandes nominales et leur marge de lecture.
-            static std::optional<Strips> extractNominalStrips(const OrientedPair& pair, cv::Rect rectangleA,
-                                                              cv::Rect rectangleB, cv::Point origin,
+            static std::optional<Strips> extractNominalStrips(const OrientedPair& pair,
+                                                              const NominalBandRects& rectangles,
                                                               const Parameters& parameters);
 
             // Deuxième passe : zone commune réelle, B placée à `translation` (première passe, repère de la paire
