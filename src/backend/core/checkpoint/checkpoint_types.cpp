@@ -140,7 +140,8 @@ namespace CheckpointNs {
                 for (const auto& matchPoint : pair.featureMatches.pointsInB) pointsInBJson.push_back(point(matchPoint));
                 pairsJson.push_back({{"tileIdA", pair.tileIdA}, {"tileIdB", pair.tileIdB}, {"direction", directionName(pair.direction)},
                                     {"pointsInA", pointsInAJson}, {"pointsInB", pointsInBJson}, {"confidenceScores", pair.featureMatches.confidenceScores},
-                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY}});
+                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY},
+                                    {"downscaleFactor", pair.featureMatches.downscaleFactor}, {"confidence", pair.confidence}});
             }
             writeJson(directory, key, pairsJson);
         }
@@ -158,6 +159,8 @@ namespace CheckpointNs {
                 pair.featureMatches.confidenceScores = pairJson.at("confidenceScores").get<std::vector<float>>();
                 pair.featureMatches.translationX = pairJson.at("translationX").get<float>();
                 pair.featureMatches.translationY = pairJson.at("translationY").get<float>();
+                pair.featureMatches.downscaleFactor = pairJson.value("downscaleFactor", 1.0f);
+                pair.confidence = pairJson.value("confidence", 1.0f);
                 pairs.push_back(std::move(pair));
             }
             dataStore.replace(key, std::move(pairs));

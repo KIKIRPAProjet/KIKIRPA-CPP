@@ -9,10 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
-// Règle de nommage 'readability-identifier-naming' neutralisée ici :
-// Conservation du namespace historique 'stitching::rejection' pour garantir la compatibilité
-// avec l'ensemble du projet sans casser le code existant.
-namespace stitching::rejection { // NOLINT(readability-identifier-naming)
+namespace Vote2DNs {
 
 using OutlierRejector = RejectionNs::OutlierRejectorClass;
 using Matches = DataNs::Matches;
@@ -36,11 +33,11 @@ private:
 
 using VoteRejector = VoteRejectorClass;
 
-} // namespace stitching::rejection
+} // namespace Vote2DNs
 
 namespace RejectionNs {
-using VoteRejectorClass = stitching::rejection::VoteRejectorClass;
-using VoteRejector = stitching::rejection::VoteRejector;
+using VoteRejectorClass = Vote2DNs::VoteRejectorClass;
+using VoteRejector = Vote2DNs::VoteRejector;
 } // namespace RejectionNs
 
 // NOLINTEND(misc-include-cleaner)

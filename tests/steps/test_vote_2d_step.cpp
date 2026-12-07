@@ -12,6 +12,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/types.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -39,6 +40,24 @@ namespace {
     constexpr float RELAXED_THRESHOLD = 3.5f;
     constexpr float INVALID_NEGATIVE = -1.0f;
     constexpr double TOLERANCE = 1e-4;
+    constexpr int PERIODIC_MODE_COUNT = 8;
+    constexpr float PERIODIC_SHIFT_X = 150.0f;
+    constexpr float LIGHTGLUE_DOWNSCALE = 2.5f;
+    constexpr float OVERLAP_TEST_MARGIN = 20.0f;
+    constexpr float LARGE_DIVERGENCE_PX = 100.0f;
+    constexpr float HALF_CONFIDENCE = 0.5f;
+    constexpr float INVALID_HIGH_RATIO = 1.5f;
+    constexpr float CLUSTER_LEFT_DX = 0.9f;
+    constexpr float CLUSTER_RIGHT_DX = 3.0f;
+    constexpr float EXPECTED_NO_PENALTY_CONFIDENCE = 0.1125f;
+    constexpr int SPLIT_CLUSTER_COUNT = 7;
+    constexpr float DIAGONAL_NOISE_PX = 1.6f;
+
+    struct OverlapSpec {
+        int tileIdA = 0;
+        int tileIdB = 1;
+        double estimateX = 0.0;
+    };
 
     struct TestDirectory {
         std::filesystem::path path;
@@ -232,6 +251,194 @@ namespace {
         EXPECT_EQ(pairs[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(INLIER_COUNT));
         EXPECT_NEAR(pairs[0].featureMatches.translationX, TRUE_SHIFT_X, TOLERANCE);
         EXPECT_NEAR(pairs[0].featureMatches.translationY, TRUE_SHIFT_Y, TOLERANCE);
+    }
+
+    // Test 8 : Vérifie le rejet d'un motif périodique à deux modes égaux et sa désactivation par maxSecondPeakRatio = 1.0.
+    TEST(Vote2DStep, RejectsAmbiguousPeriodicPatternAndAllowsDisabling) {
+        DataNs::PairMatches periodicPair = makePairWithOutliers({0, 1, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            periodicPair.featureMatches.pointsInB.push_back(pointB);
+            periodicPair.featureMatches.pointsInA.emplace_back(pointB.x + PERIODIC_SHIFT_X, pointB.y + TRUE_SHIFT_Y);
+            periodicPair.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{periodicPair});
+        StepsNs::Vote2DStepClass strictStep;
+        strictStep.setDataStore(store);
+        EXPECT_FALSE(strictStep.execute());
+
+        StepsNs::Vote2DInput relaxedInput;
+        relaxedInput.maxSecondPeakRatio = 1.0f;
+        StepsNs::Vote2DStepClass relaxedStep(relaxedInput);
+        relaxedStep.setDataStore(store);
+        ASSERT_TRUE(relaxedStep.execute()) << relaxedStep.getResult().dump();
+        EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").size(), 1U);
+    }
+
+    // Test 9 : Vérifie l'adaptation du seuil et de la grille lorsque les correspondances viennent d'une image réduite.
+    TEST(Vote2DStep, AdaptsThresholdAndCellSizeForDownscaledLightGlueMatches) {
+        DataNs::PairMatches noisyPair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
+        const std::array<cv::Point2f, INLIER_COUNT> jitter{
+            cv::Point2f(SPREAD_OFFSET, 0.0f), cv::Point2f(-SPREAD_OFFSET, 0.0f),
+            cv::Point2f(0.0f, SPREAD_OFFSET), cv::Point2f(0.0f, -SPREAD_OFFSET),
+            cv::Point2f(DIAGONAL_NOISE_PX, DIAGONAL_NOISE_PX), cv::Point2f(-DIAGONAL_NOISE_PX, -DIAGONAL_NOISE_PX)};
+        for (int index = 0; index < INLIER_COUNT; ++index) {
+            noisyPair.featureMatches.pointsInA[static_cast<std::size_t>(index)] += jitter[static_cast<std::size_t>(index)];
+        }
+
+        StepNs::DataStoreClass fullResStore;
+        fullResStore.replace("matches", std::vector<DataNs::PairMatches>{noisyPair});
+        StepsNs::Vote2DStepClass fullResStep;
+        fullResStep.setDataStore(fullResStore);
+        EXPECT_FALSE(fullResStep.execute());
+
+        noisyPair.featureMatches.downscaleFactor = LIGHTGLUE_DOWNSCALE;
+        StepNs::DataStoreClass downscaledStore;
+        downscaledStore.replace("matches", std::vector<DataNs::PairMatches>{noisyPair});
+        StepsNs::Vote2DStepClass downscaledStep;
+        downscaledStep.setDataStore(downscaledStore);
+        ASSERT_TRUE(downscaledStep.execute()) << downscaledStep.getResult().dump();
+        const auto& kept = downscaledStore.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(kept.size(), 1U);
+        EXPECT_EQ(kept[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(INLIER_COUNT));
+    }
+
+    // Test 10 : Vérifie le rejet des paires trop éloignées de overlap-estimation lorsque overlapMargin est activé.
+    TEST(Vote2DStep, RejectsPairsDivergingFromOverlapEstimationWhenMarginEnabled) {
+        const auto makeEstimate = [](const OverlapSpec& spec) {
+            DataNs::PairOverlapEstimate entry;
+            entry.tileIdA = spec.tileIdA;
+            entry.tileIdB = spec.tileIdB;
+            entry.estimate.translationBInA = {spec.estimateX, TRUE_SHIFT_Y};
+            return entry;
+        };
+        DataNs::OverlapEstimates estimates{
+            makeEstimate({0, 1, TRUE_SHIFT_X}),
+            makeEstimate({1, 2, TRUE_SHIFT_X + LARGE_DIVERGENCE_PX})};
+
+        StepNs::DataStoreClass store;
+        store.replace("overlapEstimates", estimates);
+        store.replace("matches", std::vector<DataNs::PairMatches>{
+                                     makePairWithOutliers({0, 1, INLIER_COUNT, 0}),
+                                     makePairWithOutliers({1, 2, INLIER_COUNT, 0})});
+        StepsNs::Vote2DInput input;
+        input.overlapMargin = OVERLAP_TEST_MARGIN;
+        StepsNs::Vote2DStepClass step(input);
+        step.setDataStore(store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto& kept = store.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(kept.size(), 1U);
+        EXPECT_EQ(kept[0].tileIdA, 0);
+        EXPECT_EQ(kept[0].tileIdB, 1);
+        EXPECT_EQ(step.getResult().at("failures").size(), 1U);
+    }
+
+    // Test 11 : Vérifie la persistance checkpoint de confidence et downscaleFactor.
+    TEST(Vote2DStep, RestoresConfidenceAndDownscaleFactorFromCheckpoint) {
+        TestDirectory directory;
+        DataNs::PairMatches pair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
+        pair.featureMatches.downscaleFactor = LIGHTGLUE_DOWNSCALE;
+
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{pair});
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const float expectedConfidence = store.get<std::vector<DataNs::PairMatches>>("matches").at(0).confidence;
+        EXPECT_GT(expectedConfidence, 0.0f);
+        EXPECT_LE(expectedConfidence, 1.0f);
+
+        CheckpointNs::CheckpointClass checkpoint(directory.path);
+        std::string failureReason;
+        ASSERT_TRUE(checkpoint.save(0, step, store, failureReason)) << failureReason;
+        StepNs::DataStoreClass restored;
+        checkpoint.load(0, step, "matches", "PairMatches", restored);
+        const auto& pairs = restored.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(pairs.size(), 1U);
+        EXPECT_FLOAT_EQ(pairs[0].featureMatches.downscaleFactor, LIGHTGLUE_DOWNSCALE);
+        EXPECT_FLOAT_EQ(pairs[0].confidence, expectedConfidence);
+    }
+
+    // Test 12 : Vérifie qu'un score nul pèse 0 et qu'un outlier isolé ne déclenche pas de faux rejet de second pic.
+    TEST(Vote2DStep, IgnoresZeroScoreOutliersAndSingleOutlierSecondPeak) {
+        DataNs::PairMatches zeroScorePair = makePairWithOutliers({0, 1, 4, PERIODIC_MODE_COUNT});
+        for (std::size_t index = 4; index < zeroScorePair.featureMatches.confidenceScores.size(); ++index) {
+            zeroScorePair.featureMatches.pointsInA[index] =
+                zeroScorePair.featureMatches.pointsInB[index] + cv::Point2f(OUTLIER_SHIFT_X, OUTLIER_SHIFT_Y);
+            zeroScorePair.featureMatches.confidenceScores[index] = 0.0f;
+        }
+        StepNs::DataStoreClass zeroScoreStore;
+        zeroScoreStore.replace("matches", std::vector<DataNs::PairMatches>{zeroScorePair});
+        StepsNs::Vote2DStepClass zeroScoreStep;
+        zeroScoreStep.setDataStore(zeroScoreStore);
+        ASSERT_TRUE(zeroScoreStep.execute()) << zeroScoreStep.getResult().dump();
+        EXPECT_NEAR(zeroScoreStore.get<std::vector<DataNs::PairMatches>>("matches").at(0).featureMatches.translationX,
+                    TRUE_SHIFT_X, TOLERANCE);
+
+        DataNs::PairMatches singleOutlierPair = makePairWithOutliers({0, 1, 3, 1});
+        for (int index = 0; index < 3; ++index) {
+            singleOutlierPair.featureMatches.confidenceScores[static_cast<std::size_t>(index)] = HALF_CONFIDENCE;
+        }
+        singleOutlierPair.featureMatches.confidenceScores.back() = INLIER_SCORE;
+        StepNs::DataStoreClass singleOutlierStore;
+        singleOutlierStore.replace("matches", std::vector<DataNs::PairMatches>{singleOutlierPair});
+        StepsNs::Vote2DStepClass singleOutlierStep;
+        singleOutlierStep.setDataStore(singleOutlierStore);
+        ASSERT_TRUE(singleOutlierStep.execute()) << singleOutlierStep.getResult().dump();
+        const auto& singleKept = singleOutlierStore.get<std::vector<DataNs::PairMatches>>("matches").at(0);
+        EXPECT_EQ(singleKept.featureMatches.pointsInA.size(), 3U);
+        EXPECT_NEAR(singleKept.confidence, EXPECTED_NO_PENALTY_CONFIDENCE, TOLERANCE);
+    }
+
+    // Test 13 : Vérifie le rejet des paramètres maxSecondPeakRatio et overlapMargin hors bornes.
+    TEST(Vote2DStep, RejectsInvalidSecondPeakRatioAndOverlapMargin) {
+        StepNs::DataStoreClass store;
+        store.replace("matches", twoPairs());
+
+        StepsNs::Vote2DInput zeroRatio;
+        zeroRatio.maxSecondPeakRatio = 0.0f;
+        StepsNs::Vote2DStepClass zeroRatioStep(zeroRatio);
+        zeroRatioStep.setDataStore(store);
+        EXPECT_FALSE(zeroRatioStep.execute());
+
+        StepsNs::Vote2DInput highRatio;
+        highRatio.maxSecondPeakRatio = INVALID_HIGH_RATIO;
+        StepsNs::Vote2DStepClass highRatioStep(highRatio);
+        highRatioStep.setDataStore(store);
+        EXPECT_FALSE(highRatioStep.execute());
+
+        StepsNs::Vote2DInput negativeMargin;
+        negativeMargin.overlapMargin = INVALID_NEGATIVE;
+        StepsNs::Vote2DStepClass negativeMarginStep(negativeMargin);
+        negativeMarginStep.setDataStore(store);
+        EXPECT_FALSE(negativeMarginStep.execute());
+    }
+
+    // Test 14 : Vérifie qu'un cluster étalé à cheval sur deux cellules n'est pas rejeté et qu'une paire 100% score nul échoue.
+    TEST(Vote2DStep, AcceptsCellBoundarySplitClusterAndRejectsAllZeroScores) {
+        DataNs::PairMatches splitCluster = makePairWithOutliers({0, 1, SPLIT_CLUSTER_COUNT, 0});
+        for (int index = 0; index < SPLIT_CLUSTER_COUNT; ++index) {
+            const float dxOffset = (index < 4) ? CLUSTER_LEFT_DX : CLUSTER_RIGHT_DX;
+            splitCluster.featureMatches.pointsInA[static_cast<std::size_t>(index)].x =
+                splitCluster.featureMatches.pointsInB[static_cast<std::size_t>(index)].x + TRUE_SHIFT_X + dxOffset;
+        }
+        StepNs::DataStoreClass clusterStore;
+        clusterStore.replace("matches", std::vector<DataNs::PairMatches>{splitCluster});
+        StepsNs::Vote2DStepClass clusterStep;
+        clusterStep.setDataStore(clusterStore);
+        ASSERT_TRUE(clusterStep.execute()) << clusterStep.getResult().dump();
+
+        DataNs::PairMatches allZero = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
+        allZero.featureMatches.confidenceScores.assign(static_cast<std::size_t>(INLIER_COUNT), 0.0f);
+        StepNs::DataStoreClass zeroStore;
+        zeroStore.replace("matches", std::vector<DataNs::PairMatches>{allZero});
+        StepsNs::Vote2DStepClass zeroStep;
+        zeroStep.setDataStore(zeroStore);
+        EXPECT_FALSE(zeroStep.execute());
     }
 
 }

@@ -13,13 +13,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <map>
 #include <utility>
 #include <vector>
 
-// Règle de nommage 'readability-identifier-naming' neutralisée ici :
-// Conservation du namespace historique 'stitching::rejection' pour préserver l'API du projet.
-namespace stitching::rejection { // NOLINT(readability-identifier-naming)
+namespace Vote2DNs {
 
 namespace {
 
@@ -40,18 +39,46 @@ constexpr double EVEN_MEDIAN_AVERAGE_FACTOR = 0.5;
 constexpr int NEIGHBORHOOD_WINDOW_RADIUS = 1;
 constexpr int MEDIAN_REFINEMENT_ITERATIONS = 3;
 constexpr int HOMOGRAPHY_MATRIX_SIZE = 3;
+constexpr double DEFAULT_MAX_SECOND_PEAK_RATIO = 0.5;
+constexpr double PEAK_EXCLUSION_THRESHOLD_MULTIPLIER = 2.0;
+constexpr double VOTE_TIE_TOLERANCE = 1e-9;
+constexpr double MAX_GRID_COORDINATE = 1e8;
+constexpr double CONFIDENCE_INLIER_SATURATION = 20.0;
 
 struct ValidDeltas {
     std::vector<double> deltaX;
     std::vector<double> deltaY;
+    std::vector<double> weights;
     std::vector<std::size_t> validIndices;
 };
 
-// Filtre les coordonnées finies (élimine NaN et Inf) et calcule les déplacements A - B.
+struct VoteParameters {
+    int minMatches = DEFAULT_MIN_MATCHES_COUNT;
+    int minInliers = DEFAULT_MIN_INLIERS_COUNT;
+    double thresholdPx = DEFAULT_REPROJECTION_THRESHOLD_PX;
+    double cellSizePx = DEFAULT_GRID_CELL_SIZE_PX;
+    double maxSecondPeakRatio = DEFAULT_MAX_SECOND_PEAK_RATIO;
+};
+
+struct VoteCell {
+    double weightedVotes = 0.0;
+    int count = 0;
+};
+
+struct VotePeak {
+    double modeX = 0.0;
+    double modeY = 0.0;
+    double secondPeakRatio = 0.0;
+};
+
+// Filtre les coordonnées finies et poids positifs, et calcule les déplacements A - B.
 ValidDeltas extractFiniteDeltas(const Matches& matches) {
     ValidDeltas deltas;
+    const bool hasScores = matches.confidenceScores.size() == matches.pointsInA.size();
+    if (!matches.confidenceScores.empty() && !hasScores) return deltas;
     deltas.deltaX.reserve(matches.pointsInA.size());
     deltas.deltaY.reserve(matches.pointsInA.size());
+    deltas.weights.reserve(matches.pointsInA.size());
     deltas.validIndices.reserve(matches.pointsInA.size());
     for (std::size_t i = 0; i < matches.pointsInA.size(); ++i) {
         const auto& pointA = matches.pointsInA[i];
@@ -60,43 +87,115 @@ ValidDeltas extractFiniteDeltas(const Matches& matches) {
             !std::isfinite(pointB.x) || !std::isfinite(pointB.y)) {
             continue;
         }
+        const double weight = hasScores ? static_cast<double>(matches.confidenceScores[i]) : 1.0;
+        if (!std::isfinite(weight) || weight <= 0.0) continue;
         deltas.deltaX.push_back(static_cast<double>(pointA.x) - static_cast<double>(pointB.x));
         deltas.deltaY.push_back(static_cast<double>(pointA.y) - static_cast<double>(pointB.y));
+        deltas.weights.push_back(weight);
         deltas.validIndices.push_back(i);
     }
     return deltas;
 }
 
-// Ajoute un vote dans le voisinage 3x3 autour de la cellule (cellY, cellX).
+// Ajoute un vote pondéré dans le voisinage 3x3 autour de la cellule (cellY, cellX).
 void accumulateNeighborhoodVotes(const std::pair<int, int>& centerCell,
-                                 std::map<std::pair<int, int>, int>& votes) {
+                                 double weight,
+                                 std::map<std::pair<int, int>, VoteCell>& votes) {
     for (int offsetY = -NEIGHBORHOOD_WINDOW_RADIUS; offsetY <= NEIGHBORHOOD_WINDOW_RADIUS; ++offsetY) {
         for (int offsetX = -NEIGHBORHOOD_WINDOW_RADIUS; offsetX <= NEIGHBORHOOD_WINDOW_RADIUS; ++offsetX) {
-            ++votes[{centerCell.first + offsetY, centerCell.second + offsetX}];
+            auto& cell = votes[{centerCell.first + offsetY, centerCell.second + offsetX}];
+            cell.weightedVotes += weight;
+            ++cell.count;
         }
     }
 }
 
-// Détermine le mode de translation via accumulation 2D lissée sur grille (voisinage 3x3).
-std::pair<double, double> computeVoteMode(const ValidDeltas& deltas, double cellSizePx) {
-    std::map<std::pair<int, int>, int> votes;
-    for (std::size_t i = 0; i < deltas.validIndices.size(); ++i) {
-        int cellX = static_cast<int>(std::floor(deltas.deltaX[i] / cellSizePx));
-        int cellY = static_cast<int>(std::floor(deltas.deltaY[i] / cellSizePx));
-        accumulateNeighborhoodVotes({cellY, cellX}, votes);
-    }
-    if (votes.empty()) {
-        return {0.0, 0.0};
-    }
-    auto bestCell = votes.begin();
-    for (auto it = votes.begin(); it != votes.end(); ++it) {
-        if (it->second > bestCell->second) {
-            bestCell = it;
+// Recherche le second pic de vote en dehors du rayon d'exclusion autour du mode principal.
+VoteCell findSecondPeakVotes(const std::map<std::pair<int, int>, VoteCell>& votes,
+                             const std::pair<int, int>& bestCell,
+                             int exclusionRadius) {
+    VoteCell secondBest;
+    for (const auto& entry : votes) {
+        if (std::abs(entry.first.first - bestCell.first) <= exclusionRadius &&
+            std::abs(entry.first.second - bestCell.second) <= exclusionRadius) {
+            continue;
+        }
+        if (entry.second.weightedVotes > secondBest.weightedVotes) {
+            secondBest = entry.second;
         }
     }
-    double modeX = (static_cast<double>(bestCell->first.second) + GRID_CELL_CENTER_OFFSET) * cellSizePx;
-    double modeY = (static_cast<double>(bestCell->first.first) + GRID_CELL_CENTER_OFFSET) * cellSizePx;
-    return {modeX, modeY};
+    return secondBest;
+}
+
+// Extrait le barycentre du plateau autour du mode et mesure le second pic hors rayon d'exclusion.
+VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, const VoteParameters& voteParams) {
+    auto bestCell = votes.begin();
+    for (auto it = votes.begin(); it != votes.end(); ++it) {
+        if (it->second.weightedVotes > bestCell->second.weightedVotes) bestCell = it;
+    }
+    const double maxVotes = bestCell->second.weightedVotes;
+    const int plateauSpan = 2 * NEIGHBORHOOD_WINDOW_RADIUS;
+    double sumX = 0.0;
+    double sumY = 0.0;
+    int tieCount = 0;
+    for (const auto& entry : votes) {
+        if (entry.second.weightedVotes < maxVotes - VOTE_TIE_TOLERANCE ||
+            std::abs(entry.first.first - bestCell->first.first) > plateauSpan ||
+            std::abs(entry.first.second - bestCell->first.second) > plateauSpan) continue;
+        sumY += static_cast<double>(entry.first.first);
+        sumX += static_cast<double>(entry.first.second);
+        ++tieCount;
+    }
+    const double meanY = sumY / static_cast<double>(tieCount);
+    const double meanX = sumX / static_cast<double>(tieCount);
+    const std::pair<int, int> centerCell{static_cast<int>(std::llround(meanY)), static_cast<int>(std::llround(meanX))};
+    const double rawRadius = std::ceil(PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx / voteParams.cellSizePx);
+    const int exclusionRadius = static_cast<int>(std::min(MAX_GRID_COORDINATE, rawRadius)) + plateauSpan;
+    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius);
+    const double ratio = (maxVotes > 0.0 && secondPeak.count >= voteParams.minInliers) ? (secondPeak.weightedVotes / maxVotes) : 0.0;
+    return {(meanX + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx,
+            (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx, ratio};
+}
+
+// Détermine le mode de translation via accumulation 2D lissée sur grille et mesure le second pic.
+VotePeak computeVoteMode(const ValidDeltas& deltas, const VoteParameters& voteParams) {
+    std::map<std::pair<int, int>, VoteCell> votes;
+    for (std::size_t i = 0; i < deltas.validIndices.size(); ++i) {
+        const double rawX = std::floor(deltas.deltaX[i] / voteParams.cellSizePx);
+        const double rawY = std::floor(deltas.deltaY[i] / voteParams.cellSizePx);
+        if (std::abs(rawX) > MAX_GRID_COORDINATE || std::abs(rawY) > MAX_GRID_COORDINATE) continue;
+        accumulateNeighborhoodVotes({static_cast<int>(rawY), static_cast<int>(rawX)}, deltas.weights[i], votes);
+    }
+    if (votes.empty()) return {};
+    return extractVotePeak(votes, voteParams);
+}
+
+// Lit les paramètres et adapte seuil et taille de cellule proportionnellement si un facteur de réduction (> 1) a été appliqué.
+VoteParameters readVoteParameters(const Json& params, float downscaleFactor) {
+    VoteParameters voteParams;
+    voteParams.minMatches = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minMatches", DEFAULT_MIN_MATCHES_COUNT));
+    voteParams.minInliers = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minInliers", DEFAULT_MIN_INLIERS_COUNT));
+    voteParams.thresholdPx = std::max(MINIMUM_REPROJECTION_THRESHOLD_PX,
+        params.value("seuil", params.value("ransacReprojThreshold", DEFAULT_REPROJECTION_THRESHOLD_PX)));
+    voteParams.cellSizePx = std::max(MINIMUM_GRID_CELL_SIZE_PX, params.value("case", DEFAULT_GRID_CELL_SIZE_PX));
+    voteParams.maxSecondPeakRatio = std::clamp(
+        params.value("maxSecondPeakRatio", DEFAULT_MAX_SECOND_PEAK_RATIO), 0.0, 1.0);
+    if (std::isfinite(downscaleFactor) && downscaleFactor > 1.0f) {
+        const double scaleFactor = static_cast<double>(downscaleFactor);
+        voteParams.thresholdPx *= scaleFactor;
+        voteParams.cellSizePx *= scaleFactor;
+    }
+    return voteParams;
+}
+
+double computePairConfidence(int inlierCount, std::size_t validCount, double secondPeakRatio) {
+    if (validCount == 0 || inlierCount <= 0) {
+        return 0.0;
+    }
+    double countFactor = std::min(1.0, static_cast<double>(inlierCount) / CONFIDENCE_INLIER_SATURATION);
+    double inlierRatio = static_cast<double>(inlierCount) / static_cast<double>(validCount);
+    double peakMargin = std::clamp(1.0 - secondPeakRatio, 0.0, 1.0);
+    return countFactor * inlierRatio * peakMargin;
 }
 
 // Calcule la médiane robuste L1 d'une série de valeurs scalaires.
@@ -196,29 +295,29 @@ VoteRejectorClass::VoteRejectorClass(const Json& params)
 bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     out.transformBToA.release();
     out.inlierMask.clear();
+    out.confidence = 0.0;
     if (matches.pointsInA.size() != matches.pointsInB.size()) return false;
 
-    int minMatches = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, parameters.value("minMatches", DEFAULT_MIN_MATCHES_COUNT));
-    int minInliers = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, parameters.value("minInliers", DEFAULT_MIN_INLIERS_COUNT));
-    double thresholdPx = std::max(MINIMUM_REPROJECTION_THRESHOLD_PX,
-        parameters.value("seuil", parameters.value("ransacReprojThreshold", DEFAULT_REPROJECTION_THRESHOLD_PX)));
-    double cellSizePx = std::max(MINIMUM_GRID_CELL_SIZE_PX, parameters.value("case", DEFAULT_GRID_CELL_SIZE_PX));
-
+    const VoteParameters voteParams = readVoteParameters(parameters, matches.downscaleFactor);
     ValidDeltas deltas = extractFiniteDeltas(matches);
-    if (deltas.validIndices.size() < static_cast<std::size_t>(minMatches)) return false;
+    if (deltas.validIndices.size() < static_cast<std::size_t>(voteParams.minMatches)) return false;
 
-    std::pair<double, double> mode = computeVoteMode(deltas, cellSizePx);
-    std::pair<double, double> translation = refineTranslation(deltas, mode, thresholdPx);
+    const VotePeak peak = computeVoteMode(deltas, voteParams);
+    if (voteParams.maxSecondPeakRatio < 1.0 && peak.secondPeakRatio > voteParams.maxSecondPeakRatio) {
+        return false;
+    }
 
+    std::pair<double, double> translation = refineTranslation(deltas, {peak.modeX, peak.modeY}, voteParams.thresholdPx);
     out.inlierMask.assign(matches.pointsInA.size(), 0);
-    int inlierCount = markInliers(deltas, translation, thresholdPx, out.inlierMask);
-    if (inlierCount < minInliers) {
+    int inlierCount = markInliers(deltas, translation, voteParams.thresholdPx, out.inlierMask);
+    if (inlierCount < voteParams.minInliers) {
         out.inlierMask.assign(matches.pointsInA.size(), 0);
         return false;
     }
     out.transformBToA = cv::Mat::eye(HOMOGRAPHY_MATRIX_SIZE, HOMOGRAPHY_MATRIX_SIZE, CV_64F);
     out.transformBToA.at<double>(0, 2) = translation.first;
     out.transformBToA.at<double>(1, 2) = translation.second;
+    out.confidence = computePairConfidence(inlierCount, deltas.validIndices.size(), peak.secondPeakRatio);
     return true;
 }
 
@@ -233,7 +332,11 @@ bool VoteRejectorClass::filterMatches(Matches& matches, Alignment& out) {
 }
 
 bool VoteRejectorClass::filterPairMatches(PairMatches& pairMatches, Alignment& out) {
-    return filterMatches(pairMatches.featureMatches, out);
+    if (!filterMatches(pairMatches.featureMatches, out)) {
+        return false;
+    }
+    pairMatches.confidence = static_cast<float>(out.confidence);
+    return true;
 }
 
 Json VoteRejectorClass::toEqualizationJson(int tileIdA, int tileIdB, const Alignment& alignment) {
@@ -252,5 +355,5 @@ Json VoteRejectorClass::toEqualizationJson(int tileIdA, int tileIdB, const Align
     };
 }
 
-} // namespace stitching::rejection
+} // namespace Vote2DNs
 // NOLINTEND(misc-include-cleaner)

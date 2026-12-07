@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -466,6 +467,8 @@ namespace LightGlueNs {
             return false;
         }
         computeTranslation(matches);
+        matches.downscaleFactor = std::max({1.0f, 1.0f / preparedA.scaleX, 1.0f / preparedA.scaleY,
+                                            1.0f / preparedB.scaleX, 1.0f / preparedB.scaleY});
         return true;
     }
 
