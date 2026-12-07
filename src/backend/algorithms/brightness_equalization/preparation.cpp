@@ -18,6 +18,17 @@
 
 namespace BrightnessEqualizationNs {
 
+    namespace {
+
+        constexpr double PROMOTED_8_BIT_SCALE = 257.0;
+        constexpr double MAXIMUM_8_BIT_VALUE = 255.0;
+        constexpr double MAXIMUM_8_SIGNED_VALUE = 127.0;
+        constexpr double MAXIMUM_16_BIT_VALUE = 65535.0;
+        constexpr double MAXIMUM_16_SIGNED_VALUE = 32767.0;
+        constexpr double MAXIMUM_32_SIGNED_VALUE = 2147483647.0;
+
+    }
+
     void PreparationClass::validateParameters(const Parameters& parameters) {
         // Vérifié une fois à la construction : une valeur hors domaine est une erreur de configuration,
         // pas un échec d'estimation, d'où l'exception plutôt qu'un résultat vide
@@ -38,12 +49,14 @@ namespace BrightnessEqualizationNs {
         // l'ordre ne change pas le résultat. Une tuile 8 bits passe d'abord en 16 bits (× 257) pour que la moyenne
         // ne soit pas arrondie au 1/255.
         cv::Mat source = tile;
-        if (tile.depth() == CV_8U) tile.convertTo(source, CV_MAKETYPE(CV_16U, tile.channels()), 257.0);
+        if (tile.depth() == CV_8U) tile.convertTo(source, CV_MAKETYPE(CV_16U, tile.channels()), PROMOTED_8_BIT_SCALE);
         const cv::Size reducedSize(std::max(1, cvRound(tile.cols / static_cast<double>(parameters.reductionFactor))),
                                    std::max(1, cvRound(tile.rows / static_cast<double>(parameters.reductionFactor))));
         cv::Mat reducedImage;
         cv::resize(source, reducedImage, reducedSize, 0, 0, cv::INTER_AREA);
-        return prepareReducedTile(reducedImage, tile.size(), parameters);
+        Parameters normalizationParameters = parameters;
+        if (tile.depth() == CV_8U) normalizationParameters.effectiveBitDepth = 16;
+        return prepareReducedTile(reducedImage, tile.size(), normalizationParameters);
     }
 
     ReducedTile PreparationClass::prepareReducedTile(const cv::Mat& reducedImage, cv::Size fullSize,
@@ -98,11 +111,11 @@ namespace BrightnessEqualizationNs {
 
     double PreparationClass::maximumValueOfDepth(int depth) {
         switch (depth) {
-            case CV_8U:  return 255.0;
-            case CV_8S:  return 127.0;
-            case CV_16U: return 65535.0;
-            case CV_16S: return 32767.0;
-            case CV_32S: return 2147483647.0;
+            case CV_8U:  return MAXIMUM_8_BIT_VALUE;
+            case CV_8S:  return MAXIMUM_8_SIGNED_VALUE;
+            case CV_16U: return MAXIMUM_16_BIT_VALUE;
+            case CV_16S: return MAXIMUM_16_SIGNED_VALUE;
+            case CV_32S: return MAXIMUM_32_SIGNED_VALUE;
             default:     return 1.0;   // flottant : supposé déjà dans [0, 1]
         }
     }

@@ -123,8 +123,8 @@ namespace BrightnessEqualizationNs {
         return samples;
     }
 
-    Solution AlgorithmClass::solveGains(const std::vector<PairSamples>& pairSamples, int tileCount, bool withField,
-                                        const Parameters& parameters) {
+    std::optional<Solution> AlgorithmClass::solveGains(const std::vector<PairSamples>& pairSamples, int tileCount,
+                                                       bool withField, const Parameters& parameters) {
         const int unknownCount = tileCount + (withField ? 1 : 0);   // inconnues : log g_0 … log g_(n−1) [, c]
         std::size_t totalSampleCount = 0;
         std::vector<bool> isLinked(tileCount, false);
@@ -205,7 +205,9 @@ namespace BrightnessEqualizationNs {
             cv::Mat solutionVector;
             // La jauge par composante rend la matrice normale définie positive ; Cholesky évite le coût de la SVD
             // générale tout en conservant la résolution dense adaptée au petit nombre d'inconnues.
-            cv::solve(normalMatrix, rightHandSide, solutionVector, cv::DECOMP_CHOLESKY);
+            if (!cv::solve(normalMatrix, rightHandSide, solutionVector, cv::DECOMP_CHOLESKY) &&
+                !cv::solve(normalMatrix, rightHandSide, solutionVector, cv::DECOMP_SVD))
+                return std::nullopt;
             for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                 solution.logGains[tileIndex] = solutionVector.at<double>(tileIndex);
             solution.fieldStrength = withField ? solutionVector.at<double>(tileCount) : 0.0;

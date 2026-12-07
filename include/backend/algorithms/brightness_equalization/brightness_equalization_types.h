@@ -1,17 +1,22 @@
 // include/backend/algorithms/brightness_equalization/brightness_equalization_types.h
 #pragma once
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
+
+// Les valeurs par défaut correspondent aux réglages documentés de l'algorithme.
+// NOLINTBEGIN(readability-magic-numbers)
 
 // Structures échangées entre les étapes de l'égalisation de luminosité :
 // PreparationClass → AlgorithmClass → OutputClass (voir brightness_equalizer.cpp pour l'enchaînement).
 namespace BrightnessEqualizationNs {
 
     // Méthode de correction appliquée aux tuiles
-    enum class CorrectionMethod {
+    enum class CorrectionMethod : std::uint8_t {
         GlobalGain,     // A : un gain par tuile (Brown & Lowe, 2007)
         GainAndField    // B : A + champ d'éclairage exp(c · r²) commun à toutes les tuiles
     };
@@ -77,6 +82,8 @@ namespace BrightnessEqualizationNs {
         double getGain(int tileIndex, CorrectionMethod method) const {
             return method == CorrectionMethod::GlobalGain ? gainsA.at(tileIndex) : gainsB.at(tileIndex);
         }
+
+// NOLINTEND(readability-magic-numbers)
         double getFieldStrength(CorrectionMethod method) const {
             return method == CorrectionMethod::GlobalGain ? 0.0 : fieldStrength;
         }

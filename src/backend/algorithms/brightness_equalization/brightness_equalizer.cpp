@@ -80,13 +80,17 @@ namespace BrightnessEqualizationNs {
 
         // 2. Moindres carrés robustes : A (gains seuls) puis B (gains + champ)
         const int tileCount = static_cast<int>(tiles.size());
-        const Solution solutionA = AlgorithmClass::solveGains(pairSamples, tileCount, false, parameters);
-        const Solution solutionB = AlgorithmClass::solveGains(pairSamples, tileCount, true, parameters);
-        for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
-            result.gainsA.push_back(std::exp(solutionA.logGains[tileIndex]));
-            result.gainsB.push_back(std::exp(solutionB.logGains[tileIndex]));
+        const std::optional<Solution> solutionA = AlgorithmClass::solveGains(pairSamples, tileCount, false, parameters);
+        const std::optional<Solution> solutionB = AlgorithmClass::solveGains(pairSamples, tileCount, true, parameters);
+        if (!solutionA || !solutionB) {
+            failureReason = "brightness equalization: unable to solve the gain system";
+            return std::nullopt;
         }
-        result.fieldStrength = solutionB.fieldStrength;
+        for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
+            result.gainsA.push_back(std::exp(solutionA->logGains[tileIndex]));
+            result.gainsB.push_back(std::exp(solutionB->logGains[tileIndex]));
+        }
+        result.fieldStrength = solutionB->fieldStrength;
         std::vector<bool> isLinked(tileCount, false);
         for (const auto& samples : pairSamples) isLinked[samples.tileIndexA] = isLinked[samples.tileIndexB] = true;
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
@@ -95,11 +99,11 @@ namespace BrightnessEqualizationNs {
 
         // 3. Bilan avant / A / B
         AlgorithmClass::computeResiduals(pairSamples, {}, result.before);
-        AlgorithmClass::computeResiduals(pairSamples, solutionA, result.afterA);
-        AlgorithmClass::computeResiduals(pairSamples, solutionB, result.afterB);
+        AlgorithmClass::computeResiduals(pairSamples, *solutionA, result.afterA);
+        AlgorithmClass::computeResiduals(pairSamples, *solutionB, result.afterB);
         AlgorithmClass::measureOverlaps(tiles, pairs, {}, result.before);
-        AlgorithmClass::measureOverlaps(tiles, pairs, solutionA, result.afterA);
-        AlgorithmClass::measureOverlaps(tiles, pairs, solutionB, result.afterB);
+        AlgorithmClass::measureOverlaps(tiles, pairs, *solutionA, result.afterA);
+        AlgorithmClass::measureOverlaps(tiles, pairs, *solutionB, result.afterB);
         return result;
     }
 

@@ -177,7 +177,7 @@ namespace StepsNs {
                          {"int", "iterationCount", algorithmParameters.iterationCount},
                          {"float", "huberThreshold", algorithmParameters.huberThreshold},
                          {"float", "gaugeWeight", algorithmParameters.gaugeWeight} };
-        stepConfig.inputs = { {"Tiles", "tiles"}, {"PairMatches", "matches"} };
+        stepConfig.inputs = { {"Tiles", "tiles"}, {"PairMatches", "matches"}, {"Positions", "positions"} };
         stepConfig.outputs = { {"IntensityCorrection", "intensityCorrection"} };
         configJson = stepConfig;
     }

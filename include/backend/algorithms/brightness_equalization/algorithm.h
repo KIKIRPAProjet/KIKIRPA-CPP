@@ -5,6 +5,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <optional>
 #include <vector>
 
 namespace BrightnessEqualizationNs {
@@ -27,8 +28,8 @@ namespace BrightnessEqualizationNs {
             // Moindres carrés robustes (IRLS, poids de Huber) sur tous les échantillons à la fois.
             // Contrainte de jauge : moyenne des log g = 0 (conserve la luminosité globale de l'œuvre).
             // withField = false : méthode A (c = 0) ; true : méthode B.
-            static Solution solveGains(const std::vector<PairSamples>& pairSamples, int tileCount, bool withField,
-                                       const Parameters& parameters);
+            static std::optional<Solution> solveGains(const std::vector<PairSamples>& pairSamples, int tileCount,
+                                                       bool withField, const Parameters& parameters);
 
             // RMS et écart absolu médian (en %) de l'écart restant sur les échantillons, après correction par
             // `solution` (Solution vide : avant correction). Remplit residualRms et medianResidual.
