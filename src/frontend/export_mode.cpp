@@ -83,8 +83,9 @@ void MainWindow::showExportDialog()
     layout.addLayout(imagePathLayout);
 
     auto *format = new QComboBox(&dialog);
-    format->addItems({tr("TIFF 16 bits"), tr("JPEG, perte de précision")});
-    constexpr int JPEG_FORMAT_INDEX = 1;
+    format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits"), tr("JPEG, perte de précision")});
+    constexpr int TIFF_8_BIT_FORMAT_INDEX = 1;
+    constexpr int JPEG_FORMAT_INDEX = 2;
 
     connect(browseButton, &QPushButton::clicked, &dialog, [this, &dialog, imagePathEdit, format]() {
         const QString filter = format->currentIndex() == JPEG_FORMAT_INDEX
@@ -129,6 +130,7 @@ void MainWindow::showExportDialog()
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, report, imagePathEdit]() {
+        const bool isEightBitTiff = format->currentIndex() == TIFF_8_BIT_FORMAT_INDEX;
         const bool isJpeg = format->currentIndex() == JPEG_FORMAT_INDEX;
         const QString chosenPath = imagePathEdit->text().trimmed();
         if (chosenPath.isEmpty()) {
@@ -207,7 +209,7 @@ void MainWindow::showExportDialog()
             cropRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
         }
 
-        if (isJpeg) {
+        if (isJpeg || isEightBitTiff) {
             const auto sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
             const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
             dialog.setEnabled(false);
@@ -215,9 +217,12 @@ void MainWindow::showExportDialog()
             QEventLoop loop(&dialog);
             connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
             connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
-            watcher.setFuture(QtConcurrent::run([sourcePath, cropRegion, destinationPath]() {
+            watcher.setFuture(QtConcurrent::run([sourcePath, cropRegion, destinationPath, isJpeg]() {
                 std::string writeError;
-                if (StepsNs::exportTiffRegionToBaselineJpeg(sourcePath, cropRegion, destinationPath, writeError))
+                const bool exported = isJpeg
+                    ? StepsNs::exportTiffRegionToBaselineJpeg(sourcePath, cropRegion, destinationPath, writeError)
+                    : StepsNs::exportTiffRegionToEightBitTiff(sourcePath, cropRegion, destinationPath, writeError);
+                if (exported)
                     return QString();
                 return writeError.empty() ? QStringLiteral("erreur inconnue")
                                           : QString::fromStdString(writeError);
@@ -231,7 +236,7 @@ void MainWindow::showExportDialog()
             const QString errorText = watcher.result();
             if (!errorText.isEmpty()) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le JPEG : %1").arg(errorText));
+                    tr("Impossible d'enregistrer l'image : %1").arg(errorText));
                 return;
             }
         } else if (isCropped) {

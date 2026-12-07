@@ -12,6 +12,7 @@
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -37,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 // clang-format off
@@ -586,6 +588,61 @@ namespace StepsNs {
         cv::Size exportedSize;
         const JpegExportRequest request{tiffPath, region, outputPath};
         return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
+    }
+
+    bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage) {
+        errorMessage.clear();
+        try {
+            const IONs::PyramidalTiffReaderClass reader(tiffPath);
+            int imageWidth = 0;
+            int imageHeight = 0;
+            if (!reader.getLevelDimensions(0, imageWidth, imageHeight, errorMessage)) return false;
+
+            const cv::Rect fullImage(0, 0, imageWidth, imageHeight);
+            const cv::Rect exportRegion = region.empty() ? fullImage : region;
+            if (exportRegion.width <= 0 || exportRegion.height <= 0 || exportRegion.x < 0 ||
+                exportRegion.y < 0 || exportRegion.x > imageWidth - exportRegion.width ||
+                exportRegion.y > imageHeight - exportRegion.height) {
+                errorMessage = "region to export must be non-empty and inside the image";
+                return false;
+            }
+
+            std::vector<std::uint8_t> iccProfile;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
+
+            IONs::TiledTiffWriterClass writer;
+            writer.setIccProfile(std::move(iccProfile));
+            if (!writer.open(outputPath, exportRegion.size(), CV_8UC3, errorMessage)) return false;
+
+            for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
+                for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
+                    const cv::Rect blockInExport(offsetX, offsetY,
+                                                 std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
+                                                 std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
+                    cv::Mat sourceBlock;
+                    if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage))
+                        return false;
+                    if (sourceBlock.type() != CV_16UC3) {
+                        errorMessage = "source image must contain 16-bit RGB pixels";
+                        return false;
+                    }
+
+                    cv::Mat outputBlock;
+                    // 65 535 / 255 = 257 : la réduction n'a lieu qu'à la création de l'export 8 bits.
+                    sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+                    if (!writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage)) return false;
+                }
+            }
+            return writer.close(errorMessage);
+        } catch (const std::exception& exception) {
+            errorMessage = exception.what();
+            return false;
+        }
     }
 
     ExportStepClass::ExportStepClass(const ExportInput& initialInput) {
