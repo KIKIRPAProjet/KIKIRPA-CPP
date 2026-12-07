@@ -240,4 +240,18 @@ TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
     EXPECT_TRUE(grid.state().gridValidated);
 }
 
+TEST_F(ProjectGridTest, ArtworkMetadataUpdatesWithoutChangingGrid) {
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.modality = QStringLiteral("Lumière visible");
+    state.scaleMmPerPixel = 8.62;
+    grid.setState(state);
+
+    grid.setModality(QStringLiteral("Infrarouge"));
+    grid.setScaleMmPerPixel(15.25);
+
+    EXPECT_EQ(grid.state().modality, QStringLiteral("Infrarouge"));
+    EXPECT_DOUBLE_EQ(grid.state().scaleMmPerPixel, 15.25);
+}
+
 }

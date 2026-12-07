@@ -721,3 +721,21 @@ void ProjectGrid::handlePyramidGenerationFinished()
     emit statusRequested(finalMessage);
     emit logRequested(finalMessage, hasFailures ? QStringLiteral("warning") : QStringLiteral("success"));
 }
+
+void ProjectGrid::setModality(const QString &modality)
+{
+    if (gridState.modality == modality)
+        return;
+    gridState.modality = modality;
+    emit gridUpdated();
+    emit gridChanged();
+}
+
+void ProjectGrid::setScaleMmPerPixel(double scale)
+{
+    if (qFuzzyCompare(1.0 + scale, 1.0 + gridState.scaleMmPerPixel))
+        return;
+    gridState.scaleMmPerPixel = qMax(0.0, scale);
+    emit gridUpdated();
+    emit gridChanged();
+}

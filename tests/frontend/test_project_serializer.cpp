@@ -54,6 +54,19 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
 }
 
+TEST_F(ProjectSerializerTestClass, RoundTripsArtworkMetadata) {
+    state.modality = QStringLiteral("Ultraviolet");
+    state.scaleMmPerPixel = 12.345;
+
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
+        QStringLiteral("Étude_metadata"), directory.filePath(QStringLiteral("exports")), 0, state));
+
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.modality, QStringLiteral("Ultraviolet"));
+    EXPECT_DOUBLE_EQ(loaded.gridState.scaleMmPerPixel, 12.345);
+}
+
 TEST_F(ProjectSerializerTestClass, LoadsLegacyProjectWithoutScriptOrMode) {
     writeJson(projectPath(), {{"project_name", "Ancien projet"}, {"grid_rows", 3}});
     ProjectData loaded;

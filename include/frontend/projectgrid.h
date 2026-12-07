@@ -53,6 +53,8 @@ public:
         int horizontalOverlap = 20;
         int verticalOverlap = 20;
         bool overlapsLinked = true;
+        QString modality = QStringLiteral("Lumière visible");
+        double scaleMmPerPixel = 8.62;
         double uncertaintyMargin = 0.0;
         bool automaticUncertainty = true;
         bool gridValidated = false;
@@ -71,6 +73,8 @@ public:
                    && horizontalOverlap == other.horizontalOverlap
                    && verticalOverlap == other.verticalOverlap
                    && overlapsLinked == other.overlapsLinked
+                   && modality == other.modality
+                   && qFuzzyCompare(1.0 + scaleMmPerPixel, 1.0 + other.scaleMmPerPixel)
                    && qFuzzyCompare(1.0 + uncertaintyMargin, 1.0 + other.uncertaintyMargin)
                    && automaticUncertainty == other.automaticUncertainty
                    && gridValidated == other.gridValidated
@@ -107,6 +111,8 @@ public:
     void setHorizontalOverlap(int overlap);
     void setVerticalOverlap(int overlap);
     void setOverlapsLinked(bool linked);
+    void setModality(const QString &modality);
+    void setScaleMmPerPixel(double scale);
     void setAutomaticUncertainty(bool automatic);
     void setUncertaintyMargin(double margin);
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
