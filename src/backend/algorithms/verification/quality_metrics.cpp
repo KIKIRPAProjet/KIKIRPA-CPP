@@ -1,11 +1,18 @@
 // src/backend/algorithms/verification/quality_metrics.cpp
 #include "algorithms/verification/quality_metrics.h"
 
+#include "core/data/algorithm_types.h"
+#include "core/data/pair_residual.h"
+#include "core/data/tile.h"
 #include "core/io/tile_pixel_reader.h"
 
 #include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -86,6 +93,8 @@ namespace VerificationNs {
             std::uint64_t validPixels = 0;
             std::uint64_t totalPixels = 0;
             std::uint64_t clippedPixels = 0;
+            bool hasMask = false;
+            bool hasProvenance = false;
             std::vector<SeamIssue> problematicSeams;
         };
 
@@ -141,11 +150,11 @@ namespace VerificationNs {
         }
 
         template <typename SampleT>
-        std::uint64_t countClippedTyped(const cv::Mat& image, const cv::Mat& mask, SampleT maxVal) {
+        std::uint64_t countClippedTyped(const cv::Mat& image, const cv::Mat* mask, SampleT maxVal) {
             std::uint64_t clipped = 0;
             const int channels = image.channels();
             for (int y = 0; y < image.rows; ++y) {
-                const std::uint8_t* maskRow = mask.empty() ? nullptr : mask.ptr<std::uint8_t>(y);
+                const std::uint8_t* maskRow = (mask && !mask->empty()) ? mask->ptr<std::uint8_t>(y) : nullptr;
                 const auto* row = image.ptr<SampleT>(y);
                 for (int x = 0; x < image.cols; ++x) {
                     if (maskRow && maskRow[x] == 0) continue;
@@ -155,14 +164,31 @@ namespace VerificationNs {
             return clipped;
         }
 
-        std::uint64_t countClippedPixels(const cv::Mat& image, const cv::Mat& mask) {
+        std::uint64_t countClippedPixels(const cv::Mat& image, const cv::Mat* mask) {
             if (image.depth() == CV_16U) return countClippedTyped<std::uint16_t>(image, mask, MAX_16U_INT);
             return countClippedTyped<std::uint8_t>(image, mask, MAX_8U_INT);
         }
 
-        bool isPixelValidForSeam(const SeamMeasurementContext& ctx, int py, int px, std::uint16_t provId) {
-            if (!ctx.paddedMask.empty()) return ctx.paddedMask.at<std::uint8_t>(py, px) != 0;
+        bool isPixelValidForSeam(const SeamMeasurementContext& ctx, const cv::Point& pos, std::uint16_t provId) {
+            if (!ctx.paddedMask.empty()) return ctx.paddedMask.at<std::uint8_t>(pos.y, pos.x) != 0;
             return provId != 0;
+        }
+
+        void accumulateSamplePixel(const SeamMeasurementContext& ctx, const cv::Point& samplePos,
+                                   const std::pair<int, int>& ids, SeamAccumulator& acc) {
+            const std::uint16_t pid = ctx.paddedProv.at<std::uint16_t>(samplePos.y, samplePos.x);
+            if (!isPixelValidForSeam(ctx, samplePos, pid)) return;
+            const float lum = ctx.paddedLum.at<float>(samplePos.y, samplePos.x);
+            const float grad = ctx.paddedGrad.at<float>(samplePos.y, samplePos.x);
+            if (pid == ids.first) {
+                acc.sumIntensityA += lum;
+                acc.sumGradientA += grad;
+                ++acc.countA;
+            } else if (pid == ids.second) {
+                acc.sumIntensityB += lum;
+                acc.sumGradientB += grad;
+                ++acc.countB;
+            }
         }
 
         void accumulateBandSamples(const SeamMeasurementContext& ctx, const cv::Point& centerPx,
@@ -173,21 +199,8 @@ namespace VerificationNs {
             const int x1 = std::min(ctx.paddedProv.cols - 1, centerPx.x + SEAM_BAND_RADIUS_PX);
 
             for (int wy = y0; wy <= y1; ++wy) {
-                const auto* provRow = ctx.paddedProv.ptr<std::uint16_t>(wy);
-                const auto* lumRow = ctx.paddedLum.ptr<float>(wy);
-                const auto* gradRow = ctx.paddedGrad.ptr<float>(wy);
                 for (int wx = x0; wx <= x1; ++wx) {
-                    const std::uint16_t pid = provRow[wx];
-                    if (!isPixelValidForSeam(ctx, wy, wx, pid)) continue;
-                    if (pid == ids.first) {
-                        acc.sumIntensityA += lumRow[wx];
-                        acc.sumGradientA += gradRow[wx];
-                        ++acc.countA;
-                    } else if (pid == ids.second) {
-                        acc.sumIntensityB += lumRow[wx];
-                        acc.sumGradientB += gradRow[wx];
-                        ++acc.countB;
-                    }
+                    accumulateSamplePixel(ctx, {wx, wy}, ids, acc);
                 }
             }
         }
@@ -205,25 +218,32 @@ namespace VerificationNs {
             accumulateBandSamples(ctx, centerPx, ids, acc);
         }
 
+        void scanSeamPixel(const SeamMeasurementContext& ctx, const cv::Point& pos,
+                           std::map<SeamKey, SeamAccumulator>& seams) {
+            const std::uint16_t current = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x);
+            if (!isPixelValidForSeam(ctx, pos, current)) return;
+
+            if (pos.x + 1 < ctx.paddedProv.cols) {
+                const std::uint16_t rightId = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x + 1);
+                if (rightId != current && isPixelValidForSeam(ctx, {pos.x + 1, pos.y}, rightId)) {
+                    recordSeamBorder(ctx, pos, {current, rightId}, seams);
+                }
+            }
+            if (pos.y + 1 < ctx.paddedProv.rows) {
+                const std::uint16_t bottomId = ctx.paddedProv.at<std::uint16_t>(pos.y + 1, pos.x);
+                if (bottomId != current && isPixelValidForSeam(ctx, {pos.x, pos.y + 1}, bottomId)) {
+                    recordSeamBorder(ctx, pos, {current, bottomId}, seams);
+                }
+            }
+        }
+
         void accumulateSeamMetrics(const SeamMeasurementContext& ctx,
                                    std::map<SeamKey, SeamAccumulator>& seams) {
             const int yEnd = ctx.innerInPadded.y + ctx.innerInPadded.height;
             const int xEnd = ctx.innerInPadded.x + ctx.innerInPadded.width;
-
             for (int py = ctx.innerInPadded.y; py < yEnd; ++py) {
-                const auto* row = ctx.paddedProv.ptr<std::uint16_t>(py);
-                const auto* nextRow = (py + 1 < ctx.paddedProv.rows) ? ctx.paddedProv.ptr<std::uint16_t>(py + 1) : nullptr;
                 for (int px = ctx.innerInPadded.x; px < xEnd; ++px) {
-                    const std::uint16_t current = row[px];
-                    if (!isPixelValidForSeam(ctx, py, px, current)) continue;
-                    if (px + 1 < ctx.paddedProv.cols && row[px + 1] != current &&
-                        isPixelValidForSeam(ctx, py, px + 1, row[px + 1])) {
-                        recordSeamBorder(ctx, {px, py}, {current, row[px + 1]}, seams);
-                    }
-                    if (nextRow && nextRow[px] != current &&
-                        isPixelValidForSeam(ctx, py + 1, px, nextRow[px])) {
-                        recordSeamBorder(ctx, {px, py}, {current, nextRow[px]}, seams);
-                    }
+                    scanSeamPixel(ctx, {px, py}, seams);
                 }
             }
         }
@@ -287,19 +307,14 @@ namespace VerificationNs {
 
         void collectIsolatedTiles(const QualityInputs& inputs, const std::set<int>& connectedTileIds,
                                   QualityReport& report) {
-            if (inputs.intensityCorrection && inputs.tiles) {
-                for (int idx : inputs.intensityCorrection->isolatedTileIndices) {
-                    if (idx < 0 || static_cast<std::size_t>(idx) >= inputs.tiles->size()) continue;
-                    const auto& tile = (*inputs.tiles)[static_cast<std::size_t>(idx)];
-                    if (tile) report.isolatedTileIds.push_back(tile->getId());
-                }
-                return;
-            }
-            if (inputs.tiles && inputs.tiles->size() > 1 && inputs.matches) {
-                for (const auto& tile : *inputs.tiles) {
-                    if (tile && connectedTileIds.find(tile->getId()) == connectedTileIds.end()) {
-                        report.isolatedTileIds.push_back(tile->getId());
-                    }
+            if (!inputs.tiles || inputs.tiles->size() <= 1) return;
+            const bool hasGraph = (inputs.pairResiduals && !inputs.pairResiduals->empty()) ||
+                                  (inputs.matches && !inputs.matches->empty());
+            if (!hasGraph) return;
+            for (const auto& tile : *inputs.tiles) {
+                if (!tile) continue;
+                if (connectedTileIds.find(tile->getId()) == connectedTileIds.end()) {
+                    report.isolatedTileIds.push_back(tile->getId());
                 }
             }
         }
@@ -396,15 +411,15 @@ namespace VerificationNs {
         }
 
         void updateThumbnailsForBlock(const cv::Rect& blockRect, const cv::Mat& imageBlock,
-                                      const cv::Mat& maskBlock, BlockAccumulatorState& state) {
+                                      const cv::Mat* maskBlock, BlockAccumulatorState& state) {
             const cv::Rect thumbRect = computeThumbRect(blockRect, state.thumbnail.size(), state.thumbScale);
             cv::Mat resizedRgb;
             cv::resize(toBgr8U(imageBlock), resizedRgb, thumbRect.size(), 0.0, 0.0, cv::INTER_AREA);
             resizedRgb.copyTo(state.thumbnail(thumbRect));
 
-            if (!maskBlock.empty()) {
+            if (maskBlock && !maskBlock->empty()) {
                 cv::Mat resizedMask;
-                cv::resize(maskBlock, resizedMask, thumbRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                cv::resize(*maskBlock, resizedMask, thumbRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
                 resizedMask.copyTo(state.maskThumb(thumbRect));
             }
         }
@@ -428,8 +443,7 @@ namespace VerificationNs {
                 const double gradDiff = std::abs((acc.sumGradientA / static_cast<double>(acc.countA)) -
                                                  (acc.sumGradientB / static_cast<double>(acc.countB)));
                 if (intDiff > thresholds.maxSeamIntensityDiff || gradDiff > thresholds.maxSeamGradientDiff) {
-                    problematicSeams.push_back(
-                        {seamKey.minId, seamKey.maxId, {cx, cy}, intDiff, gradDiff});
+                    problematicSeams.push_back({seamKey.minId, seamKey.maxId, {cx, cy}, intDiff, gradDiff});
                 }
             }
         }
@@ -449,55 +463,65 @@ namespace VerificationNs {
         }
 
         void updateBlockStats(const cv::Rect& blockRect, const cv::Mat& imageBlock,
-                              const cv::Mat& maskBlock, BlockAccumulatorState& state) {
+                              const cv::Mat* maskBlock, BlockAccumulatorState& state) {
             const std::uint64_t blockPixels = static_cast<std::uint64_t>(blockRect.width) *
                                               static_cast<std::uint64_t>(blockRect.height);
             state.totalPixels += blockPixels;
-            state.validPixels += maskBlock.empty() ? blockPixels : static_cast<std::uint64_t>(cv::countNonZero(maskBlock));
+            state.validPixels += (!maskBlock || maskBlock->empty())
+                ? blockPixels
+                : static_cast<std::uint64_t>(cv::countNonZero(*maskBlock));
             state.clippedPixels += countClippedPixels(imageBlock, maskBlock);
             updateThumbnailsForBlock(blockRect, imageBlock, maskBlock, state);
         }
 
+        cv::Rect computePaddedRect(const cv::Rect& blockRect, const cv::Size& canvasSize) {
+            return cv::Rect(blockRect.x - SEAM_BAND_RADIUS_PX, blockRect.y - SEAM_BAND_RADIUS_PX,
+                            blockRect.width + 2 * SEAM_BAND_RADIUS_PX,
+                            blockRect.height + 2 * SEAM_BAND_RADIUS_PX) &
+                   cv::Rect(0, 0, canvasSize.width, canvasSize.height);
+        }
+
         void processMosaicBlock(const cv::Rect& blockRect, const BlockReaders& readers,
                                 BlockAccumulatorState& state) {
-            const cv::Rect canvasRect(0, 0, readers.canvasSize.width, readers.canvasSize.height);
-            const cv::Rect paddedRect = cv::Rect(
-                blockRect.x - SEAM_BAND_RADIUS_PX, blockRect.y - SEAM_BAND_RADIUS_PX,
-                blockRect.width + 2 * SEAM_BAND_RADIUS_PX, blockRect.height + 2 * SEAM_BAND_RADIUS_PX) & canvasRect;
-
+            const cv::Rect paddedRect = computePaddedRect(blockRect, readers.canvasSize);
             cv::Mat paddedImage;
             std::string readError;
             if (!readers.imageReader.readRegion(0, paddedRect, paddedImage, readError)) {
                 throw std::runtime_error("quality_metrics: failed reading mosaic block: " + readError);
             }
-            const cv::Rect innerInPadded(blockRect.x - paddedRect.x, blockRect.y - paddedRect.y,
-                                         blockRect.width, blockRect.height);
             cv::Mat paddedMask;
             if (readers.maskReader && !readers.maskReader->readRegion(0, paddedRect, paddedMask, readError)) {
                 throw std::runtime_error("quality_metrics: failed reading mask block: " + readError);
             }
+            const cv::Rect innerInPadded(blockRect.x - paddedRect.x, blockRect.y - paddedRect.y,
+                                         blockRect.width, blockRect.height);
             const cv::Mat maskBlock = paddedMask.empty() ? cv::Mat() : paddedMask(innerInPadded);
-            updateBlockStats(blockRect, paddedImage(innerInPadded), maskBlock, state);
+            updateBlockStats(blockRect, paddedImage(innerInPadded),
+                             maskBlock.empty() ? nullptr : &maskBlock, state);
+            if (!readers.provReader) return;
 
-            if (readers.provReader) {
-                SeamMeasurementContext ctx;
-                if (!readers.provReader->readRegion(0, paddedRect, ctx.paddedProv, readError)) {
-                    throw std::runtime_error("quality_metrics: failed reading provenance block: " + readError);
-                }
-                ctx.paddedMask = paddedMask;
-                ctx.innerInPadded = innerInPadded;
-                ctx.paddedOrigin = paddedRect.tl();
-                ctx.blockX = blockRect.x / DataNs::BLOCK_SIZE;
-                ctx.blockY = blockRect.y / DataNs::BLOCK_SIZE;
-                processSeamBlock(paddedImage, readers, ctx, state);
+            SeamMeasurementContext ctx;
+            if (!readers.provReader->readRegion(0, paddedRect, ctx.paddedProv, readError)) {
+                throw std::runtime_error("quality_metrics: failed reading provenance block: " + readError);
             }
+            ctx.paddedMask = paddedMask;
+            ctx.innerInPadded = innerInPadded;
+            ctx.paddedOrigin = paddedRect.tl();
+            ctx.blockX = blockRect.x / DataNs::BLOCK_SIZE;
+            ctx.blockY = blockRect.y / DataNs::BLOCK_SIZE;
+            processSeamBlock(paddedImage, readers, ctx, state);
         }
 
-        void finalizeVerdicts(const QualityThresholds& thresholds, QualityReport& report) {
-            if (!report.holes.empty() || report.validCoveragePercent < thresholds.minCoveragePercent) {
+        void finalizeVerdicts(const QualityThresholds& thresholds, const BlockAccumulatorState& state,
+                              QualityReport& report) {
+            if (!state.hasMask) {
+                report.coverageVerdict = QualityVerdict::ToCheck;
+            } else if (!report.holes.empty() || report.validCoveragePercent < thresholds.minCoveragePercent) {
                 report.coverageVerdict = report.holes.empty() ? QualityVerdict::ToCheck : QualityVerdict::Failed;
             }
-            if (!report.problematicSeams.empty()) report.seamVerdict = QualityVerdict::ToCheck;
+            if (!state.hasProvenance || !report.problematicSeams.empty()) {
+                report.seamVerdict = QualityVerdict::ToCheck;
+            }
             if (report.clippedPixelRate > thresholds.maxClippedRate) report.saturationVerdict = QualityVerdict::ToCheck;
 
             report.overallVerdict = worstVerdict(
@@ -561,6 +585,34 @@ namespace VerificationNs {
             }
         }
 
+        nlohmann::json holesToJson(const std::vector<HoleIssue>& holes) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& h : holes) {
+                arr.push_back({{"x", h.center.x}, {"y", h.center.y},
+                               {"box", {h.boundingBox.x, h.boundingBox.y, h.boundingBox.width, h.boundingBox.height}},
+                               {"pixels", h.pixelCount}});
+            }
+            return arr;
+        }
+
+        nlohmann::json seamsToJson(const std::vector<SeamIssue>& seams) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& s : seams) {
+                arr.push_back({{"tileIdA", s.tileIdA}, {"tileIdB", s.tileIdB}, {"x", s.center.x}, {"y", s.center.y},
+                               {"meanIntensityDiff", s.meanIntensityDiff}, {"gradientDiff", s.gradientDiff}});
+            }
+            return arr;
+        }
+
+        std::string statusToString(QualityStatus status) {
+            switch (status) {
+                case QualityStatus::Completed: return "completed";
+                case QualityStatus::Failed: return "failed";
+                case QualityStatus::NotComputed: return "not_computed";
+            }
+            return "not_computed";
+        }
+
         BlockAccumulatorState initBlockState(const cv::Size& canvasSize) {
             BlockAccumulatorState state;
             state.thumbScale = std::min(1.0, static_cast<double>(THUMBNAIL_MAX_DIM) /
@@ -585,7 +637,7 @@ namespace VerificationNs {
             report.problematicSeams = std::move(state.problematicSeams);
             detectHolesFromMaskThumbnail(state, canvasSize, thresholds, report);
             evaluatePositioning(inputs, thresholds, report);
-            finalizeVerdicts(thresholds, report);
+            finalizeVerdicts(thresholds, state, report);
             annotateThumbnail(state.thumbnail, state.thumbScale, report);
             report.annotatedThumbnail = std::move(state.thumbnail);
             return report;
@@ -605,6 +657,8 @@ namespace VerificationNs {
         const IONs::TilePixelReaderClass maskReader(hasMask ? inputs.mosaic.maskPath : std::filesystem::path{}, {});
 
         BlockAccumulatorState state = initBlockState(canvasSize);
+        state.hasMask = hasMask;
+        state.hasProvenance = hasProv;
         const BlockReaders readers{imageReader, hasProv ? &provReader : nullptr,
                                    hasMask ? &maskReader : nullptr, canvasSize, thresholds};
         for (int y = 0; y < canvasSize.height; y += DataNs::BLOCK_SIZE) {
@@ -632,37 +686,19 @@ namespace VerificationNs {
     }
 
     nlohmann::json qualityReportToJson(const QualityReport& report) {
-        nlohmann::json holesJson = nlohmann::json::array();
-        for (const auto& h : report.holes) {
-            holesJson.push_back({{"x", h.center.x}, {"y", h.center.y},
-                                 {"box", {h.boundingBox.x, h.boundingBox.y, h.boundingBox.width, h.boundingBox.height}},
-                                 {"pixels", h.pixelCount}});
-        }
-        nlohmann::json seamsJson = nlohmann::json::array();
-        for (const auto& s : report.problematicSeams) {
-            seamsJson.push_back({{"tileIdA", s.tileIdA}, {"tileIdB", s.tileIdB}, {"x", s.center.x}, {"y", s.center.y},
-                                 {"meanIntensityDiff", s.meanIntensityDiff}, {"gradientDiff", s.gradientDiff}});
-        }
         nlohmann::json rejectedJson = nlohmann::json::array();
         for (const auto& p : report.rejectedPairs) rejectedJson.push_back({p.first, p.second});
-
-        auto statusToString = [](QualityStatus s) {
-            switch (s) {
-                case QualityStatus::Completed: return "completed";
-                case QualityStatus::Failed: return "failed";
-                case QualityStatus::NotComputed: return "not_computed";
-            }
-            return "not_computed";
-        };
 
         return {{"status", statusToString(report.status)},
                 {"overallVerdict", verdictToString(report.overallVerdict)},
                 {"coverage", {{"verdict", verdictToString(report.coverageVerdict)},
-                              {"validPercent", report.validCoveragePercent}, {"holes", holesJson}}},
+                              {"validPercent", report.validCoveragePercent},
+                              {"holes", holesToJson(report.holes)}}},
                 {"positioning", {{"verdict", verdictToString(report.positioningVerdict)},
                                  {"medianResidualPx", report.medianResidualPx}, {"maxResidualPx", report.maxResidualPx},
                                  {"rejectedPairs", rejectedJson}, {"isolatedTileIds", report.isolatedTileIds}}},
-                {"seams", {{"verdict", verdictToString(report.seamVerdict)}, {"problematicSeams", seamsJson}}},
+                {"seams", {{"verdict", verdictToString(report.seamVerdict)},
+                           {"problematicSeams", seamsToJson(report.problematicSeams)}}},
                 {"saturation", {{"verdict", verdictToString(report.saturationVerdict)},
                                 {"clippedRate", report.clippedPixelRate}}}};
     }

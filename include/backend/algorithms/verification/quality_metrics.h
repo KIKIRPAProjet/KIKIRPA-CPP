@@ -54,32 +54,25 @@ namespace VerificationNs {
     };
 
     // Résultat complet de l'audit qualité d'une mosaïque.
+    // Champs ordonnés par taille/alignement décroissant pour éviter le padding.
     struct QualityReport {
-        QualityStatus status = QualityStatus::NotComputed;
-
-        // Couverture
-        double validCoveragePercent = 0.0;
+        cv::Mat annotatedThumbnail; // BGR 8 bits réduite avec trous/coutures marqués
         std::vector<HoleIssue> holes;
-        QualityVerdict coverageVerdict = QualityVerdict::Ok;
-
-        // Positionnement
-        double medianResidualPx = 0.0;
-        double maxResidualPx = 0.0;
         std::vector<std::pair<int, int>> rejectedPairs; // (tileIdA, tileIdB)
         std::vector<int> isolatedTileIds;
-        QualityVerdict positioningVerdict = QualityVerdict::Ok;
-
-        // Coutures
         std::vector<SeamIssue> problematicSeams;
-        QualityVerdict seamVerdict = QualityVerdict::Ok;
 
-        // Saturation
+        double validCoveragePercent = 0.0;
+        double medianResidualPx = 0.0;
+        double maxResidualPx = 0.0;
         double clippedPixelRate = 0.0; // fraction [0..1] de pixels à 0 ou 65535
-        QualityVerdict saturationVerdict = QualityVerdict::Ok;
 
-        // Global + vignette annotée pour l'UI
+        QualityStatus status = QualityStatus::NotComputed;
+        QualityVerdict coverageVerdict = QualityVerdict::Ok;
+        QualityVerdict positioningVerdict = QualityVerdict::Ok;
+        QualityVerdict seamVerdict = QualityVerdict::Ok;
+        QualityVerdict saturationVerdict = QualityVerdict::Ok;
         QualityVerdict overallVerdict = QualityVerdict::Ok;
-        cv::Mat annotatedThumbnail; // BGR 8 bits réduite avec trous/coutures marqués
     };
 
     // Seuils configurables (avec valeurs par défaut).

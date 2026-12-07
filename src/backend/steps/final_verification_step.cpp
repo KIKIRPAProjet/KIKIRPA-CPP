@@ -59,6 +59,18 @@ namespace StepsNs {
                     {"size", fileSize}, {"modified", modified}};
         }
 
+        Json runMosaicVerification(const StepNs::DataStoreClass& store, const fs::path& inputImagePath,
+                                   DataNs::VerificationReport& report) {
+            const auto& mosaic = store.get<DataNs::Mosaic>("mosaic");
+            report.quality = VerificationNs::computeQualityMetrics(buildQualityInputs(store, mosaic));
+            if (!inputImagePath.empty()) {
+                report.details = VerificationNs::compareImages(inputImagePath, mosaic.imagePath);
+            }
+            report.details["quality"] = VerificationNs::qualityReportToJson(report.quality);
+            report.details["status"] = VerificationNs::verdictToString(report.quality.overallVerdict);
+            return report.details;
+        }
+
     } // namespace
 
     // Configure le step et s'assure que le type de rapport est connu du système de checkpoint.
@@ -88,26 +100,15 @@ namespace StepsNs {
             const fs::path inputImagePath = IONs::pathFromUtf8(getParameter("inputImagePath").get<std::string>());
 
             if (dataStore->has("mosaic")) {
-                const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
-                output.value.quality =
-                    VerificationNs::computeQualityMetrics(buildQualityInputs(*dataStore, mosaic));
-                if (!inputImagePath.empty()) {
-                    output.value.details = VerificationNs::compareImages(inputImagePath, mosaic.imagePath);
+                result = runMosaicVerification(*dataStore, inputImagePath, output.value);
+            } else {
+                const fs::path outputImagePath = IONs::pathFromUtf8(getParameter("outputImagePath").get<std::string>());
+                if (outputImagePath.empty()) {
+                    throw std::runtime_error("final-verification: no mosaic in data store and no outputImagePath");
                 }
-                output.value.details["quality"] = VerificationNs::qualityReportToJson(output.value.quality);
-                output.value.details["status"] = VerificationNs::verdictToString(output.value.quality.overallVerdict);
+                output.value.details = VerificationNs::compareImages(inputImagePath, outputImagePath);
                 result = output.value.details;
-                dataStore->replace(output.key, output.value);
-                return true;
             }
-
-            // Mode de repli si aucune mosaïque n'est publiée dans le DataStore (comparaison directe de métadonnées).
-            const fs::path outputImagePath = IONs::pathFromUtf8(getParameter("outputImagePath").get<std::string>());
-            if (outputImagePath.empty()) {
-                throw std::runtime_error("final-verification: no mosaic in data store and no outputImagePath");
-            }
-            output.value.details = VerificationNs::compareImages(inputImagePath, outputImagePath);
-            result = output.value.details;
             dataStore->replace(output.key, output.value);
             return true;
         } catch (const std::exception& exception) {
