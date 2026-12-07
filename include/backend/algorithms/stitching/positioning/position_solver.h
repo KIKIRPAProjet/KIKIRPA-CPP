@@ -51,7 +51,8 @@ namespace PositioningNs {
 
     // Ajuste toutes les contraintes B − A simultanément, par moindres carrés pondérés (matrice normale, Cholesky),
     // rendus robustes par une IRLS de Huber. Les paires dont le résidu final dépasse settings.rejectionThresholdPixels
-    // sont retirées, la plus forte d'abord, et le calcul est refait sans elles, jusqu'à ce qu'il n'en reste plus.
+    // sont retirées une à une, la plus forte d'abord, le calcul étant refait après chaque retrait, jusqu'à ce qu'il
+    // n'en reste plus.
     // Une paire n'est jamais retirée si elle n'est pas isRejectable, ni si cela sépare une composante en deux (la tuile
     // serait sinon déconnectée) :
     // les composantes de solution.components sont celles du graphe complet des mesures.
@@ -63,7 +64,8 @@ namespace PositioningNs {
     // Ramène chaque composante autre que celle de la référence dans le repère commun, d'après la grille nominale :
     // sa translation est la moyenne de ce que prédisent ses voisines de grille déjà placées
     // (position de la voisine + écart nominal), en partant de la composante de référence. Une composante sans voisine
-    // placée est alignée sur la grille nominale, recalée par le décalage moyen de la composante de référence.
+    // placée est alignée sur la grille nominale, recalée par le décalage moyen de la composante de référence, puis la
+    // propagation reprend depuis elle.
     // nominalPositions : position nominale de chaque tuile ; gridNeighbours : couples de tuiles voisines dans la grille.
     // La forme interne de chaque composante (ses propres paires) est gardée ; components et connected ne changent pas.
     // Lève std::invalid_argument si les tailles ou les indices sont faux.

@@ -231,16 +231,16 @@ namespace PositioningNs {
             return candidates;
         }
 
-        // Retire les candidates qui ne coupent pas leur composante. Faux si aucune ne l'a été.
-        bool rejectCandidates(MeasurementGraph& graph, const std::vector<std::size_t>& candidates, std::vector<bool>& rejected) {
-            bool hasRejected = false;
+        // Retire une seule paire, la première candidate qui ne coupe pas sa composante : les résidus des autres changent
+        // sans elle, ils sont recalculés avant d'en choisir une autre. Faux si aucune ne peut l'être.
+        bool rejectWorstCandidate(MeasurementGraph& graph, const std::vector<std::size_t>& candidates, std::vector<bool>& rejected) {
             for (const std::size_t offsetIndex : candidates) {
                 if (!isRedundant(graph, offsetIndex)) continue;
                 graph.isKept[offsetIndex] = false;
                 rejected[offsetIndex] = true;
-                hasRejected = true;
+                return true;
             }
-            return hasRejected;
+            return false;
         }
 
         // Voisines de grille appartenant à une autre composante, vues depuis chaque composante : (tuile dedans, tuile
@@ -296,6 +296,15 @@ namespace PositioningNs {
             return true;
         }
 
+        // Une composante est placée dès qu'une de ses voisines de grille l'est, jusqu'à ce que plus aucune ne le soit.
+        void propagateFromNeighbours(GridPlacement& placement) {
+            for (bool hasProgressed = true; hasProgressed;) {
+                hasProgressed = false;
+                for (std::size_t component = 1; component < placement.isPlaced.size(); ++component)
+                    if (!placement.isPlaced[component] && placeFromNeighbours(placement, component)) hasProgressed = true;
+            }
+        }
+
         // Sans voisine placée : alignée en moyenne sur la grille nominale, décalée comme la composante de référence.
         void alignOnShiftedGrid(GridPlacement& placement, std::size_t component) {
             const PositionSolution& solution = placement.solution;
@@ -334,14 +343,14 @@ namespace PositioningNs {
         for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) solution.connected[tileIndex] = solution.components[tileIndex] == 0;
         const Unknowns unknowns = numberUnknowns(isAnchor);
 
-        // Chaque tour retire au moins une paire, ou s'arrête : au plus offsets.size() tours. Une paire seule à relier
+        // Chaque tour retire une paire, ou s'arrête : au plus offsets.size() tours. Une paire seule à relier
         // deux parties a un résidu nul ; une paire dont le retrait couperait une composante (cas de deux paires
         // contradictoires seules à relier une tuile) est gardée pour que la tuile reste placée par une mesure.
         solution.rejected.assign(offsets.size(), false);
         do {
             solution.positions = solveRobust(graph, unknowns, settings);
-        } while (rejectCandidates(graph, findRejectionCandidates(graph, solution.positions, settings.rejectionThresholdPixels),
-                                  solution.rejected));
+        } while (rejectWorstCandidate(graph, findRejectionCandidates(graph, solution.positions, settings.rejectionThresholdPixels),
+                                      solution.rejected));
         return solution;
     }
 
@@ -353,14 +362,14 @@ namespace PositioningNs {
         if (tileCount == 0) return;
         GridPlacement placement = prepareGridPlacement(solution, nominalPositions, gridNeighbours);
         const std::size_t componentCount = placement.isPlaced.size();
-        // Propagation depuis la référence : une composante est placée dès qu'une de ses voisines de grille l'est.
-        for (bool hasProgressed = true; hasProgressed;) {
-            hasProgressed = false;
-            for (std::size_t component = 1; component < componentCount; ++component)
-                if (!placement.isPlaced[component] && placeFromNeighbours(placement, component)) hasProgressed = true;
+        // Propagation depuis la référence. Une composante restée sans voisine placée est alignée sur la grille, puis la
+        // propagation reprend depuis elle avant d'aligner la suivante : une voisine de grille fraîchement placée prime.
+        propagateFromNeighbours(placement);
+        for (std::size_t component = 1; component < componentCount; ++component) {
+            if (placement.isPlaced[component]) continue;
+            alignOnShiftedGrid(placement, component);
+            propagateFromNeighbours(placement);
         }
-        for (std::size_t component = 1; component < componentCount; ++component)
-            if (!placement.isPlaced[component]) alignOnShiftedGrid(placement, component);
     }
 
 }

@@ -63,7 +63,7 @@ Le solveur commun `PositioningNs::solveRelativePositions()` (`algorithms/stitchi
 
 1. **Moindres carrés pondérés.** Chaque paire pèse son poids `w` (voir ci-dessous). Le système est résolu par ses équations normales `AᵀWA · p = AᵀW · t` (une colonne pour x, une pour y, la même matrice), par **Cholesky** (`cv::DECOMP_CHOLESKY`) : la matrice est symétrique définie positive tant que chaque tuile est reliée à une ancre. Sans aberrant, avec des poids égaux, le résultat est celui de l'ancienne SVD (vérifié à 1e-6 px près par les tests).
 2. **IRLS de Huber.** Après chaque résolution, le poids d'une paire automatique devient `w × min(1, huberThreshold / résidu)`, et le système est résolu de nouveau, `huberIterations` fois au plus (arrêt dès que plus aucune position ne bouge de 1e-6 px). Une paire décalée d'une période de motif perd son influence au lieu d'être répartie sur toute la mosaïque.
-3. **Retrait.** Les paires dont le résidu final dépasse `rejectionThreshold` sont retirées, de la plus forte à la plus faible, et tout est recalculé sans elles (étapes 1 et 2), jusqu'à ce qu'il n'en reste plus. Une paire saisie à la main n'est jamais retirée ni dépondérée (`RelativeTilePosition::isRejectable = false`) : si son résidu dépasse le seuil, elle est listée dans `manualPairsInConflict`. Une paire n'est **jamais** retirée non plus si son retrait coupe sa composante en deux : quand deux paires contradictoires sont seules à relier une tuile, l'une est gardée et la tuile reste placée par une mesure. Une paire seule à relier deux parties de la mosaïque a de toute façon un résidu nul.
+3. **Retrait.** Les paires dont le résidu final dépasse `rejectionThreshold` sont retirées une à une : la plus forte est retirée, tout est recalculé sans elle (étapes 1 et 2), et les nouveaux résidus désignent la suivante, jusqu'à ce qu'il n'en reste plus. Retirer plusieurs paires d'après les mêmes résidus en retirerait de bonnes : une seule paire fausse décale aussi les paires justes qui la touchent. Une paire saisie à la main n'est jamais retirée ni dépondérée (`RelativeTilePosition::isRejectable = false`) : si son résidu dépasse le seuil, elle est listée dans `manualPairsInConflict`. Une paire n'est **jamais** retirée non plus si son retrait coupe sa composante en deux : quand deux paires contradictoires sont seules à relier une tuile, l'une est gardée et la tuile reste placée par une mesure. Une paire seule à relier deux parties de la mosaïque a de toute façon un résidu nul.
 
 Limite connue : une tuile de coin n'a que deux paires. Si l'une est fausse, rien ne dit laquelle (une mesure contre une, le reste de la mosaïque étant rigide) ; le solveur en garde une, sans pouvoir choisir la bonne. Une pondération différente des deux paires (confiance, saisie manuelle) tranche ; sinon, la paire retirée est listée dans `rejectedPairs` pour être vérifiée.
 
@@ -87,7 +87,7 @@ Une tuile (ou un groupe de tuiles reliées entre elles) qu'aucune paire ne relie
 
 - **position nominale** d'une tuile : `(colonne × largeur × (1 − overlap), ligne × hauteur × (1 − verticalOverlap))`, avec la taille de la tuile de référence ;
 - un groupe ayant une **voisine de grille déjà placée** (droite, gauche, dessus, dessous) est translaté de la moyenne de ce qu'elles prédisent : position de la voisine + écart nominal. La propagation part de la composante de référence, et un groupe placé sert de voisine aux suivants ;
-- un groupe sans aucune voisine placée est aligné, en moyenne, sur la grille nominale, décalée du décalage moyen (position − position nominale) de la composante de référence.
+- un groupe sans aucune voisine placée est aligné, en moyenne, sur la grille nominale, décalée du décalage moyen (position − position nominale) de la composante de référence. La propagation reprend alors depuis lui avant d'aligner un autre groupe : ses voisins de grille se posent contre lui plutôt que sur la grille.
 
 La forme interne d'un groupe (ses propres paires) est gardée. Les tuiles concernées sont listées dans `isolatedTiles` : leur position est une estimation, à vérifier ou à corriger par une saisie manuelle.
 
@@ -158,7 +158,7 @@ Pour #327 :
 - poids : une paire de 32 points de confiance 0,9 l'emporte sur une paire contradictoire de 2 points de confiance 0,3 ; au niveau du solveur, poids 9 contre 1 ;
 - une paire sans point prend le poids médian (10,8 px attendus, 11,1 px avec l'ancien poids 1) ;
 - une paire manuelle d'un seul point l'emporte sur une paire automatique de 32 points qui la contredit, sans être retirée ; deux saisies manuelles contradictoires sont gardées toutes deux et listées dans `manualPairsInConflict` ; au niveau du solveur, une mesure non rejetable n'est ni dépondérée ni retirée ;
-- solveur : composantes résolues chacune dans son repère, aucune tuile déconnectée par un retrait, groupe isolé placé contre sa voisine de grille ou sur la grille décalée.
+- solveur : composantes résolues chacune dans son repère, aucune tuile déconnectée par un retrait, résidus recalculés après chaque paire retirée (10, 12 et 200 px : seule 200 part, 11 px), groupe isolé placé contre sa voisine de grille ou sur la grille décalée, puis groupe suivant placé contre ce dernier.
 
 `ManualMatchesStep.AddedPairReconnectsATileForAbsolutePos` vérifie qu'une tuile isolée est signalée, puis replacée par une paire saisie à la main.
 

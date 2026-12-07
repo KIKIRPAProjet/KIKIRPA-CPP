@@ -546,6 +546,17 @@ namespace {
         EXPECT_NE(solution.rejected[1], solution.rejected[2]);
     }
 
+    // Une paire retirée par tour : sans Huber, 10, 12 et 200 px donnent d'abord 74 px. Retirer 200 puis 10 d'après ces
+    // mêmes résidus laisserait 12 px ; recalculés sans 200, les deux restantes tiennent à 11 px (résidus de 1 px).
+    TEST(PositionSolver, RecomputesResidualsAfterEachRejectedPair) {
+        const std::vector<PositioningNs::RelativeTilePosition> offsets = {{0, 1, {10.0, 0.0}}, {0, 1, {12.0, 0.0}}, {0, 1, {200.0, 0.0}}};
+        PositioningNs::RobustSolverSettings settings;
+        settings.huberIterations = 0;
+        const auto solution = PositioningNs::solveRelativePositions(2, offsets, 0, settings);
+        EXPECT_NEAR(solution.positions[1].x, 11.0, TOLERANCE);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>{false, false, true}));
+    }
+
     // Une composante isolée de deux tuiles garde sa forme interne (83 px mesurés) et se pose à l'écart nominal (80 px)
     // de sa voisine de grille déjà placée : tuile 2 en 82 + 80 = 162, tuile 3 en 162 + 83 = 245.
     TEST(PositionSolver, PlacesIsolatedComponentNextToItsPlacedGridNeighbour) {
@@ -569,6 +580,18 @@ namespace {
         // Décalage moyen de la référence : ((0 − 0) + (82 − 80)) / 2 = 1 px en x.
         EXPECT_NEAR(solution.positions[2].x, 401.0, TOLERANCE);
         EXPECT_NEAR(solution.positions[2].y, 100.0, TOLERANCE);
+    }
+
+    // Composantes {0}, {1, 2} (2 mesurée à 100 px de 1) et {3}, aucune voisine de grille de la référence. {1, 2} est
+    // alignée sur la grille (moyenne de 400 − 0 et 480 − 100 : 390), puis la tuile 3 se pose contre sa voisine 2,
+    // en 490 + (560 − 480) = 570, et non à sa position nominale 560.
+    TEST(PositionSolver, PlacesComponentNextToAGroupAlignedOnTheGridBeforeIt) {
+        auto solution = PositioningNs::solveRelativePositions(4, {{1, 2, {100.0, 0.0}}});
+        const std::vector<cv::Point2d> nominal = {{0.0, 0.0}, {400.0, 0.0}, {480.0, 0.0}, {560.0, 0.0}};
+        PositioningNs::placeComponentsOnGrid(solution, nominal, {{1, 2}, {2, 3}});
+        EXPECT_NEAR(solution.positions[1].x, 390.0, TOLERANCE);
+        EXPECT_NEAR(solution.positions[2].x, 490.0, TOLERANCE);
+        EXPECT_NEAR(solution.positions[3].x, 570.0, TOLERANCE);
     }
 
     TEST(AbsolutePosStep, RestoresPositionsFromCheckpoint) {
