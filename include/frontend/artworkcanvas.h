@@ -369,7 +369,7 @@ private:
     SeamLines m_seamLines;
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
-    bool seamVisible = true;
+    bool seamVisible = false;
     bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;

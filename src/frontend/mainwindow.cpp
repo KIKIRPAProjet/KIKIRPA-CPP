@@ -537,6 +537,10 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
     connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
             [this]() { setLogVisible(false); });
+    if (WorkspaceStatusBar *bar = workspaceUI->workspaceStatusBar()) {
+        connect(bar, &WorkspaceStatusBar::openLogRequested, this,
+                [this]() { setLogVisible(true); });
+    }
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
             tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
@@ -1927,10 +1931,16 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
 
 void MainWindow::setLogVisible(bool visible)
 {
-    // Un changement explicite (menu, « − », lancement d'un calcul) annule la restauration attendue par Tab.
+    // Un changement explicite (menu, « − », bouton Journal, lancement d'un calcul) annule la restauration attendue par Tab.
     logHiddenByTab = false;
+    if (!visible) {
+        if (QWidget *focused = focusWidget(); focused && workspaceUI->logPanel()->isAncestorOf(focused))
+            focused->clearFocus();
+    }
     workspaceUI->logPanel()->setVisible(visible);
     menuBarManager->setLogVisible(visible);
+    if (WorkspaceStatusBar *bar = workspaceUI->workspaceStatusBar())
+        bar->setLogOpenButtonVisible(!visible);
 }
 
 void MainWindow::updateStatus(const QString &message)
