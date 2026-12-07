@@ -146,6 +146,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     #endif
 
     projectGrid = new ProjectGrid(this);
+    m_observedManualCorrections = projectGrid->state().pipelineChoices.manualCorrections;
+    m_manualCorrectionAutoSaveTimer = new QTimer(this);
+    m_manualCorrectionAutoSaveTimer->setSingleShot(true);
+    m_manualCorrectionAutoSaveTimer->setInterval(500);
+    connect(m_manualCorrectionAutoSaveTimer, &QTimer::timeout,
+            this, &MainWindow::autoSaveManualCorrections);
     pipelineRunner = new PipelineRunnerClass(this);
     workspaceUI = new WorkspaceUI(this, new HomePage, projectGrid, pipelineRunner);
 
@@ -243,8 +249,15 @@ void MainWindow::setupProjectGridConnections()
             canvas->setPyramidLoading(projectGrid->isGeneratingPyramids());
     });
     connect(projectGrid, &ProjectGrid::gridUpdated, this, [this]() {
-        if (!switchingProject)
+        const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
+        // Les autres changements restent soumis à la sauvegarde normale du projet.
+        const bool manualCorrectionsChanged = corrections != m_observedManualCorrections;
+        m_observedManualCorrections = corrections;
+        if (!switchingProject) {
             markProjectModified();
+            if (manualCorrectionsChanged && !m_restoringUndoState)
+                scheduleManualCorrectionAutoSave();
+        }
         refreshProjectInfo();
     });
     connect(projectGrid, &ProjectGrid::pyramidCacheUpdated,
@@ -1079,6 +1092,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
+    m_manualCorrectionAutoSavePathDeclined = false;
     appliedManualCorrections.clear();
     pipelineResultsStale = false;
     resultsNeedRecalculation = false;
@@ -1244,6 +1258,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         top->resetModesAvailability();
     }
     projectName = projectData.projectName;
+    m_manualCorrectionAutoSavePathDeclined = false;
     workspaceUI->centerArea()->setProjectNameText(projectName);
     // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
     useProjectCache(projectData.cacheKey);
@@ -1635,6 +1650,8 @@ void MainWindow::saveProject()
 
 bool MainWindow::saveProjectToFile()
 {
+    if (m_manualCorrectionAutoSaveTimer)
+        m_manualCorrectionAutoSaveTimer->stop();
     const ProjectGrid::State &gridState = projectGrid->state();
     QString path = projectPath;
     if (path.isEmpty()) {
@@ -1672,12 +1689,48 @@ bool MainWindow::saveProjectToFile()
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet enregistré : %1").arg(QFileInfo(path).fileName()));
     projectModified = false;
+    m_manualCorrectionAutoSavePathDeclined = false;
     refreshWindowTitle();
     return true;
 }
 
+void MainWindow::scheduleManualCorrectionAutoSave()
+{
+    if (!m_manualCorrectionAutoSaveTimer || switchingProject || isClosing)
+        return;
+    // Regroupe les clics rapprochés d'une même correction en une seule écriture du fichier projet.
+    m_manualCorrectionAutoSaveTimer->start();
+}
+
+void MainWindow::autoSaveManualCorrections()
+{
+    if (switchingProject || isClosing)
+        return;
+    if (projectPath.isEmpty()) {
+        const auto *canvas = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        if (canvas && canvas->isPickingPoints()) {
+            scheduleManualCorrectionAutoSave();
+            return;
+        }
+    }
+    if (projectPath.isEmpty() && m_manualCorrectionAutoSavePathDeclined) {
+        updateStatus(tr("Projet non enregistré : utilisez Enregistrer pour conserver les corrections."));
+        return;
+    }
+
+    // Sans chemin de projet, la sauvegarde standard demande une destination une seule fois.
+    if (!saveProjectToFile() && projectPath.isEmpty()) {
+        m_manualCorrectionAutoSavePathDeclined = true;
+        updateStatus(tr("La correction reste non enregistrée. Utilisez Enregistrer pour la conserver."));
+    }
+}
+
 bool MainWindow::confirmDiscardUnsavedChanges()
 {
+    const bool autoSavePending =
+        m_manualCorrectionAutoSaveTimer && m_manualCorrectionAutoSaveTimer->isActive();
+    if (m_manualCorrectionAutoSaveTimer)
+        m_manualCorrectionAutoSaveTimer->stop();
     if (!projectModified)
         return true;
     if (unsavedChangesDiscarded) {
@@ -1700,6 +1753,8 @@ bool MainWindow::confirmDiscardUnsavedChanges()
         return saveProjectToFile();
     if (question.clickedButton() == discardButton)
         return true;
+    if (autoSavePending)
+        scheduleManualCorrectionAutoSave();
     return false;
 }
 
@@ -2216,6 +2271,8 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                         const PipelineViewSnapshot &results,
                                         const QString &statusMessage)
 {
+    const bool manualCorrectionsChanged =
+        projectGrid->state().pipelineChoices.manualCorrections != gridState.pipelineChoices.manualCorrections;
     m_restoringUndoState = true;
     projectGrid->setState(gridState);
     m_pairs = results.pairs;
@@ -2242,6 +2299,9 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     refreshPairViews();
     refreshProjectInfo();
     m_restoringUndoState = false;
+    // setState a émis gridUpdated sous garde ; on sauvegarde après la restauration complète de l'instantané.
+    if (manualCorrectionsChanged)
+        scheduleManualCorrectionAutoSave();
     updateStatus(statusMessage);
 }
 

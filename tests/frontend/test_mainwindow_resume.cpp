@@ -1,5 +1,7 @@
 #include "mainwindow.h"
 #include "pipeline_runner.h"
+#include "project_serializer.h"
+#include "projectgrid.h"
 
 #include <gtest/gtest.h>
 
@@ -7,8 +9,18 @@
 #include <QEventLoop>
 #include <QMetaObject>
 #include <QProgressBar>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QWidget>
+
+class MainWindowManualCorrectionAutoSaveTestFixture
+{
+public:
+    static void setProjectPath(MainWindow &window, const QString &path)
+    {
+        window.projectPath = path;
+    }
+};
 
 TEST(MainWindowResumeTest, SavedResumeWaitsForGridValidation)
 {
@@ -72,6 +84,37 @@ TEST(MainWindowResumeTest, SavedResultsProgressDoesNotOverwritePyramidProgress)
     emit runner->progressAdvanced(0);
 
     EXPECT_EQ(progressBar->value(), PYRAMIDS_READY);
+}
+
+TEST(MainWindowManualCorrectionAutoSaveTest, SavesCorrectionsToTheProjectFile)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+
+    MainWindow window;
+    MainWindowManualCorrectionAutoSaveTestFixture::setProjectPath(
+        window, directory.filePath(QStringLiteral("corrections.kikproj")));
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+
+    const std::vector<FrontendNs::ManualCorrection> corrections{
+        {0, 1, {{10.5, 20.0}, {15.0, 25.0}}, {{30.5, 40.0}, {35.0, 45.0}}},
+        {1, 2, {{50.0, 60.0}}, {{70.0, 80.0}}}
+    };
+    FrontendNs::PipelineChoices choices = grid->state().pipelineChoices;
+    choices.manualCorrections = corrections;
+    grid->setPipelineChoices(choices);
+
+    QEventLoop saved;
+    QTimer::singleShot(1500, &saved, &QEventLoop::quit);
+    saved.exec();
+
+    ProjectData loaded;
+    QString error;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(
+        directory.filePath(QStringLiteral("corrections.kikproj")), &loaded, &error))
+        << error.toStdString();
+    EXPECT_EQ(loaded.gridState.pipelineChoices.manualCorrections, corrections);
 }
 
 int main(int argc, char **argv)

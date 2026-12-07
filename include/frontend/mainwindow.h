@@ -25,6 +25,7 @@ class ProjectGrid;
 class PipelineRunnerClass;
 class WorkspaceUI;
 class MenuBarManager;
+class QTimer;
 class QImage;
 struct PipelineResults;
 
@@ -44,6 +45,7 @@ public slots:
 
 private:
     friend class UndoRedoTestFixture;
+    friend class MainWindowManualCorrectionAutoSaveTestFixture;
     friend class WorkspaceUI;
     friend class GridTab;
     friend class AssemblyTab;
@@ -107,6 +109,8 @@ private:
     void saveProject();
     void setParametersVisible(bool visible);// Affiche ou masque les paramètres et synchronise leur bouton.
     bool saveProjectToFile();
+    void scheduleManualCorrectionAutoSave();
+    void autoSaveManualCorrections();
     bool confirmDiscardUnsavedChanges();
     void markProjectModified();
     void refreshWindowTitle();
@@ -205,6 +209,8 @@ private:
     QUndoGroup *m_undoGroup = nullptr;
     QUndoStack *m_projectUndoStack = nullptr;
     QUndoStack *m_pickingUndoStack = nullptr;
+    QTimer *m_manualCorrectionAutoSaveTimer = nullptr;
+    std::vector<FrontendNs::ManualCorrection> m_observedManualCorrections;
     QAction *m_undoAction = nullptr;
     QAction *m_redoAction = nullptr;
     bool m_redoPickingCancellation = false;
@@ -215,6 +221,7 @@ private:
     // Dernier dossier d'export choisi, reproposé à l'export suivant. N'a aucun effet sur le calcul ni sur le cache.
     QString lastExportDirectory;
     bool projectCreated = false;
+    bool m_manualCorrectionAutoSavePathDeclined = false;
     int currentMode = 0;
     bool sideBarVisible = true;
     // Largeur conservée lors du masquage, pour cette session.
