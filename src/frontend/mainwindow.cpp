@@ -2364,7 +2364,8 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
         canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
         canvasView->setMosaicFilePath(mosaicFilePath);
     }
-    workspaceUI->setImageLayers(results.imageLayers, results.imageLayerBounds);
+    if (workspaceUI)
+        workspaceUI->setImageLayers(results.imageLayers, results.imageLayerBounds);
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         top->setExportVisible(results.exportVisible && mosaicIsCurrent);
     }
