@@ -82,6 +82,7 @@ namespace VerificationNs {
             cv::Mat paddedGrad;
             cv::Rect innerInPadded;
             cv::Point paddedOrigin;
+            cv::Size canvasSize;
             int blockX = 0;
             int blockY = 0;
         };
@@ -191,48 +192,65 @@ namespace VerificationNs {
             }
         }
 
-        void accumulateBandSamples(const SeamMeasurementContext& ctx, const cv::Point& centerPx,
-                                   const std::pair<int, int>& ids, SeamAccumulator& acc) {
-            const int y0 = std::max(0, centerPx.y - SEAM_BAND_RADIUS_PX);
-            const int y1 = std::min(ctx.paddedProv.rows - 1, centerPx.y + SEAM_BAND_RADIUS_PX);
-            const int x0 = std::max(0, centerPx.x - SEAM_BAND_RADIUS_PX);
-            const int x1 = std::min(ctx.paddedProv.cols - 1, centerPx.x + SEAM_BAND_RADIUS_PX);
+        struct SeamBorderSample {
+            cv::Point centerPx;
+            cv::Point step;
+            std::pair<int, int> ids;
+        };
+
+        void accumulateBandSamples(const SeamMeasurementContext& ctx, const SeamBorderSample& border,
+                                   SeamAccumulator& acc) {
+            const int leftSpan = (border.step.x > 0) ? (SEAM_BAND_RADIUS_PX - 1) : SEAM_BAND_RADIUS_PX;
+            const int topSpan = (border.step.y > 0) ? (SEAM_BAND_RADIUS_PX - 1) : SEAM_BAND_RADIUS_PX;
+            const int y0 = std::max(0, border.centerPx.y - topSpan);
+            const int y1 = std::min(ctx.paddedProv.rows - 1, border.centerPx.y + SEAM_BAND_RADIUS_PX);
+            const int x0 = std::max(0, border.centerPx.x - leftSpan);
+            const int x1 = std::min(ctx.paddedProv.cols - 1, border.centerPx.x + SEAM_BAND_RADIUS_PX);
 
             for (int wy = y0; wy <= y1; ++wy) {
                 for (int wx = x0; wx <= x1; ++wx) {
-                    accumulateSamplePixel(ctx, {wx, wy}, ids, acc);
+                    accumulateSamplePixel(ctx, {wx, wy}, border.ids, acc);
                 }
             }
         }
 
-        void recordSeamBorder(const SeamMeasurementContext& ctx, const cv::Point& centerPx,
-                              const std::pair<int, int>& rawIds,
+        void recordSeamBorder(const SeamMeasurementContext& ctx, const SeamBorderSample& rawBorder,
                               std::map<SeamKey, SeamAccumulator>& seams) {
-            if (rawIds.first == rawIds.second) return;
-            const std::pair<int, int> ids{std::min(rawIds.first, rawIds.second),
-                                          std::max(rawIds.first, rawIds.second)};
+            if (rawBorder.ids.first == rawBorder.ids.second) return;
+            const std::pair<int, int> ids{std::min(rawBorder.ids.first, rawBorder.ids.second),
+                                          std::max(rawBorder.ids.first, rawBorder.ids.second)};
             auto& acc = seams[{ctx.blockX, ctx.blockY, ids.first, ids.second}];
-            acc.sumX += static_cast<double>(ctx.paddedOrigin.x + centerPx.x);
-            acc.sumY += static_cast<double>(ctx.paddedOrigin.y + centerPx.y);
+            acc.sumX += static_cast<double>(ctx.paddedOrigin.x + rawBorder.centerPx.x);
+            acc.sumY += static_cast<double>(ctx.paddedOrigin.y + rawBorder.centerPx.y);
             ++acc.borderCount;
-            accumulateBandSamples(ctx, centerPx, ids, acc);
+            accumulateBandSamples(ctx, {rawBorder.centerPx, rawBorder.step, ids}, acc);
+        }
+
+        bool isInsideSeamMargin(const SeamMeasurementContext& ctx, const cv::Point& pos) {
+            const double gx = static_cast<double>(ctx.paddedOrigin.x + pos.x);
+            const double gy = static_cast<double>(ctx.paddedOrigin.y + pos.y);
+            const double marginX = static_cast<double>(ctx.canvasSize.width) * OUTER_BORDER_IGNORE_FRACTION;
+            const double marginY = static_cast<double>(ctx.canvasSize.height) * OUTER_BORDER_IGNORE_FRACTION;
+            return gx >= marginX && gx <= static_cast<double>(ctx.canvasSize.width) - marginX &&
+                   gy >= marginY && gy <= static_cast<double>(ctx.canvasSize.height) - marginY;
         }
 
         void scanSeamPixel(const SeamMeasurementContext& ctx, const cv::Point& pos,
                            std::map<SeamKey, SeamAccumulator>& seams) {
+            if (!isInsideSeamMargin(ctx, pos)) return;
             const std::uint16_t current = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x);
             if (!isPixelValidForSeam(ctx, pos, current)) return;
 
             if (pos.x + 1 < ctx.paddedProv.cols) {
                 const std::uint16_t rightId = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x + 1);
                 if (rightId != current && isPixelValidForSeam(ctx, {pos.x + 1, pos.y}, rightId)) {
-                    recordSeamBorder(ctx, pos, {current, rightId}, seams);
+                    recordSeamBorder(ctx, {pos, {1, 0}, {current, rightId}}, seams);
                 }
             }
             if (pos.y + 1 < ctx.paddedProv.rows) {
                 const std::uint16_t bottomId = ctx.paddedProv.at<std::uint16_t>(pos.y + 1, pos.x);
                 if (bottomId != current && isPixelValidForSeam(ctx, {pos.x, pos.y + 1}, bottomId)) {
-                    recordSeamBorder(ctx, pos, {current, bottomId}, seams);
+                    recordSeamBorder(ctx, {pos, {0, 1}, {current, bottomId}}, seams);
                 }
             }
         }
@@ -507,6 +525,7 @@ namespace VerificationNs {
             ctx.paddedMask = paddedMask;
             ctx.innerInPadded = innerInPadded;
             ctx.paddedOrigin = paddedRect.tl();
+            ctx.canvasSize = readers.canvasSize;
             ctx.blockX = blockRect.x / DataNs::BLOCK_SIZE;
             ctx.blockY = blockRect.y / DataNs::BLOCK_SIZE;
             processSeamBlock(paddedImage, readers, ctx, state);
@@ -519,7 +538,7 @@ namespace VerificationNs {
             } else if (!report.holes.empty() || report.validCoveragePercent < thresholds.minCoveragePercent) {
                 report.coverageVerdict = report.holes.empty() ? QualityVerdict::ToCheck : QualityVerdict::Failed;
             }
-            if (!state.hasProvenance || !report.problematicSeams.empty()) {
+            if (!state.hasMask || !state.hasProvenance || !report.problematicSeams.empty()) {
                 report.seamVerdict = QualityVerdict::ToCheck;
             }
             if (report.clippedPixelRate > thresholds.maxClippedRate) report.saturationVerdict = QualityVerdict::ToCheck;

@@ -8,6 +8,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/pair_residual.h"
 #include "core/data/tile.h"
+#include "core/data/verification_report.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
@@ -71,6 +72,15 @@ namespace StepsNs {
             return report.details;
         }
 
+        Json runMetadataVerification(const fs::path& inputImagePath, const fs::path& outputImagePath,
+                                     DataNs::VerificationReport& report) {
+            if (outputImagePath.empty()) {
+                throw std::runtime_error("final-verification: no mosaic in data store and no outputImagePath");
+            }
+            report.details = VerificationNs::compareImages(inputImagePath, outputImagePath);
+            return report.details;
+        }
+
     } // namespace
 
     // Configure le step et s'assure que le type de rapport est connu du système de checkpoint.
@@ -98,17 +108,10 @@ namespace StepsNs {
         try {
             if (!dataStore) throw std::runtime_error("final-verification: no data store is attached");
             const fs::path inputImagePath = IONs::pathFromUtf8(getParameter("inputImagePath").get<std::string>());
-
-            if (dataStore->has("mosaic")) {
-                result = runMosaicVerification(*dataStore, inputImagePath, output.value);
-            } else {
-                const fs::path outputImagePath = IONs::pathFromUtf8(getParameter("outputImagePath").get<std::string>());
-                if (outputImagePath.empty()) {
-                    throw std::runtime_error("final-verification: no mosaic in data store and no outputImagePath");
-                }
-                output.value.details = VerificationNs::compareImages(inputImagePath, outputImagePath);
-                result = output.value.details;
-            }
+            const fs::path outputImagePath = IONs::pathFromUtf8(getParameter("outputImagePath").get<std::string>());
+            result = dataStore->has("mosaic")
+                ? runMosaicVerification(*dataStore, inputImagePath, output.value)
+                : runMetadataVerification(inputImagePath, outputImagePath, output.value);
             dataStore->replace(output.key, output.value);
             return true;
         } catch (const std::exception& exception) {
