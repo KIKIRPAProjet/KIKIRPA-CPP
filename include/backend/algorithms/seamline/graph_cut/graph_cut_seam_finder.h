@@ -2,17 +2,18 @@
 #pragma once
 
 #include "core/data/algorithm_types.h"
-#include <opencv2/core/hal/interface.h> 
+
+#include <cstdint>
+#include <limits>
+#include <opencv2/core/mat.hpp>   // Pour cv::Mat, cv::UMat
+#include <opencv2/core/types.hpp> // Pour cv::Size, cv::Point, cv::Rect
 #include <string>
 #include <vector>
-// Inclusions directes des types OpenCV pour satisfaire misc-include-cleaner
-#include <opencv2/core/types.hpp> // Pour cv::Size, cv::Point
-#include <opencv2/core/mat.hpp>   // Pour cv::Mat, cv::UMat
 
 namespace GraphCutNs {
 
-    // Étiquette d'un pixel couvert par aucune tuile : la carte de provenance est sur 8 bits (comme l'ancien fond à 255).
-    constexpr uchar NO_TILE = 255;
+    // Étiquette d'un pixel couvert par aucune tuile : la carte de provenance réduite est sur 16 bits (65534 tuiles max).
+    constexpr std::uint16_t NO_TILE = std::numeric_limits<std::uint16_t>::max();
 
     // Géométrie pleine résolution des tuiles (une entrée par tuile).
     struct FullResolutionGeometry {
@@ -26,13 +27,46 @@ namespace GraphCutNs {
         const std::vector<cv::Point>& cornersSmall;
         std::vector<cv::UMat>& masksUmatSmall;
     };
+
+    // Informations optionnelles des tuiles : pyramides et correction d'intensité.
+    struct TileSourceOptions {
+        std::vector<std::string> pyramidPaths;
+        std::vector<double> gains;
+        double fieldStrength = 0.0;
+        std::vector<int> isolatedTileIndices;
+    };
+
+    // Segment horizontal (RLE) d'une couture raffinée en pleine résolution, dans le repère de la mosaïque.
+    struct RefinedRowSpan {
+        int y = 0;
+        int xBegin = 0;
+        int xEnd = 0;
+        std::uint16_t tileIndex = NO_TILE;
+    };
+
+    // Couture raffinée entre deux tuiles dans un couloir étroit en pleine résolution (aucune carte globale).
+    struct RefinedPairCut {
+        std::uint16_t tileIndexA = NO_TILE;
+        std::uint16_t tileIndexB = NO_TILE;
+        cv::Rect region;
+        std::vector<RefinedRowSpan> spans;
+    };
+
+    // Entrées pour le raffinement local en pleine résolution des coutures issues de la carte réduite.
+    struct SeamRefineRequest {
+        const std::vector<std::string>& tilePaths;
+        const FullResolutionGeometry& fullResolution;
+        const cv::Mat& smallLabelMap;
+        double gridScale = 1.0;
+    };
+
     // Résultat de la vérification du pavage
     struct SeamCheck {
-        bool isExactTiling = false;      // les polygones redessinés redonnent exactement la carte de provenance
+        bool isExactTiling = false;      // les polygones redessinés couvrent exactement les tuiles sans chevauchement
         long differentPixelCount = 0;
         long overlapPixelCount = 0;    // pixels dessinés par deux territoires (doit valoir 0)
         long gapPixelCount = 0;        // pixels couverts par une tuile mais attribués à aucune (doit valoir 0)
-        long fallbackPixelCount = 0;   // pixels réattribués à une tuile voisine à l'assemblage (arrondis de la grille réduite)
+        long fallbackPixelCount = 0;   // pixels réattribués à une tuile voisine (arrondis de la grille réduite)
         int polygonCount = 0;
         int holeCount = 0;
         long vertexCount = 0;
@@ -41,37 +75,49 @@ namespace GraphCutNs {
     class GraphCutSeamFinderClass {
 
         public:
-            // Coupe de graphe d'OpenCV (COST_COLOR) appliquée paire par paire.
-            // OpenCV traite déjà les tuiles deux à deux (i < j, masques mis à jour sur place) : on l'appelle donc sur 2 tuiles
-            // à la fois, dans le même ordre, ce qui donne le même résultat que l'appel unique. Chaque tuile est lue depuis le disque
-            // (tilePaths) et réduite du facteur `scale` une seule fois, à sa première paire, puis libérée dès que plus aucune paire
-            // à venir ne l'utilise : en mémoire, seules les tuiles voisines de la ligne courante (environ une ligne de tuiles
-            // réduites, plus deux). Les masques (8 bits) persistent.
-            // L'assemblage reste exact : chaque pixel de la mosaïque reçoit une seule tuile (carte de provenance indexMatrix,
-            // NO_TILE = aucune), choisie parmi les tuiles qui le couvrent exactement (rectangles issus des positions).
-            //
-            // masksUmatSmall : masques réduits de chaque tuile, mis à jour par la coupe (zones gardées).
-            // indexMatrix    : sortie, carte de provenance pleine résolution (CV_8U).
-            // Renvoie false si les entrées sont incohérentes (tailles de listes, nombre de tuiles) ou si une tuile ne peut
-            // pas être relue : la cause est alors dans getErrorMessage(). Les exceptions d'OpenCV ne sont pas interceptées.
+            // Optionnel : fournit les chemins des pyramides et la correction d'intensité (gain, fieldStrength).
+            void setTileSourceOptions(TileSourceOptions options);
+
+            // Coupe de graphe d'OpenCV (COST_COLOR) appliquée paire par paire à échelle réduite.
+            // Produit la carte de provenance réduite `smallLabelMap` en CV_16U (NO_TILE = aucune tuile).
+            // Aucune matrice pleine résolution n'est allouée.
             bool computeSeamline(const std::vector<std::string>& tilePaths,
-                                const FullResolutionGeometry& fullResolution,
-                                ReducedGrid& reducedGrid,
-                                cv::Mat& indexMatrix);
+                                 const FullResolutionGeometry& fullResolution,
+                                 ReducedGrid& reducedGrid,
+                                 cv::Mat& smallLabelMap);
 
-            // Polygones de chaque territoire, trous compris (RETR_CCOMP), sans filtre d'aire : le pavage doit rester exact.
-            // tileRects : rectangle de chaque tuile dans la mosaïque (même ordre que les tuiles). Le territoire d'une tuile
-            // est cherché dans son seul rectangle : à utiliser de préférence, le coût ne dépend plus de la taille de la
-            // mosaïque.
-            std::vector<DataNs::TileTerritory> extractPolygons(const cv::Mat& indexMatrix,
-                                                               const std::vector<cv::Rect>& tileRects) const;
+            // Affine localement en pleine résolution chaque couture entre tuiles voisines dans un couloir étroit
+            // (± 4 px à l'échelle réduite) avec cost_map + Dijkstra, en réutilisant les gains et fieldStrength.
+            std::vector<RefinedPairCut> refineSeams(const SeamRefineRequest& request) const;
 
-            // Cause du dernier échec de computeSeamline() ; vide si le dernier appel a réussi.
+            // Calcule directement les territoires sans matérialiser de carte globale (ni pleine résolution, ni
+            // carte réduite géante sur les canevas épars). Gère les composantes connexes et les grands canevas
+            // bloc par bloc.
+            bool computeTerritories(const std::vector<std::string>& tilePaths,
+                                    const FullResolutionGeometry& fullResolution,
+                                    ReducedGrid& reducedGrid,
+                                    std::vector<DataNs::TileTerritory>& territories);
+
+            // Extrait les polygones pleine résolution (trous compris, RETR_CCOMP) par blocs de BLOCK_SIZE directement
+            // depuis la carte réduite `smallLabelMap` et le facteur d'échelle `scale`, sans jamais allouer de carte
+            // pleine résolution de la taille de la mosaïque.
+            std::vector<DataNs::TileTerritory> extractPolygons(
+                const cv::Mat& smallLabelMap,
+                const std::vector<cv::Rect>& tileRects,
+                double scale = 1.0,
+                const std::vector<RefinedPairCut>& refinedCuts = {}) const;
+
+            // Vérifie le pavage des territoires par blocs de DataNs::BLOCK_SIZE (aucune allocation pleine mosaïque).
+            SeamCheck verifyTiling(const std::vector<DataNs::TileTerritory>& territories,
+                                   const std::vector<cv::Rect>& tileRects) const;
+
+            // Cause du dernier échec de computeSeamline() / computeTerritories() ; vide si le dernier appel a réussi.
             const std::string& getErrorMessage() const {
                 return errorMessage;
             }
 
         private:
+            TileSourceOptions sourceOptions;
             long fallbackPixelCount = 0;   // renseigné par computeSeamline
             std::string errorMessage;
 

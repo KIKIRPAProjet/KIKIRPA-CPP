@@ -4,6 +4,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/step/step.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,8 @@ namespace StepsNs {
         std::vector<std::string> tilePaths;   // chemins des images des tuiles
         std::vector<DataNs::TilePositionData> positions;   // une entrée par tuile, dans le même ordre que tilePaths
         double scale = DEFAULT_GRAPH_CUT_SCALE;   // facteur de réduction appliqué avant la coupe de graphe, dans ]0, 1] (1 = pleine résolution)
+        std::vector<std::string> pyramidPaths;   // chemins optionnels vers les TIFF pyramidaux en cache
+        std::optional<DataNs::IntensityCorrection> intensityCorrection;   // correction d'intensité optionnelle
     };
 
     // Sortie du step.

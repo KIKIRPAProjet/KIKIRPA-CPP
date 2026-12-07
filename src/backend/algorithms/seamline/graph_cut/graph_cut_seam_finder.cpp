@@ -1,8 +1,15 @@
 // src/backend/algorithms/seamline/graph_cut/graph_cut_seam_finder.cpp
 #include "algorithms/seamline/graph_cut/graph_cut_seam_finder.h"
 
+#include "algorithms/brightness_equalization/output.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/dijkstra.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/dynamic_programming.h"
 #include "algorithms/seamline/graph_cut/image_pretreatment.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
+#include "core/io/tile_pixel_reader.h"
+#include "core/io/unicode_path.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
@@ -11,182 +18,193 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/stitching/detail/seam_finders.hpp>
 #include <opencv2/stitching/detail/util.hpp>
-#if __has_include(<opencv2/geometry/2d.hpp>)
-#include <opencv2/geometry/2d.hpp>
-#endif
 
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <initializer_list>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <optional>
+#include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GraphCutNs {
 
     namespace {
 
-        // Un pixel d'un masque réduit est gardé s'il dépasse ce seuil (même seuil que la version d'origine).
         constexpr uchar MASK_KEPT_THRESHOLD = 127;
-
-        // Valeurs d'un pixel plein et d'un pixel vide dans un masque binaire.
         constexpr int MASK_FILLED = 255;
         constexpr int MASK_EMPTY = 0;
-
-        // Épaisseur du trait qui redessine le contour d'un trou.
         constexpr int CONTOUR_THICKNESS = 1;
-
-        // Plus grande que toute distance entre deux centres de tuiles : point de départ d'une recherche de minimum.
-        constexpr float FAR_DISTANCE = 1e30f;
-
-        // Le centre d'une tuile est à la moitié de sa largeur et de sa hauteur.
+        constexpr float FAR_DISTANCE = 1e30F;
         constexpr float HALF = 0.5F;
+        constexpr std::uint8_t LEGACY_NO_TILE_8U = 255;
+        constexpr int UNCLAIMED_ROI_PAD = 8;
+        constexpr double REFINEMENT_HALF_WIDTH_SMALL = 4.0;
+        constexpr int REFINEMENT_SOBEL_MARGIN = 2;
+        constexpr int MAX_REFINEMENT_PIXELS = 8000000;
+        constexpr long long MAX_SMALL_MAP_PIXELS = 16000000;
+        constexpr std::size_t NOT_USED = std::numeric_limits<std::size_t>::max();
+        constexpr std::uint8_t SIDE_UNCHANGED = 0;
+        constexpr std::uint8_t SIDE_A = 1;
+        constexpr std::uint8_t SIDE_B = 2;
+        constexpr std::uint8_t SIDE_UNDECIDED = 3;
+        constexpr std::uint8_t SIDE_BARRIER_A = 4;
 
-        // Tuiles réduites : ce que la coupe de graphe lit. Les masques sont mis à jour sur place.
         struct ReducedTiles {
             const std::vector<std::string>& tilePaths;
+            const TileSourceOptions& sourceOptions;
             double scale;
             const std::vector<cv::Point>& corners;
             std::vector<cv::UMat>& masks;
         };
 
-        // Rectangles exacts des tuiles dans la mosaïque pleine résolution, et leurs centres.
         struct TileGeometry {
             std::vector<cv::Rect> rects;
             std::vector<cv::Point2f> centers;
         };
 
-        // Carte de provenance réduite, avec la correspondance entre coordonnées pleine résolution et coordonnées réduites.
-        struct SmallGridView {
-            const cv::Mat& labelMap;
-            const std::vector<int>& smallXByFullX;
-            const std::vector<int>& smallYByFullY;
+        struct EffectiveCorrection {
+            double gain = 1.0;
+            double fieldStrength = 0.0;
         };
 
-        // Relit une tuile et la convertit en UMat flottant 0–255 (exigée par le GraphCutSeamFinder d'OpenCV).
-        // Renvoie une UMat vide si la lecture échoue ou si la taille ne correspond pas au masque réduit attendu.
-        cv::UMat loadSmallUMat(const std::string& path, double scale, const cv::Size& expectedSize) {
-            const cv::Mat smallImage = ImagePretreatmentClass::readSmallFloat(path, scale);
-            cv::UMat smallUMat;
-            if (smallImage.empty() || smallImage.size() != expectedSize)
-                return smallUMat;
-            smallImage.copyTo(smallUMat);
-            return smallUMat;
+        using BlockKey = std::pair<int, int>;
+        using BlockTileIndexMap = std::map<BlockKey, std::vector<std::size_t>>;
+        using BlockCutIndexMap = std::map<BlockKey, std::vector<std::size_t>>;
+
+        // Retourne le gain et la force de champ applicables à `tileIndex` (neutres si la tuile est isolée).
+        EffectiveCorrection getCorrection(const TileSourceOptions& options, std::size_t tileIndex) {
+            if (tileIndex >= options.gains.size())
+                return {};
+            const auto& isolated = options.isolatedTileIndices;
+            if (std::find(isolated.begin(), isolated.end(), static_cast<int>(tileIndex)) != isolated.end())
+                return {};
+            return {options.gains[tileIndex], options.fieldStrength};
         }
 
-        // Charge la tuile réduite `tileIndex` dans `image`. Renvoie false si elle est illisible (cause dans errorMessage).
-        bool loadReducedTile(const ReducedTiles& reducedTiles, std::size_t tileIndex, cv::UMat& image, std::string& errorMessage) {
-            image = loadSmallUMat(reducedTiles.tilePaths[tileIndex], reducedTiles.scale, reducedTiles.masks[tileIndex].size());
-            if (image.empty()) {
+        // Charge une tuile réduite via readTileLevel + INTER_AREA + correction d'intensité.
+        bool loadReducedTile(const ReducedTiles& reducedTiles,
+                             std::size_t tileIndex,
+                             cv::UMat& image,
+                             std::string& errorMessage) {
+            const EffectiveCorrection correction = getCorrection(reducedTiles.sourceOptions, tileIndex);
+            const std::string pyramidPath = tileIndex < reducedTiles.sourceOptions.pyramidPaths.size()
+                                                ? reducedTiles.sourceOptions.pyramidPaths[tileIndex]
+                                                : std::string{};
+            const SmallTileRequest request{
+                reducedTiles.tilePaths[tileIndex],
+                pyramidPath,
+                reducedTiles.masks[tileIndex].size(),
+                reducedTiles.scale,
+                correction.gain,
+                correction.fieldStrength};
+            const cv::Mat smallImage = ImagePretreatmentClass::readSmallTile(request);
+            if (smallImage.empty() || smallImage.size() != reducedTiles.masks[tileIndex].size()) {
                 errorMessage = "Impossible to read tile: " + reducedTiles.tilePaths[tileIndex];
                 return false;
             }
+            smallImage.copyTo(image);
             return true;
         }
 
-        // Pour chaque tuile, les indices des tuiles suivantes (indice plus grand) qui la chevauchent, dans l'ordre croissant.
-        // C'est exactement l'ensemble des paires (i, j > i) que le seam finder doit traiter.
         std::vector<std::vector<std::size_t>> findOverlappingPairs(const ReducedTiles& reducedTiles) {
             const std::size_t tileCount = reducedTiles.masks.size();
             std::vector<std::vector<std::size_t>> overlapsAfter(tileCount);
             for (std::size_t firstIndex = 0; firstIndex + 1 < tileCount; ++firstIndex) {
                 for (std::size_t secondIndex = firstIndex + 1; secondIndex < tileCount; ++secondIndex) {
                     cv::Rect overlap;
-                    if (cv::detail::overlapRoi(reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex],
-                                               reducedTiles.masks[firstIndex].size(), reducedTiles.masks[secondIndex].size(),
-                                               overlap))
+                    if (cv::detail::overlapRoi(reducedTiles.corners[firstIndex],
+                                               reducedTiles.corners[secondIndex],
+                                               reducedTiles.masks[firstIndex].size(),
+                                               reducedTiles.masks[secondIndex].size(),
+                                               overlap)) {
                         overlapsAfter[firstIndex].push_back(secondIndex);
+                    }
                 }
             }
             return overlapsAfter;
         }
 
-        // Pour chaque tuile, le tour de la boucle externe (indice `firstIndex`) à la fin duquel elle ne sert plus.
-        // Une tuile sert au tour `firstIndex` si c'est elle (en première position) ou une de ses voisines suivantes
-        // qui y est traitée. Vaut NOT_USED si elle ne chevauche aucune autre tuile (elle n'est alors jamais lue).
-        constexpr std::size_t NOT_USED = std::numeric_limits<std::size_t>::max();
-
         std::vector<std::size_t> findLastRound(const std::vector<std::vector<std::size_t>>& overlapsAfter) {
             std::vector<std::size_t> lastRound(overlapsAfter.size(), NOT_USED);
             for (std::size_t firstIndex = 0; firstIndex < overlapsAfter.size(); ++firstIndex) {
-                if (overlapsAfter[firstIndex].empty())
-                    continue;
+                if (overlapsAfter[firstIndex].empty()) continue;
                 lastRound[firstIndex] = firstIndex;
                 for (std::size_t secondIndex : overlapsAfter[firstIndex])
-                    lastRound[secondIndex] = firstIndex;   // les tours sont croissants : la dernière écriture est la plus grande
+                    lastRound[secondIndex] = firstIndex;
             }
             return lastRound;
         }
 
-        // Applique la coupe de graphe d'OpenCV à chaque paire de tuiles qui se chevauchent, dans l'ordre (i, j > i) que le
-        // seam finder utilise en interne. Les masques sont partagés avec la liste globale : la modification faite sur la
-        // paire (i, j) est donc vue par les paires suivantes, comme dans l'appel unique d'origine.
-        //
-        // Chaque tuile est lue et réduite une seule fois : elle est chargée à sa première utilisation, gardée tant qu'une
-        // paire à venir en a besoin, puis libérée dès la fin du dernier tour où elle sert. Pour une grille de tuiles
-        // parcourue ligne par ligne, seules les tuiles voisines de la ligne courante restent en mémoire (environ une
-        // ligne de tuiles réduites, plus deux).
-        // Renvoie false si une tuile est illisible (cause dans errorMessage).
+        bool ensurePairLoaded(const ReducedTiles& reducedTiles,
+                              std::size_t firstIndex,
+                              std::size_t secondIndex,
+                              std::vector<cv::UMat>& loadedImages,
+                              std::string& errorMessage) {
+            for (std::size_t tileIndex : {firstIndex, secondIndex}) {
+                if (loadedImages[tileIndex].empty() &&
+                    !loadReducedTile(reducedTiles, tileIndex, loadedImages[tileIndex], errorMessage)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
-            // Le coût couleur place la frontière là où passer d'une image à l'autre se voit le moins.
             cv::Ptr<cv::detail::SeamFinder> seamFinder =
                 cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR);
             const std::size_t tileCount = reducedTiles.masks.size();
             const std::vector<std::vector<std::size_t>> overlapsAfter = findOverlappingPairs(reducedTiles);
             const std::vector<std::size_t> lastRound = findLastRound(overlapsAfter);
-            std::vector<cv::UMat> loadedImages(tileCount);   // vide tant que la tuile n'est pas chargée, ou déjà libérée
+            std::vector<cv::UMat> loadedImages(tileCount);
 
             for (std::size_t firstIndex = 0; firstIndex + 1 < tileCount; ++firstIndex) {
                 for (std::size_t secondIndex : overlapsAfter[firstIndex]) {
-                    for (std::size_t tileIndex : {firstIndex, secondIndex})
-                        if (loadedImages[tileIndex].empty() &&
-                            !loadReducedTile(reducedTiles, tileIndex, loadedImages[tileIndex], errorMessage))
-                            return false;
-
+                    if (!ensurePairLoaded(reducedTiles, firstIndex, secondIndex, loadedImages, errorMessage))
+                        return false;
                     std::vector<cv::UMat> pairImages{loadedImages[firstIndex], loadedImages[secondIndex]};
                     std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
                     std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
                     seamFinder->find(pairImages, pairCorners, pairMasks);
                 }
-                // Fin du tour : libère les tuiles qui ne serviront plus. Une tuile libérée n'est jamais relue, car son
-                // dernier tour est passé.
                 for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
-                    if (lastRound[tileIndex] == firstIndex)
-                        loadedImages[tileIndex].release();
+                    if (lastRound[tileIndex] == firstIndex) loadedImages[tileIndex].release();
             }
             return true;
         }
 
-        // Rectangle exact et centre de chaque tuile dans la mosaïque pleine résolution.
-        TileGeometry buildTileGeometry(const std::vector<cv::Point>& originalCorners, const std::vector<cv::Size>& tileSizes) {
+        TileGeometry buildTileGeometry(const std::vector<cv::Rect>& tileRects) {
             TileGeometry geometry;
-            for (std::size_t tileIndex = 0; tileIndex < tileSizes.size(); ++tileIndex) {
-                const cv::Rect tileRect(originalCorners[tileIndex], tileSizes[tileIndex]);
-                geometry.rects.push_back(tileRect);
-                geometry.centers.push_back(cv::Point2f(static_cast<float>(tileRect.x) + static_cast<float>(tileRect.width) * HALF,
-                                                       static_cast<float>(tileRect.y) + static_cast<float>(tileRect.height) * HALF));
+            geometry.rects = tileRects;
+            geometry.centers.reserve(tileRects.size());
+            for (const cv::Rect& tileRect : tileRects) {
+                geometry.centers.emplace_back(
+                    static_cast<float>(tileRect.x) + static_cast<float>(tileRect.width) * HALF,
+                    static_cast<float>(tileRect.y) + static_cast<float>(tileRect.height) * HALF);
             }
             return geometry;
         }
 
-        // Taille de la toile pleine résolution : le plus petit rectangle, ancré à l'origine, qui contient toutes les tuiles.
-        cv::Size computeCanvasSize(const std::vector<cv::Rect>& tileRects) {
-            int canvasWidth = 0;
-            int canvasHeight = 0;
-            for (const cv::Rect& tileRect : tileRects) {
-                canvasWidth = std::max(canvasWidth, tileRect.x + tileRect.width);
-                canvasHeight = std::max(canvasHeight, tileRect.y + tileRect.height);
-            }
-            return cv::Size(canvasWidth, canvasHeight);
+        std::vector<cv::Rect> buildTileRects(const std::vector<cv::Point>& corners, const std::vector<cv::Size>& sizes) {
+            std::vector<cv::Rect> rects;
+            rects.reserve(sizes.size());
+            for (std::size_t i = 0; i < sizes.size(); ++i) rects.emplace_back(corners[i], sizes[i]);
+            return rects;
         }
 
-        // Taille de la grille réduite : le plus petit rectangle, ancré à l'origine, qui contient tous les masques réduits
-        // (au moins 1 x 1).
         cv::Size computeSmallGridSize(const ReducedTiles& reducedTiles) {
             int gridWidth = 1;
             int gridHeight = 1;
@@ -198,182 +216,641 @@ namespace GraphCutNs {
             return cv::Size(gridWidth, gridHeight);
         }
 
-        // Carte de provenance sur la grille réduite : quelle tuile a gardé chaque pixel après la coupe (NO_TILE = aucune).
-        // Un pixel gardé par plusieurs tuiles va à la première.
+        // Écrit les étiquettes des masques réduits dans une carte CV_16U couvrant `region` (origine `region.tl()`).
+        void paintSmallMasksInRegion(const ReducedTiles& reducedTiles,
+                                     const cv::Rect& region,
+                                     cv::Mat& labelMap,
+                                     const std::vector<std::size_t>* subset = nullptr) {
+            const auto paintTile = [&](std::size_t tileIndex) {
+                const cv::Rect maskRect(reducedTiles.corners[tileIndex], reducedTiles.masks[tileIndex].size());
+                const cv::Rect overlap = maskRect & region;
+                if (overlap.empty()) return;
+                const cv::Rect srcRect(overlap.tl() - maskRect.tl(), overlap.size());
+                const cv::Rect dstRect(overlap.tl() - region.tl(), overlap.size());
+                const cv::Mat mask = reducedTiles.masks[tileIndex].getMat(cv::ACCESS_READ)(srcRect);
+                cv::Mat dst = labelMap(dstRect);
+                for (int y = 0; y < overlap.height; ++y) {
+                    const auto* maskRow = mask.ptr<uchar>(y);
+                    auto* labelRow = dst.ptr<std::uint16_t>(y);
+                    for (int x = 0; x < overlap.width; ++x) {
+                        if (maskRow[x] > MASK_KEPT_THRESHOLD && labelRow[x] == NO_TILE)
+                            labelRow[x] = static_cast<std::uint16_t>(tileIndex);
+                    }
+                }
+            };
+            if (subset != nullptr) {
+                for (std::size_t tileIndex : *subset) paintTile(tileIndex);
+                return;
+            }
+            for (std::size_t tileIndex = 0; tileIndex < reducedTiles.masks.size(); ++tileIndex)
+                paintTile(tileIndex);
+        }
+
         cv::Mat buildSmallLabelMap(const ReducedTiles& reducedTiles) {
             const cv::Size gridSize = computeSmallGridSize(reducedTiles);
-            cv::Mat smallLabelMap(gridSize.height, gridSize.width, CV_8U, cv::Scalar(NO_TILE));
-            for (std::size_t tileIndex = 0; tileIndex < reducedTiles.masks.size(); ++tileIndex) {
-                const cv::Point& corner = reducedTiles.corners[tileIndex];
-                const cv::Mat mask = reducedTiles.masks[tileIndex].getMat(cv::ACCESS_READ);
-                for (int y = 0; y < mask.rows; ++y) {
-                    const uchar* maskRow = mask.ptr<uchar>(y);
-                    uchar* labelRow = smallLabelMap.ptr<uchar>(corner.y + y) + corner.x;
-                    for (int x = 0; x < mask.cols; ++x)
-                        if (maskRow[x] > MASK_KEPT_THRESHOLD && labelRow[x] == NO_TILE)
-                            labelRow[x] = static_cast<uchar>(tileIndex);
-                }
-            }
+            cv::Mat smallLabelMap(gridSize, CV_16U, cv::Scalar(NO_TILE));
+            paintSmallMasksInRegion(reducedTiles, cv::Rect(0, 0, gridSize.width, gridSize.height), smallLabelMap);
             return smallLabelMap;
         }
 
-        // Pixels réduits qu'aucune tuile n'a gardés (arrondis aux bords) : ils prennent la tuile du pixel gardé le plus proche.
-        void assignUnclaimedPixelsToNearestTile(cv::Mat& smallLabelMap) {
-            const cv::Mat unclaimed = (smallLabelMap == NO_TILE);
-            const int unclaimedCount = cv::countNonZero(unclaimed);
-            // Sans pixel libre il n'y a rien à faire ; si tous sont libres, il n'y a aucune tuile à copier.
-            if (unclaimedCount == 0 || unclaimedCount >= static_cast<int>(unclaimed.total()))
-                return;
+        // Remplit uniquement les pixels libres situés dans le rectangle réduit d'une tuile, sur une petite ROI locale.
+        void fillUnclaimedInTileRoi(cv::Mat& labelMap,
+                                    const cv::Rect& tileRect,
+                                    std::size_t fallbackTileIndex) {
+            const cv::Rect canvas(0, 0, labelMap.cols, labelMap.rows);
+            const cv::Rect boundedTile = tileRect & canvas;
+            if (boundedTile.empty()) return;
+            if (cv::countNonZero(labelMap(boundedTile) == NO_TILE) == 0) return;
 
+            const cv::Rect roi =
+                cv::Rect(boundedTile.x - UNCLAIMED_ROI_PAD, boundedTile.y - UNCLAIMED_ROI_PAD,
+                         boundedTile.width + 2 * UNCLAIMED_ROI_PAD, boundedTile.height + 2 * UNCLAIMED_ROI_PAD) &
+                canvas;
+            const cv::Mat unclaimed = (labelMap(roi) == NO_TILE);
+            const int unclaimedCount = cv::countNonZero(unclaimed);
+            if (unclaimedCount >= static_cast<int>(unclaimed.total())) {
+                labelMap(boundedTile).setTo(static_cast<std::uint16_t>(fallbackTileIndex),
+                                            labelMap(boundedTile) == NO_TILE);
+                return;
+            }
             cv::Mat distances;
             cv::Mat labels;
             cv::distanceTransform(unclaimed, distances, labels, cv::DIST_L2, cv::DIST_MASK_5, cv::DIST_LABEL_PIXEL);
-            double maxLabel = 0;
+            double maxLabel = 0.0;
             cv::minMaxLoc(labels, nullptr, &maxLabel);
-
-            // Un label de distanceTransform désigne un pixel gardé ; on retient la tuile de ce pixel.
-            std::vector<uchar> tileByLabel(static_cast<std::size_t>(maxLabel) + 1, NO_TILE);
-            for (int y = 0; y < smallLabelMap.rows; ++y)
-                for (int x = 0; x < smallLabelMap.cols; ++x)
-                    if (!unclaimed.at<uchar>(y, x))
-                        tileByLabel[labels.at<int>(y, x)] = smallLabelMap.at<uchar>(y, x);
-            for (int y = 0; y < smallLabelMap.rows; ++y)
-                for (int x = 0; x < smallLabelMap.cols; ++x)
-                    if (unclaimed.at<uchar>(y, x))
-                        smallLabelMap.at<uchar>(y, x) = tileByLabel[labels.at<int>(y, x)];
+            std::vector<std::uint16_t> tileByLabel(static_cast<std::size_t>(maxLabel) + 1, NO_TILE);
+            const cv::Mat roiLabels = labelMap(roi);
+            for (int y = 0; y < roi.height; ++y) {
+                for (int x = 0; x < roi.width; ++x) {
+                    if (unclaimed.at<uchar>(y, x) == 0)
+                        tileByLabel[static_cast<std::size_t>(labels.at<int>(y, x))] = roiLabels.at<std::uint16_t>(y, x);
+                }
+            }
+            for (int y = boundedTile.y; y < boundedTile.br().y; ++y) {
+                auto* row = labelMap.ptr<std::uint16_t>(y);
+                for (int x = boundedTile.x; x < boundedTile.br().x; ++x) {
+                    if (row[x] == NO_TILE)
+                        row[x] = tileByLabel[static_cast<std::size_t>(labels.at<int>(y - roi.y, x - roi.x))];
+                }
+            }
         }
 
-        // Facteur de réduction réellement appliqué : mesuré sur la première tuile (même rapport sur le grand côté), car
-        // la réduction arrondit les tailles.
+        void assignUnclaimedPixelsToNearestTile(cv::Mat& smallLabelMap, const ReducedTiles& reducedTiles) {
+            for (std::size_t tileIndex = 0; tileIndex < reducedTiles.masks.size(); ++tileIndex) {
+                const cv::Rect tileRect(reducedTiles.corners[tileIndex], reducedTiles.masks[tileIndex].size());
+                fillUnclaimedInTileRoi(smallLabelMap, tileRect, tileIndex);
+            }
+        }
+
         double computeGridScale(const cv::UMat& firstMask, const cv::Size& firstTileSize) {
             const cv::Size maskSize = firstMask.size();
             return static_cast<double>(std::max(maskSize.width, maskSize.height)) /
                    static_cast<double>(std::max(firstTileSize.width, firstTileSize.height));
         }
 
-        // Un axe (horizontal ou vertical) de la mosaïque : longueur pleine résolution, longueur de la grille réduite et
-        // facteur de réduction appliqué.
-        struct AxisMapping {
-            int fullLength;
-            int smallLength;
-            double gridScale;
-        };
-
-        // Pour chaque coordonnée pleine résolution (0 à fullLength - 1), la coordonnée correspondante sur la grille réduite.
-        std::vector<int> buildSmallCoordinateMap(const AxisMapping& axis) {
-            std::vector<int> smallByFull(axis.fullLength);
-            for (int full = 0; full < axis.fullLength; ++full)
-                smallByFull[full] = std::min(axis.smallLength - 1, static_cast<int>(full * axis.gridScale));
-            return smallByFull;
+        // Convertit une carte CV_8U éventuelle (255 = NO_TILE) en CV_16U sans toucher au reste.
+        cv::Mat ensureLabelMap16U(const cv::Mat& labelMap) {
+            if (labelMap.empty() || labelMap.type() == CV_16U)
+                return labelMap;
+            CV_Assert(labelMap.type() == CV_8U);
+            cv::Mat map16;
+            labelMap.convertTo(map16, CV_16U);
+            map16.setTo(NO_TILE, labelMap == LEGACY_NO_TILE_8U);
+            return map16;
         }
 
-        // 1) Chaque pixel prend la tuile désignée par la coupe, si cette tuile le couvre.
-        void assignCutTiles(const std::vector<cv::Rect>& tileRects, const SmallGridView& smallGrid, cv::Mat& indexMatrix) {
-            for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex) {
-                const cv::Rect& tileRect = tileRects[tileIndex];
-                for (int y = 0; y < tileRect.height; ++y) {
-                    uchar* indexRow = indexMatrix.ptr<uchar>(tileRect.y + y) + tileRect.x;
-                    const uchar* labelRow = smallGrid.labelMap.ptr<uchar>(smallGrid.smallYByFullY[tileRect.y + y]);
-                    for (int x = 0; x < tileRect.width; ++x)
-                        if (labelRow[smallGrid.smallXByFullX[tileRect.x + x]] == tileIndex)
-                            indexRow[x] = static_cast<uchar>(tileIndex);
-                }
-            }
-        }
-
-        // Tuiles qui couvrent la ligne `y` de la mosaïque.
-        std::vector<std::size_t> findTilesCoveringRow(const std::vector<cv::Rect>& tileRects, int y) {
-            std::vector<std::size_t> rowTiles;
-            for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex)
-                if (y >= tileRects[tileIndex].y && y < tileRects[tileIndex].y + tileRects[tileIndex].height)
-                    rowTiles.push_back(tileIndex);
-            return rowTiles;
-        }
-
-        // Pixel à attribuer : sa colonne `x`, les tuiles qui couvrent sa ligne et la tuile désignée par la coupe.
-        struct UncutPixel {
-            const std::vector<std::size_t>& rowTiles;
-            int x;
-            std::size_t wantedTile;
-        };
-
-        // Parmi les tuiles de `pixel.rowTiles` qui couvrent la colonne `pixel.x`, celle dont le centre est le plus proche de
-        // celui de la tuile désignée par la coupe. Renvoie std::nullopt si aucune ne couvre ce pixel.
-        // Si la coupe ne désigne aucune tuile (NO_TILE), toutes les distances valent 0 : la première tuile qui couvre l'emporte.
-        std::optional<std::size_t> findNearestCoveringTile(const TileGeometry& geometry, const UncutPixel& pixel) {
-            std::optional<std::size_t> nearestTile;
+        std::optional<std::uint16_t> findNearestCoveringTile(const TileGeometry& geometry,
+                                                             const std::vector<std::size_t>& activeTiles,
+                                                             cv::Point fullPoint,
+                                                             std::uint16_t wantedTile) {
+            std::optional<std::uint16_t> nearestTile;
             float nearestDistance = FAR_DISTANCE;
-            for (std::size_t tileIndex : pixel.rowTiles) {
-                const cv::Rect& tileRect = geometry.rects[tileIndex];
-                if (pixel.x < tileRect.x || pixel.x >= tileRect.x + tileRect.width)
+            for (std::size_t tileIndex : activeTiles) {
+                if (!geometry.rects[tileIndex].contains(fullPoint))
                     continue;
-                const float distance = pixel.wantedTile >= geometry.rects.size()
-                    ? 0.F
-                    : static_cast<float>(cv::norm(geometry.centers[tileIndex] - geometry.centers[pixel.wantedTile]));
+                const float distance = wantedTile >= geometry.rects.size()
+                    ? 0.0F
+                    : static_cast<float>(cv::norm(geometry.centers[tileIndex] - geometry.centers[wantedTile]));
                 if (distance < nearestDistance) {
                     nearestDistance = distance;
-                    nearestTile = tileIndex;
+                    nearestTile = static_cast<std::uint16_t>(tileIndex);
                 }
             }
             return nearestTile;
         }
 
-        // 2) Pixel couvert mais non attribué (arrondis de la grille réduite) : il prend, parmi les tuiles qui le couvrent, la
-        // plus proche de la tuile désignée par la coupe. Traite la ligne `y` et renvoie le nombre de pixels réattribués.
-        long assignUncutPixelsInRow(const TileGeometry& geometry, const SmallGridView& smallGrid, cv::Mat& indexMatrix, int y) {
-            long reassignedPixelCount = 0;
-            const std::vector<std::size_t> rowTiles = findTilesCoveringRow(geometry.rects, y);
-            uchar* indexRow = indexMatrix.ptr<uchar>(y);
-            const uchar* labelRow = smallGrid.labelMap.ptr<uchar>(smallGrid.smallYByFullY[y]);
-            for (int x = 0; x < indexMatrix.cols; ++x) {
-                if (indexRow[x] != NO_TILE)
-                    continue;
-                const std::size_t wantedTile = labelRow[smallGrid.smallXByFullX[x]];   // ne couvre pas ce pixel
-                const std::optional<std::size_t> nearestTile = findNearestCoveringTile(geometry, UncutPixel{rowTiles, x, wantedTile});
-                if (nearestTile) {
-                    indexRow[x] = static_cast<uchar>(*nearestTile);
-                    ++reassignedPixelCount;
+        // Calcule l'étiquette brute d'un pixel mosaïque depuis la carte réduite + repli sur la tuile couvrante la plus proche.
+        std::uint16_t resolveFullPixelOwner(const TileGeometry& geometry,
+                                            const std::vector<std::size_t>& activeTiles,
+                                            const cv::Mat& smallLabelMap,
+                                            cv::Point fullPoint,
+                                            double scale) {
+            const int smallX = std::min(smallLabelMap.cols - 1, std::max(0, static_cast<int>(fullPoint.x * scale)));
+            const int smallY = std::min(smallLabelMap.rows - 1, std::max(0, static_cast<int>(fullPoint.y * scale)));
+            const std::uint16_t wanted = smallLabelMap.at<std::uint16_t>(smallY, smallX);
+            if (wanted < geometry.rects.size() && geometry.rects[wanted].contains(fullPoint))
+                return wanted;
+            return findNearestCoveringTile(geometry, activeTiles, fullPoint, wanted).value_or(NO_TILE);
+        }
+
+        void fillBlockOwnersFromSmallMap(const TileGeometry& geometry,
+                                         const std::vector<std::size_t>& activeTiles,
+                                         const cv::Mat& smallLabelMap,
+                                         const cv::Rect& blockRect,
+                                         double scale,
+                                         cv::Mat& blockOwners,
+                                         long& fallbackCount) {
+            blockOwners.create(blockRect.size(), CV_16U);
+            for (int y = 0; y < blockRect.height; ++y) {
+                const int fullY = blockRect.y + y;
+                const int smallY = std::min(smallLabelMap.rows - 1, std::max(0, static_cast<int>(fullY * scale)));
+                const auto* smallRow = smallLabelMap.ptr<std::uint16_t>(smallY);
+                auto* ownerRow = blockOwners.ptr<std::uint16_t>(y);
+                for (int x = 0; x < blockRect.width; ++x) {
+                    const int fullX = blockRect.x + x;
+                    const int smallX = std::min(smallLabelMap.cols - 1, std::max(0, static_cast<int>(fullX * scale)));
+                    const std::uint16_t wanted = smallRow[smallX];
+                    if (wanted < geometry.rects.size() && geometry.rects[wanted].contains(cv::Point(fullX, fullY))) {
+                        ownerRow[x] = wanted;
+                    } else {
+                        const auto fallback = findNearestCoveringTile(geometry, activeTiles, {fullX, fullY}, wanted);
+                        ownerRow[x] = fallback.value_or(NO_TILE);
+                        if (fallback) ++fallbackCount;
+                    }
                 }
             }
-            return reassignedPixelCount;
         }
 
-        // Applique l'étape 2) à toute la mosaïque. Renvoie le nombre de pixels réattribués.
-        long assignUncutPixels(const TileGeometry& geometry, const SmallGridView& smallGrid, cv::Mat& indexMatrix) {
-            long reassignedPixelCount = 0;
-            for (int y = 0; y < indexMatrix.rows; ++y)
-                reassignedPixelCount += assignUncutPixelsInRow(geometry, smallGrid, indexMatrix, y);
-            return reassignedPixelCount;
+        void applyRefinedCutsToBlock(const std::vector<RefinedPairCut>& refinedCuts,
+                                     const std::vector<std::size_t>& cutIndices,
+                                     const cv::Rect& blockRect,
+                                     cv::Mat& blockOwners) {
+            for (std::size_t cutIndex : cutIndices) {
+                const RefinedPairCut& cut = refinedCuts[cutIndex];
+                if ((cut.region & blockRect).empty()) continue;
+                for (const RefinedRowSpan& span : cut.spans) {
+                    if (span.y < blockRect.y || span.y >= blockRect.br().y) continue;
+                    const int x0 = std::max(span.xBegin, blockRect.x);
+                    const int x1 = std::min(span.xEnd, blockRect.br().x);
+                    if (x0 >= x1) continue;
+                    auto* ownerRow = blockOwners.ptr<std::uint16_t>(span.y - blockRect.y);
+                    for (int x = x0; x < x1; ++x) {
+                        std::uint16_t& cell = ownerRow[x - blockRect.x];
+                        if (cell == cut.tileIndexA || cell == cut.tileIndexB) cell = span.tileIndex;
+                    }
+                }
+            }
         }
 
-        // Carte de provenance exacte en pleine résolution : un seul numéro par pixel, parmi les tuiles qui le couvrent.
-        // Renvoie le nombre de pixels réattribués à une tuile voisine (arrondis de la grille réduite).
-        long buildIndexMatrix(const TileGeometry& geometry, const cv::Mat& smallLabelMap, double gridScale, cv::Mat& indexMatrix) {
-            const cv::Size canvasSize = computeCanvasSize(geometry.rects);
-            const std::vector<int> smallXByFullX = buildSmallCoordinateMap({canvasSize.width, smallLabelMap.cols, gridScale});
-            const std::vector<int> smallYByFullY = buildSmallCoordinateMap({canvasSize.height, smallLabelMap.rows, gridScale});
-            const SmallGridView smallGrid{smallLabelMap, smallXByFullX, smallYByFullY};
-
-            indexMatrix = cv::Mat(canvasSize, CV_8U, cv::Scalar(NO_TILE));
-            assignCutTiles(geometry.rects, smallGrid, indexMatrix);
-            return assignUncutPixels(geometry, smallGrid, indexMatrix);
+        void appendContoursToTerritory(const cv::Mat& tileMask,
+                                       const cv::Point& origin,
+                                       DataNs::TileTerritory& territory) {
+            std::vector<std::vector<cv::Point>> contours;
+            std::vector<cv::Vec4i> hierarchy;
+            cv::findContours(tileMask, contours, hierarchy, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE, origin);
+            for (std::size_t contourIndex = 0; contourIndex < contours.size(); ++contourIndex) {
+                if (hierarchy[contourIndex][3] >= 0) continue;
+                std::vector<std::vector<cv::Point>> holes;
+                for (int holeIndex = hierarchy[contourIndex][2]; holeIndex >= 0; holeIndex = hierarchy[holeIndex][0])
+                    holes.push_back(contours[holeIndex]);
+                territory.polygons.push_back(contours[contourIndex]);
+                territory.holes.push_back(std::move(holes));
+            }
         }
 
-        // Dessine dans un masque local (rectangle `box`) les polygones du territoire, trous vidés, et compte polygones,
-        // trous et sommets dans `check`.
+        // Indexe chaque rectangle dans les cellules de taille BLOCK_SIZE qu'il chevauche.
+        template <typename MapType>
+        void indexRectIntoBlocks(const cv::Rect& rect, std::size_t itemIndex, MapType& blockMap) {
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const int bx0 = rect.x / DataNs::BLOCK_SIZE;
+            const int bx1 = (rect.x + rect.width - 1) / DataNs::BLOCK_SIZE;
+            const int by0 = rect.y / DataNs::BLOCK_SIZE;
+            const int by1 = (rect.y + rect.height - 1) / DataNs::BLOCK_SIZE;
+            for (int by = by0; by <= by1; ++by)
+                for (int bx = bx0; bx <= bx1; ++bx) blockMap[{by, bx}].push_back(itemIndex);
+        }
+
+        cv::Rect computeBlockBounds(const BlockKey& key,
+                                    const std::vector<std::size_t>& activeTiles,
+                                    const std::vector<cv::Rect>& tileRects) {
+            const cv::Rect gridCell(key.second * DataNs::BLOCK_SIZE, key.first * DataNs::BLOCK_SIZE,
+                                    DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE);
+            cv::Rect unionRect;
+            for (std::size_t tileIndex : activeTiles) {
+                const cv::Rect part = tileRects[tileIndex] & gridCell;
+                if (!part.empty()) unionRect = unionRect.empty() ? part : (unionRect | part);
+            }
+            return unionRect;
+        }
+
+        // Convertit une image RGB/Gris/RGBA en 3 canaux RGB pour cost_map.
+        cv::Mat toThreeChannelsRgb(const cv::Mat& image) {
+            if (image.channels() == 3) return image;
+            cv::Mat rgb;
+            if (image.channels() == 4) {
+                cv::cvtColor(image, rgb, cv::COLOR_RGBA2RGB);
+                return rgb;
+            }
+            if (image.channels() == 2) {
+                std::vector<cv::Mat> channels;
+                cv::split(image, channels);
+                cv::cvtColor(channels[0], rgb, cv::COLOR_GRAY2RGB);
+                return rgb;
+            }
+            cv::cvtColor(image, rgb, cv::COLOR_GRAY2RGB);
+            return rgb;
+        }
+
+        struct TileRegionReadRequest {
+            std::string sourcePath;
+            std::string pyramidPath;
+            cv::Rect regionInTile;
+            cv::Size fullTileSize;
+            EffectiveCorrection correction;
+        };
+
+        cv::Mat readCorrectedFullResRegion(const TileRegionReadRequest& request) {
+            cv::Mat raw;
+            std::string error;
+            const IONs::TilePixelReaderClass reader(IONs::pathFromUtf8(request.sourcePath),
+                                                    IONs::pathFromUtf8(request.pyramidPath),
+                                                    request.pyramidPath.empty());
+            if (!reader.readRegion(0, request.regionInTile, raw, error)) {
+                const cv::Mat full = IONs::readImage(IONs::pathFromUtf8(request.sourcePath), cv::IMREAD_UNCHANGED);
+                if (full.empty()) return {};
+                raw = full(request.regionInTile).clone();
+                if (raw.channels() == 3) cv::cvtColor(raw, raw, cv::COLOR_BGR2RGB);
+                if (raw.channels() == 4) cv::cvtColor(raw, raw, cv::COLOR_BGRA2RGB);
+            }
+            if (raw.empty()) return {};
+            const cv::Mat rgb = toThreeChannelsRgb(raw);
+            if (rgb.depth() != CV_8U && rgb.depth() != CV_16U) return rgb;
+            const BrightnessEqualizationNs::RegionInTile placement{request.regionInTile.tl(), request.fullTileSize};
+            return BrightnessEqualizationNs::OutputClass::correctRegion(rgb, placement, request.correction.gain,
+                                                                        request.correction.fieldStrength);
+        }
+
+        struct SeamBoundaryInfo {
+            bool found = false;
+            int minX = 0;
+            int maxX = 0;
+            int minY = 0;
+            int maxY = 0;
+        };
+
+        // Repère la boîte des transitions (A, B) dans la grille réduite, en coordonnées solveur de `overlap`.
+        SeamBoundaryInfo findCoarseBoundarySmall(const cv::Mat& smallLabelMap,
+                                                 const cv::Rect& overlap,
+                                                 double gridScale,
+                                                 std::uint16_t tileA,
+                                                 std::uint16_t tileB,
+                                                 bool transpose) {
+            const int sx0 = std::max(0, static_cast<int>(overlap.x * gridScale));
+            const int sx1 = std::min(smallLabelMap.cols - 1, static_cast<int>((overlap.br().x - 1) * gridScale));
+            const int sy0 = std::max(0, static_cast<int>(overlap.y * gridScale));
+            const int sy1 = std::min(smallLabelMap.rows - 1, static_cast<int>((overlap.br().y - 1) * gridScale));
+            SeamBoundaryInfo info;
+            info.minX = std::numeric_limits<int>::max();
+            info.minY = std::numeric_limits<int>::max();
+            for (int sy = sy0; sy <= sy1; ++sy) {
+                const auto* row = smallLabelMap.ptr<std::uint16_t>(sy);
+                for (int sx = sx0; sx <= sx1; ++sx) {
+                    const std::uint16_t label = row[sx];
+                    if (label != tileA && label != tileB) continue;
+                    const std::uint16_t other = (label == tileA) ? tileB : tileA;
+                    const bool touchesOther =
+                        (sx + 1 <= sx1 && row[sx + 1] == other) ||
+                        (sy + 1 <= sy1 && smallLabelMap.at<std::uint16_t>(sy + 1, sx) == other);
+                    if (!touchesOther) continue;
+                    const int cx = transpose ? sy : sx;
+                    const int cy = transpose ? sx : sy;
+                    info.found = true;
+                    info.minX = std::min(info.minX, cx);
+                    info.maxX = std::max(info.maxX, cx);
+                    info.minY = std::min(info.minY, cy);
+                    info.maxY = std::max(info.maxY, cy);
+                }
+            }
+            return info;
+        }
+
+        cv::Point solverToMosaic(const cv::Rect& overlap, int sx, int sy, bool transpose) {
+            return transpose ? cv::Point(overlap.x + sy, overlap.y + sx)
+                             : cv::Point(overlap.x + sx, overlap.y + sy);
+        }
+
+        cv::Rect buildSeamBoxInSolverCoords(const SeamBoundaryInfo& smallInfo,
+                                            const cv::Rect& overlap,
+                                            double gridScale,
+                                            int corridorRadius,
+                                            bool transpose) {
+            const int solverW = transpose ? overlap.height : overlap.width;
+            const int solverH = transpose ? overlap.width : overlap.height;
+            const int originSmallX = static_cast<int>((transpose ? overlap.y : overlap.x) * gridScale);
+            const int originSmallY = static_cast<int>((transpose ? overlap.x : overlap.y) * gridScale);
+            const int pad = corridorRadius + REFINEMENT_SOBEL_MARGIN;
+            const int fullX0 = static_cast<int>(std::floor((smallInfo.minX - originSmallX) / gridScale)) - pad;
+            const int fullX1 = static_cast<int>(std::ceil((smallInfo.maxX - originSmallX + 2) / gridScale)) + pad;
+            const int fullY0 = static_cast<int>(std::floor((smallInfo.minY - originSmallY) / gridScale)) - pad;
+            const int fullY1 = static_cast<int>(std::ceil((smallInfo.maxY - originSmallY + 2) / gridScale)) + pad;
+            const cv::Rect box(fullX0, fullY0, fullX1 - fullX0, fullY1 - fullY0);
+            return box & cv::Rect(0, 0, solverW, solverH);
+        }
+
+        cv::Mat buildCoarseOwnersInBox(const TileGeometry& geometry,
+                                       const std::vector<std::size_t>& coveringTiles,
+                                       const cv::Mat& smallLabelMap,
+                                       double gridScale,
+                                       const cv::Rect& overlap,
+                                       const cv::Rect& seamBox,
+                                       bool transpose) {
+            cv::Mat coarse(seamBox.size(), CV_16U, cv::Scalar(NO_TILE));
+            for (int y = 0; y < seamBox.height; ++y) {
+                auto* row = coarse.ptr<std::uint16_t>(y);
+                for (int x = 0; x < seamBox.width; ++x) {
+                    const cv::Point mosaicPt = solverToMosaic(overlap, seamBox.x + x, seamBox.y + y, transpose);
+                    row[x] = resolveFullPixelOwner(geometry, coveringTiles, smallLabelMap, mosaicPt, gridScale);
+                }
+            }
+            return coarse;
+        }
+
+        struct BoundarySpan {
+            bool valid = false;
+            int yStart = 0;
+            int yEnd = 0;
+            int xStart = 0;
+            int xEnd = 0;
+            std::vector<cv::Point> boundaryPoints;
+        };
+
+        BoundarySpan extractCoarseBoundaryPoints(const cv::Mat& coarse, std::uint16_t tileA, std::uint16_t tileB) {
+            BoundarySpan span;
+            span.yStart = coarse.rows;
+            span.yEnd = -1;
+            for (int y = 0; y < coarse.rows; ++y) {
+                const auto* row = coarse.ptr<std::uint16_t>(y);
+                for (int x = 0; x < coarse.cols; ++x) {
+                    const std::uint16_t cur = row[x];
+                    if (cur != tileA && cur != tileB) continue;
+                    const std::uint16_t other = (cur == tileA) ? tileB : tileA;
+                    const bool isEdge = (x + 1 < coarse.cols && row[x + 1] == other) ||
+                                        (x > 0 && row[x - 1] == other) ||
+                                        (y + 1 < coarse.rows && coarse.at<std::uint16_t>(y + 1, x) == other) ||
+                                        (y > 0 && coarse.at<std::uint16_t>(y - 1, x) == other);
+                    if (!isEdge) continue;
+                    span.boundaryPoints.emplace_back(x, y);
+                    if (y < span.yStart) { span.yStart = y; span.xStart = x; }
+                    if (y > span.yEnd) { span.yEnd = y; span.xEnd = x; }
+                }
+            }
+            span.valid = span.yEnd > span.yStart && !span.boundaryPoints.empty();
+            return span;
+        }
+
+        cv::Mat buildRefinementCorridor(const BoundarySpan& span,
+                                        const cv::Mat& coarse,
+                                        std::uint16_t tileA,
+                                        std::uint16_t tileB,
+                                        int corridorRadius) {
+            const int rows = span.yEnd - span.yStart + 1;
+            std::vector<cv::Point> shifted;
+            shifted.reserve(span.boundaryPoints.size());
+            for (const cv::Point& pt : span.boundaryPoints)
+                shifted.emplace_back(pt.x, pt.y - span.yStart);
+            cv::Mat mask = DynamicProgrammingDijkstraNs::buildCorridorMask(shifted, cv::Size(coarse.cols, rows), corridorRadius);
+            for (int y = 0; y < rows; ++y) {
+                const auto* coarseRow = coarse.ptr<std::uint16_t>(span.yStart + y);
+                auto* maskRow = mask.ptr<uchar>(y);
+                for (int x = 0; x < coarse.cols; ++x) {
+                    if (coarseRow[x] != tileA && coarseRow[x] != tileB) maskRow[x] = 0;
+                }
+            }
+            for (const cv::Point& pt : shifted) mask.at<uchar>(pt) = 1;
+            return mask;
+        }
+
+        cv::Rect solverBoxToMosaicRect(const cv::Rect& overlap, const cv::Rect& solverBox, bool transpose) {
+            if (!transpose)
+                return cv::Rect(overlap.x + solverBox.x, overlap.y + solverBox.y, solverBox.width, solverBox.height);
+            return cv::Rect(overlap.x + solverBox.y, overlap.y + solverBox.x, solverBox.height, solverBox.width);
+        }
+
+        // Classe chaque pixel du couloir en SIDE_A ou SIDE_B par propagation 4-connexe depuis l'extérieur,
+        // bloquée par le chemin 8-connexe `refinedPath`.
+        cv::Mat partitionCorridorWithPath(const cv::Mat& coarseSlice,
+                                          const cv::Mat& corridorMask,
+                                          const std::vector<cv::Point>& refinedPath,
+                                          const cv::Rect& overlap,
+                                          const cv::Rect& solveSolverRect,
+                                          const TileGeometry& geometry,
+                                          std::uint16_t tileA,
+                                          std::uint16_t tileB,
+                                          bool transpose) {
+            cv::Mat sideMap(coarseSlice.size(), CV_8U, cv::Scalar(SIDE_UNCHANGED));
+            std::queue<cv::Point> queue;
+            for (int y = 0; y < coarseSlice.rows; ++y) {
+                const auto* coarseRow = coarseSlice.ptr<std::uint16_t>(y);
+                const auto* maskRow = corridorMask.ptr<uchar>(y);
+                auto* sideRow = sideMap.ptr<uchar>(y);
+                for (int x = 0; x < coarseSlice.cols; ++x) {
+                    if (coarseRow[x] != tileA && coarseRow[x] != tileB) continue;
+                    if (maskRow[x] == 0) {
+                        sideRow[x] = (coarseRow[x] == tileA) ? SIDE_A : SIDE_B;
+                        queue.emplace(x, y);
+                    } else {
+                        sideRow[x] = SIDE_UNDECIDED;
+                    }
+                }
+            }
+            for (const cv::Point& pt : refinedPath) sideMap.at<uchar>(pt) = SIDE_BARRIER_A;
+
+            const auto seedEdgeIfOutsideOverlap = [&](int x, int y, int dx, int dy) {
+                if (sideMap.at<uchar>(y, x) != SIDE_UNDECIDED) return;
+                const cv::Point outsideMosaic =
+                    solverToMosaic(overlap, solveSolverRect.x + x + dx, solveSolverRect.y + y + dy, transpose);
+                const bool inA = geometry.rects[tileA].contains(outsideMosaic);
+                const bool inB = geometry.rects[tileB].contains(outsideMosaic);
+                if (inA && !inB) { sideMap.at<uchar>(y, x) = SIDE_A; queue.emplace(x, y); }
+                else if (inB && !inA) { sideMap.at<uchar>(y, x) = SIDE_B; queue.emplace(x, y); }
+            };
+            for (int y = 0; y < sideMap.rows; ++y) {
+                seedEdgeIfOutsideOverlap(0, y, -1, 0);
+                seedEdgeIfOutsideOverlap(sideMap.cols - 1, y, 1, 0);
+            }
+            for (int x = 0; x < sideMap.cols; ++x) {
+                seedEdgeIfOutsideOverlap(x, 0, 0, -1);
+                seedEdgeIfOutsideOverlap(x, sideMap.rows - 1, 0, 1);
+            }
+
+            constexpr std::array<std::array<int, 2>, 4> DIRS{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+            while (!queue.empty()) {
+                const cv::Point cur = queue.front();
+                queue.pop();
+                const std::uint8_t label = sideMap.at<uchar>(cur);
+                for (const auto& dir : DIRS) {
+                    const int nx = cur.x + dir[0];
+                    const int ny = cur.y + dir[1];
+                    if (nx < 0 || nx >= sideMap.cols || ny < 0 || ny >= sideMap.rows) continue;
+                    if (sideMap.at<uchar>(ny, nx) == SIDE_UNDECIDED) {
+                        sideMap.at<uchar>(ny, nx) = label;
+                        queue.emplace(nx, ny);
+                    }
+                }
+            }
+            for (int y = 0; y < sideMap.rows; ++y) {
+                const auto* coarseRow = coarseSlice.ptr<std::uint16_t>(y);
+                auto* sideRow = sideMap.ptr<uchar>(y);
+                for (int x = 0; x < sideMap.cols; ++x) {
+                    if (sideRow[x] == SIDE_BARRIER_A) sideRow[x] = SIDE_A;
+                    else if (sideRow[x] == SIDE_UNDECIDED) sideRow[x] = (coarseRow[x] == tileA) ? SIDE_A : SIDE_B;
+                }
+            }
+            return sideMap;
+        }
+
+        RefinedPairCut encodeSideMapAsSpans(const cv::Mat& sideMapSolver,
+                                           const cv::Rect& solveMosaicRect,
+                                           std::uint16_t tileA,
+                                           std::uint16_t tileB,
+                                           bool transpose) {
+            RefinedPairCut cut;
+            cut.tileIndexA = tileA;
+            cut.tileIndexB = tileB;
+            cut.region = solveMosaicRect;
+            cv::Mat sideMosaic = sideMapSolver;
+            if (transpose) cv::transpose(sideMapSolver, sideMosaic);
+            for (int y = 0; y < sideMosaic.rows; ++y) {
+                const auto* row = sideMosaic.ptr<uchar>(y);
+                int x = 0;
+                while (x < sideMosaic.cols) {
+                    if (row[x] != SIDE_A && row[x] != SIDE_B) { ++x; continue; }
+                    const std::uint8_t val = row[x];
+                    const int xBegin = x;
+                    while (x < sideMosaic.cols && row[x] == val) ++x;
+                    cut.spans.push_back({solveMosaicRect.y + y, solveMosaicRect.x + xBegin,
+                                         solveMosaicRect.x + x, (val == SIDE_A) ? tileA : tileB});
+                }
+            }
+            return cut;
+        }
+
+        std::optional<RefinedPairCut> refineOnePair(const SeamRefineRequest& request,
+                                                    const TileGeometry& geometry,
+                                                    const TileSourceOptions& sourceOptions,
+                                                    std::size_t indexA,
+                                                    std::size_t indexB) {
+            const cv::Rect overlap = geometry.rects[indexA] & geometry.rects[indexB];
+            if (overlap.empty()) return std::nullopt;
+
+            const cv::Point2f delta = geometry.centers[indexB] - geometry.centers[indexA];
+            const bool transpose = std::abs(delta.y) > std::abs(delta.x);
+            const auto tileA = static_cast<std::uint16_t>(indexA);
+            const auto tileB = static_cast<std::uint16_t>(indexB);
+            const SeamBoundaryInfo smallInfo =
+                findCoarseBoundarySmall(request.smallLabelMap, overlap, request.gridScale, tileA, tileB, transpose);
+            if (!smallInfo.found) return std::nullopt;
+
+            const int corridorRadius = std::max(4, cvRound(REFINEMENT_HALF_WIDTH_SMALL / request.gridScale));
+            const cv::Rect seamBox = buildSeamBoxInSolverCoords(smallInfo, overlap, request.gridScale, corridorRadius, transpose);
+            if (seamBox.empty() || seamBox.area() > MAX_REFINEMENT_PIXELS) return std::nullopt;
+
+            const cv::Rect seamMosaicRect = solverBoxToMosaicRect(overlap, seamBox, transpose);
+            std::vector<std::size_t> coveringTiles;
+            for (std::size_t i = 0; i < geometry.rects.size(); ++i)
+                if (!(geometry.rects[i] & seamMosaicRect).empty()) coveringTiles.push_back(i);
+
+            const cv::Mat coarse = buildCoarseOwnersInBox(geometry, coveringTiles, request.smallLabelMap,
+                                                          request.gridScale, overlap, seamBox, transpose);
+            const BoundarySpan span = extractCoarseBoundaryPoints(coarse, tileA, tileB);
+            if (!span.valid) return std::nullopt;
+
+            const cv::Rect solveSolverRect(seamBox.x, seamBox.y + span.yStart, seamBox.width, span.yEnd - span.yStart + 1);
+            const cv::Rect solveMosaicRect = solverBoxToMosaicRect(overlap, solveSolverRect, transpose);
+            const cv::Mat corridorMask = buildRefinementCorridor(span, coarse, tileA, tileB, corridorRadius);
+
+            const std::string pyrA = indexA < sourceOptions.pyramidPaths.size() ? sourceOptions.pyramidPaths[indexA] : std::string{};
+            const std::string pyrB = indexB < sourceOptions.pyramidPaths.size() ? sourceOptions.pyramidPaths[indexB] : std::string{};
+            cv::Mat imgA = readCorrectedFullResRegion({request.tilePaths[indexA], pyrA,
+                                                       cv::Rect(solveMosaicRect.tl() - geometry.rects[indexA].tl(), solveMosaicRect.size()),
+                                                       geometry.rects[indexA].size(), getCorrection(sourceOptions, indexA)});
+            cv::Mat imgB = readCorrectedFullResRegion({request.tilePaths[indexB], pyrB,
+                                                       cv::Rect(solveMosaicRect.tl() - geometry.rects[indexB].tl(), solveMosaicRect.size()),
+                                                       geometry.rects[indexB].size(), getCorrection(sourceOptions, indexB)});
+            if (imgA.empty() || imgB.empty() || imgA.size() != imgB.size()) return std::nullopt;
+            if (transpose) { cv::transpose(imgA, imgA); cv::transpose(imgB, imgB); }
+
+            const DynamicProgrammingDijkstraNs::CostMaps costMaps = DynamicProgrammingDijkstraNs::computeCostMaps(imgA, imgB);
+            imgA.release();
+            imgB.release();
+
+            const cv::Point startPt(span.xStart, 0);
+            const cv::Point goalPt(span.xEnd, solveSolverRect.height - 1);
+            const cv::Point* startPtr = (span.yStart > 0) ? &startPt : nullptr;
+            const cv::Point* goalPtr = (span.yEnd < seamBox.height - 1) ? &goalPt : nullptr;
+            try {
+                const DynamicProgrammingDijkstraNs::PathResult pathRes =
+                    DynamicProgrammingDijkstraNs::findDijkstraPath(costMaps.treated, startPtr, goalPtr, corridorMask);
+                if (pathRes.path.empty()) return std::nullopt;
+                const cv::Mat coarseSlice = coarse(cv::Rect(0, span.yStart, seamBox.width, solveSolverRect.height));
+                const cv::Mat sideMap = partitionCorridorWithPath(coarseSlice, corridorMask, pathRes.path, overlap,
+                                                                  solveSolverRect, geometry, tileA, tileB, transpose);
+                return encodeSideMapAsSpans(sideMap, solveMosaicRect, tileA, tileB, transpose);
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+        }
+
+        // Groupe les tuiles en composantes connexes d'après leurs rectangles pleine résolution et réduits.
+        std::vector<std::vector<std::size_t>> findConnectedComponents(const std::vector<cv::Rect>& fullRects,
+                                                                      const std::vector<cv::Rect>& smallRects) {
+            const std::size_t count = fullRects.size();
+            std::vector<bool> visited(count, false);
+            std::vector<std::vector<std::size_t>> components;
+            for (std::size_t start = 0; start < count; ++start) {
+                if (visited[start]) continue;
+                std::vector<std::size_t> component;
+                std::queue<std::size_t> q;
+                visited[start] = true;
+                q.push(start);
+                while (!q.empty()) {
+                    const std::size_t cur = q.front();
+                    q.pop();
+                    component.push_back(cur);
+                    for (std::size_t next = 0; next < count; ++next) {
+                        if (visited[next]) continue;
+                        if (!(fullRects[cur] & fullRects[next]).empty() || !(smallRects[cur] & smallRects[next]).empty()) {
+                            visited[next] = true;
+                            q.push(next);
+                        }
+                    }
+                }
+                std::sort(component.begin(), component.end());
+                components.push_back(std::move(component));
+            }
+            return components;
+        }
+
+        void shiftTerritory(DataNs::TileTerritory& territory, const cv::Point& offset) {
+            if (offset.x == 0 && offset.y == 0) return;
+            for (std::size_t p = 0; p < territory.polygons.size(); ++p) {
+                for (cv::Point& pt : territory.polygons[p]) pt += offset;
+                for (auto& hole : territory.holes[p])
+                    for (cv::Point& pt : hole) pt += offset;
+            }
+        }
+
         cv::Mat drawTerritoryMask(const DataNs::TileTerritory& territory, const cv::Rect& box, SeamCheck& check) {
             cv::Mat mask = cv::Mat::zeros(box.size(), CV_8U);
             const cv::Point offset(-box.x, -box.y);
             for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex) {
                 const std::vector<cv::Point>& polygon = territory.polygons[polygonIndex];
-                cv::drawContours(mask, std::vector<std::vector<cv::Point>>{polygon}, -1, cv::Scalar(MASK_FILLED), cv::FILLED,
-                                 cv::LINE_8, cv::noArray(), INT_MAX, offset);
+                cv::drawContours(mask, std::vector<std::vector<cv::Point>>{polygon}, -1, cv::Scalar(MASK_FILLED),
+                                 cv::FILLED, cv::LINE_8, cv::noArray(), INT_MAX, offset);
                 for (const std::vector<cv::Point>& hole : territory.holes[polygonIndex]) {
                     const std::vector<std::vector<cv::Point>> holeContours{hole};
-                    // Le trou est vidé…
-                    cv::drawContours(mask, holeContours, -1, cv::Scalar(MASK_EMPTY), cv::FILLED, cv::LINE_8, cv::noArray(),
-                                     INT_MAX, offset);
-                    // …mais son contour appartient au territoire.
+                    cv::drawContours(mask, holeContours, -1, cv::Scalar(MASK_EMPTY), cv::FILLED, cv::LINE_8,
+                                     cv::noArray(), INT_MAX, offset);
                     cv::drawContours(mask, holeContours, -1, cv::Scalar(MASK_FILLED), CONTOUR_THICKNESS, cv::LINE_8,
                                      cv::noArray(), INT_MAX, offset);
                     ++check.holeCount;
@@ -384,53 +861,27 @@ namespace GraphCutNs {
             return mask;
         }
 
-        // Ajoute le territoire à la carte redessinée `recomposed` et met à jour les compteurs de `check`, chevauchements compris.
-        void drawTerritory(const DataNs::TileTerritory& territory, cv::Mat& recomposed, SeamCheck& check) {
-            if (territory.polygons.empty())
-                return;
-            std::vector<cv::Point> allPoints;
-            for (const std::vector<cv::Point>& polygon : territory.polygons)
-                allPoints.insert(allPoints.end(), polygon.begin(), polygon.end());
-            const cv::Rect canvas(0, 0, recomposed.cols, recomposed.rows);
-            const cv::Rect box = cv::boundingRect(allPoints) & canvas;
-            if (box.area() <= 0)
-                return;
-
-            const cv::Mat territoryMask = drawTerritoryMask(territory, box, check);
-            check.polygonCount += static_cast<int>(territory.polygons.size());
-            cv::Mat recomposedPart = recomposed(box);
-            cv::Mat alreadyDrawn;
-            cv::compare(recomposedPart, cv::Scalar(NO_TILE), alreadyDrawn, cv::CMP_NE);
-            check.overlapPixelCount += cv::countNonZero(alreadyDrawn & territoryMask);
-            recomposedPart.setTo(territory.tileIndex, territoryMask);
-        }
-
-        // Nombre de pixels couverts par le rectangle d'une tuile mais attribués à aucune.
-        long countGapPixels(const cv::Mat& indexMatrix,
-                            const std::vector<cv::Size>& tileSizes,
-                            const std::vector<cv::Point>& originalCorners) {
-            cv::Mat covered = cv::Mat::zeros(indexMatrix.size(), CV_8U);
-            for (std::size_t tileIndex = 0; tileIndex < tileSizes.size(); ++tileIndex)
-                covered(cv::Rect(originalCorners[tileIndex], tileSizes[tileIndex])).setTo(MASK_FILLED);
-            return cv::countNonZero((indexMatrix == NO_TILE) & covered);
-        }
-
     }
 
-bool GraphCutSeamFinderClass::computeSeamline(const std::vector<std::string>& tilePaths,
-                                              const FullResolutionGeometry& fullResolution,
-                                              ReducedGrid& reducedGrid,
-                                              cv::Mat& indexMatrix) {
-    const std::vector<cv::Size>& tileSizes = fullResolution.tileSizes;
-    const std::vector<cv::Point>& originalCorners = fullResolution.originalCorners;
-    const double scale = reducedGrid.scale;
-    const std::vector<cv::Point>& cornersSmall = reducedGrid.cornersSmall;
-    std::vector<cv::UMat>& masksUmatSmall = reducedGrid.masksUmatSmall;
+    void GraphCutSeamFinderClass::setTileSourceOptions(TileSourceOptions options) {
+        sourceOptions = std::move(options);
+    }
 
-    errorMessage.clear();
+    bool GraphCutSeamFinderClass::computeSeamline(const std::vector<std::string>& tilePaths,
+                                                  const FullResolutionGeometry& fullResolution,
+                                                  ReducedGrid& reducedGrid,
+                                                  cv::Mat& smallLabelMap) {
+        const std::vector<cv::Size>& tileSizes = fullResolution.tileSizes;
+        const std::vector<cv::Point>& originalCorners = fullResolution.originalCorners;
+        const double scale = reducedGrid.scale;
+        const std::vector<cv::Point>& cornersSmall = reducedGrid.cornersSmall;
+        std::vector<cv::UMat>& masksUmatSmall = reducedGrid.masksUmatSmall;
+
+        errorMessage.clear();
         const std::size_t tileCount = tileSizes.size();
         if (tileCount == 0 || tileCount >= static_cast<std::size_t>(NO_TILE)) {
-            errorMessage = "Tile count must be between 1 and " + std::to_string(NO_TILE - 1) + ", got " + std::to_string(tileCount);
+            errorMessage = "Tile count must be between 1 and " + std::to_string(NO_TILE - 1) +
+                           ", got " + std::to_string(tileCount);
             return false;
         }
         if (tilePaths.size() != tileCount || masksUmatSmall.size() != tileCount ||
@@ -439,46 +890,339 @@ bool GraphCutSeamFinderClass::computeSeamline(const std::vector<std::string>& ti
             return false;
         }
 
-        ReducedTiles reducedTiles{tilePaths, scale, cornersSmall, masksUmatSmall};
+        ReducedTiles reducedTiles{tilePaths, sourceOptions, scale, cornersSmall, masksUmatSmall};
         if (!cutSeamsPairByPair(reducedTiles, errorMessage))
             return false;
 
-        cv::Mat smallLabelMap = buildSmallLabelMap(reducedTiles);
-        assignUnclaimedPixelsToNearestTile(smallLabelMap);
-
-        const TileGeometry geometry = buildTileGeometry(originalCorners, tileSizes);
-        const double gridScale = computeGridScale(masksUmatSmall[0], tileSizes[0]);
-        fallbackPixelCount = buildIndexMatrix(geometry, smallLabelMap, gridScale, indexMatrix);
+        smallLabelMap = buildSmallLabelMap(reducedTiles);
+        assignUnclaimedPixelsToNearestTile(smallLabelMap, reducedTiles);
         return true;
     }
 
-    std::vector<DataNs::TileTerritory> GraphCutSeamFinderClass::extractPolygons(const cv::Mat& indexMatrix, const std::vector<cv::Rect>& tileRects) const {
-        const cv::Rect canvas(0, 0, indexMatrix.cols, indexMatrix.rows);
-        std::vector<DataNs::TileTerritory> territories;
-        territories.reserve(tileRects.size());
-        for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex) {
-            DataNs::TileTerritory territory;
-            territory.tileIndex = static_cast<int>(tileIndex);
-            const cv::Rect searchRect = tileRects[tileIndex] & canvas; // On ne regarde que ce rectangle (tuile), et non toute la mosaïque, pour limiter la croissance du coût.
-            if (searchRect.area() <= 0) {
-                territories.push_back(territory);
-                continue;
+    std::vector<RefinedPairCut> GraphCutSeamFinderClass::refineSeams(const SeamRefineRequest& request) const {
+        std::vector<RefinedPairCut> cuts;
+        if (request.gridScale >= 1.0 || request.smallLabelMap.empty())
+            return cuts;
+        const cv::Mat map16 = ensureLabelMap16U(request.smallLabelMap);
+        const std::vector<cv::Rect> tileRects =
+            buildTileRects(request.fullResolution.originalCorners, request.fullResolution.tileSizes);
+        const TileGeometry geometry = buildTileGeometry(tileRects);
+        const SeamRefineRequest req16{request.tilePaths, request.fullResolution, map16, request.gridScale};
+
+        for (std::size_t indexA = 0; indexA + 1 < tileRects.size(); ++indexA) {
+            for (std::size_t indexB = indexA + 1; indexB < tileRects.size(); ++indexB) {
+                if ((tileRects[indexA] & tileRects[indexB]).empty()) continue;
+                if (auto cut = refineOnePair(req16, geometry, sourceOptions, indexA, indexB))
+                    cuts.push_back(std::move(*cut));
             }
-            const cv::Mat tileMask = (indexMatrix(searchRect) == static_cast<int>(tileIndex)); // Masque binaire strictement dédié à la tuile courante, limité à son rectangle.
-            std::vector<std::vector<cv::Point>> contours;
-            std::vector<cv::Vec4i> hierarchy;
-            cv::findContours(tileMask, contours, hierarchy, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE, searchRect.tl()); // Extérieurs ET trous (RETR_CCOMP) pour pavage exact. `searchRect.tl()` remet ds le repère mosaïque.
-            for (std::size_t contourIndex = 0; contourIndex < contours.size(); ++contourIndex) {
-                if (hierarchy[contourIndex][3] >= 0)
-                    continue;   // un trou : rattaché à son polygone ci-dessous
-                std::vector<std::vector<cv::Point>> holes;
-                for (int holeIndex = hierarchy[contourIndex][2]; holeIndex >= 0; holeIndex = hierarchy[holeIndex][0])
-                    holes.push_back(contours[holeIndex]);
-                territory.polygons.push_back(contours[contourIndex]); // Aucun filtre d'aire : un contour dégénéré (1 pixel de large) fait partie du territoire.
-                territory.holes.push_back(holes);
+        }
+        return cuts;
+    }
+
+    bool GraphCutSeamFinderClass::computeTerritories(const std::vector<std::string>& tilePaths,
+                                                     const FullResolutionGeometry& fullResolution,
+                                                     ReducedGrid& reducedGrid,
+                                                     std::vector<DataNs::TileTerritory>& territories) {
+        errorMessage.clear();
+        territories.clear();
+        const std::size_t tileCount = fullResolution.tileSizes.size();
+        if (tileCount == 0 || tileCount >= static_cast<std::size_t>(NO_TILE)) {
+            errorMessage = "Tile count must be between 1 and " + std::to_string(NO_TILE - 1) +
+                           ", got " + std::to_string(tileCount);
+            return false;
+        }
+        if (tilePaths.size() != tileCount || reducedGrid.masksUmatSmall.size() != tileCount ||
+            fullResolution.originalCorners.size() != tileCount || reducedGrid.cornersSmall.size() != tileCount) {
+            errorMessage = "Tile paths, corners and masks must have one entry per tile size";
+            return false;
+        }
+
+        territories.resize(tileCount);
+        for (std::size_t i = 0; i < tileCount; ++i)
+            territories[i].tileIndex = static_cast<int>(i);
+
+        const std::vector<cv::Rect> fullRects =
+            buildTileRects(fullResolution.originalCorners, fullResolution.tileSizes);
+        std::vector<cv::Rect> smallRects;
+        smallRects.reserve(tileCount);
+        for (std::size_t i = 0; i < tileCount; ++i)
+            smallRects.emplace_back(reducedGrid.cornersSmall[i], reducedGrid.masksUmatSmall[i].size());
+
+        const auto components = findConnectedComponents(fullRects, smallRects);
+        for (const auto& comp : components) {
+            cv::Point fullOrigin(std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+            cv::Point smallOrigin(std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+            cv::Point smallEnd(0, 0);
+            for (std::size_t idx : comp) {
+                fullOrigin.x = std::min(fullOrigin.x, fullRects[idx].x);
+                fullOrigin.y = std::min(fullOrigin.y, fullRects[idx].y);
+                smallOrigin.x = std::min(smallOrigin.x, smallRects[idx].x);
+                smallOrigin.y = std::min(smallOrigin.y, smallRects[idx].y);
+                smallEnd.x = std::max(smallEnd.x, smallRects[idx].br().x);
+                smallEnd.y = std::max(smallEnd.y, smallRects[idx].br().y);
             }
-            territories.push_back(territory);
+
+            std::vector<std::string> compPaths;
+            std::vector<cv::Size> compSizes;
+            std::vector<cv::Point> compFullCorners;
+            std::vector<cv::Point> compSmallCorners;
+            std::vector<cv::UMat> compMasks;
+            TileSourceOptions compOpts;
+            compOpts.fieldStrength = sourceOptions.fieldStrength;
+            for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx) {
+                const std::size_t globalIdx = comp[localIdx];
+                compPaths.push_back(tilePaths[globalIdx]);
+                compSizes.push_back(fullResolution.tileSizes[globalIdx]);
+                compFullCorners.push_back(fullResolution.originalCorners[globalIdx] - fullOrigin);
+                compSmallCorners.push_back(reducedGrid.cornersSmall[globalIdx] - smallOrigin);
+                compMasks.push_back(reducedGrid.masksUmatSmall[globalIdx]);
+                if (globalIdx < sourceOptions.pyramidPaths.size())
+                    compOpts.pyramidPaths.push_back(sourceOptions.pyramidPaths[globalIdx]);
+                if (globalIdx < sourceOptions.gains.size())
+                    compOpts.gains.push_back(sourceOptions.gains[globalIdx]);
+                if (std::find(sourceOptions.isolatedTileIndices.begin(), sourceOptions.isolatedTileIndices.end(),
+                              static_cast<int>(globalIdx)) != sourceOptions.isolatedTileIndices.end()) {
+                    compOpts.isolatedTileIndices.push_back(static_cast<int>(localIdx));
+                }
+            }
+
+            const long long compSmallArea =
+                static_cast<long long>(smallEnd.x - smallOrigin.x) * static_cast<long long>(smallEnd.y - smallOrigin.y);
+            GraphCutSeamFinderClass subFinder;
+            subFinder.setTileSourceOptions(std::move(compOpts));
+
+            if (compSmallArea <= MAX_SMALL_MAP_PIXELS) {
+                cv::Mat compSmallMap;
+                FullResolutionGeometry compFull{compSizes, compFullCorners};
+                ReducedGrid compReduced{reducedGrid.scale, compSmallCorners, compMasks};
+                if (!subFinder.computeSeamline(compPaths, compFull, compReduced, compSmallMap)) {
+                    errorMessage = subFinder.getErrorMessage();
+                    return false;
+                }
+                for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx)
+                    reducedGrid.masksUmatSmall[comp[localIdx]] = compMasks[localIdx];
+                const double gridScale = computeGridScale(compMasks[0], compSizes[0]);
+                const std::vector<RefinedPairCut> cuts =
+                    subFinder.refineSeams({compPaths, compFull, compSmallMap, gridScale});
+                const std::vector<cv::Rect> localRects = buildTileRects(compFullCorners, compSizes);
+                std::vector<DataNs::TileTerritory> compTerritories =
+                    subFinder.extractPolygons(compSmallMap, localRects, gridScale, cuts);
+                for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx) {
+                    compTerritories[localIdx].tileIndex = static_cast<int>(comp[localIdx]);
+                    shiftTerritory(compTerritories[localIdx], fullOrigin);
+                    territories[comp[localIdx]] = std::move(compTerritories[localIdx]);
+                }
+            } else {
+                // Très grande composante connexe : coupe paire par paire sans carte réduite globale,
+                // raffinement local par paire et vectorisation par blocs.
+                ReducedTiles compReducedTiles{compPaths, subFinder.sourceOptions, reducedGrid.scale,
+                                              compSmallCorners, compMasks};
+                if (!cutSeamsPairByPair(compReducedTiles, errorMessage))
+                    return false;
+                for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx)
+                    reducedGrid.masksUmatSmall[comp[localIdx]] = compMasks[localIdx];
+                const double gridScale = computeGridScale(compMasks[0], compSizes[0]);
+                const std::vector<cv::Rect> localRects = buildTileRects(compFullCorners, compSizes);
+                const TileGeometry geometry = buildTileGeometry(localRects);
+
+                std::vector<RefinedPairCut> cuts;
+                if (gridScale < 1.0) {
+                    for (std::size_t indexA = 0; indexA + 1 < localRects.size(); ++indexA) {
+                        for (std::size_t indexB = indexA + 1; indexB < localRects.size(); ++indexB) {
+                            const cv::Rect overlap = localRects[indexA] & localRects[indexB];
+                            if (overlap.empty()) continue;
+                            const int osx0 = std::max(0, static_cast<int>(overlap.x * gridScale) - 1);
+                            const int osy0 = std::max(0, static_cast<int>(overlap.y * gridScale) - 1);
+                            const int osx1 = std::max(osx0 + 1, static_cast<int>(overlap.br().x * gridScale) + 2);
+                            const int osy1 = std::max(osy0 + 1, static_cast<int>(overlap.br().y * gridScale) + 2);
+                            const cv::Rect smallOverlapRegion(osx0, osy0, osx1 - osx0, osy1 - osy0);
+                            const cv::Point fullShift(static_cast<int>(std::floor(osx0 / gridScale)),
+                                                      static_cast<int>(std::floor(osy0 / gridScale)));
+                            std::vector<std::size_t> overlapTiles;
+                            for (std::size_t k = 0; k < localRects.size(); ++k)
+                                if (!(localRects[k] & overlap).empty()) overlapTiles.push_back(k);
+                            cv::Mat smallOverlapMap(smallOverlapRegion.size(), CV_16U, cv::Scalar(NO_TILE));
+                            paintSmallMasksInRegion(compReducedTiles, smallOverlapRegion, smallOverlapMap, &overlapTiles);
+                            for (std::size_t k : overlapTiles) {
+                                const cv::Rect tileSmall(compSmallCorners[k] - smallOverlapRegion.tl(), compMasks[k].size());
+                                fillUnclaimedInTileRoi(smallOverlapMap, tileSmall, k);
+                            }
+                            std::vector<cv::Point> shiftedCorners = compFullCorners;
+                            for (cv::Point& c : shiftedCorners) c -= fullShift;
+                            const FullResolutionGeometry shiftedFull{compSizes, shiftedCorners};
+                            const std::vector<cv::Rect> shiftedRects = buildTileRects(shiftedCorners, compSizes);
+                            const TileGeometry shiftedGeom = buildTileGeometry(shiftedRects);
+                            const SeamRefineRequest pairReq{compPaths, shiftedFull, smallOverlapMap, gridScale};
+                            if (auto cut = refineOnePair(pairReq, shiftedGeom, subFinder.sourceOptions, indexA, indexB)) {
+                                cut->region += fullShift;
+                                for (RefinedRowSpan& span : cut->spans) {
+                                    span.y += fullShift.y;
+                                    span.xBegin += fullShift.x;
+                                    span.xEnd += fullShift.x;
+                                }
+                                cuts.push_back(std::move(*cut));
+                            }
+                        }
+                    }
+                }
+
+                BlockTileIndexMap blockTiles;
+                for (std::size_t localIdx = 0; localIdx < localRects.size(); ++localIdx)
+                    indexRectIntoBlocks(localRects[localIdx], localIdx, blockTiles);
+                BlockCutIndexMap blockCuts;
+                for (std::size_t cutIdx = 0; cutIdx < cuts.size(); ++cutIdx)
+                    indexRectIntoBlocks(cuts[cutIdx].region, cutIdx, blockCuts);
+
+                cv::Mat blockOwners;
+                for (const auto& [key, activeTiles] : blockTiles) {
+                    const cv::Rect blockRect = computeBlockBounds(key, activeTiles, localRects);
+                    const int sx0 = std::max(0, static_cast<int>(blockRect.x * gridScale) - 1);
+                    const int sy0 = std::max(0, static_cast<int>(blockRect.y * gridScale) - 1);
+                    const int sx1 = std::max(sx0 + 1, static_cast<int>(blockRect.br().x * gridScale) + 2);
+                    const int sy1 = std::max(sy0 + 1, static_cast<int>(blockRect.br().y * gridScale) + 2);
+                    const cv::Rect smallRegion(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                    cv::Mat localSmallMap(smallRegion.size(), CV_16U, cv::Scalar(NO_TILE));
+                    paintSmallMasksInRegion(compReducedTiles, smallRegion, localSmallMap, &activeTiles);
+                    for (std::size_t localIdx : activeTiles) {
+                        const cv::Rect tileSmall(compSmallCorners[localIdx] - smallRegion.tl(), compMasks[localIdx].size());
+                        fillUnclaimedInTileRoi(localSmallMap, tileSmall, localIdx);
+                    }
+                    blockOwners.create(blockRect.size(), CV_16U);
+                    for (int y = 0; y < blockRect.height; ++y) {
+                        const int fullY = blockRect.y + y;
+                        const int ly = std::clamp(static_cast<int>(fullY * gridScale) - smallRegion.y, 0, localSmallMap.rows - 1);
+                        const auto* sRow = localSmallMap.ptr<std::uint16_t>(ly);
+                        auto* oRow = blockOwners.ptr<std::uint16_t>(y);
+                        for (int x = 0; x < blockRect.width; ++x) {
+                            const int fullX = blockRect.x + x;
+                            const int lx = std::clamp(static_cast<int>(fullX * gridScale) - smallRegion.x, 0, localSmallMap.cols - 1);
+                            const std::uint16_t wanted = sRow[lx];
+                            if (wanted < localRects.size() && localRects[wanted].contains(cv::Point(fullX, fullY))) {
+                                oRow[x] = wanted;
+                            } else {
+                                oRow[x] = findNearestCoveringTile(geometry, activeTiles, {fullX, fullY}, wanted).value_or(NO_TILE);
+                            }
+                        }
+                    }
+                    const auto cutIt = blockCuts.find(key);
+                    if (cutIt != blockCuts.end())
+                        applyRefinedCutsToBlock(cuts, cutIt->second, blockRect, blockOwners);
+                    for (std::size_t localIdx : activeTiles) {
+                        const cv::Mat tileMask = (blockOwners == static_cast<int>(localIdx));
+                        if (cv::countNonZero(tileMask) == 0) continue;
+                        appendContoursToTerritory(tileMask, blockRect.tl() + fullOrigin, territories[comp[localIdx]]);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    std::vector<DataNs::TileTerritory> GraphCutSeamFinderClass::extractPolygons(
+        const cv::Mat& smallLabelMap,
+        const std::vector<cv::Rect>& tileRects,
+        double scale,
+        const std::vector<RefinedPairCut>& refinedCuts) const {
+        std::vector<DataNs::TileTerritory> territories(tileRects.size());
+        for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex)
+            territories[tileIndex].tileIndex = static_cast<int>(tileIndex);
+
+        if (tileRects.empty() || smallLabelMap.empty() || scale <= 0.0)
+            return territories;
+
+        const cv::Mat map16 = ensureLabelMap16U(smallLabelMap);
+        const TileGeometry geometry = buildTileGeometry(tileRects);
+
+        BlockTileIndexMap blockTiles;
+        for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex)
+            indexRectIntoBlocks(tileRects[tileIndex], tileIndex, blockTiles);
+
+        BlockCutIndexMap blockCuts;
+        for (std::size_t cutIndex = 0; cutIndex < refinedCuts.size(); ++cutIndex)
+            indexRectIntoBlocks(refinedCuts[cutIndex].region, cutIndex, blockCuts);
+
+        long totalFallback = 0;
+        cv::Mat blockOwners;
+        for (const auto& [key, activeTiles] : blockTiles) {
+            const cv::Rect blockRect = computeBlockBounds(key, activeTiles, tileRects);
+            if (blockRect.empty()) continue;
+
+            fillBlockOwnersFromSmallMap(geometry, activeTiles, map16, blockRect, scale, blockOwners, totalFallback);
+            const auto cutEntry = blockCuts.find(key);
+            if (cutEntry != blockCuts.end())
+                applyRefinedCutsToBlock(refinedCuts, cutEntry->second, blockRect, blockOwners);
+
+            for (std::size_t tileIndex : activeTiles) {
+                const cv::Mat tileMask = (blockOwners == static_cast<int>(tileIndex));
+                if (cv::countNonZero(tileMask) == 0) continue;
+                appendContoursToTerritory(tileMask, blockRect.tl(), territories[tileIndex]);
+            }
         }
         return territories;
     }
+
+    SeamCheck GraphCutSeamFinderClass::verifyTiling(const std::vector<DataNs::TileTerritory>& territories,
+                                                    const std::vector<cv::Rect>& tileRects) const {
+        SeamCheck check;
+        check.fallbackPixelCount = fallbackPixelCount;
+        if (territories.size() != tileRects.size()) return check;
+
+        struct PolygonEntry {
+            std::size_t tileIndex = 0;
+            std::size_t polygonIndex = 0;
+            cv::Rect boundingBox;
+        };
+        std::vector<PolygonEntry> entries;
+        BlockTileIndexMap blockTiles;
+        BlockCutIndexMap blockPolygons;
+        for (std::size_t i = 0; i < tileRects.size(); ++i)
+            indexRectIntoBlocks(tileRects[i], i, blockTiles);
+
+        for (std::size_t i = 0; i < territories.size(); ++i) {
+            check.polygonCount += static_cast<int>(territories[i].polygons.size());
+            for (std::size_t p = 0; p < territories[i].polygons.size(); ++p) {
+                const cv::Rect bbox = cv::boundingRect(territories[i].polygons[p]);
+                const std::size_t entryIdx = entries.size();
+                entries.push_back({i, p, bbox});
+                indexRectIntoBlocks(bbox, entryIdx, blockPolygons);
+            }
+        }
+
+        for (const auto& [key, activeTiles] : blockTiles) {
+            const cv::Rect blockRect = computeBlockBounds(key, activeTiles, tileRects);
+            if (blockRect.empty()) continue;
+            cv::Mat covered = cv::Mat::zeros(blockRect.size(), CV_8U);
+            for (std::size_t tileIndex : activeTiles) {
+                const cv::Rect r = (tileRects[tileIndex] & blockRect) - blockRect.tl();
+                covered(r).setTo(MASK_FILLED);
+            }
+            cv::Mat recomposed(blockRect.size(), CV_16U, cv::Scalar(NO_TILE));
+            const auto polyIt = blockPolygons.find(key);
+            if (polyIt != blockPolygons.end()) {
+                for (std::size_t entryIdx : polyIt->second) {
+                    const PolygonEntry& entry = entries[entryIdx];
+                    if ((entry.boundingBox & blockRect).empty()) continue;
+                    DataNs::TileTerritory single;
+                    single.tileIndex = territories[entry.tileIndex].tileIndex;
+                    single.polygons.push_back(territories[entry.tileIndex].polygons[entry.polygonIndex]);
+                    single.holes.push_back(entry.polygonIndex < territories[entry.tileIndex].holes.size()
+                                               ? territories[entry.tileIndex].holes[entry.polygonIndex]
+                                               : std::vector<std::vector<cv::Point>>{});
+                    const cv::Mat polyMask = drawTerritoryMask(single, blockRect, check);
+                    const cv::Rect allowed = (tileRects[entry.tileIndex] & blockRect) - blockRect.tl();
+                    cv::Mat allowedMask = cv::Mat::zeros(blockRect.size(), CV_8U);
+                    if (!allowed.empty()) allowedMask(allowed).setTo(MASK_FILLED);
+                    check.differentPixelCount += cv::countNonZero(polyMask & ~allowedMask);
+                    check.overlapPixelCount += cv::countNonZero((recomposed != NO_TILE) & polyMask);
+                    recomposed.setTo(static_cast<std::uint16_t>(entry.tileIndex), polyMask);
+                }
+            }
+            check.gapPixelCount += cv::countNonZero((recomposed == NO_TILE) & covered);
+            check.differentPixelCount += cv::countNonZero((recomposed != NO_TILE) & ~covered);
+        }
+        check.isExactTiling =
+            (check.overlapPixelCount == 0 && check.gapPixelCount == 0 && check.differentPixelCount == 0);
+        return check;
+    }
+
 }
