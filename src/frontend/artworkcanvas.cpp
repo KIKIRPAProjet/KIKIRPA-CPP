@@ -51,7 +51,7 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
             m_failedPreviewKey.clear();
-        } else {
+        } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
             m_failedPreviewKey = key;
         }
         update();
@@ -66,7 +66,7 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
             m_failedViewportKey.clear();
-        } else {
+        } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
             m_failedViewportKey = key;
         }
         update();
@@ -76,12 +76,26 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
 {
-    imagePaths = paths;
-    m_imageCache.clear();
+    const QString cacheDirectory = QString::fromStdString(IONs::pathToUtf8(FrontendUtils::projectCacheDirectory()));
+    // Sélectionner une case ou terminer une autre pyramide ne change pas les images déjà décodées.
+    if (paths != imagePaths || cacheDirectory != m_previewCacheDirectory) {
+        imagePaths = paths;
+        m_previewCacheDirectory = cacheDirectory;
+        m_imageCache.clear();
+    }
+    // Cette mise à jour est aussi la notification qu'une nouvelle pyramide est disponible dans le projet.
+    refreshPyramidCache();
+    updateGridNavigation();
+}
+
+void ArtworkCanvas::refreshPyramidCache()
+{
+    // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
+    ++m_pyramidCacheGeneration;
     m_pyramidLevels.clear();
     m_failedPreviewKey.clear();
     m_failedViewportKey.clear();
-    updateGridNavigation();
+    update();
 }
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
@@ -100,12 +114,14 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
     if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
         || m_viewportWatcher->isRunning()) {
         return;
     }
 
     m_pendingPreviewKey = cacheKey;
+    m_pendingPreviewGeneration = m_pyramidCacheGeneration;
     m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
         return readPreviewImage(path, size);
     }));
@@ -115,12 +131,14 @@ void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, 
                                    qreal zoom, const QString &cacheKey)
 {
     if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
         || m_previewWatcher->isRunning()) {
         return;
     }
 
     m_pendingViewportKey = cacheKey;
+    m_pendingViewportGeneration = m_pyramidCacheGeneration;
     m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() {
         return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
     }));

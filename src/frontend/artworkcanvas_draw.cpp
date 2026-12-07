@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <map>
+#include <system_error>
 #include <utility>
 
 namespace {
@@ -38,6 +40,21 @@ constexpr double TILE_GAP_FRACTION = 0.04;   // espace entre deux tuiles voisine
 constexpr double MIN_SCALE = 1e-3;
 constexpr qreal OVERLAY_OPACITY = 0.65;
 constexpr qreal kMaxViewportPixels = 4'194'304.0;
+
+// La date native conserve aussi les changements rapprochés ; aucune lecture des pixels pour vérifier le cache.
+QString fileRevision(const QString &path)
+{
+    const auto filePath = IONs::pathFromUtf8(path.toStdString());
+    std::error_code error;
+    const auto size = std::filesystem::file_size(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    const auto modified = std::filesystem::last_write_time(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    return QStringLiteral("%1:%2").arg(static_cast<qulonglong>(size))
+        .arg(static_cast<qlonglong>(modified.time_since_epoch().count()));
+}
 
 QSize boundedViewportSize(const QSize &requested)
 {
@@ -405,7 +422,7 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 
     QImage preview = m_originalMosaicPreview;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
         if (const QImage *cached = m_imageCache.object(previewKey))
             preview = *cached;
         else if (!m_panning)
@@ -433,9 +450,12 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
         return;   // l'aperçu suffit
 
     auto pyramid = m_pyramidLevels.constFind(path);
-    if (pyramid == m_pyramidLevels.constEnd()) {   // première fois : ouvrir le TIFF une seule fois
+    const QString sourceRevision = fileRevision(path);
+    if (pyramid == m_pyramidLevels.constEnd()
+        || pyramid->revision != sourceRevision + QLatin1Char('|') + fileRevision(pyramid->path)) {
         const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
-        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}};
+        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}, {}};
+        entry.revision = sourceRevision + QLatin1Char('|') + fileRevision(entry.path);
         std::vector<cv::Size> sizes;
         std::string error;
         if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
@@ -468,8 +488,8 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
     const qreal readZoom = 100.0 * screenSize.width() / block.width();
 
-    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6")
-                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width());
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6|%7")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width()).arg(pyramid->revision);
     if (const QImage *cached = m_imageCache.object(key))
         p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
     else if (!m_panning)
@@ -934,7 +954,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
     const int bucket = previewBucket(r, screenScale);
-    const QString key = QStringLiteral("%1|%2").arg(path).arg(bucket);
+    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(fileRevision(path), m_previewCacheDirectory);
 
     QImage image;
     if (const QImage *cached = m_imageCache.object(key)) {

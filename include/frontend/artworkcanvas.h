@@ -153,8 +153,7 @@ public:
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
-        m_pyramidLevels.clear();   // les pyramides générées depuis remplacent les lectures précédentes
-        update();
+        refreshPyramidCache();
     }
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
@@ -236,6 +235,7 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
+    // Conserve les aperçus si les chemins et le cache du projet ouvert sont inchangés.
     void setImagePaths(const QStringList &paths);
 
     signals:
@@ -302,6 +302,8 @@ private:
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
     void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
+    // Relit les métadonnées pyramidales et réessaie les lectures en échec, en conservant les images réussies.
+    void refreshPyramidCache();
     void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                          qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
@@ -384,6 +386,11 @@ private:
     bool m_panning = false;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
+    QString m_previewCacheDirectory;
+    // Une publication peut précéder le finished d'une ancienne tentative en échec.
+    quint64 m_pyramidCacheGeneration = 0;
+    quint64 m_pendingPreviewGeneration = 0;
+    quint64 m_pendingViewportGeneration = 0;
     QFutureWatcher<QImage> *m_previewWatcher = nullptr;
     QString m_pendingPreviewKey;
     QString m_failedPreviewKey;
@@ -391,8 +398,8 @@ private:
     QString m_pendingViewportKey;
     QString m_failedViewportKey;
     // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
-    // Résolu une fois, pas à chaque dessin.
-    struct PyramidLevels { QString path; QVector<QSize> sizes; };
+    // Les dimensions sont relues si la source ou le TIFF a changé, ou si une pyramide vient d'être publiée.
+    struct PyramidLevels { QString path; QVector<QSize> sizes; QString revision; };
     QHash<QString, PyramidLevels> m_pyramidLevels;
 
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
