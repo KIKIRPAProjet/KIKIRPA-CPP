@@ -8,6 +8,7 @@
 #include "alignment_tab.h"
 
 #include <QFrame>
+#include <QFontMetrics>
 #include <QScrollArea>
 
 namespace {
@@ -16,6 +17,9 @@ namespace {
 // (l'onglet Paire demande environ 420 px) devient celle de toute la partie haute de l'espace de travail : sur un
 // petit écran, le splitter vertical n'a plus de place pour le panneau du bas, qui ne peut plus être agrandi et
 // paraît disparaître quand on le redimensionne.
+constexpr int kMinimumPanelWidth = 300;
+constexpr int kMinimumPanelCharacterCount = 36;
+
 QScrollArea *makeScrollable(QWidget *page, QWidget *parent)
 {
     auto *scrollArea = new QScrollArea(parent);
@@ -33,19 +37,25 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
       m_projectGrid(projectGrid),
       m_centerArea(centerArea)
 {
-    // Pas de largeur minimale imposée, comme le panneau du bas : le panneau peut être réduit jusqu'à sa barre
-    // d'onglets (qui affiche alors des flèches), sans disparaître ; ses onglets défilent si la place manque.
+    // Garder les paramètres utilisables lorsqu'ils sont affichés.
+    // Le bouton Paramètres permet de masquer entièrement ce panneau.
+    const int readableWidth =
+        fontMetrics().horizontalAdvance(
+            QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
+
+    setMinimumWidth(qMax(kMinimumPanelWidth, readableWidth));
 
     ArtworkCanvas *canvas = m_centerArea->canvas();
 
     m_gridTab = new GridTab(m_mainWindow, m_projectGrid, canvas, this);
     m_alignmentTab = new AlignmentTab(m_mainWindow, canvas, this);
     m_assemblyTab = new AssemblyTab(m_mainWindow, m_projectGrid, this);
+    m_masksTab = new MasksTab(m_mainWindow, canvas, this);
 
     addTab(m_gridTab, tr("Grille"));   // GridTab est déjà une zone de défilement
     addTab(makeScrollable(m_assemblyTab, this), tr("Chaîne"));
     m_alignmentTabIndex = addTab(makeScrollable(m_alignmentTab, this), tr("Paire"));
-    addTab(makeScrollable(new MasksTab(m_mainWindow, canvas, this), this), tr("Calques"));
+    addTab(makeScrollable(m_masksTab, this), tr("Calques"));
 }
 
 //affichage de l'onglet pair
@@ -64,6 +74,12 @@ void RightPanel::updateGridState(const ProjectGrid::State &gridState)
     if (m_assemblyTab) {
         m_assemblyTab->updateChoices(gridState.pipelineChoices);   // méthodes de l'onglet Chaîne (ex. projet rouvert)
     }
+}
+
+void RightPanel::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
+{
+    if (m_masksTab)
+        m_masksTab->setImageLayers(layers, bounds);
 }
 
 void RightPanel::setActiveStep(int stepNumber)

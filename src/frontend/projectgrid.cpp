@@ -25,7 +25,6 @@
 #include <QImage>
 #include <QPromise>
 #include <QSet>
-#include <QTransform>
 #include <QtConcurrentRun>
 #include <QtGlobal>
 
@@ -138,7 +137,7 @@ void ProjectGrid::importTiles(const QString &directoryPath)
     const QFileInfoList imageFiles = directory.entryInfoList(
         imageFilters, QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
     if (imageFiles.isEmpty()) {
-        emit messageRequested(tr("Aucune photo trouvée"),
+        emit messageRequested(tr("Aucune tuile trouvée"),
             tr("Le dossier sélectionné ne contient aucune image TIFF compatible "
                "(.tif ou .tiff)."), true);
         return;
@@ -153,8 +152,8 @@ void ProjectGrid::importTiles(const QString &directoryPath)
     }
 
     if (paths.isEmpty()) {
-        emit messageRequested(tr("Photos déjà importées"),
-            tr("Toutes les photos de ce dossier sont déjà dans le projet."), false);
+        emit messageRequested(tr("Tuiles déjà importées"),
+            tr("Toutes les tuiles de ce dossier sont déjà dans le projet."), false);
         return;
     }
 
@@ -203,10 +202,10 @@ void ProjectGrid::importReferenceImage(const QString &path)
         return;
     }
 
+    // La référence sert à la comparaison : son import ne modifie
+    // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
-    gridState.gridValidated = false;
     emit referenceImageLoaded(gridState.referenceImagePath);
-    emit gridChanged();
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
 
@@ -234,12 +233,6 @@ void ProjectGrid::compareReferenceImage()
         return;
     }
 
-    const GridTile selectedTile = gridState.gridTiles.at(gridState.selectedGridCell);
-    if (selectedTile.flipped)
-        tile = tile.mirrored(true, false);
-    if (selectedTile.rotation != 0)
-        tile = tile.transformed(QTransform().rotate(selectedTile.rotation),
-                                Qt::SmoothTransformation);
     emit comparisonReady(gridState.referenceImagePath, tilePath, reference, tile);
 }
 
@@ -283,10 +276,25 @@ void ProjectGrid::validateGrid()
     }
     if (activeTiles == 0)
         errors.append(tr("La grille doit contenir au moins une tuile active."));
+    else if (activeTiles < cellCount)
+        errors.append(emptyCellsMessage(cellCount - activeTiles));
 
     gridState.gridValidated = errors.isEmpty();
     emit gridValidated(gridState.gridValidated);
     emit gridValidationCompleted(gridState.gridValidated, activeTiles, errors);
+}
+
+void ProjectGrid::invalidateGrid()
+{
+    gridState.gridValidated = false;
+    emit gridValidated(false);
+}
+
+QString ProjectGrid::emptyCellsMessage(int emptyCells)
+{
+    return tr("%1 case(s) vide(s) : le calcul exige une tuile par case. "
+              "Ajoutez les photos manquantes ou réduisez le nombre de lignes ou de colonnes.")
+        .arg(emptyCells);
 }
 
 void ProjectGrid::swapGridTiles(int first, int second)
@@ -312,7 +320,10 @@ void ProjectGrid::setSelectedGridCell(int cell)
 
 void ProjectGrid::setGridRows(int rows)
 {
-    gridState.gridRows = qBound(1, rows, 20);
+    const int bounded = qBound(1, rows, 20);
+    if (bounded == gridState.gridRows)
+        return;
+    gridState.gridRows = bounded;
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
     gridState.selectedGridCell = qMin(gridState.selectedGridCell,
@@ -325,7 +336,10 @@ void ProjectGrid::setGridRows(int rows)
 
 void ProjectGrid::setGridColumns(int columns)
 {
-    gridState.gridColumns = qBound(1, columns, 20);
+    const int bounded = qBound(1, columns, 20);
+    if (bounded == gridState.gridColumns)
+        return;
+    gridState.gridColumns = bounded;
     while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
         gridState.gridTiles.append(GridTile{});
     gridState.selectedGridCell = qMin(gridState.selectedGridCell,
@@ -338,7 +352,10 @@ void ProjectGrid::setGridColumns(int columns)
 
 void ProjectGrid::setCaptureOrder(int order)
 {
-    gridState.captureOrder = qBound(0, order, 5);
+    const int bounded = qBound(0, order, 5);
+    if (bounded == gridState.captureOrder)
+        return;
+    gridState.captureOrder = bounded;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
@@ -347,7 +364,11 @@ void ProjectGrid::setCaptureOrder(int order)
 
 void ProjectGrid::setHorizontalOverlap(int overlap)
 {
-    gridState.horizontalOverlap = qBound(0, overlap, 90);
+    const int bounded = qBound(0, overlap, 90);
+    if (bounded == gridState.horizontalOverlap
+        && (!gridState.overlapsLinked || gridState.verticalOverlap == bounded))
+        return;
+    gridState.horizontalOverlap = bounded;
     if (gridState.overlapsLinked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
     gridState.gridValidated = false;
@@ -357,7 +378,11 @@ void ProjectGrid::setHorizontalOverlap(int overlap)
 
 void ProjectGrid::setVerticalOverlap(int overlap)
 {
-    gridState.verticalOverlap = qBound(0, overlap, 90);
+    const int bounded = qBound(0, overlap, 90);
+    if (bounded == gridState.verticalOverlap
+        && (!gridState.overlapsLinked || gridState.horizontalOverlap == bounded))
+        return;
+    gridState.verticalOverlap = bounded;
     if (gridState.overlapsLinked)
         gridState.horizontalOverlap = gridState.verticalOverlap;
     gridState.gridValidated = false;
@@ -367,6 +392,9 @@ void ProjectGrid::setVerticalOverlap(int overlap)
 
 void ProjectGrid::setOverlapsLinked(bool linked)
 {
+    if (gridState.overlapsLinked == linked
+        && (!linked || gridState.verticalOverlap == gridState.horizontalOverlap))
+        return;
     gridState.overlapsLinked = linked;
     if (linked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
@@ -375,18 +403,20 @@ void ProjectGrid::setOverlapsLinked(bool linked)
     emit gridChanged();
 }
 
-// Les méthodes ne touchent pas à la grille : elle reste validée.
+// Les méthodes ne touchent pas à la grille : elle reste validée et les résultats d'alignement restent affichés.
 void ProjectGrid::setPipelineChoices(const FrontendNs::PipelineChoices &choices)
 {
     if (gridState.pipelineChoices == choices)
         return;
     gridState.pipelineChoices = choices;
+    emit pipelineChoicesChanged();
     emit gridUpdated();
-    emit gridChanged();
 }
 
 void ProjectGrid::setAutomaticUncertainty(bool automatic)
 {
+    if (gridState.automaticUncertainty == automatic)
+        return;
     gridState.automaticUncertainty = automatic;
     gridState.gridValidated = false;
     emit gridUpdated();
@@ -395,38 +425,10 @@ void ProjectGrid::setAutomaticUncertainty(bool automatic)
 
 void ProjectGrid::setUncertaintyMargin(double margin)
 {
+    if (qFuzzyCompare(1.0 + margin, 1.0 + gridState.uncertaintyMargin))
+        return;
     gridState.uncertaintyMargin = margin;
     gridState.gridValidated = false;
-    emit gridUpdated();
-    emit gridChanged();
-}
-
-void ProjectGrid::rotateSelectedTile()
-{
-    const int cell = gridState.selectedGridCell;
-    if (cell < 0 || cell >= gridState.gridTiles.size() ||
-        gridState.gridTiles.at(cell).path.isEmpty() || gridState.gridTiles.at(cell).empty) {
-        emit statusRequested(tr("Sélectionnez d'abord une tuile non vide."));
-        return;
-    }
-    gridState.gridTiles[cell].rotation = (gridState.gridTiles.at(cell).rotation + 90) % 360;
-    gridState.gridValidated = false;
-    gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
-    emit gridUpdated();
-    emit gridChanged();
-}
-
-void ProjectGrid::flipSelectedTile()
-{
-    const int cell = gridState.selectedGridCell;
-    if (cell < 0 || cell >= gridState.gridTiles.size() ||
-        gridState.gridTiles.at(cell).path.isEmpty() || gridState.gridTiles.at(cell).empty) {
-        emit statusRequested(tr("Sélectionnez d'abord une tuile non vide."));
-        return;
-    }
-    gridState.gridTiles[cell].flipped = !gridState.gridTiles.at(cell).flipped;
-    gridState.gridValidated = false;
-    gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
     emit gridChanged();
 }
@@ -438,13 +440,109 @@ void ProjectGrid::toggleSelectedCellEmpty()
         emit statusRequested(tr("Sélectionnez une case de la grille."));
         return;
     }
-    while (gridState.gridTiles.size() <= cell)
-        gridState.gridTiles.append(GridTile{});
-    gridState.gridTiles[cell].empty = !gridState.gridTiles.at(cell).empty;
+    if (cell >= gridState.gridTiles.size() || !gridState.gridTiles.at(cell).empty ||
+        gridState.gridTiles.at(cell).path.isEmpty()) {
+        emit statusRequested(tr("Le calcul exige une tuile dans chaque case."));
+        return;
+    }
+    gridState.gridTiles[cell].empty = false;
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
     emit gridChanged();
+}
+
+namespace {
+// Même fichier sur le disque (liens et casse résolus), et non seulement même texte.
+bool isSameFile(const QString &first, const QString &second)
+{
+    const QString canonicalFirst = QFileInfo(first).canonicalFilePath();
+    return canonicalFirst.isEmpty() ? QFileInfo(first).absoluteFilePath() == QFileInfo(second).absoluteFilePath()
+                                    : canonicalFirst == QFileInfo(second).canonicalFilePath();
+}
+
+// Retire de tilePaths un fichier qu'aucune case n'utilise plus.
+void forgetUnusedTilePath(ProjectGrid::State &state, const QString &path)
+{
+    for (const GridTile &tile : std::as_const(state.gridTiles))
+        if (!tile.path.isEmpty() && isSameFile(tile.path, path))
+            return;
+    state.tilePaths.removeIf([&path](const QString &listed) { return isSameFile(listed, path); });
+}
+}
+
+void ProjectGrid::addTileToSelectedCell(const QString &path)
+{
+    const QFileInfo tileInfo(path);
+    const QString suffix = tileInfo.suffix();
+    if (suffix.compare(QStringLiteral("tif"), Qt::CaseInsensitive) != 0 &&
+        suffix.compare(QStringLiteral("tiff"), Qt::CaseInsensitive) != 0) {
+        emit statusRequested(tr("Seuls les fichiers TIFF peuvent être ajoutés à la grille."));
+        return;
+    }
+    if (!tileInfo.isFile()) {
+        emit statusRequested(tr("Le fichier sélectionné n'existe pas."));
+        return;
+    }
+    const int cell = gridState.selectedGridCell;
+    if (cell < 0 || cell >= gridState.gridRows * gridState.gridColumns) {
+        emit statusRequested(tr("Sélectionnez une case de la grille."));
+        return;
+    }
+    while (gridState.gridTiles.size() <= cell)
+        gridState.gridTiles.append(GridTile{});
+
+    const QString tilePath = tileInfo.absoluteFilePath();
+    const QString oldPath = gridState.gridTiles.at(cell).path;
+    if (!oldPath.isEmpty() && isSameFile(oldPath, tilePath))
+        return;
+    for (int index = 0; index < gridState.gridTiles.size(); ++index) {
+        const QString &otherPath = gridState.gridTiles.at(index).path;
+        if (index != cell && !otherPath.isEmpty() && isSameFile(otherPath, tilePath)) {
+            emit statusRequested(tr("Cette tuile est déjà affectée à une autre case."));
+            return;
+        }
+    }
+
+    gridState.gridTiles[cell] = GridTile{tilePath, false};
+    if (!oldPath.isEmpty())
+        forgetUnusedTilePath(gridState, oldPath);
+    if (!gridState.tilePaths.contains(tilePath))
+        gridState.tilePaths.append(tilePath);
+    if (gridState.tileDirectory.isEmpty())
+        gridState.tileDirectory = tileInfo.absolutePath();
+
+    gridState.gridValidated = false;
+    gridState.pipelineChoices.manualCorrections.clear();
+    startBackgroundPyramidGeneration();
+    emit gridUpdated();
+    emit gridChanged();
+    emit statusRequested(oldPath.isEmpty()
+        ? tr("Tuile ajoutée à la case sélectionnée : %1").arg(tileInfo.fileName())
+        : tr("Tuile remplacée dans la case sélectionnée : %1").arg(tileInfo.fileName()));
+}
+
+void ProjectGrid::removeSelectedTile()
+{
+    const int cell = gridState.selectedGridCell;
+    if (cell < 0 || cell >= gridState.gridTiles.size()) {
+        emit statusRequested(tr("Sélectionnez une case de la grille."));
+        return;
+    }
+    const GridTile removed = gridState.gridTiles.at(cell);
+    if (removed.path.isEmpty() && !removed.empty) {
+        emit statusRequested(tr("La case sélectionnée ne contient pas de tuile."));
+        return;
+    }
+
+    gridState.gridTiles[cell] = GridTile{};
+    if (!removed.path.isEmpty())
+        forgetUnusedTilePath(gridState, removed.path);
+    gridState.gridValidated = false;
+    gridState.pipelineChoices.manualCorrections.clear();
+    emit gridUpdated();
+    emit gridChanged();
+    emit statusRequested(tr("Tuile retirée de la case sélectionnée."));
 }
 
 void ProjectGrid::reportPyramidProgress(const QString& message)
@@ -475,11 +573,19 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     // Le dossier est lu une fois, au lancement : la tâche de fond écrit là, même si un autre projet est ouvert
     // entre-temps (ouvrir un projet annule de toute façon la tâche après l'image en cours).
     const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
+    const int activeCellLimit = qMin(gridState.gridRows * gridState.gridColumns,
+                                     static_cast<int>(gridState.gridTiles.size()));
+    QSet<QString> seenPaths;
     QVector<PyramidTask> tasks;
     int reusedCount = 0;
-    for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
+    for (int index = 0; index < activeCellLimit; ++index) {
+        const GridTile &tile = gridState.gridTiles.at(index);
         if (tile.path.isEmpty() || tile.empty)
             continue;
+        const QString absolutePath = QFileInfo(tile.path).absoluteFilePath();
+        if (seenPaths.contains(absolutePath))
+            continue;
+        seenPaths.insert(absolutePath);
         const std::filesystem::path source = IONs::pathFromUtf8(tile.path.toStdString());
         if (IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             ++reusedCount;
@@ -494,19 +600,19 @@ void ProjectGrid::startBackgroundPyramidGeneration()
     if (tasks.isEmpty()) {
         const QString cachedMessage = reusedCount > 0
             ? tr("TIFF pyramidaux prêts : %1 tuile(s) réutilisée(s).")
-            .arg(reusedCount)
+                  .arg(reusedCount)
             : tr("Aucune tuile à préparer.");
 
         reportPyramidProgress(cachedMessage);
         emit statusRequested(cachedMessage);
-        emit logRequested(cachedMessage);
+        emit logRequested(cachedMessage, QStringLiteral("info"));
         return;
     }
 
     const QString startMessage = tr("Préparation des TIFF pyramidaux : %1/%2").arg(pyramidReusedCount).arg(pyramidReusedCount + pyramidTotal);
     reportPyramidProgress(startMessage);
     emit statusRequested(startMessage);
-    emit logRequested(startMessage);
+    emit logRequested(startMessage, QStringLiteral("info"));
     retireCurrentPyramidTask();
     pyramidWatcher.setFuture(QtConcurrent::run(generatePyramids, tasks));
     pyramidTaskStarted = true;
@@ -568,13 +674,13 @@ void ProjectGrid::handlePyramidResult(int resultIndex)
 
     if (result.errorMessage.isEmpty()) {
         ++pyramidSuccesses;
-        emit gridUpdated();
-    }
-    else {
+        emit pyramidCacheUpdated();
+    } else {
         ++pyramidFailures;
         emit logRequested(
             tr("Erreur vignette (%1) : %2")
-            .arg(result.fileName, result.errorMessage));
+                .arg(result.fileName, result.errorMessage),
+            QStringLiteral("error"));
     }
 
     const int processedCount =
@@ -599,17 +705,19 @@ void ProjectGrid::handlePyramidGenerationFinished()
     if (pyramidWatcher.isCanceled()) {
         if (pyramidCancelRequested)
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
-                                  .arg(processed).arg(pyramidTotal));
+                                .arg(processed).arg(pyramidTotal),
+                                QStringLiteral("warning"));
         return;
     }
+    const bool hasFailures = pyramidFailures > 0;
     const int readyCount = pyramidReusedCount + pyramidSuccesses;
-    const QString finalMessage = pyramidFailures == 0
+    const QString finalMessage = !hasFailures
         ? tr("TIFF pyramidaux prêts : %1 tuile(s), dont %2 réutilisée(s).")
-        .arg(readyCount).arg(pyramidReusedCount)
+              .arg(readyCount).arg(pyramidReusedCount)
         : tr("Préparation terminée : %1 tuile(s) prête(s), %2 échec(s).")
-        .arg(readyCount).arg(pyramidFailures);
+              .arg(readyCount).arg(pyramidFailures);
 
     reportPyramidProgress(finalMessage);
     emit statusRequested(finalMessage);
-    emit logRequested(finalMessage);
+    emit logRequested(finalMessage, hasFailures ? QStringLiteral("warning") : QStringLiteral("success"));
 }

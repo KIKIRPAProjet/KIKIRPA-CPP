@@ -28,6 +28,12 @@ namespace StepNs {
             template <class T>
             void replace(const std::string& key, T data) { dataByKey[key] = std::move(data); }
 
+            // Range toutes les données d'un autre DataStore, en écrasant celles de même clé : cas d'un step dont
+            // les sorties ont été chargées à part, pour ne rien remplacer si l'une d'elles est illisible.
+            void replaceAll(DataStoreClass&& other) {
+                for (auto& [key, data] : other.dataByKey) dataByKey[key] = std::move(data);
+            }
+
             // Lit une donnée sans la copier ; la référence reste valable tant que la clé n'est pas remplacée.
             // Lève std::out_of_range si la clé est absente, std::bad_any_cast si le type ne correspond pas.
             template <class T>

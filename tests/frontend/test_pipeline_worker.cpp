@@ -2,12 +2,26 @@
 // Tests unitaires de PipelineWorkerClass et PipelineRunnerClass :
 // Couvre l'exécution complète, la pause puis la reprise, l'arrêt (annulation),
 // et l'intégration asynchrone multi-thread sur deux tuiles générées.
+#include "artworkcanvas.h"
+#include "dialog_helpers.h"
+#include "frontendutils.h"
+#include "homepage.h"
+#include "image_layer.h"
+#include "image_layer_loader.h"
+#include "left_toolbar.h"
+#include "mainwindow.h"
+#include "pipeline_results.h"
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
 #include "project_serializer.h"
+#include "alignment_tab.h"
 #include "logpanel.h"
-#include "mainwindow.h"
+#include "top_toolbars.h"
+#include "projectgrid.h"
+#include "project_setup_model.h"
 
+#include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
 
@@ -22,14 +36,34 @@
 #include <opencv2/imgproc.hpp>
 
 #include <QtCore/QEventLoop>
+#include <QtCore/QByteArray>
 #include <QtCore/QObject>
+#include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
+#include <QtGui/QColor>
 #include <QtGui/QImage>
+#include <QtGui/QKeyEvent>
+#include <QtGui/QMouseEvent>
+#include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QtWidgets/QCheckBox>
+#include <QtWidgets/QComboBox>
+#include <QtWidgets/QDialog>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QListWidget>
+#include <QtWidgets/QMessageBox>
+#include <QtWidgets/QTableWidget>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QSlider>
+#include <QtWidgets/QStackedWidget>
+#include <QtWidgets/QStatusBar>
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
@@ -39,6 +73,9 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <map>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -63,6 +100,7 @@ namespace {
     constexpr int FULL_PROGRESS_PERCENT = 100;
     constexpr int ASYNC_WAIT_TIMEOUT_MS = 15000;
     constexpr int LAST_STEP_INDEX = 6;
+    constexpr int FINAL_IMAGE_MODE = 4;
 
     // Deux tuiles <prefix>C00_R00.tif et <prefix>C01_R00.tif avec gradient/texture identique à tests/cli/test_command_line.cpp.
     void writeTiles(const fs::path& directory, const std::string& prefix = "img_") {
@@ -113,10 +151,9 @@ namespace {
         return {{"valueType", "string"}, {"name", name}, {"value", value}};
     }
 
-    // Cache d'un jeu de tuiles, propre au test : <dossier des tuiles>_cache, à côté (et non dans) le dossier des
-    // tuiles. Le cache par défaut du dossier de travail est partagé par les tests qui tournent en parallèle.
+    // Même organisation que les projets réels : <travail>/.cache/<clé>, propre à chaque jeu de tuiles.
     fs::path cacheFor(const fs::path& tilesDirectory) {
-        return tilesDirectory.parent_path() / (tilesDirectory.filename().string() + "_cache");
+        return tilesDirectory.parent_path() / ".cache" / IONs::pathFromUtf8(IONs::pathToUtf8(tilesDirectory.filename()) + "_cache");
     }
 
     // Chaîne complète : import, phase-correlation, absolute-pos, graphcut, fusion, export.
@@ -140,6 +177,36 @@ namespace {
         };
     }
 
+    constexpr int FIRST_TIFF_GRAY = 220;
+    constexpr int SECOND_TIFF_GRAY = 144;
+    constexpr int CANVAS_GRAY = 0x48;
+    constexpr int HALF_OPACITY = 50;
+    constexpr int DOUBLE_ZOOM = 200;
+    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
+
+    void writeGrayPatch(const fs::path& path, int x, int gray) {
+        constexpr int patchWidth = 112;
+        constexpr int patchHeight = 112;
+        constexpr int patchTop = (TILE_HEIGHT - patchHeight) / 2;
+        cv::Mat tile = IONs::readImage(path, cv::IMREAD_UNCHANGED);
+        tile(cv::Rect(x, patchTop, patchWidth, patchHeight)).setTo(cv::Scalar(gray * 256));
+        IONs::writeImage(path, tile);
+    }
+
+    int grayAt(const QImage& image, const QPoint& point) {
+        const QColor color = image.pixelColor(point);
+        EXPECT_EQ(color.red(), color.green());
+        EXPECT_EQ(color.green(), color.blue());
+        return color.red();
+    }
+
+    void sendMouse(ArtworkCanvas& canvas, QEvent::Type type, QPoint point,
+                   Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, QPointF(point), QPointF(canvas.mapToGlobal(point)),
+                          button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(&canvas, &event);
+    }
+
     class PipelineWorkerTestClass : public ::testing::Test {
 
         protected:
@@ -148,7 +215,9 @@ namespace {
                 rootDirectory = fs::temp_directory_path() / ("kikirpa-worker-test-" + std::to_string(uniqueValue));
                 tilesDirectory = rootDirectory / "tiles";
                 outputDirectory = rootDirectory / "output";
-                checkpointDirectory = rootDirectory / "checkpoints";
+                checkpointDirectory = cacheFor(tilesDirectory) / "checkpoints";
+                previousWorkDirectory = qgetenv("KIKIRPA_WORK_DIRECTORY");
+                qputenv("KIKIRPA_WORK_DIRECTORY", QString::fromStdString(IONs::pathToUtf8(rootDirectory)).toUtf8());
 
                 fs::create_directories(tilesDirectory);
                 fs::create_directories(outputDirectory);
@@ -158,6 +227,8 @@ namespace {
             }
 
             void TearDown() override {
+                if (previousWorkDirectory.isNull()) qunsetenv("KIKIRPA_WORK_DIRECTORY");
+                else qputenv("KIKIRPA_WORK_DIRECTORY", previousWorkDirectory);
                 std::error_code errorCode;
                 fs::remove_all(rootDirectory, errorCode);
             }
@@ -166,9 +237,348 @@ namespace {
             fs::path tilesDirectory;
             fs::path outputDirectory;
             fs::path checkpointDirectory;
+            QByteArray previousWorkDirectory;
+
+            ProjectData saveAndReopen(const Json& script) {
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
+                ProjectGrid::State grid;
+                grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
+                grid.tilePaths = {QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C00_R00.tif")),
+                                  QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C01_R00.tif"))};
+                const QString output = QString::fromStdString(IONs::pathToUtf8(outputDirectory));
+                EXPECT_TRUE(ProjectSerializer::saveToFile(path, QStringLiteral("Saved"), QStringLiteral("tiles_cache"), output,
+                                                         FINAL_IMAGE_MODE, grid, nullptr, script));
+                ProjectData project;
+                EXPECT_TRUE(ProjectSerializer::loadFromFile(path, &project));
+                return project;
+            }
+
+            // Ouvre saved.kikproj par le bouton « Ouvrir » du dialogue, puis attend la fin du chargement des résultats.
+            // Délai écoulé : le dialogue encore ouvert est refusé, pour que le test échoue au lieu de bloquer.
+            bool openSavedProject(MainWindow& window, bool& complete, bool& resumeButtonVisible) const {
+                auto* runner = window.findChild<PipelineRunnerClass*>();
+                if (runner == nullptr) return false;
+                bool loaded = false;
+                QEventLoop loop;
+                QObject::connect(runner, &PipelineRunnerClass::savedResultsLoaded, &loop,
+                                 [&](bool success, bool isComplete, const QString&) {
+                    loaded = success;
+                    complete = isComplete;
+                    loop.quit();
+                });
+                QTimer chooseOpen;
+                QObject::connect(&chooseOpen, &QTimer::timeout, [&]() {
+                    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    if (dialog == nullptr) return;
+                    const auto buttons = dialog->findChildren<QPushButton*>();
+                    for (auto* button : buttons)
+                        if (button->text() == QStringLiteral("Ouvrir et reprendre")) resumeButtonVisible = !button->isHidden();
+                    for (auto* button : buttons) {
+                        if (button->text() != QStringLiteral("Ouvrir")) continue;
+                        chooseOpen.stop();
+                        button->click();
+                        return;
+                    }
+                });
+                chooseOpen.start(1);
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
+                if (!QMetaObject::invokeMethod(&window, "applyLoadedProject", Qt::QueuedConnection, Q_ARG(QString, path)))
+                    return false;
+                QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, [&]() {
+                    if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
+                    loop.quit();
+                });
+                loop.exec();
+                return loaded;
+            }
+
+            std::map<fs::path, fs::file_time_type> fileTimes() const {
+                std::map<fs::path, fs::file_time_type> times;
+                for (const auto& entry : fs::recursive_directory_iterator(rootDirectory))
+                    if (entry.is_regular_file()) times.emplace(entry.path(), entry.last_write_time());
+                return times;
+            }
 
     };
 
+}
+
+TEST_F(PipelineWorkerTestClass, ReopenCompletedProjectRestoresResultsWithoutRunningOrWriting) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    PipelineResults expected;
+    QImage expectedPreview;
+    QObject::connect(&initial, &PipelineWorkerClass::resultsReady,
+                     [&](const PipelineResults& results) { expected = results; });
+    QObject::connect(&initial, &PipelineWorkerClass::pipelineFinished,
+                     [&](bool success, const QString&, const QImage& preview) {
+        EXPECT_TRUE(success);
+        expectedPreview = preview;
+    });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_FALSE(expected.pairs.isEmpty());
+    const auto project = saveAndReopen(script);
+    const auto before = fileTimes();
+    const auto summary = ProjectSerializer::summarize(project);
+    ASSERT_TRUE(summary.isComplete) << summary.text().toStdString();
+    EXPECT_FALSE(summary.canResume);
+    EXPECT_EQ(summary.restoredStepCount, TOTAL_PIPELINE_STEPS);
+    PipelineRunnerClass reopened;
+    bool loaded = false;
+    bool started = false;
+    bool receivedResults = false;
+    bool receivedPreview = false;
+    bool receivedLayers = false;
+    QEventLoop loop;
+    QObject::connect(&reopened, &PipelineRunnerClass::runStarted, [&]() { started = true; });
+    QObject::connect(&reopened, &PipelineRunnerClass::resultsReady, [&](const PipelineResults& results) {
+        receivedResults = true;
+        ASSERT_FALSE(results.pairs.isEmpty());
+        EXPECT_FALSE(results.seams.isEmpty());
+        EXPECT_EQ(results.tiles.size(), 2);
+        EXPECT_EQ(results.pairs.front().pointsInA, expected.pairs.front().pointsInA);
+        EXPECT_EQ(results.pairs.front().status, expected.pairs.front().status);
+        EXPECT_EQ(results.pairs.front().statusReason, expected.pairs.front().statusReason);
+        EXPECT_EQ(results.pairs.front().nccScore, expected.pairs.front().nccScore);
+        EXPECT_EQ(results.seams.lines, expected.seams.lines);
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::savedPreviewReady,
+                     [&](const QImage& image) { receivedPreview = true; EXPECT_EQ(image, expectedPreview); });
+    QObject::connect(&reopened, &PipelineRunnerClass::imageLayersReady,
+                     [&](const QVector<ImageLayer>& layers, const QRectF& bounds) {
+        receivedLayers = !layers.isEmpty() && !bounds.isEmpty();
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString& error) {
+        loaded = true;
+        EXPECT_TRUE(success) << error.toStdString();
+        EXPECT_TRUE(complete);
+        loop.quit();
+    });
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+    EXPECT_TRUE(reopened.isBusy());
+    loop.exec();
+    EXPECT_TRUE(loaded);
+    EXPECT_TRUE(receivedResults && receivedPreview && receivedLayers);
+    EXPECT_FALSE(started);
+    EXPECT_FALSE(reopened.isBusy());
+    EXPECT_EQ(fileTimes(), before);
+}
+
+TEST_F(PipelineWorkerTestClass, ReopenPartialProjectLoadsPairsBeforeResumingRemainingSteps) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    QObject::connect(&initial, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { if (step == 3) initial.requestPause(); });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    ASSERT_FALSE(summary.isComplete);
+    ASSERT_TRUE(summary.canResume) << summary.text().toStdString();
+    ASSERT_EQ(summary.restoredStepCount, 3);
+    PipelineWorkerClass reopened;
+    bool loaded = false;
+    QObject::connect(&reopened, &PipelineWorkerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString&) { loaded = success && !complete; });
+    QObject::connect(&reopened, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
+        EXPECT_FALSE(results.pairs.isEmpty());
+    });
+    const auto before = fileTimes();
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+    EXPECT_TRUE(loaded);
+    EXPECT_EQ(fileTimes(), before);
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{4, 5, 6}));
+    EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+}
+
+TEST_F(PipelineWorkerTestClass, MissingCheckpointOutputRestoresPrefixAndRecalculatesFromDamagedStep) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    // Le résumé ne lit que les manifestes : la sortie manquante n'apparaît qu'au chargement, dans le worker.
+    EXPECT_EQ(summary.restoredStepCount, static_cast<int>(TOTAL_PIPELINE_STEPS));
+    PipelineWorkerClass reopened;
+    bool loadedPrefix = false;
+    bool loadedComplete = true;
+    QObject::connect(&reopened, &PipelineWorkerClass::resultsReady, [&](const PipelineResults& results) {
+        loadedPrefix = loadedPrefix || (results.tiles.size() == 2 && results.pairs.isEmpty());
+    });
+    QObject::connect(&reopened, &PipelineWorkerClass::savedResultsLoaded,
+                     [&](bool, bool complete, const QString&) { loadedComplete = complete; });
+    reopened.loadSavedResults(QString::fromStdString(summary.backendScript.dump()));
+    EXPECT_TRUE(loadedPrefix);
+    EXPECT_FALSE(loadedComplete);
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{2, 3, 4, 5, 6}));
+}
+
+// Supprimer l'image fusionnée change l'empreinte du step fusion : le projet n'est plus terminé et la reprise
+// recalcule fusion et export.
+TEST_F(PipelineWorkerTestClass, MissingFusedMosaicMakesProjectResumableFromFusion) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(cacheFor(tilesDirectory) / "mosaic" / "mosaic_image.tif"));
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    EXPECT_FALSE(summary.isComplete);
+    EXPECT_TRUE(summary.canResume) << summary.text().toStdString();
+    EXPECT_EQ(summary.restoredStepCount, 4);
+    PipelineWorkerClass reopened;
+    std::vector<int> executed;
+    QObject::connect(&reopened, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    reopened.runPipeline(QString::fromStdString(summary.backendScript.dump()), QString(), true, true);
+    EXPECT_EQ(executed, (std::vector<int>{5, 6}));
+}
+
+// MainWindow lance la reprise depuis savedResultsLoaded (resumeLoadedProject) : le runner doit l'accepter.
+TEST_F(PipelineWorkerTestClass, AsyncReopenPublishesPartialResultsBeforeStartingRequestedResume) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    QObject::connect(&initial, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { if (step == 3) initial.requestPause(); });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    const auto summary = ProjectSerializer::summarize(saveAndReopen(script));
+    ASSERT_TRUE(summary.canResume);
+    PipelineRunnerClass reopened;
+    bool loaded = false;
+    bool started = false;
+    bool finished = false;
+    QEventLoop loop;
+    const QString savedScript = QString::fromStdString(summary.backendScript.dump());
+    QObject::connect(&reopened, &PipelineRunnerClass::savedResultsLoaded,
+                     [&](bool success, bool complete, const QString&) {
+        loaded = success && !complete;
+        reopened.setScriptJson(savedScript);
+        reopened.startRun(1, true);
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::runStarted, [&]() {
+        EXPECT_TRUE(loaded);
+        started = true;
+    });
+    QObject::connect(&reopened, &PipelineRunnerClass::runFinished, [&]() { finished = true; loop.quit(); });
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    reopened.loadSavedResults(savedScript);
+    loop.exec();
+    EXPECT_TRUE(loaded && started && finished);
+    EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+}
+
+TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesResume) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = false;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_TRUE(complete);
+    EXPECT_FALSE(resumeButtonVisible);
+    auto* canvas = window.findChild<ArtworkCanvas*>();
+    ASSERT_NE(canvas, nullptr);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    for (int mode = 2; mode <= FINAL_IMAGE_MODE; ++mode) {
+        auto* button = window.findChild<QPushButton*>(QStringLiteral("mode%1").arg(mode));
+        ASSERT_NE(button, nullptr);
+        EXPECT_TRUE(button->isEnabled());
+    }
+    EXPECT_TRUE(window.findChild<QPushButton*>(QStringLiteral("mode4"))->isChecked());
+
+    auto *alignment = window.findChild<AlignmentTab *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *table = window.findChild<QTableWidget *>(QStringLiteral("pairTable"));
+    auto *pairMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    auto *finalMode = window.findChild<QPushButton *>(QStringLiteral("mode4"));
+    ASSERT_NE(alignment, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(table, nullptr);
+    ASSERT_NE(pairMode, nullptr);
+    ASSERT_NE(finalMode, nullptr);
+    const int pairCount = table->rowCount();
+    ASSERT_GT(pairCount, 0);
+
+    pairMode->click();
+    emit alignment->manualOffsetApplied(0, 318.0, 1.0);
+
+    EXPECT_EQ(grid->state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(table->rowCount(), pairCount);
+    EXPECT_TRUE(pairMode->isChecked());
+    EXPECT_FALSE(finalMode->isEnabled());
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+
+    auto *recalculate = alignment->findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(recalculate, nullptr);
+    FrontendUtils::PairAlignmentInfo originalPair;
+    originalPair.pairIndex = 0;
+    emit alignment->manualPairEditReverted(0, originalPair, {});
+    EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+
+    const auto recalculateRequestsValidation = [&]() {
+        bool validationRequested = false;
+        QTimer::singleShot(0, &window, [&validationRequested]() {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
+                dialog->reject();
+            }
+        });
+        recalculate->click();
+        QApplication::processEvents();
+        return validationRequested;
+    };
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    ASSERT_NE(runner, nullptr);
+    // Un échec émet runFinished sans runSucceeded ; un arrêt émet runCancelled.
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runFinished();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    emit runner->runCancelled();
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_TRUE(recalculateRequestsValidation());
+
+    emit runner->runScheduled();
+    emit runner->runStarted();
+    QImage newPreview(8, 8, QImage::Format_RGB32);
+    newPreview.fill(Qt::black);
+    emit runner->mosaicReady(newPreview);
+    emit runner->runSucceeded();
+    emit runner->runFinished();
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
+}
+
+// Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.
+// La reprise est alors proposée et attend la validation de la grille (#287).
+TEST_F(PipelineWorkerTestClass, DamagedCheckpointFoundAtLoadOffersResumeAfterGridValidation) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = true;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_FALSE(resumeButtonVisible);
+    EXPECT_FALSE(complete);
+    EXPECT_FALSE(window.findChild<PipelineRunnerClass*>()->isBusy());
+    EXPECT_TRUE(window.statusBar()->currentMessage().contains(QStringLiteral("validez la grille")));
 }
 
 // 1. Exécution complète : started, stepStarted, stepCompleted, progressChanged (100%), pipelineFinished (succès + mosaïque)
@@ -234,6 +644,41 @@ TEST_F(PipelineWorkerTestClass, FullRunCompletesSuccessfullyAndGeneratesPreview)
     // Les fichiers de sortie et de points de reprise sont bien présents
     EXPECT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
     EXPECT_TRUE(fs::exists(checkpointDirectory / "run.json"));
+}
+
+// 1 bis. Progression interne de l'étape import : remonte "Préparation des TIFF pyramidaux : X/N" sans multiplier stepStarted.
+TEST_F(PipelineWorkerTestClass, ReportsPyramidProgressDuringImportStep) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    const QString scriptText = QString::fromStdString(script.dump());
+
+    PipelineWorkerClass worker;
+
+    struct ProgressUpdate {
+        int stepIndex = 0;
+        QString label;
+        int percentage = 0;
+    };
+    std::vector<ProgressUpdate> updates;
+    int stepStartedCount = 0;
+
+    QObject::connect(&worker, &PipelineWorkerClass::stepStarted, [&](int /*stepIndex*/, int /*total*/, const QString& /*name*/) {
+        ++stepStartedCount;
+    });
+    QObject::connect(&worker, &PipelineWorkerClass::stepProgressChanged,
+                     [&](int stepIndex, const QString& label, int percentage) {
+                         updates.push_back({stepIndex, label, percentage});
+                     });
+
+    worker.runPipeline(scriptText, QString(), true, false);
+
+    EXPECT_EQ(static_cast<std::size_t>(stepStartedCount), TOTAL_PIPELINE_STEPS);
+    ASSERT_EQ(updates.size(), 3U);
+    EXPECT_EQ(updates[0].stepIndex, 1);
+    EXPECT_EQ(updates[0].label, QStringLiteral("Préparation des TIFF pyramidaux : 0/2"));
+    EXPECT_EQ(updates[0].percentage, 0);
+    EXPECT_EQ(updates[1].label, QStringLiteral("Préparation des TIFF pyramidaux : 1/2"));
+    EXPECT_EQ(updates[2].label, QStringLiteral("Préparation des TIFF pyramidaux : 2/2"));
+    EXPECT_EQ(updates[2].percentage, FULL_PROGRESS_PERCENT / static_cast<int>(TOTAL_PIPELINE_STEPS));
 }
 
 // 2. Pause après la 1ère étape, puis reprise jusqu'à l'achèvement complet
@@ -423,6 +868,248 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     ASSERT_NE(text, nullptr);
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("avant réduction")));
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
+}
+
+TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *parameters = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(parameters, nullptr);
+    auto *tiles = toolbars->findChild<QPushButton *>(QStringLiteral("mode1"));
+    auto *seams = toolbars->findChild<QPushButton *>(QStringLiteral("mode3"));
+    ASSERT_NE(tiles, nullptr);
+    ASSERT_NE(seams, nullptr);
+    toolbars->setModeEnabled(1, true);
+    toolbars->setModeEnabled(3, true);
+    const auto pressTab = [tiles]() {
+        // Tab simple sur un bouton : il passe par la navigation du focus (focusNextPrevChild), pas par keyPressEvent.
+        QKeyEvent event(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+        QApplication::sendEvent(tiles, &event);
+    };
+
+    tiles->click();   // Tuiles
+    ASSERT_TRUE(parameters->isEnabled());
+    ASSERT_TRUE(parameters->isChecked());
+
+    seams->click();   // Ligne de couture
+    EXPECT_FALSE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+    pressTab();
+
+    tiles->click();
+    ASSERT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
+
+    pressTab();
+    EXPECT_FALSE(parameters->isChecked());
+    seams->click();
+    pressTab();
+    tiles->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_FALSE(parameters->isChecked());
+}
+
+TEST(TopToolbarsAvailabilityTest, ResetDisablesModesAndClearsTheirTooltips) {
+    MainWindow window;
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *projectMode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    auto *alignmentMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(projectMode, nullptr);
+    ASSERT_NE(alignmentMode, nullptr);
+
+    EXPECT_TRUE(projectMode->isEnabled());
+    EXPECT_FALSE(alignmentMode->isEnabled());
+
+    toolbars->setModeEnabled(2, true);
+    ASSERT_TRUE(alignmentMode->isEnabled());
+    ASSERT_FALSE(alignmentMode->toolTip().isEmpty());
+
+    toolbars->resetModesAvailability();
+
+    EXPECT_TRUE(projectMode->isEnabled());
+    EXPECT_FALSE(alignmentMode->isEnabled());
+    EXPECT_TRUE(alignmentMode->toolTip().isEmpty());
+}
+
+namespace {
+
+// Fenêtre ouverte sur l'espace de travail, avec l'action « Retour à l'accueil » du menu Fichier (#301).
+class HomeNavigationTestClass : public ::testing::Test {
+protected:
+    void SetUp() override {
+        pages = qobject_cast<QStackedWidget *>(window.centralWidget());
+        home = window.findChild<HomePage *>();
+        homeAction = window.findChild<QAction *>(QStringLiteral("homeAction"));
+        ASSERT_NE(pages, nullptr);
+        ASSERT_NE(home, nullptr);
+        ASSERT_NE(homeAction, nullptr);
+        workspace = pages->widget(1);
+        ASSERT_NE(workspace, nullptr);
+        ASSERT_NE(workspace, home);
+        pages->setCurrentWidget(workspace);
+    }
+
+    bool markProjectModified() {
+        auto *projectGrid = window.findChild<ProjectGrid *>();
+        if (projectGrid == nullptr)
+            return false;
+        emit projectGrid->gridUpdated();
+        return window.isWindowModified();
+    }
+
+    // Répond à la prochaine boîte modale avec le bouton du rôle donné, et dit si elle s'est ouverte.
+    // Le minuteur part dans la boucle de exec() ; sans boîte, il part au processEvents() du test.
+    void answerNextQuestion(QMessageBox::ButtonRole role) {
+        questionShown = false;
+        QTimer::singleShot(0, &window, [this, role]() {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (dialog == nullptr)
+                return;
+            questionShown = true;
+            for (QAbstractButton *button : dialog->buttons()) {
+                if (dialog->buttonRole(button) == role) {
+                    button->click();
+                    return;
+                }
+            }
+            dialog->reject();
+        });
+    }
+
+    void goHome(QMessageBox::ButtonRole answer) {
+        answerNextQuestion(answer);
+        homeAction->trigger();
+        QApplication::processEvents();
+    }
+
+    MainWindow window;
+    QStackedWidget *pages = nullptr;
+    HomePage *home = nullptr;
+    QAction *homeAction = nullptr;
+    QWidget *workspace = nullptr;
+    bool questionShown = false;
+};
+
+} // namespace
+
+TEST_F(HomeNavigationTestClass, UnmodifiedProjectReturnsHomeWithoutQuestion) {
+    ASSERT_FALSE(window.isWindowModified());
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+TEST_F(HomeNavigationTestClass, AlreadyOnHomeAsksNothing) {
+    ASSERT_TRUE(markProjectModified());
+    pages->setCurrentWidget(home);
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+TEST_F(HomeNavigationTestClass, CancelKeepsTheWorkspaceOpen) {
+    ASSERT_TRUE(markProjectModified());
+
+    goHome(QMessageBox::RejectRole);
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Le projet reste ouvert derrière l'accueil : l'action suivante (ici quitter) ne repose pas la question.
+TEST_F(HomeNavigationTestClass, DiscardReturnsHomeAndIsNotAskedAgain) {
+    ASSERT_TRUE(markProjectModified());
+
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), home);
+
+    answerNextQuestion(QMessageBox::RejectRole);
+    EXPECT_TRUE(window.close());
+    QApplication::processEvents();
+    EXPECT_FALSE(questionShown);
+}
+
+// Revenu au projet par la carte « Projet courant », l'utilisateur doit de nouveau être prévenu.
+TEST_F(HomeNavigationTestClass, ResumingTheProjectAsksAgain) {
+    ASSERT_TRUE(markProjectModified());
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+
+    emit home->currentProjectRequested();
+    ASSERT_EQ(pages->currentWidget(), workspace);
+
+    goHome(QMessageBox::RejectRole);
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// setMode sans changement de mode (comme à la fin d'un calcul déjà en mode Export) ramène l'espace de travail
+// sans marquer le projet modifié : quitter doit quand même reposer la question.
+TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
+    auto *currentModeButton = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(currentModeButton, nullptr);
+    ASSERT_TRUE(markProjectModified());
+    goHome(QMessageBox::DestructiveRole);
+    ASSERT_TRUE(questionShown);
+
+    currentModeButton->click();
+    ASSERT_EQ(pages->currentWidget(), workspace);
+
+    answerNextQuestion(QMessageBox::RejectRole);
+    EXPECT_FALSE(window.close());
+    QApplication::processEvents();
+    EXPECT_TRUE(questionShown);
+}
+
+// La confirmation « Relancer à partir de… » nomme les vraies étapes de la chaîne, sans numéro ni mention de maquette
+// (#208).
+TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
+    constexpr int FIRST_STEP = 3;
+    const auto steps = FrontendUtils::pipelineSteps(FrontendNs::PipelineChoices{});
+    ASSERT_GT(steps.size(), static_cast<std::size_t>(FIRST_STEP));
+    QWidget parent;
+    QString title;
+    QStringList kept;
+    QStringList recalculated;
+    QStringList labels;
+    QTimer::singleShot(0, &parent, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        title = dialog->windowTitle();
+        const auto lists = dialog->findChildren<QListWidget *>();
+        if (lists.size() == 2) {
+            for (int row = 0; row < lists[0]->count(); ++row)
+                kept.append(lists[0]->item(row)->text());
+            for (int row = 0; row < lists[1]->count(); ++row)
+                recalculated.append(lists[1]->item(row)->text());
+        }
+        for (const QLabel *label : dialog->findChildren<QLabel *>())
+            labels.append(label->text());
+        dialog->reject();
+    });
+
+    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, steps));
+
+    EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »").arg(steps[FIRST_STEP - 1].displayName));
+    ASSERT_EQ(kept.size(), FIRST_STEP - 1);
+    ASSERT_EQ(recalculated.size(), static_cast<int>(steps.size()) - FIRST_STEP + 1);
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        const bool isKept = static_cast<int>(index) < FIRST_STEP - 1;
+        const QString expected = isKept ? QStringLiteral("%1 : résultat conservé").arg(steps[index].displayName)
+                                        : QStringLiteral("%1 : résultat recalculé").arg(steps[index].displayName);
+        const QString actual = isKept ? kept[static_cast<int>(index)]
+                                      : recalculated[static_cast<int>(index) - FIRST_STEP + 1];
+        EXPECT_EQ(actual, expected);
+    }
+    EXPECT_FALSE(labels.join(QStringLiteral(" ")).contains(QStringLiteral("maquette")));
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
@@ -641,9 +1328,374 @@ TEST_F(PipelineWorkerTestClass, FullTwoByTwoGridPipelineRunUpToExport) {
     EXPECT_GT(mosaic.rows, TILE_HEIGHT);
 }
 
+// 8. La gravité d'un log de step dépend d'abord du statut ("Step X/Y OK/warning/failed") et non du JSON en suffixe.
+TEST(PipelineWorkerSeverityTest, ClassifiesStepStatusBeforeJsonPayload) {
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 OK {"failures":[{"idA":0,"idB":1,"reason":"overlap estimation failed: not enough texture"}],"pairs":3})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 1/6 OK {"file":"tile_warning_failed.tif"})")),
+              QStringLiteral("success"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 warning: checkpoint incomplete (overlap estimation failed), this step will be redone on resume")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral(R"(Step 2/6 failed: {"error":"no pair could be measured"})")),
+              QStringLiteral("error"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("Step 2/6 paused")),
+              QStringLiteral("info"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("warning: cannot write run.json: permission denied")),
+              QStringLiteral("warning"));
+    EXPECT_EQ(PipelineWorkerClass::classifyLogSeverity(
+                  QStringLiteral("cannot restore checkpoint: missing file")),
+              QStringLiteral("error"));
+}
+
+TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
+    constexpr int firstPatchLeft = 124;
+    constexpr int secondPatchLeft = 164;
+    const auto firstPath = tilesDirectory / "img_C00_R00.tif";
+    const auto secondPath = tilesDirectory / "img_C01_R00.tif";
+    writeGrayPatch(firstPath, firstPatchLeft, FIRST_TIFF_GRAY);
+    writeGrayPatch(secondPath, secondPatchLeft, SECOND_TIFF_GRAY);
+
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *canvas = window.findChild<ArtworkCanvas *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(canvas, nullptr);
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+    grid->createNewProject(QString::fromStdString(IONs::pathToUtf8(tilesDirectory)),
+                           {QString::fromStdString(IONs::pathToUtf8(firstPath)),
+                            QString::fromStdString(IONs::pathToUtf8(secondPath))});
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+
+    PipelineResults results;
+    QVector<ImageLayer> layers;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::imageLayersReady, &loop,
+                     [&](const QVector<ImageLayer>& emitted) { layers = emitted; });
+    QObject::connect(runner, &PipelineRunnerClass::resultsReady, &loop,
+                     [&](const PipelineResults& emitted) { results = emitted; });
+
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    ASSERT_FALSE(runner->isRunning());
+    ASSERT_TRUE(fs::exists(outputDirectory / "mosaic.tif"));
+    ASSERT_EQ(results.tiles.size(), 2);
+    ASSERT_EQ(layers.size(), 2);
+    ASSERT_FALSE(results.seams.isEmpty());
+    constexpr double pyramidScale = 8.0;
+    EXPECT_NEAR((layers[1].worldRect.left() - layers[0].worldRect.left()) * pyramidScale, TILE_SHIFT, 2.0);
+    EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
+
+    auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
+    auto *global = window.findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
+    auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
+    auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
+    auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
+    ASSERT_NE(assembly, nullptr);
+    ASSERT_NE(global, nullptr);
+    ASSERT_NE(individual, nullptr);
+    ASSERT_NE(selector, nullptr);
+    ASSERT_NE(visible, nullptr);
+
+    ASSERT_TRUE(assembly->isEnabled());
+    assembly->click();
+    canvas->setFixedSize(768, 400);
+    canvas->fitToWindow();
+    window.show();
+    QApplication::processEvents();
+
+    const QPoint firstPixel(canvas->width() / 4, canvas->height() / 2);
+    const QPoint secondPixel(canvas->width() * 3 / 4, firstPixel.y());
+    const QImage opaque = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(opaque, firstPixel), FIRST_TIFF_GRAY);
+    EXPECT_EQ(grayAt(opaque, secondPixel), SECOND_TIFF_GRAY);
+
+    selector->setCurrentIndex(selector->findData(layers[1].id));
+    individual->setValue(HALF_OPACITY);
+    const QImage individualHalf = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(individualHalf, firstPixel), FIRST_TIFF_GRAY);
+    EXPECT_NEAR(grayAt(individualHalf, secondPixel), (SECOND_TIFF_GRAY + CANVAS_GRAY) / 2.0, 1);
+
+    global->setValue(HALF_OPACITY);
+    const QImage globalHalf = canvas->grab().toImage();
+    EXPECT_NEAR(grayAt(globalHalf, firstPixel), (FIRST_TIFF_GRAY + CANVAS_GRAY) / 2.0, 1);
+    EXPECT_NEAR(grayAt(globalHalf, secondPixel), (SECOND_TIFF_GRAY + 3 * CANVAS_GRAY) / 4.0, 1);
+
+    visible->click();
+    const QImage hidden = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(hidden, secondPixel), CANVAS_GRAY);
+    EXPECT_EQ(grayAt(hidden, firstPixel), grayAt(globalHalf, firstPixel));
+
+    global->setValue(global->maximum());
+    canvas->setZoom(DOUBLE_ZOOM);
+    const QPoint zoomedProbe(canvas->width() / 8, firstPixel.y());
+    EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
+    EXPECT_EQ(grayAt(canvas->grab().toImage(), zoomedProbe), FIRST_TIFF_GRAY);
+
+    canvas->fitToWindow();
+    const QImage beforeGridChange = canvas->grab().toImage();
+    EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
+    auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(alignment, nullptr);
+    alignment->click();
+    grid->swapGridTiles(0, 1);
+    assembly->click();
+    QApplication::processEvents();
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+    EXPECT_NE(beforeGridChange.pixelColor(firstPixel),
+              canvas->grab().toImage().pixelColor(firstPixel));
+}
+
+TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *canvas = window.findChild<ArtworkCanvas *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(canvas, nullptr);
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+    grid->createNewProject(QString::fromStdString(IONs::pathToUtf8(tilesDirectory)),
+                           {QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C00_R00.tif")),
+                            QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C01_R00.tif"))});
+    runner->setScriptJson(QString::fromStdString(makeScript(tilesDirectory, outputDirectory, checkpointDirectory).dump()));
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    timer.start(ASYNC_WAIT_TIMEOUT_MS);
+    runner->startRun();
+    loop.exec();
+    ASSERT_FALSE(canvas->mosaicPreview().isNull());
+
+    canvas->setFixedSize(768, 400);
+    canvas->fitToWindow();
+    window.show();
+    QApplication::processEvents();
+    const QImage originalMosaic = canvas->mosaicPreview();
+
+    auto selectMode = [&](const char *name) {
+        auto *button = window.findChild<QPushButton *>(QString::fromLatin1(name));
+        ASSERT_NE(button, nullptr);
+        ASSERT_TRUE(button->isEnabled());
+        button->click();
+    };
+    selectMode("mode4");   // Image finale, calques superposés
+    const QImage withSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(false);
+    const QImage withoutSeams = canvas->grab().toImage();
+    EXPECT_NE(withSeams, withoutSeams);
+
+    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
+    ASSERT_NE(fused, nullptr);
+    fused->click();
+    const QImage fusedWithoutSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
+    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    canvas->setSeamVisible(false);
+    selectMode("mode3");   // Ligne de couture
+    const QImage seamViewBeforeCrop = canvas->grab().toImage();
+    EXPECT_NE(seamViewBeforeCrop, fusedWithoutSeams);
+    selectMode("mode2");   // Alignement
+    EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    selectMode("mode4");   // Image finale
+    EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+
+    canvas->setActiveTool(CROP_TOOL);
+    canvas->setZoom(DOUBLE_ZOOM);
+    const QPoint center(canvas->width() / 2, canvas->height() / 2);
+    const QPoint delta(100, 60);
+    sendMouse(*canvas, QEvent::MouseButtonPress, center - delta, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(*canvas, QEvent::MouseMove, center + delta, Qt::NoButton, Qt::LeftButton);
+    sendMouse(*canvas, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
+    ASSERT_TRUE(canvas->hasActiveCropSelection());
+    canvas->applyCrop();
+    ASSERT_TRUE(canvas->isCropped());
+    EXPECT_LT(canvas->mosaicPreview().width(), originalMosaic.width());
+    EXPECT_LT(canvas->mosaicPreview().height(), originalMosaic.height());
+    const QRectF normalizedCrop = canvas->cropNormalizedRect();
+    EXPECT_NEAR(normalizedCrop.center().x(), 0.5, 0.01);
+    EXPECT_NEAR(normalizedCrop.center().y(), 0.5, 0.01);
+    EXPECT_NEAR(normalizedCrop.width(), (delta.x() + 1.0) / (canvas->width() - 48), 0.01);
+
+    // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
+    // concerne que l'export.
+    selectMode("mode3");
+    canvas->setZoom(100);   // zoom de seamViewBeforeCrop (fitToWindow)
+    EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
+    selectMode("mode4");
+    ASSERT_TRUE(canvas->isCropped());
+    canvas->resetCrop();
+    EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
+}
+
+// Chargeur des calques d'Image finale : il s'arrête entre deux tuiles dès que l'annulation est demandée, et réduit les
+// pixels lus avant de les convertir, sans changer la place de la tuile dans la mosaïque.
+TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConversion) {
+    const fs::path cacheDirectory = rootDirectory / "layer_cache";
+    DataNs::TileList tiles;
+    std::vector<DataNs::TilePositionData> positions;
+    for (const char *name : {"img_C00_R00.tif", "img_C01_R00.tif"}) {
+        const fs::path source = tilesDirectory / name;
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+        ASSERT_TRUE(IONs::preparePyramidCache(source, cacheDirectory, entry, errorMessage)) << errorMessage;
+        const int tileId = static_cast<int>(tiles.size());
+        tiles.push_back(std::make_shared<DataNs::TileClass>(tileId, source, entry.pyramidPath, entry.width,
+                                                            entry.height, entry.type));
+        positions.push_back({tileId, cv::Point2d(tileId * TILE_SHIFT, 0.0), 0.0});
+    }
+
+    QRectF bounds;
+    ASSERT_EQ(buildImageLayers(tiles, positions, 3, &bounds).size(), 2);
+    EXPECT_FALSE(bounds.isEmpty());
+
+    // Arrêt demandé après la première tuile : la seconde n'est pas lue, et rien n'est rendu.
+    int checks = 0;
+    const auto stopAfterFirstTile = [&checks]() { return ++checks > 1; };
+    EXPECT_TRUE(buildImageLayers(tiles, positions, 3, &bounds, stopAfterFirstTile).isEmpty());
+    EXPECT_EQ(checks, 2);
+    EXPECT_TRUE(bounds.isEmpty());
+
+    const ImageLayer full = loadLowResolutionLayer(*tiles[0], positions[0], 3);
+    const ImageLayer half = loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.5);
+    ASSERT_FALSE(full.image.isNull());
+    EXPECT_EQ(half.image.width(), qRound(full.image.width() * 0.5));
+    EXPECT_EQ(half.image.height(), qRound(full.image.height() * 0.5));
+    EXPECT_EQ(half.worldRect, full.worldRect);
+    EXPECT_THROW(static_cast<void>(loadLowResolutionLayer(*tiles[0], positions[0], 3, 0.0)), std::invalid_argument);
+}
+
+TEST(LogPanelJsonTest, RecognizesObjectAndArraySuffixesAndFallsBackOnInvalidJson) {
+    LogPanel panel(nullptr);
+    auto *browser = panel.findChild<QTextBrowser *>();
+    ASSERT_NE(browser, nullptr);
+
+    panel.appendLog(QStringLiteral(R"(Résultats [{"ok":true}])"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("each point must be [x, y], got [1, 2]"), QStringLiteral("error"));
+    panel.appendLog(QStringLiteral(R"(Step 1/6 [tag] {"ok":true})"), QStringLiteral("success"));
+    panel.appendLog(QStringLiteral("Résultats [invalide]"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("Résultats [1, 2] suite"), QStringLiteral("info"));
+
+    const QString collapsedHtml = browser->toHtml();
+    const QString collapsedText = browser->toPlainText();
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:0")));
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:1")));
+    EXPECT_TRUE(collapsedHtml.contains(QStringLiteral("toggle:2")));
+    EXPECT_FALSE(collapsedHtml.contains(QStringLiteral("toggle:3")));
+    EXPECT_FALSE(collapsedHtml.contains(QStringLiteral("toggle:4")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("[\u2026]")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("{\u2026}")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("Résultats [invalide]")));
+    EXPECT_TRUE(collapsedText.contains(QStringLiteral("Résultats [1, 2] suite")));
+
+    emit browser->anchorClicked(QUrl(QStringLiteral("toggle:0")));
+    const QString expandedHtml = browser->toHtml();
+    const QString expandedText = browser->toPlainText();
+    EXPECT_TRUE(expandedHtml.contains(QStringLiteral("copy:0")));
+    EXPECT_TRUE(expandedText.contains(QStringLiteral("Masquer JSON")));
+    EXPECT_TRUE(expandedText.contains(QStringLiteral("\"ok\": true")));
+}
+
+TEST(LogPanelCountsTest, UpdatesSeverityCountsIncrementallyIncludingFilteredAndClearLog) {
+    LogPanel panel(nullptr);
+    const auto checkBoxes = panel.findChildren<QCheckBox *>();
+    ASSERT_EQ(checkBoxes.size(), 4);
+    auto *clearButton = panel.findChild<QPushButton *>();
+    ASSERT_NE(clearButton, nullptr);
+
+    QCheckBox *infoBox = checkBoxes.at(0);
+    QCheckBox *successBox = checkBoxes.at(1);
+    QCheckBox *warningBox = checkBoxes.at(2);
+    QCheckBox *errorBox = checkBoxes.at(3);
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (0)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (0)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (0)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (0)"));
+    EXPECT_FALSE(clearButton->isEnabled());
+
+    // Masque certains filtres pour vérifier que les compteurs incluent quand même les entrées reçues.
+    infoBox->setChecked(false);
+    warningBox->setChecked(false);
+
+    panel.appendLog(QStringLiteral("détail info"), QStringLiteral("info"));
+    panel.appendLog(QStringLiteral("étape réussie"), QStringLiteral("success"));
+    panel.appendLog(QStringLiteral("premier avertissement"), QStringLiteral("warning"));
+    panel.appendLog(QStringLiteral("second avertissement"), QStringLiteral("avertissement"));
+    panel.appendLog(QStringLiteral("échec critique"), QStringLiteral("error"));
+
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (1)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (1)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (2)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (1)"));
+    EXPECT_TRUE(clearButton->isEnabled());
+
+    panel.clearLog();
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (0)"));
+    EXPECT_EQ(successBox->text(), QStringLiteral("Succès (0)"));
+    EXPECT_EQ(warningBox->text(), QStringLiteral("Avertissement (0)"));
+    EXPECT_EQ(errorBox->text(), QStringLiteral("Erreur (0)"));
+    EXPECT_FALSE(clearButton->isEnabled());
+}
+
+TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
+{
+    AlignmentTab tab(nullptr, nullptr);
+    auto *table = tab.findChild<QTableWidget *>(QStringLiteral("pairTable"));
+    auto *filter = tab.findChild<QCheckBox *>();
+    ASSERT_NE(table, nullptr);
+    ASSERT_NE(filter, nullptr);
+
+    FrontendUtils::PairAlignmentInfo first;
+    first.pairIndex = 0;
+    FrontendUtils::PairAlignmentInfo second;
+    second.pairIndex = 1;
+    second.totalMatches = 2;
+    second.optimizationErrorPx = 15.0;
+    tab.setPairs({first, second}, 0);
+
+    filter->setChecked(true);
+    ASSERT_EQ(table->rowCount(), 1);
+    first.totalMatches = 3;
+    first.optimizationErrorPx = 10.0;
+    tab.updatePair(first);
+    EXPECT_EQ(table->rowCount(), 0);
+    first.totalMatches = 0;
+    tab.updatePair(first);
+    ASSERT_EQ(table->rowCount(), 1);
+    EXPECT_EQ(table->item(0, 0)->data(Qt::UserRole).toInt(), 0);
+
+    filter->setChecked(false);
+    table->sortByColumn(1, Qt::AscendingOrder);
+    const QString firstError = table->item(0, 2)->text();
+    const QString secondError = table->item(1, 2)->text();
+    ASSERT_NE(firstError, secondError);
+    first.totalMatches = 4;
+    tab.updatePair(first);
+    EXPECT_EQ(table->item(0, 0)->data(Qt::UserRole).toInt(), 1);
+    EXPECT_EQ(table->item(0, 2)->text(), secondError);
+    EXPECT_EQ(table->item(1, 0)->data(Qt::UserRole).toInt(), 0);
+    EXPECT_EQ(table->item(1, 2)->text(), firstError);
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)
+    // L'ouverture d'un projet de test ne doit pas modifier les projets récents de l'utilisateur.
+    QTemporaryDir settingsDirectory;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

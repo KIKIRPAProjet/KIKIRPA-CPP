@@ -26,6 +26,7 @@
 #include "left_toolbar.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
+
 #include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QChar>
@@ -55,13 +56,13 @@
 #include <QString>
 #include <QStackedWidget>
 #include <QStatusBar>
-#include <QString>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <Qt>
+
 #include <algorithm>
 
 namespace {
@@ -71,9 +72,6 @@ constexpr int kCenterWidth = 760;
 constexpr int kRightPanelWidth = 280;
 constexpr int kBodyHeight = 560;
 constexpr int kBottomTabsHeight = 165;
-constexpr int kPaintToolFirst = 3;   // Pinceau
-constexpr int kPaintToolLast = 6;    // Rectangle
-constexpr int kMaskMode = 2;
 }
 
 WorkspaceUI::WorkspaceUI(MainWindow *mainWindow, HomePage *homePage,
@@ -153,6 +151,12 @@ void WorkspaceUI::updateFromGridState(const QString &projectName,
     // Le titre de la fenêtre principale est géré par MainWindow (avec setWindowModified).
 }
 
+void WorkspaceUI::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
+{
+    if (m_rightPanel)
+        m_rightPanel->setImageLayers(layers, bounds);
+}
+
 /**
  * Met à jour les informations du projet dans l'interface utilisateur.
  * @param projectName Le nom du projet.
@@ -192,10 +196,6 @@ void WorkspaceUI::createWorkspace()
     connect(m_leftToolbar, &LeftToolbar::toolSelected, this,
             [this](int index, const QString &name) {
         m_mainWindow->updateStatus(tr("Outil actif : %1").arg(name));
-        if (m_mainWindow->currentMode == kMaskMode
-                && index >= kPaintToolFirst && index <= kPaintToolLast) {
-            m_centerArea->canvas()->toggleMask();
-        }
         if (m_centerArea && m_centerArea->canvas()) {
             m_centerArea->canvas()->setActiveTool(index);
         }
@@ -249,11 +249,11 @@ void WorkspaceUI::createWorkspace()
     m_pages->addWidget(m_workspace);
 }
 
-void WorkspaceUI::appendLog(const QString &message)
+void WorkspaceUI::appendLog(const QString &message, const QString &level)
 {
-    if (m_logPanel) {
-        m_logPanel->appendLog(message, "info");
-    }
+    if (!m_logPanel) return;
+    // Transmet le niveau tel quel afin que LogPanel applique la couleur et les filtres adaptés.
+    m_logPanel->appendLog(message, level);
 }
 
 void WorkspaceUI::setActiveStep(int stepNumber)
