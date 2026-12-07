@@ -24,6 +24,7 @@
 #include <exception>
 #include <iomanip>
 #include <ios>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -295,9 +296,30 @@ namespace PositioningNs {
 
     namespace {
 
+        // Paires reliées à la tuile 0, la référence. Seules ses positions sont publiées : le solveur, qui résout aussi
+        // les autres groupes, ne reçoit pas leurs paires (pas de mémoire ni de temps pour eux, ni d'échec qui
+        // empêcherait de publier celui de la référence).
+        TileOffsets keepReferenceComponent(std::size_t tileCount, const TileOffsets& offsets) {
+            std::vector<bool> isLinked(tileCount, false);
+            isLinked[0] = true;
+            for (bool hasChanged = true; hasChanged;) {
+                hasChanged = false;
+                for (const RelativeTilePosition& offset : offsets) {
+                    if (isLinked[offset.tileIndexA] == isLinked[offset.tileIndexB]) continue;
+                    isLinked[offset.tileIndexA] = isLinked[offset.tileIndexB] = true;
+                    hasChanged = true;
+                }
+            }
+            TileOffsets kept;
+            std::copy_if(offsets.begin(), offsets.end(), std::back_inserter(kept),
+                         [&isLinked](const RelativeTilePosition& offset) { return isLinked[offset.tileIndexA]; });
+            return kept;
+        }
+
         // Ajustement global, puis résidus par paire et positions finales.
-        bool solveAndPublish(const std::vector<TileInfo>& tiles, const TileOffsets& offsets,
+        bool solveAndPublish(const std::vector<TileInfo>& tiles, const TileOffsets& allOffsets,
                              std::vector<DataNs::TilePositionData>& positions, std::ostream& log) {
+            const TileOffsets offsets = keepReferenceComponent(tiles.size(), allOffsets);
             PositionSolution solved;
             try {
                 solved = solveRelativePositions(tiles.size(), offsets);
