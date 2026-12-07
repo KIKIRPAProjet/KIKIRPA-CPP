@@ -202,6 +202,17 @@ namespace IONs {
             abandon();
             return false;
         }
+        if (options.pyramidLevelCount > 1) {
+            subIfdOffsets.assign(static_cast<std::size_t>(options.pyramidLevelCount - 1), 0);
+            if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBIFD, static_cast<std::uint16_t>(subIfdOffsets.size()),
+                              subIfdOffsets.data())) {
+                errorMessage = "cannot configure TIFF pyramid directories";
+                abandon();
+                return false;
+            }
+        } else {
+            subIfdOffsets.clear();
+        }
         destinationPath = outputPath;
         canvasSize = imageSize;
         pixelType = imageType;
@@ -230,10 +241,6 @@ namespace IONs {
         if (!validateImageFormat(imageSize, imageType, errorMessage) ||
             !configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
             !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
-            return false;
-        }
-        if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBFILETYPE, FILETYPE_REDUCEDIMAGE)) {
-            errorMessage = "cannot mark TIFF pyramid directory as a reduced image";
             return false;
         }
         canvasSize = imageSize;

@@ -88,10 +88,10 @@ namespace {
     };
 
     // Image de référence : le premier bloc d'une couleur, le bloc de bord d'une autre.
-    cv::Mat makeReferenceImage(int type) {
+    cv::Mat makeReferenceImage(int type, cv::Size size = testCanvasSize()) {
         // Canaux différents : une inversion RGB / BGR se verrait.
-        cv::Mat image(testCanvasSize(), type, cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
-        image(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
+        cv::Mat image(size, type, cv::Scalar(LEFT_VALUE, 2 * LEFT_VALUE, 3 * LEFT_VALUE));
+        image(cv::Rect(DataNs::BLOCK_SIZE, 0, size.width - DataNs::BLOCK_SIZE, size.height))
             .setTo(cv::Scalar(RIGHT_VALUE, 2 * RIGHT_VALUE, 3 * RIGHT_VALUE));
         return image;
     }
@@ -108,12 +108,12 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
-    DataNs::Mosaic makeMosaic(const fs::path& directory, int imageType) {
+    DataNs::Mosaic makeMosaic(const fs::path& directory, int imageType, cv::Size canvasSize = testCanvasSize()) {
         DataNs::Mosaic mosaic;
         mosaic.imagePath = directory / "mosaic_image.tif";
         mosaic.maskPath = directory / "mosaic_mask.tif";
-        mosaic.canvasSize = testCanvasSize();
-        writeTiledImage(mosaic.imagePath, makeReferenceImage(imageType));
+        mosaic.canvasSize = canvasSize;
+        writeTiledImage(mosaic.imagePath, makeReferenceImage(imageType, canvasSize));
         return mosaic;
     }
 
@@ -200,8 +200,8 @@ namespace {
         StepNs::DataStoreClass dataStore;
         StepsNs::ExportStepClass step;
 
-        explicit ExportFixture(int imageType) {
-            dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType));
+        explicit ExportFixture(int imageType, cv::Size canvasSize = testCanvasSize()) {
+            dataStore.replace("mosaic", makeMosaic(fusionDirectory, imageType, canvasSize));
             const std::ofstream marker(fusionDirectory / DataNs::MOSAIC_CACHE_MARKER, std::ios::binary);
             configureOutputDirectory(step, outputDirectory);
             step.setDataStore(dataStore);
@@ -242,7 +242,8 @@ TEST(ExportStepTest, PublishesMosaicAndPreview) {
 }
 
 TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
-    ExportFixture fixture(CV_16UC3);
+    const cv::Size pyramidCanvasSize(4 * DataNs::BLOCK_SIZE + 88, CANVAS_HEIGHT);
+    ExportFixture fixture(CV_16UC3, pyramidCanvasSize);
     const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
     writeValidityMask(mosaic.maskPath, mosaic.canvasSize,
                       cv::Rect(INVALID_MASK_X, INVALID_MASK_Y, INVALID_MASK_WIDTH, INVALID_MASK_HEIGHT));
