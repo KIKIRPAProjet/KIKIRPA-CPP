@@ -96,11 +96,12 @@ qui n'est pas pris en charge. C'est la configuration de la CI
 
 ### Vérifications clang-tidy
 
-Installer Clang et `clang-tidy`, puis configurer et compiler avec le preset
-dédié (qui sélectionne `clang++`) :
+Le guide [CLANG_TIDY.md](CLANG_TIDY.md) détaille l'installation et les commandes
+pour lancer sous Linux le même contrôle strict que la CI. Pour activer
+clang-tidy pendant l'ensemble d'une compilation locale :
 
 ```bash
-sudo apt-get install clang-tidy
+sudo apt-get install clang clang-tidy
 cmake --preset linux-clang-tidy
 cmake --build --preset linux-clang-tidy
 ```

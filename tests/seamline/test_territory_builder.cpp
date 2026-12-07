@@ -30,6 +30,7 @@ namespace {
     constexpr double POSITION_X_B = -6.25;
     constexpr double POSITION_Y = -5.75;
     constexpr double SEAM_X = -5.25;
+    constexpr double ROUNDED_SEAM_X = 6.0;
 
     cv::Mat rasterizeTerritory(const DataNs::TileTerritory& territory,
         const cv::Size& size) {
@@ -108,15 +109,13 @@ TEST(TerritoryBuilderTest, PreservesSeamlinesAndPartitionsTranslatedTiles) {
 }
 
 TEST(TerritoryBuilderTest, UsesRoundedMosaicCornersForHalfPixelTranslation) {
-    constexpr int width = 8;
-    constexpr int height = 6;
     DataNs::TileList tiles{
         std::make_shared<DataNs::TileClass>(
             TILE_ID_A, std::filesystem::path{}, std::filesystem::path{},
-            width, height, CV_16UC3),
+            TILE_WIDTH, TILE_HEIGHT, CV_16UC3),
         std::make_shared<DataNs::TileClass>(
             TILE_ID_B, std::filesystem::path{}, std::filesystem::path{},
-            width, height, CV_16UC3)
+            TILE_WIDTH, TILE_HEIGHT, CV_16UC3)
     };
     const std::vector<DataNs::TilePositionData> positions{
         {TILE_ID_A, {0.0, 0.0}, 0.0},
@@ -126,15 +125,15 @@ TEST(TerritoryBuilderTest, UsesRoundedMosaicCornersForHalfPixelTranslation) {
     seamline.tileIdA = TILE_ID_A;
     seamline.tileIdB = TILE_ID_B;
     seamline.direction = DataNs::Direction::Right;
-    for (int row = 0; row < height; ++row)
-        seamline.points.emplace_back(6.0, static_cast<double>(row));
+    for (int row = 0; row < TILE_HEIGHT; ++row)
+        seamline.points.emplace_back(ROUNDED_SEAM_X, static_cast<double>(row));
 
     std::vector<DataNs::TileTerritory> territories;
     std::string error;
     ASSERT_TRUE(DynamicProgrammingDijkstraNs::buildTerritories(
         {tiles, positions, {seamline}}, territories, error)) << error;
 
-    const cv::Size canvasSize(12, height);
+    const cv::Size canvasSize(CANVAS_WIDTH, TILE_HEIGHT);
     const cv::Mat maskA = rasterizeTerritory(territories[0], canvasSize);
     const cv::Mat maskB = rasterizeTerritory(territories[1], canvasSize);
     cv::Mat coverage, overlap;
