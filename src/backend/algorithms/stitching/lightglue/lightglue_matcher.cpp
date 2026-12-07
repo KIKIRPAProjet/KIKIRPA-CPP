@@ -7,7 +7,6 @@
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>   // IWYU pragma: keep (méthodes .value(), .is_null(), Json::object())
-#include <nlohmann/json_fwd.hpp>
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/core/hal/interface.h>
