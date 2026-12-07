@@ -24,11 +24,13 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement")};
     for (const QString &name : layerNames) {
         auto *check = new QCheckBox(name);
-        check->setChecked(true);
-        if (name == tr("Lignes de couture"))
+        if (name == tr("Lignes de couture")) {
             m_seamCheck = check;
-        else if (name == tr("Erreur d'alignement"))
+            check->setChecked(m_canvas ? m_canvas->isSeamVisible() : false);
+        } else if (name == tr("Erreur d'alignement")) {
             m_alignmentErrorCheck = check;
+            check->setChecked(m_canvas ? m_canvas->isAlignmentErrorVisible() : true);
+        }
         layersLayout->addWidget(check);
         connect(check, &QCheckBox::toggled, this, [this, name](bool checked) {
             const bool seam = (name == tr("Lignes de couture")) ? checked : m_canvas->isSeamVisible();
