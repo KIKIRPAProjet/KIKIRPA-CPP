@@ -76,11 +76,16 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
 {
+    // Appelé à chaque mise à jour de la grille (sélection, permutation, annulation) avec la même liste : vider
+    // les caches à chaque fois relisait tous les aperçus, un par un. Les clés portent le chemin, pas la case :
+    // une tuile déplacée retrouve son aperçu.
+    if (paths != imagePaths) {
+        m_imageCache.clear();
+        m_pyramidLevels.clear();
+        m_failedPreviewKey.clear();
+        m_failedViewportKey.clear();
+    }
     imagePaths = paths;
-    m_imageCache.clear();
-    m_pyramidLevels.clear();
-    m_failedPreviewKey.clear();
-    m_failedViewportKey.clear();
     updateGridNavigation();
 }
 
