@@ -4,6 +4,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
+#include <tiff.h>
 #include <tiffio.h>
 
 #include <cstddef>
@@ -16,7 +17,7 @@
 
 namespace IONs {
 
-    enum class TiffCompression { None, Lzw, Deflate, Zstd };
+    enum class TiffCompression : std::uint8_t { None, Lzw, Deflate, Zstd };
 
     struct TiledTiffOptions {
         TiffCompression compression = TiffCompression::Deflate;

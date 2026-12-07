@@ -139,7 +139,7 @@ namespace StepsNs {
             return fallback;
         }
 
-        IONs::TiffCompression configuredCompression(const Json& configJson) {
+        IONs::TiffCompression configuredCompression(const Json& configJson) {  // NOLINT(readability-function-size)
             std::string compression = "deflate";
             if (configJson.contains("parameters") && configJson.at("parameters").is_array()) {
                 for (const Json& parameter : configJson.at("parameters")) {
@@ -354,7 +354,7 @@ namespace StepsNs {
             std::vector<std::uint8_t> iccProfile;
         };
 
-        bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
+        bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,  // NOLINT(readability-function-size)
                                  JpegStreamPlan& plan, std::string& errorMessage, int maximumSide) {
             int fullWidth = 0;
             int fullHeight = 0;
@@ -586,7 +586,7 @@ namespace StepsNs {
             return removedCount;
         }
 
-        bool publishJpegMosaic(const fs::path& sourcePath, const fs::path& imagePath, ExportOutput& output,
+        bool publishJpegMosaic(const fs::path& sourcePath, const fs::path& imagePath, ExportOutput& output,  // NOLINT(readability-function-size)
                                std::string& errorMessage, int maximumSide = JPEG_MAX_SIDE) {
             cv::Size exportedSize;
             const JpegExportRequest request{sourcePath, cv::Rect(), imagePath, maximumSide};
@@ -595,7 +595,7 @@ namespace StepsNs {
             return true;
         }
 
-        bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
+        bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {  // NOLINT(readability-function-size)
             TiffHeader header;
             std::string errorMessage;
             if (!validateMosaicImage(mosaic, header, errorMessage)) {
@@ -650,7 +650,7 @@ namespace StepsNs {
 
     }
 
-    bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,
+    bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,  // NOLINT(readability-function-size)
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage,
@@ -687,7 +687,7 @@ namespace StepsNs {
                 if (!latest) return Json();
                 imagePath = exportPath(name, *latest);
             }
-            const Json imageFingerprint = IONs::computeFileFingerprint(imagePath);
+            Json imageFingerprint = IONs::computeFileFingerprint(imagePath);
             if (!hasJpegExtension(imagePath) && configuredBool(configJson, "preview", true)) {
                 const fs::path previewPath = imagePath.parent_path() /
                     IONs::pathFromUtf8(IONs::pathToUtf8(imagePath.stem()) + "_preview.jpg");

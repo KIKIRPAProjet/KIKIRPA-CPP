@@ -10,6 +10,8 @@
 
 namespace StepsNs {
 
+    inline constexpr int JPEG_BASELINE_MAXIMUM_SIDE = 65500;
+
     using Json = StepNs::Json;
 
     struct ExportInput {
@@ -43,7 +45,7 @@ namespace StepsNs {
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage,
-                                        int maximumSide = 65500);
+                                        int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE);
 
     // Publie la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : vérifie son en-tête
     // (dimensions, RGB 16 bits tuilé), puis la réécrit par blocs dans un TIFF tuilé avec pyramide, alpha et compression

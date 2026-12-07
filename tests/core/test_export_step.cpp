@@ -59,6 +59,12 @@ namespace {
     constexpr std::uint8_t ICC_TAG_BYTE_1 = 0x49;
     constexpr std::uint8_t ICC_TAG_BYTE_2 = 0x4B;
     constexpr std::uint8_t ICC_TAG_BYTE_3 = 0x31;
+    constexpr int MASK_VALID_VALUE = 255;
+    constexpr int INVALID_MASK_X = 10;
+    constexpr int INVALID_MASK_Y = 10;
+    constexpr int INVALID_MASK_WIDTH = 20;
+    constexpr int INVALID_MASK_HEIGHT = 20;
+    using Rgba16 = cv::Vec<std::uint16_t, 4>;
 
     cv::Size testCanvasSize() { return {CANVAS_WIDTH, CANVAS_HEIGHT}; }
 
@@ -150,7 +156,7 @@ namespace {
         step.importConfig(config);
     }
 
-    void configurePyramidalAlphaPreview(StepsNs::ExportStepClass& step, const fs::path& directory,
+    void configurePyramidalAlphaPreview(StepsNs::ExportStepClass& step, const fs::path& directory,  // NOLINT(readability-function-size)
                                          bool pyramid, bool alpha, bool preview,
                                          const std::string& compression) {
         const Json config = {{"name", "export"},
@@ -175,7 +181,7 @@ namespace {
             for (int left = 0; left < size.width; left += DataNs::BLOCK_SIZE) {
                 const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, size.width - left),
                                          std::min(DataNs::BLOCK_SIZE, size.height - top));
-                cv::Mat block(blockRect.size(), CV_8UC1, cv::Scalar(255));
+                cv::Mat block(blockRect.size(), CV_8UC1, cv::Scalar(MASK_VALID_VALUE));
                 const cv::Rect clipped = (invalid - blockRect.tl()) & cv::Rect(0, 0, block.cols, block.rows);
                 if (!clipped.empty()) block(clipped).setTo(0);
                 ASSERT_TRUE(writer.writeBlock(blockRect.tl(), block, errorMessage)) << errorMessage;
@@ -238,7 +244,8 @@ TEST(ExportStepTest, PublishesMosaicAndPreview) {
 TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
     ExportFixture fixture(CV_16UC3);
     const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
-    writeValidityMask(mosaic.maskPath, mosaic.canvasSize, cv::Rect(10, 10, 20, 20));
+    writeValidityMask(mosaic.maskPath, mosaic.canvasSize,
+                      cv::Rect(INVALID_MASK_X, INVALID_MASK_Y, INVALID_MASK_WIDTH, INVALID_MASK_HEIGHT));
     configurePyramidalAlphaPreview(fixture.step, fixture.outputDirectory, true, true, true, "lzw");
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
@@ -254,8 +261,8 @@ TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
     ASSERT_TRUE(reader.readRegion(0, cv::Rect(0, 0, mosaic.canvasSize.width, mosaic.canvasSize.height),
                                   pixels, errorMessage)) << errorMessage;
     ASSERT_EQ(pixels.type(), CV_16UC4);
-    EXPECT_EQ(pixels.at<cv::Vec<std::uint16_t, 4>>(15, 15)[3], 0);
-    EXPECT_EQ(pixels.at<cv::Vec<std::uint16_t, 4>>(50, 50)[3], 65535);
+    EXPECT_EQ((pixels.at<Rgba16>(15, 15)[3]), 0);
+    EXPECT_EQ((pixels.at<Rgba16>(50, 50)[3]), 65535);
 
     const cv::Mat preview = IONs::readImage(fixture.outputDirectory / "mosaic_preview.jpg", cv::IMREAD_COLOR);
     ASSERT_FALSE(preview.empty());

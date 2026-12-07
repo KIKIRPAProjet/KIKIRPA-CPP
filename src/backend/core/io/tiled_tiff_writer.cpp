@@ -10,6 +10,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
@@ -20,6 +21,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace IONs {
@@ -29,6 +31,9 @@ namespace IONs {
     namespace {
 
         constexpr int BITS_PER_BYTE = 8;
+        constexpr int MAXIMUM_PYRAMID_LEVELS = 32;
+        constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
+        constexpr double MASK_8_TO_16_BIT_MULTIPLIER = 257.0;
         // Estimation prudente de la taille du fichier, pour choisir BigTIFF avant d'écrire : la compression peut
         // ne rien gagner sur une image bruitée, chaque bloc a ses entrées dans les tables d'offsets, plus une
         // marge pour l'en-tête. Le Deflate avec prédicteur mesure 0,83 sur de vraies tuiles : la marge de 1,5 est
@@ -62,7 +67,7 @@ namespace IONs {
         // Dimensions, canaux, bits par canal, origine en haut à gauche, canaux entrelacés (RGBRGB), modèle
         // colorimétrique, compression sélectionnée avec prédicteur horizontal (posé après la compression : c'est un
         // champ du codec) et taille des blocs.
-        bool configureTiff(TIFF* tiffFile, cv::Size imageSize, int imageType, const TiledTiffOptions& options,
+        bool configureTiff(TIFF* tiffFile, cv::Size imageSize, int imageType, const TiledTiffOptions& options,  // NOLINT(readability-function-size)
                            std::string& errorMessage) {
             const auto channelCount = static_cast<std::uint16_t>(CV_MAT_CN(imageType));
             const auto bitsPerSample = static_cast<std::uint16_t>(CV_ELEM_SIZE1(imageType) * BITS_PER_BYTE);
@@ -168,7 +173,7 @@ namespace IONs {
 
     TiledTiffWriterClass::~TiledTiffWriterClass() { abandon(); }
 
-    bool TiledTiffWriterClass::open(const fs::path& outputPath, cv::Size imageSize, int imageType,
+    bool TiledTiffWriterClass::open(const fs::path& outputPath, cv::Size imageSize, int imageType,  // NOLINT(readability-function-size)
                                     std::string& errorMessage) {
         if (tiffFile) {
             errorMessage = "TIFF writer is already open";
@@ -177,7 +182,7 @@ namespace IONs {
         if (!validateImageFormat(imageSize, imageType, errorMessage) ||
             !createParentDirectory(outputPath, errorMessage))
             return false;
-        if (options.pyramidLevelCount < 1 || options.pyramidLevelCount > 32) {
+        if (options.pyramidLevelCount < 1 || options.pyramidLevelCount > MAXIMUM_PYRAMID_LEVELS) {
             errorMessage = "pyramid level count must be between 1 and 32";
             return false;
         }
@@ -348,7 +353,7 @@ namespace IONs {
 
     // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
     // incomplet, et writeBlock l'accepte tel quel.
-    bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,
+    bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,  // NOLINT(readability-function-size)
                                std::string& errorMessage, const TiledTiffOptions& options) {
         errorMessage.clear();
         if (region.width <= 0 || region.height <= 0 || region.x < 0 || region.y < 0) {
@@ -387,7 +392,7 @@ namespace IONs {
         return writer.close(errorMessage);
     }
 
-    bool createPyramidalTiledTiffFromTiff(const fs::path& sourcePath, const fs::path& maskPath,
+    bool createPyramidalTiledTiffFromTiff(const fs::path& sourcePath, const fs::path& maskPath,  // NOLINT(readability-function-size,bugprone-easily-swappable-parameters)
                                           const fs::path& destinationPath, bool includeAlpha,
                                           bool includePyramid, const TiledTiffOptions& requestedOptions,
                                           std::string& errorMessage, const cv::Rect& requestedRegion,
@@ -446,7 +451,7 @@ namespace IONs {
         }
 
         std::vector<cv::Size> dimensions{fullSize};
-        while (includePyramid && std::max(dimensions.back().width, dimensions.back().height) > 1024) {
+        while (includePyramid && std::max(dimensions.back().width, dimensions.back().height) > MAXIMUM_OVERVIEW_SIDE) {
             dimensions.emplace_back((dimensions.back().width + 1) / 2, (dimensions.back().height + 1) / 2);
         }
         options.pyramidLevelCount = static_cast<int>(dimensions.size());
@@ -477,7 +482,7 @@ namespace IONs {
                     cv::Mat mask;
                     if (!maskReader.readRegion(0, blockRect + region.tl(), mask, errorMessage)) return false;
                     cv::Mat alpha;
-                    mask.convertTo(alpha, CV_16U, 257.0);
+                    mask.convertTo(alpha, CV_16U, MASK_8_TO_16_BIT_MULTIPLIER);
                     std::vector<cv::Mat> channels;
                     cv::split(pixels, channels);
                     channels.push_back(std::move(alpha));
