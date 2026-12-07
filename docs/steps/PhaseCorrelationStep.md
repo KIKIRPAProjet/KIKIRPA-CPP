@@ -75,7 +75,7 @@ Chaque paire, gardée ou rejetée, a une entrée `PairConfidence` dans `getOutpu
 | `dispersion` | Écart médian (px pleine résolution) entre `a − b` et la translation. `null` sans point |
 | `autosim` | Auto-similarité de la zone commune de A (0 à 1). `null` si la zone est trop vide ou trop étroite |
 | `points` | Paires de points `a` (tuile A) ↔ `b` (tuile B), px pleine résolution, avec la NCC de chacune |
-| `ambiguityTestSkipped` | Présent (`true`) seulement si le second pic n'a pas pu être contrôlé : marge du rail (`railMargin`, px du niveau analysé) de moins de 2 × `smoothingSigma`, soit 6 px par défaut ([PhaseCorrelation.md](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#étape-1--la-translation-globale-en-deux-passes), « Contrôle de fiabilité »). La paire est gardée, mais rien ne dit qu'elle n'est pas fausse d'une période |
+| `ambiguityTestSkipped` | Présent (`true`) seulement si le second pic n'a pas pu être contrôlé : rayon du voisinage exclu trop petit, min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`) (marge du rail `railMargin`, px du niveau analysé), soit une marge sous 6 px par défaut, et toujours si `smoothingSigma` > 10, le rayon ne dépassant jamais 10 px ([PhaseCorrelation.md](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#étape-1--la-translation-globale-en-deux-passes), « Contrôle de fiabilité »). La paire est gardée, mais rien ne dit qu'elle n'est pas fausse d'une période ; l'interface l'ajoute à l'état de la paire (« test du second pic non fait ») |
 
 Pour une paire que l'algorithme n'a pas pu mesurer, tous les indicateurs sont `null` et `points` est vide.
 

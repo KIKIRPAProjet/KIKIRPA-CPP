@@ -59,8 +59,9 @@ namespace PhaseCorrelationNs {
             // recouvrement réel que ce pic indique (voir OverlapEstimatorClass::getOutOfMarginPeak). Vide sinon.
             const std::optional<OutOfMarginPeak>& getOutOfMarginPeak() const { return outOfMarginPeak; }
 
-            // true si le dernier match() a réussi sans pouvoir contrôler le second pic : marge du rail trop petite
-            // (moins de 2 × smoothingSigma px) pour y chercher un second pic hors du flanc du premier.
+            // true si le dernier match() a réussi sans pouvoir contrôler le second pic : marge du rail trop petite pour
+            // y chercher un second pic hors du flanc du premier, min(10, ⌊marge / 2⌋) < max(1, smoothingSigma) (toujours
+            // si smoothingSigma > 10).
             bool isAmbiguityTestSkipped() const { return ambiguityTestSkipped; }
 
         private:
