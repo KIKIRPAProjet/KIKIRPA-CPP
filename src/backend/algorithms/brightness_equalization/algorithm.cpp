@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <random>
 
 namespace BrightnessEqualizationNs {
 
@@ -20,6 +21,7 @@ namespace BrightnessEqualizationNs {
         constexpr int LOW_FREQUENCY_KERNEL_SIZE = 51;          // px : flou de la variation basse fréquence
         constexpr double LOW_FREQUENCY_SIGMA = 12.0;
         constexpr double LOW_FREQUENCY_MINIMUM_WEIGHT = 0.3;   // part minimale de pixels valides sous le noyau
+        constexpr std::size_t MAXIMUM_SAMPLES_PER_PAIR = 10000;
 
         // r² d'un point (x, y) en pleine résolution, dans une tuile de taille `tileSize`
         double squaredRadius(double x, double y, cv::Size tileSize) {
@@ -60,6 +62,26 @@ namespace BrightnessEqualizationNs {
         const double margin = parameters.borderMargin;
         const float lowThreshold = static_cast<float>(parameters.lowThreshold);
         const float highThreshold = static_cast<float>(parameters.highThreshold);
+        std::mt19937 generator(static_cast<std::mt19937::result_type>(
+            pair.tileIndexA * 1009 + pair.tileIndexB * 9176 + luminanceA.cols * 37 + luminanceA.rows));
+        std::size_t validSampleCount = 0;
+
+        auto appendSample = [&](float squaredRadiusA, float squaredRadiusB, float logDifference) {
+            ++validSampleCount;
+            if (samples.logDifferences.size() < MAXIMUM_SAMPLES_PER_PAIR) {
+                samples.squaredRadiiA.push_back(squaredRadiusA);
+                samples.squaredRadiiB.push_back(squaredRadiusB);
+                samples.logDifferences.push_back(logDifference);
+                return;
+            }
+            std::uniform_int_distribution<std::size_t> distribution(0, validSampleCount - 1);
+            const std::size_t replacementIndex = distribution(generator);
+            if (replacementIndex < MAXIMUM_SAMPLES_PER_PAIR) {
+                samples.squaredRadiiA[replacementIndex] = squaredRadiusA;
+                samples.squaredRadiiB[replacementIndex] = squaredRadiusB;
+                samples.logDifferences[replacementIndex] = logDifference;
+            }
+        };
 
         for (int row = 0; row < luminanceA.rows; ++row) {
             // Centre du pixel réduit, en pleine résolution dans A, puis le même point dans B
@@ -93,9 +115,9 @@ namespace BrightnessEqualizationNs {
                     (1 - fractionY) * ((1 - fractionX) * upperRowValuesB[leftColumnB] + fractionX * upperRowValuesB[leftColumnB + 1]) +
                     fractionY * ((1 - fractionX) * lowerRowValuesB[leftColumnB] + fractionX * lowerRowValuesB[leftColumnB + 1]);
                 if (intensityB <= lowThreshold || intensityB >= highThreshold) continue;
-                samples.squaredRadiiA.push_back(static_cast<float>(squaredRadius(positionXInA, positionYInA, tileA.fullSize)));
-                samples.squaredRadiiB.push_back(static_cast<float>(squaredRadius(positionXInB, positionYInB, tileB.fullSize)));
-                samples.logDifferences.push_back(std::log(intensityA) - std::log(intensityB));
+                appendSample(static_cast<float>(squaredRadius(positionXInA, positionYInA, tileA.fullSize)),
+                             static_cast<float>(squaredRadius(positionXInB, positionYInB, tileB.fullSize)),
+                             std::log(intensityA) - std::log(intensityB));
             }
         }
         return samples;
@@ -149,18 +171,41 @@ namespace BrightnessEqualizationNs {
                     }
                 }
             }
-            // Contrainte de jauge : gaugeWeight · (log g_0 + … + log g_(n−1)) = 0. Sans elle, tous les gains
-            // pourraient être multipliés par une même constante.
+            // Contrainte de jauge par composante : deux groupes sans recouvrement ne donnent aucun niveau relatif.
+            // Les gains sont donc centrés séparément dans chaque composante, sans inventer une relation entre eux.
             const double squaredGaugeWeight = parameters.gaugeWeight * parameters.gaugeWeight;
+            std::vector<int> componentIndices(tileCount, -1);
+            int componentCount = 0;
+            for (int startTileIndex = 0; startTileIndex < tileCount; ++startTileIndex) {
+                if (componentIndices[startTileIndex] != -1) continue;
+                std::vector<int> pendingTileIndices{startTileIndex};
+                componentIndices[startTileIndex] = componentCount;
+                for (std::size_t pendingIndex = 0; pendingIndex < pendingTileIndices.size(); ++pendingIndex) {
+                    const int tileIndex = pendingTileIndices[pendingIndex];
+                    for (const auto& samples : pairSamples) {
+                        int neighbourTileIndex = -1;
+                        if (samples.tileIndexA == tileIndex) neighbourTileIndex = samples.tileIndexB;
+                        if (samples.tileIndexB == tileIndex) neighbourTileIndex = samples.tileIndexA;
+                        if (neighbourTileIndex >= 0 && componentIndices[neighbourTileIndex] == -1) {
+                            componentIndices[neighbourTileIndex] = componentCount;
+                            pendingTileIndices.push_back(neighbourTileIndex);
+                        }
+                    }
+                }
+                ++componentCount;
+            }
             for (int rowIndex = 0; rowIndex < tileCount; ++rowIndex)
                 for (int columnIndex = 0; columnIndex < tileCount; ++columnIndex)
-                    normalValues[rowIndex * unknownCount + columnIndex] += squaredGaugeWeight;
+                    if (componentIndices[rowIndex] == componentIndices[columnIndex])
+                        normalValues[rowIndex * unknownCount + columnIndex] += squaredGaugeWeight;
             // Tuile sans aucun échantillon : log g = 0 imposé (gain 1, tuile non égalisée), sinon indéterminé
             for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                 if (!isLinked[tileIndex]) normalValues[tileIndex * unknownCount + tileIndex] += squaredGaugeWeight;
 
             cv::Mat solutionVector;
-            cv::solve(normalMatrix, rightHandSide, solutionVector, cv::DECOMP_SVD);
+            // La jauge par composante rend la matrice normale définie positive ; Cholesky évite le coût de la SVD
+            // générale tout en conservant la résolution dense adaptée au petit nombre d'inconnues.
+            cv::solve(normalMatrix, rightHandSide, solutionVector, cv::DECOMP_CHOLESKY);
             for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                 solution.logGains[tileIndex] = solutionVector.at<double>(tileIndex);
             solution.fieldStrength = withField ? solutionVector.at<double>(tileCount) : 0.0;

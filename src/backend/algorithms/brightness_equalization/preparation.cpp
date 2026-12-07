@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -22,10 +23,12 @@ namespace BrightnessEqualizationNs {
         // pas un échec d'estimation, d'où l'exception plutôt qu'un résultat vide
         if (parameters.reductionFactor < 1 || parameters.blurSigma < 0 || parameters.borderMargin < 0 ||
             parameters.lowThreshold < 0 || parameters.highThreshold > 1 || parameters.lowThreshold >= parameters.highThreshold ||
+            parameters.effectiveBitDepth < 1 || parameters.effectiveBitDepth > 16 ||
             parameters.iterationCount < 1 || parameters.huberThreshold <= 0 || parameters.gaugeWeight <= 0)
             throw std::invalid_argument("brightness equalization: invalid parameter (reductionFactor >= 1, "
                                         "iterationCount >= 1, blurSigma >= 0, borderMargin >= 0, "
-                                        "0 <= lowThreshold < highThreshold <= 1, huberThreshold > 0, gaugeWeight > 0)");
+                                        "0 <= lowThreshold < highThreshold <= 1, effectiveBitDepth in [1, 16], "
+                                        "huberThreshold > 0, gaugeWeight > 0)");
     }
 
     ReducedTile PreparationClass::reduceTile(const cv::Mat& tile, const Parameters& parameters) {
@@ -47,7 +50,7 @@ namespace BrightnessEqualizationNs {
                                                      const Parameters& parameters) {
         if (reducedImage.empty() || fullSize.area() <= 0) return {};
         ReducedTile reducedTile;
-        reducedTile.luminance = computeLuminance(reducedImage);
+        reducedTile.luminance = computeLuminance(reducedImage, parameters.effectiveBitDepth);
         if (parameters.blurSigma > 0)
             cv::GaussianBlur(reducedTile.luminance, reducedTile.luminance, cv::Size(0, 0), parameters.blurSigma);
         reducedTile.fullSize = fullSize;
@@ -74,8 +77,15 @@ namespace BrightnessEqualizationNs {
     }
 
     cv::Mat PreparationClass::computeLuminance(const cv::Mat& image) {
+        return computeLuminance(image, 16);
+    }
+
+    cv::Mat PreparationClass::computeLuminance(const cv::Mat& image, int effectiveBitDepth) {
         cv::Mat luminance;
-        image.convertTo(luminance, CV_MAKETYPE(CV_32F, image.channels()), 1.0 / maximumValueOfDepth(image.depth()));
+        const double maximumValue = image.depth() == CV_16U
+                                        ? static_cast<double>((std::uint32_t{1} << effectiveBitDepth) - 1)
+                                        : maximumValueOfDepth(image.depth());
+        image.convertTo(luminance, CV_MAKETYPE(CV_32F, image.channels()), 1.0 / maximumValue);
         // RGB, et non BGR : depuis le 24/11/2026 le step intensity-correction prend ses pixels par
         // IONs::readTileLevel, qui rend toujours du RGB (core/io/tile_pixel_reader.h). Les poids de la
         // luminance ne sont pas symétriques (0,299 rouge, 0,587 vert, 0,114 bleu) : se tromper d'ordre

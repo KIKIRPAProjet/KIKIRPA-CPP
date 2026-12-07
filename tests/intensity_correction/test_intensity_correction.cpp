@@ -68,6 +68,7 @@ namespace {
         const std::vector<Json> steps = {
             {{"name", "import"}, {"parameters", std::vector<Json>{parameter("string", "path", directory.string())}}},
             {{"name", "phase-correlation"}, {"parameters", std::vector<Json>{parameter("float", "overlap", OVERLAP_FRACTION)}}},
+            {{"name", "absolute-pos"}, {"parameters", std::vector<Json>{}}},
             {{"name", "intensity-correction"}, {"parameters", std::vector<Json>{parameter("string", "method", method)}}} };
         return { {"pipeline", {{"steps", steps}}} };
     }
@@ -134,6 +135,7 @@ TEST(IntensityCorrectionStepTest, RejectsUnknownMethod) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});
     dataStore.add("matches", std::vector<DataNs::PairMatches>{});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore, { parameter("string", "method", "foo") }));
     EXPECT_NE(errorOf(step).find("foo"), std::string::npos);
@@ -153,6 +155,7 @@ TEST(IntensityCorrectionStepTest, FailsOnUnknownTileId) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});   // aucune tuile : tout identifiant des matches est inconnu
     dataStore.add("matches", std::vector<DataNs::PairMatches>{{UNKNOWN_TILE_ID_A, UNKNOWN_TILE_ID_B, DataNs::Direction::Right, {}}});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore));
     EXPECT_NE(errorOf(step).find("unknown tile id " + std::to_string(UNKNOWN_TILE_ID_A)), std::string::npos);
@@ -163,6 +166,7 @@ TEST(IntensityCorrectionStepTest, RejectsInvalidAlgorithmParameter) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});
     dataStore.add("matches", std::vector<DataNs::PairMatches>{});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore, { parameter("int", "iterationCount", 0) }));
     EXPECT_NE(errorOf(step).find("invalid parameters"), std::string::npos);

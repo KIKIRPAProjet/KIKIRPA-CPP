@@ -69,13 +69,18 @@ namespace StepsNs {
         }
 
         // Convertit les appariements en paires de tuiles voisines : les identifiants de tuiles deviennent des indices
-        // dans la liste des tuiles. La translation est déjà en pleine résolution, dans le repère de A.
+        // dans la liste des tuiles. La translation est calculée depuis les positions globales ajustées.
         // Un identifiant inconnu est une erreur de données : la cause est écrite dans errorMessage.
-        std::vector<NeighbourPair> buildNeighbourPairs(const DataNs::TileList& tiles, const std::vector<DataNs::PairMatches>& pairMatches,
-            std::string& errorMessage) {
+        std::vector<NeighbourPair> buildNeighbourPairs(const DataNs::TileList& tiles,
+                                                        const std::vector<DataNs::PairMatches>& pairMatches,
+                                                        const std::vector<DataNs::TilePositionData>& positions,
+                                                        std::string& errorMessage) {
             std::map<int, int> tileIndexById;
             for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
                 tileIndexById[tiles[tileIndex]->getId()] = static_cast<int>(tileIndex);
+            std::map<int, cv::Point2d> positionByTileId;
+            for (const DataNs::TilePositionData& position : positions)
+                positionByTileId[position.tileId] = position.position;
 
             std::vector<NeighbourPair> neighbourPairs;
             for (const DataNs::PairMatches& pair : pairMatches) {
@@ -86,7 +91,14 @@ namespace StepsNs {
                     errorMessage = "matches refer to unknown tile id " + std::to_string(unknownId);
                     return {};
                 }
-                const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
+                const auto positionA = positionByTileId.find(pair.tileIdA);
+                const auto positionB = positionByTileId.find(pair.tileIdB);
+                if (positionA == positionByTileId.end() || positionB == positionByTileId.end()) {
+                    errorMessage = "positions are missing for matched tiles " + std::to_string(pair.tileIdA) + " and " +
+                                   std::to_string(pair.tileIdB);
+                    return {};
+                }
+                const cv::Point2d translation = positionB->second - positionA->second;
                 neighbourPairs.push_back({ tileA->second, tileB->second, translation });
             }
             return neighbourPairs;
@@ -98,6 +110,7 @@ namespace StepsNs {
             correction.tileGains = method == CorrectionMethod::GlobalGain ? estimation.gainsA : estimation.gainsB;
             correction.fieldStrength = estimation.getFieldStrength(method);
             correction.isolatedTileIndices = estimation.isolatedTiles;
+            correction.disconnectedComponents = estimation.disconnectedComponents;
             return correction;
         }
 
@@ -105,8 +118,8 @@ namespace StepsNs {
         std::string checkInputs(const std::string& methodName, StepNs::DataStoreClass* dataStore) {
             if (!parseMethod(methodName))
                 return "method must be '" + std::string(GAIN_METHOD) + "' or '" + GAIN_AND_FIELD_METHOD + "', got '" + methodName + "'";
-            if (dataStore == nullptr || !dataStore->has("tiles") || !dataStore->has("matches"))
-                return "no tiles or matches: run the import and phase-correlation steps first";
+            if (dataStore == nullptr || !dataStore->has("tiles") || !dataStore->has("matches") || !dataStore->has("positions"))
+                return "no tiles, matches or positions: run the import, matching and absolute-pos steps first";
             return {};
         }
 
@@ -134,7 +147,8 @@ namespace StepsNs {
             const std::vector<ReducedTile> reducedTiles = reduceTiles(tiles, *equalizer, errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
             const std::vector<NeighbourPair> neighbourPairs =
-                buildNeighbourPairs(tiles, dataStore.get<std::vector<DataNs::PairMatches>>("matches"), errorMessage);
+                buildNeighbourPairs(tiles, dataStore.get<std::vector<DataNs::PairMatches>>("matches"),
+                                    dataStore.get<std::vector<DataNs::TilePositionData>>("positions"), errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
 
             const std::optional<EqualizationResult> estimation = equalizer->estimate(reducedTiles, neighbourPairs);
@@ -159,6 +173,7 @@ namespace StepsNs {
                          {"int", "borderMargin", algorithmParameters.borderMargin},
                          {"float", "lowThreshold", algorithmParameters.lowThreshold},
                          {"float", "highThreshold", algorithmParameters.highThreshold},
+                         {"int", "effectiveBitDepth", algorithmParameters.effectiveBitDepth},
                          {"int", "iterationCount", algorithmParameters.iterationCount},
                          {"float", "huberThreshold", algorithmParameters.huberThreshold},
                          {"float", "gaugeWeight", algorithmParameters.gaugeWeight} };
@@ -180,6 +195,7 @@ namespace StepsNs {
             readParameter("borderMargin", algorithmParameters.borderMargin);
             readParameter("lowThreshold", algorithmParameters.lowThreshold);
             readParameter("highThreshold", algorithmParameters.highThreshold);
+            readParameter("effectiveBitDepth", algorithmParameters.effectiveBitDepth);
             readParameter("iterationCount", algorithmParameters.iterationCount);
             readParameter("huberThreshold", algorithmParameters.huberThreshold);
             readParameter("gaugeWeight", algorithmParameters.gaugeWeight);
@@ -216,6 +232,7 @@ namespace StepsNs {
         result["tileCount"] = dataStore->get<DataNs::TileList>("tiles").size();
         result["pairCount"] = dataStore->get<std::vector<DataNs::PairMatches>>("matches").size();
         result["isolatedTiles"] = output.correction.isolatedTileIndices;
+        result["disconnectedComponents"] = output.correction.disconnectedComponents;
         dataStore->replace("intensityCorrection", output.correction);   // pour l'assemblage final
         return true;
     }

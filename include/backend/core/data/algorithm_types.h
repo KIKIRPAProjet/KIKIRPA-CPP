@@ -111,6 +111,7 @@ namespace DataNs {
         std::vector<double> tileGains;           // un gain par tuile, dans l'ordre de la TileList
         double fieldStrength = 0.0;              // force c du champ d'éclairage exp(c · r²) ; 0 si seuls les gains sont utilisés
         std::vector<int> isolatedTileIndices;    // tuiles sans voisine exploitable : gain 1, non égalisées
+        std::vector<std::vector<int>> disconnectedComponents;   // groupes sans niveau relatif mesurable
     };
 
     // Un bloc de la mosaïque calculé par l'assemblage, en mémoire le temps de l'écrire sur disque

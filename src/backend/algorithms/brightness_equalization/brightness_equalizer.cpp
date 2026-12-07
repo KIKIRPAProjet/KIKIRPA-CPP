@@ -7,8 +7,41 @@
 
 #include <cmath>
 #include <cstddef>
+#include <vector>
 
 namespace BrightnessEqualizationNs {
+
+    namespace {
+
+        std::vector<std::vector<int>> findDisconnectedComponents(const std::vector<PairSamples>& pairSamples, int tileCount) {
+            std::vector<std::vector<int>> neighbours(static_cast<std::size_t>(tileCount));
+            for (const PairSamples& samples : pairSamples) {
+                neighbours[static_cast<std::size_t>(samples.tileIndexA)].push_back(samples.tileIndexB);
+                neighbours[static_cast<std::size_t>(samples.tileIndexB)].push_back(samples.tileIndexA);
+            }
+
+            std::vector<bool> visited(static_cast<std::size_t>(tileCount), false);
+            std::vector<std::vector<int>> components;
+            for (int startTileIndex = 0; startTileIndex < tileCount; ++startTileIndex) {
+                if (visited[static_cast<std::size_t>(startTileIndex)]) continue;
+                std::vector<int> component;
+                std::vector<int> pendingTileIndices{startTileIndex};
+                visited[static_cast<std::size_t>(startTileIndex)] = true;
+                for (std::size_t pendingIndex = 0; pendingIndex < pendingTileIndices.size(); ++pendingIndex) {
+                    const int tileIndex = pendingTileIndices[pendingIndex];
+                    component.push_back(tileIndex);
+                    for (int neighbourTileIndex : neighbours[static_cast<std::size_t>(tileIndex)]) {
+                        if (visited[static_cast<std::size_t>(neighbourTileIndex)]) continue;
+                        visited[static_cast<std::size_t>(neighbourTileIndex)] = true;
+                        pendingTileIndices.push_back(neighbourTileIndex);
+                    }
+                }
+                if (component.size() > 1) components.push_back(std::move(component));
+            }
+            return components;
+        }
+
+    }
 
     BrightnessEqualizerClass::BrightnessEqualizerClass(const Parameters& initialParameters) : parameters(initialParameters) {
         PreparationClass::validateParameters(parameters);
@@ -58,6 +91,7 @@ namespace BrightnessEqualizationNs {
         for (const auto& samples : pairSamples) isLinked[samples.tileIndexA] = isLinked[samples.tileIndexB] = true;
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
             if (!isLinked[tileIndex]) result.isolatedTiles.push_back(tileIndex);
+        result.disconnectedComponents = findDisconnectedComponents(pairSamples, tileCount);
 
         // 3. Bilan avant / A / B
         AlgorithmClass::computeResiduals(pairSamples, {}, result.before);

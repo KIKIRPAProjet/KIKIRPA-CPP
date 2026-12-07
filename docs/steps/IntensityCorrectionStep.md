@@ -10,10 +10,11 @@ Code : `steps/intensity_correction_step.h` / `.cpp`. Version de la PR #72 (Amory
 |---|---|---|---|---|
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
 | Entrée | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift` ou `lightglue` |
+| Entrée | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `absolute-pos` |
 | Sortie | `intensityCorrection` | `IntensityCorrection` | `DataNs::IntensityCorrection` | `dynamic-programming-dijkstra` ; l'assemblage devra aussi l'appliquer |
 
 - **Lit** dans `tiles` l'ordre des tuiles, leurs dimensions en pleine résolution et le chemin de chaque image source, lue une à la fois (voir « Lecture et mémoire »).
-- **Lit** dans `matches` les identifiants `tileIdA` et `tileIdB` et la translation de chaque paire (`translationX`, `translationY`), qui situent la zone de recouvrement. Les points et les scores ne servent pas.
+- **Lit** dans `matches` les identifiants `tileIdA` et `tileIdB`, puis dans `positions` les positions globales ajustées. La translation de chaque paire est recalculée par `positionB - positionA` ; la translation brute des matches ne sert plus à l'échantillonnage.
 - **Écrit** `intensityCorrection`. Le type est déclaré dans `core/data/algorithm_types.h` et contient :
   - `tileGains` : un gain par tuile, dans le même ordre que `tiles` ;
   - `fieldStrength` : force `c` du champ d'éclairage commun, 0 avec la méthode `gain` ;
@@ -32,6 +33,7 @@ Les translations de `matches` doivent être en pixels de pleine résolution, dan
 | `borderMargin` | int | 40 | marge exclue aux bords, en pixels pleine résolution |
 | `lowThreshold` | float | 0.03 | luminance minimale retenue |
 | `highThreshold` | float | 0.97 | luminance maximale retenue |
+| `effectiveBitDepth` | int | 16 | profondeur utile des pixels stockés en 16 bits (12, 14 ou 16) |
 | `iterationCount` | int | 6 | itérations de moindres carrés robustes |
 | `huberThreshold` | float | 1.5 | seuil de Huber |
 | `gaugeWeight` | float | 1000 | poids de la jauge des gains |
@@ -52,6 +54,8 @@ Les tuiles isolées gardent un gain de 1. Le consommateur doit les laisser non c
 
 Chaque tuile est lue par `PhaseCorrelationStepClass::readPixels(tile, 3)`. Depuis le 24/11/2026, cette fonction lit le **niveau 3 du cache** quand la tuile en a un : environ 10 Mio au lieu des 578 de la source et de trois réductions en mémoire, soit le gain le plus net de tout le pipeline (sur une grille 10 × 10 : 1 Gio lu au lieu de 56). Sans cache, l'image source est lue puis réduite, comme avant. `BrightnessEqualizerClass::reduceTile()` en tire la luminance réduite. Une seule image pleine résolution est en mémoire à la fois ; seules les luminances réduites de toutes les tuiles sont gardées.
 
+Chaque recouvrement conserve au maximum 10 000 échantillons, sélectionnés de façon déterministe. La profondeur utile est explicite : le type OpenCV `CV_16U` ne permet pas de distinguer à lui seul une donnée 12, 14 ou 16 bits.
+
 Le step dépend donc de `PhaseCorrelationStepClass` pour la lecture. C'était autrefois une tâche à faire que de lire le niveau réduit directement dans le cache : c'est fait depuis le 24/11/2026, et les pixels arrivent **en RGB** — `BrightnessEqualizerClass` calcule donc sa luminance avec `COLOR_RGB2GRAY`.
 
 ## Erreurs
@@ -63,6 +67,8 @@ Le step dépend donc de `PhaseCorrelationStepClass` pour la lecture. C'était au
 - une image est illisible ;
 - une paire de `matches` désigne une tuile inconnue : **tout le step échoue**, la paire n'est pas simplement ignorée ;
 - l'estimation est impossible (moins de 2 tuiles, aucune paire exploitable, paramètre hors domaine).
+
+Les composantes de tuiles qui ne se recouvrent pas sont résolues séparément. Le résultat les signale dans `disconnectedComponents` : leur niveau relatif entre composantes n'est pas mesurable.
 
 En cas d'échec, le step ne touche pas au DataStore. Une `intensityCorrection` écrite par une exécution précédente y reste.
 

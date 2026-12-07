@@ -53,6 +53,14 @@ void verifier(bool condition, const std::string& message) {
     EXPECT_TRUE(condition) << message;
 }
 
+TEST(BrightnessEqualization, UtiliseLaProfondeurEffectiveDesPixels16Bits) {
+    const cv::Mat pixel12Bits(1, 1, CV_16UC1, cv::Scalar(4095));
+    const float luminance12Bits = PreparationClass::computeLuminance(pixel12Bits, 12).at<float>(0, 0);
+    const float luminance16Bits = PreparationClass::computeLuminance(pixel12Bits, 16).at<float>(0, 0);
+    EXPECT_FLOAT_EQ(luminance12Bits, 1.0F);
+    EXPECT_NEAR(luminance16Bits, 4095.0F / 65535.0F, 1e-6F);
+}
+
 std::string format(const char* modele, double a, double b = 0, double c = 0) {
     char tampon[256];
     std::snprintf(tampon, sizeof tampon, modele, a, b, c);
@@ -213,6 +221,14 @@ void testerCasLimites() {
              "tuile sans paire : gain 1, signalée dans isolatedTiles");
     verifier(r && r->emptyPairs == std::vector<int>{static_cast<int>(sans5.size()) - 1},
              "paire sans recouvrement : ignorée, signalée dans emptyPairs");
+
+    std::vector<NeighbourPair> disconnectedPairs;
+    for (const auto& pair : paires)
+        if ((pair.tileIndexA < 3 && pair.tileIndexB < 3) || (pair.tileIndexA >= 3 && pair.tileIndexB >= 3))
+            disconnectedPairs.push_back(pair);
+    const auto disconnectedResult = eg.estimate(reduites, disconnectedPairs);
+    verifier(disconnectedResult && disconnectedResult->disconnectedComponents.size() == 2,
+             "groupes sans recouvrement : composantes distinctes signalées");
 
     // Réduction depuis un niveau de pyramide : même résultat que depuis la pleine résolution
     cv::Mat petite;
