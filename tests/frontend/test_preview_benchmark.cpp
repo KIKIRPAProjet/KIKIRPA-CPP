@@ -214,8 +214,11 @@ public:
     bool settle(int minimumReads = 1) {
         QElapsedTimer timeout;
         timeout.start();
+        // Un seul rendu par actualisation : le banc mesure l'invalidation du cache,
+        // sans remplacer une future terminée dont le signal attend encore dans Qt.
+        QApplication::sendPostedEvents(watcher);
+        paint();
         while (timeout.elapsed() < 5000) {
-            paint();
             QApplication::processEvents(QEventLoop::AllEvents, 10);
             if (!watcher->isRunning() && readCount >= minimumReads) {
                 // La future peut être finie alors que son finished est encore en file dans Qt.
