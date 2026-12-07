@@ -50,6 +50,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -103,6 +104,14 @@ QString pipelineConfigurationKey(const QString &script)
 {
     const nlohmann::json configuration = nlohmann::json::parse(script.toStdString());
     return QString::fromStdString(PipelineNs::buildPipeline(configuration).exportConfig().dump());
+}
+
+bool mosaicFileMatches(const QString &path, qint64 expectedSize, qint64 expectedModifiedMs)
+{
+    const QFileInfo fileInfo(path);
+    const QDateTime modified = fileInfo.lastModified();
+    return fileInfo.isFile() && expectedSize >= 0 && modified.isValid() &&
+           fileInfo.size() == expectedSize && modified.toMSecsSinceEpoch() == expectedModifiedMs;
 }
 
 using FrontendUtils::kModeExport;
@@ -465,6 +474,16 @@ void MainWindow::setupSavedResultsConnections()
         savedLoad = {};
         if (pipelineResultsStale)
             return;
+        if (success && !load.scriptJson.isEmpty()) {
+            try {
+                m_activePipelineConfigurationKey = pipelineConfigurationKey(load.scriptJson);
+            } catch (const std::exception &exception) {
+                m_activePipelineConfigurationKey.clear();
+                workspaceUI->appendLog(tr("Impossible d'identifier la configuration des résultats chargés : %1")
+                                           .arg(QString::fromUtf8(exception.what())),
+                                       QStringLiteral("warning"));
+            }
+        }
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
         auto *top = workspaceUI->topToolbars();
@@ -2219,6 +2238,7 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.pairs = m_pairs;
     snapshot.currentPairIndex = m_currentPairIndex;
     snapshot.mosaicFilePath = mosaicFilePath;
+    snapshot.activePipelineConfigurationKey = m_activePipelineConfigurationKey;
     snapshot.pipelineResultsStale = pipelineResultsStale;
     snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
     snapshot.appliedManualCorrections = appliedManualCorrections;
@@ -2227,6 +2247,14 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
         snapshot.resultTiles = canvasView->resultTiles();
         snapshot.cropState = canvasView->mosaicCropState();
         snapshot.originalMosaicPreview = canvasView->originalMosaicPreview();
+        snapshot.imageLayers = canvasView->imageLayers;
+        snapshot.imageLayerBounds = canvasView->imageLayerBounds;
+    }
+    const QFileInfo mosaicInfo(snapshot.mosaicFilePath);
+    const QDateTime mosaicModified = mosaicInfo.lastModified();
+    if (mosaicInfo.isFile() && mosaicModified.isValid()) {
+        snapshot.mosaicFileSize = mosaicInfo.size();
+        snapshot.mosaicFileModifiedMs = mosaicModified.toMSecsSinceEpoch();
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         snapshot.exportVisible = top->isExportVisible();
@@ -2255,12 +2283,16 @@ void MainWindow::restoreCurrentPipelineViewIfAvailable()
 void MainWindow::cacheCompletedPipelineView()
 {
     if (m_activePipelineConfigurationKey.isEmpty() || pipelineResultsStale || !hasFinalMosaic ||
-        mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile())
+        mosaicFilePath.isEmpty())
         return;
 
     const PipelineViewSnapshot snapshot = capturePipelineViewSnapshot();
-    const qsizetype imageBytes = snapshot.originalMosaicPreview.sizeInBytes() +
-                                 snapshot.cropState.mosaicPreview.sizeInBytes();
+    if (!mosaicFileMatches(snapshot.mosaicFilePath, snapshot.mosaicFileSize, snapshot.mosaicFileModifiedMs))
+        return;
+    qsizetype imageBytes = snapshot.originalMosaicPreview.sizeInBytes() +
+                           snapshot.cropState.mosaicPreview.sizeInBytes();
+    for (const ImageLayer &layer : snapshot.imageLayers)
+        imageBytes += layer.image.sizeInBytes();
     if (imageBytes <= 0 || imageBytes > kPipelineViewCacheBudgetBytes)
         return;
     const int cost = static_cast<int>(imageBytes);
@@ -2273,8 +2305,8 @@ void MainWindow::restoreCachedPipelineView(const QString &configurationKey)
     const PipelineViewSnapshot *cached = m_pipelineViewCache.object(configurationKey);
     if (!cached)
         return;
-    if (cached->originalMosaicPreview.isNull() || cached->mosaicFilePath.isEmpty() ||
-        !QFileInfo(cached->mosaicFilePath).isFile()) {
+    if (cached->originalMosaicPreview.isNull() ||
+        !mosaicFileMatches(cached->mosaicFilePath, cached->mosaicFileSize, cached->mosaicFileModifiedMs)) {
         m_pipelineViewCache.remove(configurationKey);
         return;
     }
@@ -2297,6 +2329,7 @@ void MainWindow::restoreCachedPipelineView(const QString &configurationKey)
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
     }
+    workspaceUI->setImageLayers(results.imageLayers, results.imageLayerBounds);
     if (auto *top = workspaceUI->topToolbars())
         top->setExportVisible(results.exportVisible);
     refreshPairViews();
@@ -2317,19 +2350,23 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     appliedManualCorrections = results.appliedManualCorrections;
     hasResultTiles = !results.resultTiles.isEmpty();
     hasSeamResults = !results.seams.isEmpty();
-    hasFinalMosaic = !results.originalMosaicPreview.isNull();
+    const bool mosaicIsCurrent =
+        mosaicFileMatches(results.mosaicFilePath, results.mosaicFileSize, results.mosaicFileModifiedMs);
+    hasFinalMosaic = mosaicIsCurrent && !results.originalMosaicPreview.isNull();
     pendingResumeScriptJson.clear();
     savedLoad.resume = false;
     continuingFromValidatedCheckpoint = false;
-    mosaicFilePath = results.mosaicFilePath;
+    mosaicFilePath = mosaicIsCurrent ? results.mosaicFilePath : QString();
+    m_activePipelineConfigurationKey = results.activePipelineConfigurationKey;
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
         canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
         canvasView->setMosaicFilePath(mosaicFilePath);
     }
+    workspaceUI->setImageLayers(results.imageLayers, results.imageLayerBounds);
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
-        top->setExportVisible(results.exportVisible);
+        top->setExportVisible(results.exportVisible && mosaicIsCurrent);
     }
     refreshPairViews();
     refreshProjectInfo();

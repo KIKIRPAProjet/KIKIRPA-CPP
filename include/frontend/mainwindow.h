@@ -120,7 +120,12 @@ private:
         QVector<ResultTile> resultTiles;
         ArtworkCanvas::MosaicCropState cropState;
         QImage originalMosaicPreview;
+        QVector<ImageLayer> imageLayers;
+        QRectF imageLayerBounds;
         QString mosaicFilePath;
+        qint64 mosaicFileSize = -1;
+        qint64 mosaicFileModifiedMs = -1;
+        QString activePipelineConfigurationKey;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
         bool resultsNeedRecalculation = false;
