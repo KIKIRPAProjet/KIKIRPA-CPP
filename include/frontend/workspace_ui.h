@@ -4,6 +4,7 @@
 #include "projectgrid.h"
 
 #include <QObject>
+#include <QString>
 #include <QVector>
 
 class QComboBox;
@@ -48,6 +49,7 @@ public:
     QTabWidget *rightTabs() const;
     LogPanel *logPanel() const { return m_logPanel; }
     RightPanel *rightPanel() const { return m_rightPanel; }
+    WorkspaceCenter *centerArea() const { return m_centerArea; }
     TopToolbars *topToolbars() const { return m_topToolbars; }
     LeftToolbar *leftToolbar() const { return m_leftToolbar; }
     WorkspaceStatusBar *workspaceStatusBar() const { return m_statusBar; }
@@ -59,7 +61,8 @@ public:
 
     QPushButton *cancelRunButton() const { return m_cancelRunButton; }
     void setCancelRunButton(QPushButton *button) { m_cancelRunButton = button; }
-    void appendLog(const QString &message);
+    // Transmet un message horodaté et son niveau de gravité ("info", "success", "warning", "error") au journal.
+    void appendLog(const QString &message, const QString &level = QStringLiteral("info"));
     void setActiveStep(int stepNumber);
 
 private:

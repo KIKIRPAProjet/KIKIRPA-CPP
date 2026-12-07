@@ -21,6 +21,7 @@ public:
 
     GridTab *gridTab() const { return m_gridTab; }
     AlignmentTab *alignmentTab() const { return m_alignmentTab; }
+    MasksTab *masksTab() const { return m_masksTab; }
     void showPairTab();
 
     void updateGridState(const ProjectGrid::State &gridState);

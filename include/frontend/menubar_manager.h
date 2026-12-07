@@ -3,6 +3,7 @@
 
 #include <QObject>
 
+class QAction;
 class QMenuBar;
 class QAction;
 
@@ -13,9 +14,11 @@ class MenuBarManager : public QObject
 public:
     explicit MenuBarManager(QObject *parent = nullptr);
 
-    void setupMenus(QMenuBar *menuBar);
+    void setupMenus(QMenuBar *menuBar, QAction *undoAction = nullptr, QAction *redoAction = nullptr);
     // Reflète les ouvertures automatiques et la réduction du journal dans le menu.
     void setLogVisible(bool visible);
+    // Synchronise la case du menu avec la visibilité des paramètres.
+    void setParametersState(bool available, bool visible);
 
 signals:
     void newProjectRequested();
@@ -37,4 +40,5 @@ signals:
 
 private:
     QAction *logAction = nullptr;
+    QAction* parametersAction = nullptr;
 };
