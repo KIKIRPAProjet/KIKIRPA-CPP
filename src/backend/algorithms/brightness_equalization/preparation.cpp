@@ -8,6 +8,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -32,8 +33,8 @@ namespace BrightnessEqualizationNs {
 
         cv::Mat sourceValidity(
             const cv::Mat& image,
-            const cv::Mat& luminance,
-            const Parameters& parameters) {
+            const Parameters& parameters,
+            const cv::Mat& luminance) {
             cv::Mat validMask =
                 (luminance > parameters.lowThreshold) &
                 (luminance < parameters.highThreshold);
@@ -161,7 +162,7 @@ namespace BrightnessEqualizationNs {
             const cv::Mat luminance =
                 computeLuminance(pixels, parameters.effectiveBitDepth);
             const cv::Mat sourceMask =
-                sourceValidity(pixels, luminance, parameters);
+                sourceValidity(pixels, parameters, luminance);
 
             cv::Mat horizontalLuminance;
             cv::resize(
@@ -233,7 +234,7 @@ namespace BrightnessEqualizationNs {
         result.luminance =
             computeLuminance(reducedImage, parameters.effectiveBitDepth);
         result.validMask =
-            sourceValidity(reducedImage, result.luminance, parameters);
+            sourceValidity(reducedImage, parameters, result.luminance);
 
         return finishReduction(result, parameters);
     }

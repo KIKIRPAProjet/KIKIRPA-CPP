@@ -101,8 +101,10 @@ Jeu genererJeu(int canaux, int graine) {
     const cv::Mat texture = textureGeneree(scene, graine);
     cv::RNG rng(graine + 100);
     Jeu jeu;
-    jeu.tuiles.reserve(LIGNES * COLONNES);
-    jeu.positions.reserve(LIGNES * COLONNES);
+    jeu.tuiles.reserve(
+        static_cast<std::size_t>(LIGNES) * static_cast<std::size_t>(COLONNES));
+    jeu.positions.reserve(
+        static_cast<std::size_t>(LIGNES) * static_cast<std::size_t>(COLONNES));
     jeu.voisins.reserve(
         LIGNES * (COLONNES - 1) + (LIGNES - 1) * COLONNES);
     for (int l = 0; l < LIGNES; ++l)
@@ -148,7 +150,8 @@ std::vector<double> gainsVrais() {
     double somme = 0;
     for (double g : GAINS) somme += std::log(g);
     std::vector<double> g;
-    g.reserve(LIGNES * COLONNES);
+    g.reserve(
+        static_cast<std::size_t>(LIGNES) * static_cast<std::size_t>(COLONNES));
     for (double x : GAINS) g.push_back(x / std::exp(somme / (LIGNES * COLONNES)));
     return g;
 }
@@ -167,7 +170,7 @@ void testerJeu(const std::string& nom, int canaux) {
         return;
     }
 
-    const EqualizationResult estimation = r.value();
+    const EqualizationResult& estimation = r.value();
     EXPECT_TRUE(estimation.disconnectedComponents.empty());
     std::cout << BrightnessEqualizationNs::OutputClass::buildReport(estimation);
 
@@ -315,7 +318,9 @@ TEST(BrightnessEqualization, ExclutLesSaturationsAvantReductionEtFloutage) {
         cv::Mat saturated = clean.clone();
 
         // En couleur, seul le rouge sature : la luminance reste sous le seuil.
-        saturated.ptr<std::uint16_t>(32)[32 * channelCount] = 4095;
+        const std::size_t channelOffset =
+            std::size_t{ 32 } * static_cast<std::size_t>(channelCount);
+        saturated.ptr<std::uint16_t>(32)[channelOffset] = 4095;
 
         const ReducedTile cleanTile =
             PreparationClass::reduceTile(clean, parameters);
@@ -377,8 +382,8 @@ TEST(BrightnessEqualization, EchantillonnageProcheDuCalculExhaustif) {
             FAIL() << exhaustiveEqualizer.getFailureReason();
         }
 
-        const EqualizationResult sampledResult = sampled.value();
-        const EqualizationResult exhaustiveResult = exhaustive.value();
+        const EqualizationResult& sampledResult = sampled.value();
+        const EqualizationResult& exhaustiveResult = exhaustive.value();
 
         // Empêche un test qui comparerait deux calculs tous deux exhaustifs.
         ASSERT_GT(
