@@ -137,7 +137,7 @@ namespace IONs {
             toff_t* subIfdOffsets = nullptr;
             if (TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets))
                 return 1 + static_cast<int>(subIfdCount);
-            return 1;
+            return static_cast<int>(TIFFNumberOfDirectories(tiffFile));
         }
 
         TIFF* openTiffForReading(const std::filesystem::path& tiffPath, std::string& errorMessage) {
@@ -173,9 +173,12 @@ namespace IONs {
 
             uint16_t subIfdCount = 0;
             toff_t* subIfdOffsets = nullptr;
-            if (!TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) ||
-                level > static_cast<int>(subIfdCount) ||
-                !TIFFSetSubDirectory(tiffFile, subIfdOffsets[level - 1])) {
+            const bool hasSubIfds = TIFFGetField(tiffFile, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) != 0;
+            const bool selected = hasSubIfds
+                ? level <= static_cast<int>(subIfdCount) &&
+                      TIFFSetSubDirectory(tiffFile, subIfdOffsets[level - 1]) != 0
+                : TIFFSetDirectory(tiffFile, static_cast<tdir_t>(level)) != 0;
+            if (!selected) {
                 errorMessage = "requested pyramid level does not exist";
                 return false;
             }
@@ -599,8 +602,14 @@ namespace IONs {
             TIFFClose(tiffFile);
             return false;
         }
-        for (uint16_t index = 0; hasSubIfds && index < subIfdCount; ++index) {
-            if (!selectLevel(tiffFile, static_cast<int>(index) + 1, errorMessage)) {
+        const int levelCount = hasSubIfds ? 1 + static_cast<int>(subIfdCount)
+                                          : static_cast<int>(TIFFNumberOfDirectories(tiffFile));
+        for (int index = 1; index < levelCount; ++index) {
+            const bool selected = hasSubIfds
+                ? TIFFSetSubDirectory(tiffFile, subIfdOffsets[index - 1]) != 0
+                : TIFFSetDirectory(tiffFile, static_cast<tdir_t>(index)) != 0;
+            if (!selected) {
+                errorMessage = "cannot select TIFF pyramid directory";
                 dimensions.clear();
                 TIFFClose(tiffFile);
                 return false;

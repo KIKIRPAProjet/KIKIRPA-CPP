@@ -96,8 +96,6 @@ namespace IONs {
             int columnCount = 0;   // nombre de blocs par ligne de la grille
             bool bigTiff = false;
             int subDirectoriesRemaining = 0;
-            // libtiff retains this buffer until the base directory is finalized, then fills the SubIFD offsets.
-            std::vector<toff_t> subIfdOffsets;
             std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
             cv::Mat tileBuffer;               // un bloc complet : libtiff n'écrit que des blocs entiers
             std::vector<bool> writtenBlocks;  // un indicateur par bloc de la grille, ligne par ligne
