@@ -354,6 +354,18 @@ namespace {
         EXPECT_NE(output.at<cv::Vec3w>(0, 0)[0] % 257, 0);
     }
 
+    TEST_F(FusionRegressionTestClass, AnRgbHeaderWithoutConversionTagsIsRejected) {
+        auto* profile = cmsCreateProfilePlaceholder(nullptr);
+        ASSERT_NE(profile, nullptr);
+        cmsSetDeviceClass(profile, cmsSigDisplayClass);
+        cmsSetColorSpace(profile, cmsSigRgbData);
+        cmsSetPCS(profile, cmsSigXYZData);
+        const auto bytes = profileBytes(profile);
+        ASSERT_FALSE(bytes.empty());
+        std::string error;
+        EXPECT_EQ(IONs::getIccChannelCount(bytes, error), 0);
+    }
+
     TEST_F(FusionRegressionTestClass, ArtworkMaskSurvivesCheckpointAndOldFilesRemainReadable) {
         DataNs::TileTerritory territory;
         unsigned char values[]{0, VALID_PIXEL, 0, VALID_PIXEL, 0, VALID_PIXEL};

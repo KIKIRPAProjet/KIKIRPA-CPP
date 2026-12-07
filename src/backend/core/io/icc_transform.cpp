@@ -44,7 +44,10 @@ namespace IONs {
 
     int getIccChannelCount(const std::vector<std::uint8_t>& bytes, std::string& errorMessage) {
         const auto profile = openProfile(bytes);
-        const int channels = profile ? channelCount(profile.get()) : 0;
+        const bool usable = profile &&
+            (cmsIsIntentSupported(profile.get(), INTENT_RELATIVE_COLORIMETRIC, LCMS_USED_AS_INPUT) ||
+             cmsIsIntentSupported(profile.get(), INTENT_PERCEPTUAL, LCMS_USED_AS_INPUT));
+        const int channels = usable ? channelCount(profile.get()) : 0;
         errorMessage = channels ? "" : "invalid or unsupported ICC profile (RGB or gray required)";
         return channels;
     }
