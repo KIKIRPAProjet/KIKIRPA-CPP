@@ -2,9 +2,11 @@
 #include "steps/overlap_estimation_step.h"
 
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/preparation.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/tile_pixel_reader.h"
 #include "steps/matching_step_utils.h"
 #include "steps/phase_correlation_step.h"
 
@@ -66,14 +68,46 @@ namespace StepsNs {
 
         // Une paire non mesurable ne fait pas échouer le step : sa raison est gardée, et la paire est simplement absente
         // du résultat.
-        PairResult estimatePair(const NeighbourPair& pair, float overlap, OverlapEstimationNs::OverlapEstimatorClass& estimator) {
-            const cv::Mat imageA = PhaseCorrelationStepClass::readPixels(*pair.tileA, 0);
-            const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*pair.tileB, 0);
-            if (imageA.empty() || imageB.empty())
-                throw std::runtime_error("overlap-estimation: cannot read tile image");
+        cv::Mat readBand(const DataNs::TileClass& tile, const cv::Rect& region) {
+            cv::Mat pixels;
+            if (tile.getTiff().empty()) {
+                // Les tuiles construites sans cache sont utilisées par les tests ; leur source n'est pas forcément
+                // lisible par régions, donc on garde le chemin de lecture existant pour ce cas.
+                const cv::Mat image = PhaseCorrelationStepClass::readPixels(tile, 0);
+                if (image.empty()) throw std::runtime_error("overlap-estimation: cannot read tile image");
+                pixels = image(region).clone();
+                return pixels;
+            }
+
+            std::string errorMessage;
+            const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
+            if (!reader.readRegion(0, region, pixels, errorMessage)) {
+                const cv::Mat image = PhaseCorrelationStepClass::readPixels(tile, 0);
+                if (image.empty())
+                    throw std::runtime_error("overlap-estimation: cannot read tile region: " + errorMessage);
+                pixels = image(region).clone();
+            }
+            return pixels;
+        }
+
+        PairResult estimatePair(const NeighbourPair& pair, float overlap,
+                                OverlapEstimationNs::OverlapEstimatorClass& estimator,
+                                const PhaseCorrelationNs::Parameters& parameters) {
+            const cv::Size tileSize(pair.tileA->getLevel(0).width, pair.tileA->getLevel(0).height);
+            const cv::Size tileBSize(pair.tileB->getLevel(0).width, pair.tileB->getLevel(0).height);
+            if (tileSize != tileBSize) throw std::runtime_error("overlap-estimation: neighboring tiles have different sizes");
+
+            const double margin =
+                PhaseCorrelationNs::PreparationClass::computeRailMargin(tileSize, pair.direction, parameters);
+            const PhaseCorrelationNs::NominalBandRects rectangles =
+                PhaseCorrelationNs::PreparationClass::nominalBandRects(pair.direction, tileSize, overlap, margin);
+            if (rectangles.readA.empty() || rectangles.readB.empty())
+                throw std::runtime_error("overlap-estimation: invalid nominal overlap bands");
+            const cv::Mat imageA = readBand(*pair.tileA, rectangles.readA);
+            const cv::Mat imageB = readBand(*pair.tileB, rectangles.readB);
 
             const DataNs::PairContext context{pair.direction, overlap, std::nullopt};
-            const auto estimate = estimator.estimate(imageA, imageB, context);
+            const auto estimate = estimator.estimateBands(imageA, imageB, context, tileSize, rectangles);
             if (!estimate) {
                 PairResult failure{std::nullopt, estimator.getFailureReason(), std::nullopt};
                 if (const auto& peak = estimator.getOutOfMarginPeak())
@@ -82,7 +116,7 @@ namespace StepsNs {
             }
 
             const auto commonAreas = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
-                imageA.size(), imageB.size(), estimate->translationBInA);
+                tileSize, tileSize, estimate->translationBInA);
             if (commonAreas.first.empty() || commonAreas.second.empty())
                 return {std::nullopt, "estimated tiles have no common area", std::nullopt};
 
@@ -99,6 +133,7 @@ namespace StepsNs {
         // sont estimées une seconde fois au recouvrement recalé. Le détail va dans result["overlapCalibration"].
         void retryWithCalibratedOverlaps(const std::vector<NeighbourPair>& pairs, const OverlapEstimationInput& input,
                                          OverlapEstimationNs::OverlapEstimatorClass& estimator,
+                                         const PhaseCorrelationNs::Parameters& parameters,
                                          std::vector<PairResult>& results, Json& result) {
             std::vector<OverlapObservation> observations;
             for (const PairResult& pairResult : results)
@@ -110,7 +145,7 @@ namespace StepsNs {
                 int recoveredCount = 0;
                 for (std::size_t index = 0; index < pairs.size(); ++index) {
                     if (pairs[index].direction != direction || results[index].estimate) continue;
-                    PairResult retry = estimatePair(pairs[index], static_cast<float>(*calibrated), estimator);
+                    PairResult retry = estimatePair(pairs[index], static_cast<float>(*calibrated), estimator, parameters);
                     if (retry.estimate) {
                         results[index] = std::move(retry);
                         ++recoveredCount;
@@ -178,8 +213,8 @@ namespace StepsNs {
         std::vector<PairResult> results;
         for (const NeighbourPair& pair : pairs)
             results.push_back(estimatePair(pair, overlapForDirection(pair.direction, input.overlap, input.verticalOverlap),
-                                           estimator));
-        if (input.overlapCalibration) retryWithCalibratedOverlaps(pairs, input, estimator, results, result);
+                                           estimator, parameters));
+        if (input.overlapCalibration) retryWithCalibratedOverlaps(pairs, input, estimator, parameters, results, result);
 
         for (std::size_t index = 0; index < pairs.size(); ++index) {
             if (results[index].estimate) {

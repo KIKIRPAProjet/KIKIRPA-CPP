@@ -30,12 +30,21 @@ namespace PhaseCorrelationNs {
                                               // (1 = au pixel, sans raffinement)
     };
 
-    // Paire de tuiles ramenée au cas « B en bas ou à droite de A ».
+    // Paire (ou régions de paire) ramenée au cas « B en bas ou à droite de A ».
     struct OrientedPair {
         cv::Mat imageA, imageB;               // en-têtes OpenCV : les pixels ne sont pas copiés
-        cv::Mat outsideMaskA, outsideMaskB;   // zones extérieures (masques 8 bits, 255 = hors de l'œuvre)
+        cv::Mat outsideMaskA, outsideMaskB;   // zones extérieures de la paire fournie (255 = hors de l'œuvre)
+        cv::Size tileSize;                    // taille des tuiles d'origine, même si imageA/B sont des régions
+        cv::Point originA, originB;            // origine de chaque région dans sa tuile d'origine
         DataNs::Direction direction;          // Bottom ou Right
         bool isSwapped;                       // true si A et B ont été échangées (B était en haut ou à gauche)
+    };
+
+    // Rectangles pleine tuile à lire et bandes nominales à corréler, plus le repère nominal de la translation.
+    struct NominalBandRects {
+        cv::Rect readA, readB;
+        cv::Rect stripA, stripB;
+        cv::Point origin;
     };
 
     // Bandes prêtes pour la corrélation globale : bandes de recouvrement nominal (première passe)

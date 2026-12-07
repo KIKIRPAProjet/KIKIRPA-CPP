@@ -19,10 +19,22 @@ namespace PhaseCorrelationNs {
             static void validateParameters(const Parameters& parameters);
 
             // Vérifie la paire, la ramène au cas « B en bas / à droite » (échange A et B si besoin)
-            // et calcule les zones extérieures. Vide si les tuiles sont vides, de tailles différentes,
+            // et calcule les zones extérieures de la paire fournie. Vide si les images sont vides, de tailles différentes,
             // ou si le recouvrement n'est pas dans ]0, 1].
             static std::optional<OrientedPair> orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                           const DataNs::PairContext& context);
+            // Même préparation pour deux régions lues dans des tuiles plus grandes.
+            static std::optional<OrientedPair> orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
+                                                          const DataNs::PairContext& context, cv::Size tileSize,
+                                                          cv::Point originA, cv::Point originB);
+
+            // Rectangles communs aux lectures partielles et à la découpe des bandes de corrélation.
+            static NominalBandRects nominalBandRects(DataNs::Direction direction, cv::Size tileSize,
+                                                      double overlapFraction, double margin);
+
+            // Marge de recherche en pixels, calculée comme pour extractNominalStrips().
+            static double computeRailMargin(cv::Size tileSize, DataNs::Direction direction,
+                                            const Parameters& parameters);
 
             // Translation (coin de B dans A) passée du repère des tuiles d'origine à celui de la paire orientée, ou
             // l'inverse : opposée si A et B ont été échangées, inchangée sinon.
@@ -32,6 +44,10 @@ namespace PhaseCorrelationNs {
             // les deux ont du contenu, avec la marge du rail. Vide si pas assez de contenu commun
             // (moins de parameters.minimumValidFraction pixels exploitables dans les deux bandes, ou zone trop petite).
             static std::optional<Strips> extractNominalStrips(const OrientedPair& pair, double overlapFraction,
+                                                              const Parameters& parameters);
+            // Variante pour des régions qui ne contiennent que les bandes nominales et leur marge de lecture.
+            static std::optional<Strips> extractNominalStrips(const OrientedPair& pair, cv::Rect rectangleA,
+                                                              cv::Rect rectangleB, cv::Point origin,
                                                               const Parameters& parameters);
 
             // Deuxième passe : zone commune réelle, B placée à `translation` (première passe, repère de la paire

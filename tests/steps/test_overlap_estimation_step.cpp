@@ -3,7 +3,10 @@
 // GoogleTest, ctest -L unit : sans DataStore, paramètres invalides, paires horizontale et verticale,
 // grille 2×2, paire sans recouvrement estimable.
 
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/preparation.h"
 #include "core/data/algorithm_types.h"
+#include "core/io/pyramidal_tiff_writer.h"
 #include "core/data/tile.h"
 #include "core/step/data_store.h"
 #include "steps/overlap_estimation_step.h"
@@ -23,6 +26,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -77,7 +81,10 @@ std::shared_ptr<DataNs::TileClass> saveTile(const Directory& dir, const cv::Mat&
     const auto file = dir.path / ("img_C" + std::to_string(cell.x) + "_R" + std::to_string(cell.y) + ".tif");
     const cv::Mat image = source(cv::Rect(cell.x * TILE_SHIFT, cell.y * TILE_SHIFT, TILE_WIDTH, TILE_WIDTH)).clone();
     require(cv::imwrite(file.string(), image), "write tile fixture");
-    return std::make_shared<DataNs::TileClass>(tileId, file, std::filesystem::path{}, image.cols, image.rows, image.type());
+    const auto pyramid = dir.path / ("cache_" + file.filename().string());
+    std::string errorMessage;
+    require(IONs::createPyramidalTiledTiff(image, pyramid, errorMessage), "write tile cache: " + errorMessage);
+    return std::make_shared<DataNs::TileClass>(tileId, file, pyramid, image.cols, image.rows, image.type());
 }
 
 StepsNs::OverlapEstimationInput defaultParameters() {
@@ -143,6 +150,16 @@ TEST(OverlapEstimationStepTest, ProducesOneEstimateForHorizontalPair) {
     // La translation estimée doit être cohérente avec TILE_SHIFT.
     EXPECT_NEAR(estimates[0].estimate.translationBInA.x,
                 static_cast<double>(TILE_SHIFT), static_cast<double>(TRANSLATION_TOLERANCE));
+    PhaseCorrelationNs::Parameters parameters;
+    parameters.automaticRailMarginFraction = StepsNs::OVERLAP_ESTIMATION_MARGIN_FRACTION;
+    OverlapEstimationNs::OverlapEstimatorClass fullTileEstimator(parameters);
+    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
+    const cv::Mat imageB = source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_WIDTH));
+    const auto fullTileEstimate = fullTileEstimator.estimate(
+        imageA, imageB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt});
+    ASSERT_TRUE(fullTileEstimate) << fullTileEstimator.getFailureReason();
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileEstimate->translationBInA.x, 0.1);
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileEstimate->translationBInA.y, 0.1);
     // Le step doit écrire la clé dans le DataStore.
     EXPECT_EQ(step.getResult().at("pairs").get<std::size_t>(), 1u);
     const auto& stored = data.get<DataNs::OverlapEstimates>("overlapEstimates");
@@ -170,6 +187,32 @@ TEST(OverlapEstimationStepTest, ProducesOneEstimateForVerticalPair) {
     EXPECT_EQ(estimates[0].direction, DataNs::Direction::Bottom);
     EXPECT_NEAR(estimates[0].estimate.translationBInA.y,
                 static_cast<double>(TILE_SHIFT), static_cast<double>(TRANSLATION_TOLERANCE));
+    PhaseCorrelationNs::Parameters parameters;
+    parameters.automaticRailMarginFraction = StepsNs::OVERLAP_ESTIMATION_MARGIN_FRACTION;
+    OverlapEstimationNs::OverlapEstimatorClass fullTileEstimator(parameters);
+    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
+    const cv::Mat imageB = source(cv::Rect(0, TILE_SHIFT, TILE_WIDTH, TILE_WIDTH));
+    const auto fullTileEstimate = fullTileEstimator.estimate(
+        imageA, imageB, {DataNs::Direction::Bottom, TEST_OVERLAP, std::nullopt});
+    ASSERT_TRUE(fullTileEstimate) << fullTileEstimator.getFailureReason();
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.x, fullTileEstimate->translationBInA.x, 0.1);
+    EXPECT_NEAR(estimates[0].estimate.translationBInA.y, fullTileEstimate->translationBInA.y, 0.1);
+}
+
+TEST(OverlapEstimationBandPreparationTest, IgnoresArtificialReadEdgesWhenMaskingOutsidePixels) {
+    const cv::Size tileSize(64, 64);
+    cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(100));
+    cv::Mat tileB(tileSize, CV_8UC1, cv::Scalar(100));
+    cv::rectangle(tileA, cv::Rect(16, 10, 1, 10), cv::Scalar(0), cv::FILLED);
+    cv::rectangle(tileA, cv::Rect(32, 50, 5, 14), cv::Scalar(0), cv::FILLED);
+
+    const auto pair = PhaseCorrelationNs::PreparationClass::orientPair(
+        tileA(cv::Rect(16, 0, 32, 64)), tileB(cv::Rect(0, 0, 32, 64)),
+        {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, tileSize, {16, 0}, {0, 0});
+
+    ASSERT_TRUE(pair);
+    EXPECT_EQ(pair->outsideMaskA.at<uchar>(10, 0), 0);
+    EXPECT_EQ(pair->outsideMaskA.at<uchar>(50, 16), 255);
 }
 
 // Grille 2×2 : quatre paires voisines (deux à droite, deux en dessous), toutes doivent être estimées.

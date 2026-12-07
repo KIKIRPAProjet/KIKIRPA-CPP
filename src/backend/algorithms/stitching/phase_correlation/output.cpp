@@ -119,11 +119,13 @@ namespace PhaseCorrelationNs {
     std::optional<OutOfMarginPeak> OutputClass::findOutOfMarginPeak(const Diagnostic& diagnostic, const OrientedPair& pair,
                                                                     const Strips& strips, const Parameters& parameters) {
         if (!diagnostic.isOutsideMargin || diagnostic.unconstrainedPeakRatio < parameters.minimumPeakRatio) return std::nullopt;
-        // Recouvrement réel : la bande nominale commence à `origin` ; le pic la décale de `alongShift`
+        // Recouvrement réel : la bande nominale commence à `origin` ; le pic la décale de `alongShift`.
         const bool isBottom = pair.direction == Direction::Bottom;
         const double alongShift = isBottom ? diagnostic.unconstrainedPeak.y : diagnostic.unconstrainedPeak.x;
-        const double tileLength = isBottom ? pair.imageA.rows : pair.imageA.cols;
-        const double stripStart = isBottom ? strips.origin.y : strips.origin.x;
+        const double tileLength = isBottom ? pair.tileSize.height : pair.tileSize.width;
+        const cv::Point2d originInTiles(strips.origin.x + pair.originA.x - pair.originB.x,
+                                        strips.origin.y + pair.originA.y - pair.originB.y);
+        const double stripStart = isBottom ? originInTiles.y : originInTiles.x;
         return OutOfMarginPeak{(tileLength - stripStart - alongShift) / tileLength, diagnostic.unconstrainedPeakRatio};
     }
 

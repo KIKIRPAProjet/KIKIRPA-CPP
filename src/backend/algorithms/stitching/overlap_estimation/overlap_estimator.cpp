@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace OverlapEstimationNs {
 
@@ -24,12 +25,14 @@ namespace OverlapEstimationNs {
                                             const PhaseCorrelationNs::Measurement& measurement) {
             // Paire orientée : B est en bas ou à droite, son coin est à (tuile − recouvrement) dans le sens du déplacement
             const bool isBottom = pair.direction == DataNs::Direction::Bottom;
-            const double tileLength = isBottom ? pair.imageA.rows : pair.imageA.cols;
-            const double startOfB = isBottom ? measurement.translationY : measurement.translationX;
+            const double tileLength = isBottom ? pair.tileSize.height : pair.tileSize.width;
+            const cv::Point2d translationInOrientedTiles(
+                measurement.translationX + pair.originA.x - pair.originB.x,
+                measurement.translationY + pair.originA.y - pair.originB.y);
+            const double startOfB = isBottom ? translationInOrientedTiles.y : translationInOrientedTiles.x;
 
             DataNs::OverlapEstimate overlapEstimate;
-            overlapEstimate.translationBInA = PreparationClass::orientTranslation(pair, {measurement.translationX,
-                                                                                         measurement.translationY});
+            overlapEstimate.translationBInA = PreparationClass::orientTranslation(pair, translationInOrientedTiles);
             overlapEstimate.overlapFraction = static_cast<float>((tileLength - startOfB) / tileLength);
             overlapEstimate.peakRatio = measurement.peakRatio;
             return overlapEstimate;
@@ -55,6 +58,42 @@ namespace OverlapEstimationNs {
             return std::nullopt;
         }
         const auto strips = PreparationClass::extractNominalStrips(*pair, context.overlapFraction, parameters);
+        if (!strips) {
+            failureReason = OutputClass::describeStripsFailure(context, parameters);
+            return std::nullopt;
+        }
+        const auto measurement = AlgorithmClass::measureGlobalTranslation(*strips, parameters);
+        if (!measurement) {
+            const auto diagnostic = AlgorithmClass::diagnoseGlobalTranslation(*strips, parameters);
+            failureReason = OutputClass::describeGlobalFailure(diagnostic, *pair, *strips, context, parameters);
+            outOfMarginPeak = OutputClass::findOutOfMarginPeak(diagnostic, *pair, *strips, parameters);
+            return std::nullopt;
+        }
+        return toTileFrame(*pair, *measurement);
+    }
+
+    std::optional<DataNs::OverlapEstimate> OverlapEstimatorClass::estimateBands(
+        const cv::Mat& bandA, const cv::Mat& bandB, const DataNs::PairContext& context, cv::Size tileSize,
+        const PhaseCorrelationNs::NominalBandRects& rectangles) {
+        failureReason.clear();
+        outOfMarginPeak.reset();
+
+        const auto pair = PreparationClass::orientPair(bandA, bandB, context, tileSize,
+                                                       rectangles.readA.tl(), rectangles.readB.tl());
+        if (!pair) {
+            failureReason = OutputClass::describePairFailure(bandA, bandB, context);
+            return std::nullopt;
+        }
+
+        cv::Rect stripA = rectangles.stripA - rectangles.readA.tl();
+        cv::Rect stripB = rectangles.stripB - rectangles.readB.tl();
+        cv::Point origin = stripA.tl() - stripB.tl();
+        if (pair->isSwapped) {
+            std::swap(stripA, stripB);
+            origin = -origin;
+        }
+
+        const auto strips = PreparationClass::extractNominalStrips(*pair, stripA, stripB, origin, parameters);
         if (!strips) {
             failureReason = OutputClass::describeStripsFailure(context, parameters);
             return std::nullopt;

@@ -54,35 +54,31 @@ namespace PhaseCorrelationNs {
             return {};
         }
 
-        // Écart maximal (px) entre la translation globale et le recouvrement nominal : parameters.railMargin si > 0,
-        // sinon parameters.automaticRailMarginFraction de la tuile dans le sens du déplacement, au moins
-        // MINIMUM_RAIL_MARGIN.
-        double computeRailMargin(const OrientedPair& pair, const Parameters& parameters) {
-            if (parameters.railMargin > 0) return parameters.railMargin;
-            // L'imprécision du rail grandit avec le pas, donc avec la taille de la tuile dans le sens du déplacement.
-            // 5 % par défaut, comme la chaîne Python de référence (Stitching_Python).
-            const int tileLength = pair.direction == Direction::Bottom ? pair.imageA.rows : pair.imageA.cols;
-            return std::max(parameters.automaticRailMarginFraction * tileLength, MINIMUM_RAIL_MARGIN);
-        }
-
-        // Masque des pixels à 0 (tous les canaux) reliés au bord de la tuile : la zone hors de l'œuvre.
-        cv::Mat computeOutsideMask(const cv::Mat& tile) {
+        // Masque des pixels à 0 (tous les canaux) reliés à un bord réel de la tuile : la zone hors de l'œuvre.
+        cv::Mat computeOutsideMask(const cv::Mat& tile, cv::Point origin, cv::Size tileSize) {
             // Un pixel noir à l'intérieur de la peinture (ombre bouchée à 0) qui ne touche pas le bord reste une donnée.
-            // Calculé sur la tuile entière : une zone extérieure peut entrer dans une bande par l'intérieur de la tuile.
-            // Limite : les quatre bords servent de départ, y compris ceux partagés avec une tuile voisine (voir la doc).
             cv::Mat emptyMask;
             cv::inRange(tile, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
             const int height = emptyMask.rows, width = emptyMask.cols;
 
-            // Remplissage (connexité 4) depuis chaque pixel vide du bord : les zones reliées au bord passent à 128
-            for (int column = 0; column < width; ++column)
-                for (int row : {0, height - 1})
-                    if (emptyMask.at<uchar>(row, column) == 255)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            for (int row = 0; row < height; ++row)
-                for (int column : {0, width - 1})
-                    if (emptyMask.at<uchar>(row, column) == 255)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
+            // Une lecture partielle peut commencer ou finir à l'intérieur de la tuile : ces bords de découpe ne
+            // doivent pas transformer en extérieur les pixels noirs de la peinture.
+            if (origin.y == 0)
+                for (int column = 0; column < width; ++column)
+                    if (emptyMask.at<uchar>(0, column) == 255)
+                        cv::floodFill(emptyMask, cv::Point(column, 0), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
+            if (origin.y + height == tileSize.height)
+                for (int column = 0; column < width; ++column)
+                    if (emptyMask.at<uchar>(height - 1, column) == 255)
+                        cv::floodFill(emptyMask, cv::Point(column, height - 1), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
+            if (origin.x == 0)
+                for (int row = 0; row < height; ++row)
+                    if (emptyMask.at<uchar>(row, 0) == 255)
+                        cv::floodFill(emptyMask, cv::Point(0, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
+            if (origin.x + width == tileSize.width)
+                for (int row = 0; row < height; ++row)
+                    if (emptyMask.at<uchar>(row, width - 1) == 255)
+                        cv::floodFill(emptyMask, cv::Point(width - 1, row), cv::Scalar(128), nullptr, cv::Scalar(), cv::Scalar(), 4);
             return emptyMask == 128;
         }
 
@@ -228,19 +224,82 @@ namespace PhaseCorrelationNs {
 
     std::optional<OrientedPair> PreparationClass::orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                              const DataNs::PairContext& context) {
-        if (imageA.empty() || imageB.empty() || imageA.size() != imageB.size()) return std::nullopt;
-        if (context.overlapFraction <= 0.f || context.overlapFraction > 1.f) return std::nullopt;
+        return orientPair(imageA, imageB, context, imageA.size(), cv::Point(), cv::Point());
+    }
+
+    std::optional<OrientedPair> PreparationClass::orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
+                                                             const DataNs::PairContext& context, cv::Size tileSize,
+                                                             cv::Point originA, cv::Point originB) {
+        if (imageA.empty() || imageB.empty() || imageA.size() != imageB.size() || tileSize.width <= 0 ||
+            tileSize.height <= 0 || context.overlapFraction <= 0.f || context.overlapFraction > 1.f)
+            return std::nullopt;
+        if (originA.x < 0 || originA.y < 0 || originB.x < 0 || originB.y < 0 ||
+            originA.x > tileSize.width || originA.y > tileSize.height ||
+            originB.x > tileSize.width || originB.y > tileSize.height ||
+            imageA.cols > tileSize.width - originA.x || imageA.rows > tileSize.height - originA.y ||
+            imageB.cols > tileSize.width - originB.x || imageB.rows > tileSize.height - originB.y)
+            return std::nullopt;
 
         // B en haut ou à gauche : on se ramène au cas bas / droite en échangeant A et B
         const bool isSwapped = context.direction == Direction::Top || context.direction == Direction::Left;
         OrientedPair pair;
         pair.imageA = isSwapped ? imageB : imageA;
         pair.imageB = isSwapped ? imageA : imageB;
-        pair.outsideMaskA = computeOutsideMask(pair.imageA);
-        pair.outsideMaskB = computeOutsideMask(pair.imageB);
+        pair.tileSize = tileSize;
+        pair.originA = isSwapped ? originB : originA;
+        pair.originB = isSwapped ? originA : originB;
+        pair.outsideMaskA = computeOutsideMask(pair.imageA, pair.originA, tileSize);
+        pair.outsideMaskB = computeOutsideMask(pair.imageB, pair.originB, tileSize);
         pair.direction = isSwapped ? oppositeDirection(context.direction) : context.direction;
         pair.isSwapped = isSwapped;
         return pair;
+    }
+
+    NominalBandRects PreparationClass::nominalBandRects(Direction direction, cv::Size tileSize,
+                                                         double overlapFraction, double margin) {
+        if (tileSize.width <= 0 || tileSize.height <= 0 || !std::isfinite(overlapFraction) ||
+            overlapFraction <= 0 || overlapFraction > 1 || !std::isfinite(margin) || margin < 0)
+            return {};
+
+        const cv::Rect stripA = stripRectangle(tileSize, direction, overlapFraction);
+        const cv::Rect stripB = stripRectangle(tileSize, oppositeDirection(direction), overlapFraction);
+        if (stripA.empty() || stripB.empty()) return {};
+
+        const int maximumMargin = std::max(tileSize.width, tileSize.height);
+        const int marginPixels = static_cast<int>(std::ceil(std::min(margin, static_cast<double>(maximumMargin))));
+        cv::Rect readA = stripA;
+        cv::Rect readB = stripB;
+        switch (direction) {
+            case Direction::Right:
+                readA.x = std::max(0, stripA.x - marginPixels);
+                readA.width = tileSize.width - readA.x;
+                readB.width = std::min(tileSize.width, stripB.width + marginPixels);
+                break;
+            case Direction::Left:
+                readA.width = std::min(tileSize.width, stripA.width + marginPixels);
+                readB.x = std::max(0, stripB.x - marginPixels);
+                readB.width = tileSize.width - readB.x;
+                break;
+            case Direction::Bottom:
+                readA.y = std::max(0, stripA.y - marginPixels);
+                readA.height = tileSize.height - readA.y;
+                readB.height = std::min(tileSize.height, stripB.height + marginPixels);
+                break;
+            case Direction::Top:
+                readA.height = std::min(tileSize.height, stripA.height + marginPixels);
+                readB.y = std::max(0, stripB.y - marginPixels);
+                readB.height = tileSize.height - readB.y;
+                break;
+        }
+
+        return {readA, readB, stripA, stripB, stripA.tl() - stripB.tl()};
+    }
+
+    double PreparationClass::computeRailMargin(cv::Size tileSize, Direction direction, const Parameters& parameters) {
+        if (parameters.railMargin > 0) return parameters.railMargin;
+        const int tileLength = direction == Direction::Bottom || direction == Direction::Top ? tileSize.height
+                                                                                              : tileSize.width;
+        return std::max(parameters.automaticRailMarginFraction * tileLength, MINIMUM_RAIL_MARGIN);
     }
 
     cv::Point2d PreparationClass::orientTranslation(const OrientedPair& pair, cv::Point2d translation) {
@@ -252,13 +311,19 @@ namespace PhaseCorrelationNs {
                                                                  const Parameters& parameters) {
         // On corrèle seulement les deux bandes censées se recouvrir (recouvrement nominal du rail),
         // pas les tuiles entières : ailleurs, le contenu est différent et brouillerait le pic.
-        const cv::Rect rectangleA = stripRectangle(pair.imageA.size(), pair.direction, overlapFraction);
-        const cv::Rect rectangleB = stripRectangle(pair.imageB.size(), oppositeDirection(pair.direction), overlapFraction);
-        const cv::Point2d origin = pair.direction == Direction::Bottom ? cv::Point2d(0, pair.imageA.rows - rectangleA.height)
-                                                                       : cv::Point2d(pair.imageA.cols - rectangleA.width, 0);
+        const double searchMargin = computeRailMargin(pair.tileSize, pair.direction, parameters);
+        const NominalBandRects rectangles = nominalBandRects(pair.direction, pair.tileSize, overlapFraction, searchMargin);
+        if (rectangles.stripA.empty() || rectangles.stripB.empty()) return std::nullopt;
         // Les bandes sont prises au recouvrement nominal : le décalage résiduel attendu est nul,
         // et la marge du rail le borne directement
-        return prepareStrips(pair, rectangleA, rectangleB, origin, computeRailMargin(pair, parameters), parameters);
+        return extractNominalStrips(pair, rectangles.stripA, rectangles.stripB, rectangles.origin, parameters);
+    }
+
+    std::optional<Strips> PreparationClass::extractNominalStrips(const OrientedPair& pair, cv::Rect rectangleA,
+                                                                 cv::Rect rectangleB, cv::Point origin,
+                                                                 const Parameters& parameters) {
+        return prepareStrips(pair, rectangleA, rectangleB, origin,
+                             computeRailMargin(pair.tileSize, pair.direction, parameters), parameters);
     }
 
     std::optional<Strips> PreparationClass::extractCommonArea(const OrientedPair& pair, cv::Point2d translation,

@@ -31,6 +31,11 @@ namespace OverlapEstimationNs {
             // (mêmes cas que PhaseCorrelationMatcherClass::match) : la raison est dans getFailureReason().
             std::optional<DataNs::OverlapEstimate> estimate(const cv::Mat& imageA, const cv::Mat& imageB,
                                                             const DataNs::PairContext& context);
+            // bandA/B correspondent à readA/B de rectangles ; leurs bandes nominales et origines les remettent dans
+            // le repère complet des tuiles.
+            std::optional<DataNs::OverlapEstimate> estimateBands(const cv::Mat& bandA, const cv::Mat& bandB,
+                                                                 const DataNs::PairContext& context, cv::Size tileSize,
+                                                                 const PhaseCorrelationNs::NominalBandRects& rectangles);
 
             // Pourquoi le dernier estimate() a échoué, avec la correction à apporter quand elle est connue. Vide sinon.
             const std::string& getFailureReason() const { return failureReason; }
