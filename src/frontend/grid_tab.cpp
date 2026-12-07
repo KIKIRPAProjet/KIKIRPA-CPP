@@ -29,10 +29,8 @@
 #include <QCheckBox>
 #include <QGroupBox>
 #include <QPushButton>
-#include <QProgressBar>
 #include <QFileInfo>
 #include <QSignalBlocker>
-#include <QTimer>
 
 namespace {
 constexpr int kMaxGridSize = 20;
@@ -64,8 +62,6 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     auto *gridLayout = new QVBoxLayout(m_gridTabPage);
     gridLayout->setContentsMargins(7, 8, 7, 8);
 
-    gridLayout->addWidget(createPyramidProgressPanel(m_gridTabPage));
-
     m_gridSummaryLabel = new QLabel;
     gridLayout->addWidget(m_gridSummaryLabel);
 
@@ -87,49 +83,6 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     setObjectName(QStringLiteral("gridTabScrollArea"));
 
     setupConnections();
-}
-
-QWidget *GridTab::createPyramidProgressPanel(QWidget *parent)
-{
-    m_pyramidProgressPanel = new QGroupBox(tr("Préparation des vignettes"), parent);
-    auto *layout = new QVBoxLayout(m_pyramidProgressPanel);
-
-    m_pyramidProgressLabel = new QLabel(m_pyramidProgressPanel);
-    m_pyramidProgressLabel->setWordWrap(true);
-    layout->addWidget(m_pyramidProgressLabel);
-
-    m_pyramidProgressBar = new QProgressBar(m_pyramidProgressPanel);
-    m_pyramidProgressBar->setRange(0, 100);
-    m_pyramidProgressBar->setTextVisible(false);
-    m_pyramidProgressBar->setAccessibleName(tr("Progression de la préparation des vignettes"));
-    layout->addWidget(m_pyramidProgressBar);
-
-    auto *description = FrontendUtils::mutedLabel(
-        tr("Les pyramides accélèrent l'affichage des TIFF haute résolution. "
-           "Pendant cette tâche, découvrez les réglages de la grille."),
-        m_pyramidProgressPanel);
-    description->setWordWrap(true);
-    layout->addWidget(description);
-
-    m_pyramidTipLabel = FrontendUtils::mutedLabel(QString(), m_pyramidProgressPanel);
-    m_pyramidTipLabel->setWordWrap(true);
-    layout->addWidget(m_pyramidTipLabel);
-
-    m_pyramidTips = QStringList{
-        tr("Disposition : choisissez le nombre de lignes et de colonnes qui correspond à vos tuiles."),
-        tr("Recouvrement : indique la part commune entre deux tuiles voisines."),
-        tr("Orientation : sélectionnez une tuile pour la pivoter ou la retourner."),
-        tr("Référence : importez une image assemblée pour comparer le placement d'une tuile."),
-        tr("Validation : vérifiez la grille avant de lancer le calcul."),
-        tr("Cache : les pyramides préparées pourront être réutilisées au prochain chargement.")
-    };
-
-    m_pyramidTipTimer = new QTimer(this);
-    m_pyramidTipTimer->setInterval(5000);
-    connect(m_pyramidTipTimer, &QTimer::timeout, this, &GridTab::showNextPyramidTip);
-
-    m_pyramidProgressPanel->hide();
-    return m_pyramidProgressPanel;
 }
 
 /**
@@ -483,18 +436,11 @@ void GridTab::setupConnections()
              {&PipelineRunnerClass::runStarted, &PipelineRunnerClass::runFinished,
               &PipelineRunnerClass::runCancelled})
             connect(m_mainWindow->pipelineRunner, signal, this, &GridTab::updateCacheButtonState);
-        connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-            m_pyramidTipTimer->stop();
-            m_pyramidProgressPanel->hide();
-        });
         connect(m_mainWindow->pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
                 [this](bool) { updateCacheButtonState(); });
     }
     // La préparation des pyramides en arrière-plan écrit dans le même dossier : le bouton suit son état aussi.
     connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updateCacheButtonState);
-    connect(m_projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &GridTab::updatePyramidGenerationState);
-    connect(m_projectGrid, &ProjectGrid::pyramidProgressChanged,
-            this, &GridTab::updatePyramidProgress);
 
     m_canvas->setGridCallbacks(
         [this](int cell) { m_projectGrid->setSelectedGridCell(cell); },
@@ -504,43 +450,6 @@ void GridTab::setupConnections()
         },
         [this](int) { if (m_addTileButton->isEnabled()) m_addTileButton->click(); },     // double-clic sur une case
         [this]() { if (m_removeTileButton->isEnabled()) m_removeTileButton->click(); }); // touche Suppr
-}
-
-void GridTab::updatePyramidProgress(const QString &message, int percentage)
-{
-    m_pyramidProgressLabel->setText(message);
-    m_pyramidProgressBar->setValue(percentage);
-    if (percentage >= 100) {
-        m_pyramidTipTimer->stop();
-        m_pyramidTipIndex = -1;
-        m_pyramidProgressPanel->hide();
-        return;
-    }
-
-    m_pyramidProgressPanel->show();
-    if (!m_pyramidTipTimer->isActive()) {
-        m_pyramidTipIndex = -1;
-        showNextPyramidTip();
-        m_pyramidTipTimer->start();
-    }
-}
-
-void GridTab::updatePyramidGenerationState()
-{
-    if (m_projectGrid->isGeneratingPyramids())
-        return;
-    m_pyramidTipTimer->stop();
-    m_pyramidTipIndex = -1;
-    m_pyramidProgressPanel->hide();
-}
-
-void GridTab::showNextPyramidTip()
-{
-    if (m_pyramidTips.isEmpty())
-        return;
-    const int tipCount = static_cast<int>(m_pyramidTips.size());
-    m_pyramidTipIndex = (m_pyramidTipIndex + 1) % tipCount;
-    m_pyramidTipLabel->setText(m_pyramidTips.at(m_pyramidTipIndex));
 }
 
 /**
