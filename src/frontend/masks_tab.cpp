@@ -50,6 +50,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     opacityForm->setVerticalSpacing(LAYER_FORM_VERTICAL_SPACING_PX);
     fusedMosaicCheck = new QCheckBox(tr("Afficher la mosaïque fusionnée"), imageLayerControls);
     fusedMosaicCheck->setObjectName(QStringLiteral("fusedMosaicCheck"));
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider = new QSlider(Qt::Horizontal, imageLayerControls);
     globalOpacitySlider->setObjectName(QStringLiteral("globalOpacitySlider"));
     globalOpacitySlider->setRange(0, MAX_OPACITY_PERCENT);
@@ -106,7 +107,7 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
     for (const ImageLayer &layer : layers)
         layerSelector->addItem(layer.name, layer.id);
 
-    fusedMosaicCheck->setChecked(false);
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider->setValue(MAX_OPACITY_PERCENT);
     layerSelector->setCurrentIndex(layers.isEmpty() ? -1 : 0);
     imageLayerControls->setEnabled(!layers.isEmpty());

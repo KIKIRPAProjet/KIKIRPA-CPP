@@ -123,13 +123,17 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
     m_compareReferenceButton->setEnabled(false);
     m_compareReferenceButton->setToolTip(tr("Importez d'abord une image de référence."));
     m_validateGridButton = FrontendUtils::makeButton(tr("Valider la grille"), m_gridTabPage, true);
+    m_importReferenceButton->setToolTip(tr("Charge une image assemblée pour vérifier le placement des tuiles."));
+    m_compareReferenceButton->setToolTip(
+        tr("Affiche côte à côte l'image de référence et la tuile sélectionnée."));
+    m_validateGridButton->setToolTip(
+        tr("Vérifie les tuiles et les paramètres, puis prépare la configuration du calcul."));
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
 
     m_emptyCellsLabel = new QLabel(m_gridTabPage);
     m_emptyCellsLabel->setWordWrap(true);
-    m_emptyCellsLabel->setStyleSheet(QStringLiteral("color:#e0a850;"));
     layout->addWidget(m_emptyCellsLabel);
     layout->addWidget(m_validateGridButton);
 }
@@ -140,6 +144,8 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 void GridTab::createCacheActions(QVBoxLayout *layout)
 {
     m_freeCacheButton = FrontendUtils::makeButton(tr("Libérer l'espace du cache"), m_gridTabPage);
+    m_freeCacheButton->setToolTip(
+        tr("Supprime les données calculées de ce projet. Les TIFF sources ne sont pas supprimés."));
     layout->addWidget(m_freeCacheButton);
 }
 
@@ -251,10 +257,12 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     m_gridRowsSpin = new QSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
+    m_gridRowsSpin->setToolTip(tr("Nombre de rangées dans la grille des tuiles."));
 
     m_gridColumnsSpin = new QSpinBox(container);
     m_gridColumnsSpin->setRange(1, kMaxGridSize);
     m_gridColumnsSpin->setValue(m_projectGrid->state().gridColumns);
+    m_gridColumnsSpin->setToolTip(tr("Nombre de colonnes dans la grille des tuiles."));
 
     dimensions->addRow(tr("Lignes"), m_gridRowsSpin);
     dimensions->addRow(tr("Colonnes"), m_gridColumnsSpin);
@@ -276,14 +284,17 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_horizontalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_horizontalOverlapSpin->setValue(m_projectGrid->state().horizontalOverlap);
+    m_horizontalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles côte à côte."));
 
     m_verticalOverlapSpin = new QSpinBox(captureGroup);
     m_verticalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_verticalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_verticalOverlapSpin->setValue(m_projectGrid->state().verticalOverlap);
+    m_verticalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles superposées verticalement."));
 
     m_linkedOverlapCheck = new QCheckBox(tr("Lier les deux valeurs"), captureGroup);
     m_linkedOverlapCheck->setChecked(m_projectGrid->state().overlapsLinked);
+    m_linkedOverlapCheck->setToolTip(tr("Garde le même pourcentage de recouvrement horizontal et vertical."));
 
     captureForm->addRow(tr("Recouvrement horizontal"), m_horizontalOverlapSpin);
     captureForm->addRow(tr("Recouvrement vertical"), m_verticalOverlapSpin);
@@ -293,6 +304,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *advancedToggle = new QPushButton(tr("Afficher les paramètres avancés"), captureGroup);
     advancedToggle->setCheckable(true);
     advancedToggle->setFlat(true);
+    advancedToggle->setToolTip(tr("Affiche la marge autorisée autour du recouvrement prévu."));
     advancedToggle->setStyleSheet(QStringLiteral("text-align:left; border:0; background:transparent; color:#9bb6d0; padding:2px 0;"));
     groupLayout->addWidget(advancedToggle);
 
@@ -306,12 +318,14 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
+    m_automaticUncertaintyCheck->setToolTip(tr("Laisse chaque étape calculer automatiquement sa marge d'incertitude."));
 
     m_uncertaintySpin = new QDoubleSpinBox(advancedWidget);
     m_uncertaintySpin->setRange(0.0, kMaxUncertainty);
     m_uncertaintySpin->setDecimals(kUncertaintyDecimals);
     m_uncertaintySpin->setSuffix(tr(" px"));
     m_uncertaintySpin->setEnabled(!m_projectGrid->state().automaticUncertainty);
+    m_uncertaintySpin->setToolTip(tr("Écart maximal autorisé autour de la position attendue, en pixels."));
 
     advancedLayout->addWidget(new QLabel(tr("Marge d'incertitude"), advancedWidget));
     advancedLayout->addWidget(m_uncertaintySpin);
