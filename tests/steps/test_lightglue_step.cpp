@@ -1,6 +1,7 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/match_refinement.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/data_store.h"
 #include "steps/lightglue_step.h"
@@ -17,6 +18,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -60,6 +62,10 @@ constexpr double FRACTIONAL_COUNT = 2.5;
 constexpr double NOMINAL_OVERLAP = 0.2;
 constexpr double ALTERNATE_OVERLAP = 0.3;
 constexpr double INVALID_OVERLAP_MAGNITUDE = 0.1;
+constexpr int LIGHTGLUE_PARAMETER_COUNT = 6;
+constexpr float ALTERNATE_MIN_CONFIDENCE = 0.65f;
+constexpr double INVALID_HIGH_CONFIDENCE = 1.1;
+constexpr double INVALID_LOW_CONFIDENCE = -0.1;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -100,6 +106,7 @@ struct State {
     int calls = 0, creations = 0;
     Mode mode = Mode::Valid;
     float score = LOW_CONFIDENCE;
+    float lastMinConfidence = -1.f;
 };
 class TestMatcherClass : public StitchingNs::FeatureMatcherClass {
     std::shared_ptr<State> state;
@@ -129,6 +136,8 @@ public:
 StepsNs::LightGlueStepClass::MatcherFactory factory(const std::shared_ptr<State>& state) {
     return [state](const Json& params) {
         require(params.at("model_path").is_string(), "adapter to matcher model_path");
+        require(params.at("min_confidence").is_number(), "adapter to matcher min_confidence");
+        state->lastMinConfidence = params.at("min_confidence").get<float>();
         ++state->creations;
         return std::make_unique<TestMatcherClass>(state);
     };
@@ -167,8 +176,13 @@ void cropsAndCoordinates(Fixtures& fixtures) {
         checkCoordinates(pairs);
         checkOutput(step, data);
         require(step.execute() && state->creations == 1, "reuse model session");
+        require(std::abs(state->lastMinConfidence - StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE) < 1e-6f,
+                "default minConfidence forwarded");
         step.importConfig({{"parameters", {{{"name", "modelPath"}, {"valueType", "string"}, {"value", "other.onnx"}}}}});
         require(step.execute() && state->creations == 2, "reload changed model");
+        step.importConfig({{"parameters", {{{"name", "minConfidence"}, {"valueType", "float"}, {"value", ALTERNATE_MIN_CONFIDENCE}}}}});
+        require(step.execute() && state->creations == 3, "reload changed minConfidence");
+        require(std::abs(state->lastMinConfidence - ALTERNATE_MIN_CONFIDENCE) < 1e-6f, "updated minConfidence forwarded");
     }
 }
 void checkMatcherFailures(StepsNs::LightGlueStepClass& step, const std::shared_ptr<State>& state,
@@ -234,6 +248,11 @@ void checkInvalidDomain(Fixtures& fixtures) {
         tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", overlap}}}}});
         require(!tested.execute() && tested.getResult().contains("error"), "domain validation");
     }
+    tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", NOMINAL_OVERLAP}}}}});
+    for (double confidence : {INVALID_LOW_CONFIDENCE, INVALID_HIGH_CONFIDENCE}) {
+        tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "minConfidence"}, {"value", confidence}}}}});
+        require(!tested.execute() && tested.getResult().contains("error"), "minConfidence domain validation");
+    }
     StepsNs::LightGlueStepClass invalid({"fixture.onnx", 0}, factory(state));
     invalid.setDataStore(data);
     require(!invalid.execute() && state->creations == 0, "constructor domain validation before loading model");
@@ -248,7 +267,7 @@ void configurationAndRegistry(Fixtures& fixtures) {
     Json script = {{"pipeline", {{"steps", Json::array({Json{{"name", "import"}}, Json{{"name", "lightglue"},
         {"parameters", {{{"valueType", "string"}, {"name", "modelPath"}, {"value", "fixture.onnx"}}}}}})}}}};
     const auto pipeline = PipelineNs::buildPipeline(script);
-    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == 5,
+    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == LIGHTGLUE_PARAMETER_COUNT,
             "JSON builds import -> lightglue and preserves defaults");
     const auto reject = [&](const Json& cfg) {
         bool rejected = false;
@@ -278,4 +297,38 @@ TEST(LightGlueStepTest, ModelLoadFailureClearsPreviousResults) {
     EXPECT_TRUE(step.getResult().contains("error"));
     EXPECT_TRUE(step.getOutput().value.empty());
     EXPECT_TRUE(data.get<std::vector<DataNs::PairMatches>>("matches").empty());
+}
+
+TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
+    constexpr int TRUE_DX = 42;
+    constexpr int TRUE_DY = 7;
+    constexpr double SIMULATED_SCALE = 2.5;
+    constexpr float COARSE_ERROR_X = 2.f;
+    constexpr float COARSE_ERROR_Y = -2.f;
+    constexpr float HALF_PIXEL_TOLERANCE = 0.5f;
+    constexpr int ROW_START = 60;
+    constexpr int ROW_END = 220;
+    constexpr int ROW_STEP = 40;
+    constexpr int COL_START = 90;
+    constexpr int COL_END = 310;
+    constexpr int COL_STEP = 55;
+    constexpr float MATCH_CONFIDENCE = 0.95f;
+
+    Fixtures fixtures;
+    const cv::Mat stripA = fixtures.source(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).clone();
+    const cv::Mat stripB = fixtures.source(cv::Rect(TRUE_DX, TRUE_DY, TILE_WIDTH, TILE_HEIGHT)).clone();
+
+    DataNs::Matches matches;
+    for (int row = ROW_START; row <= ROW_END; row += ROW_STEP) {
+        for (int col = COL_START; col <= COL_END; col += COL_STEP) {
+            matches.pointsInA.emplace_back(static_cast<float>(col), static_cast<float>(row));
+            matches.pointsInB.emplace_back(static_cast<float>(col - TRUE_DX) + COARSE_ERROR_X,
+                                           static_cast<float>(row - TRUE_DY) + COARSE_ERROR_Y);
+            matches.confidenceScores.push_back(MATCH_CONFIDENCE);
+        }
+    }
+
+    StitchingNs::refineMatchesAtFullResolution(stripA, stripB, matches, SIMULATED_SCALE);
+    EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), HALF_PIXEL_TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), HALF_PIXEL_TOLERANCE);
 }

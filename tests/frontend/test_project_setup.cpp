@@ -303,6 +303,8 @@ TEST_F(ProjectSetupTestClass, LightGlueGetsVote2DAndTheBuildModel) {
                                           "intensity-correction", "graphcut", "fusion", "export"};
   EXPECT_EQ(stepNames(script), expected);
   EXPECT_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "modelPath"), FrontendNs::LIGHTGLUE_MODEL_PATH);
+  EXPECT_DOUBLE_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "minConfidence"),
+                   FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE);
 }
 
 // Corrections manuelles (onglet Paire) : manual-matches est ajouté après l'appariement, avant le positionnement, avec
@@ -346,6 +348,23 @@ TEST_F(ProjectSetupTestClass, LightGlueUsesTheModelPathOfTheSetup) {
   const fs::path written(parameterValue(script.at("pipeline").at("steps").at(2), "modelPath").get<std::string>());
   EXPECT_TRUE(written.is_absolute());
   EXPECT_EQ(written, setup.lightGlueModelPath);
+}
+
+TEST_F(ProjectSetupTestClass, LightGlueMinConfidenceIsForwardedAndValidated) {
+  FrontendNs::ProjectSetup setup = model.getSetup();
+  setup.pipelineChoices.matchingStep = "lightglue";
+  setup.pipelineChoices.lightGlueMinConfidence = 0.75;
+  model.setSetup(setup);
+
+  const FrontendNs::Json script = model.createBackendScript();
+  EXPECT_DOUBLE_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "minConfidence"), 0.75);
+
+  setup.pipelineChoices.lightGlueMinConfidence = 1.5;
+  model.setSetup(setup);
+  EXPECT_FALSE(model.validate().empty());
+
+  const FrontendNs::PipelineChoices cleaned = FrontendNs::validatedChoices(setup.pipelineChoices);
+  EXPECT_DOUBLE_EQ(cleaned.lightGlueMinConfidence, FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE);
 }
 
 // Une méthode inconnue lue dans un projet reprend sa valeur par défaut ; les méthodes connues sont gardées.

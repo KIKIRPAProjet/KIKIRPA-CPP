@@ -11,7 +11,9 @@ namespace SiftNs {
 
     using Json = nlohmann::json;
 
-    // Appariement par SIFT (OpenCV) + filtre de Lowe, sur des bandes de recouvrement déjà découpées.
+    // Appariement par SIFT (OpenCV) avec répartition sur grille 4×4, normalisation robuste par percentiles,
+    // CLAHE 8 bits, filtre de Lowe et vérification croisée bidirectionnelle, sur des bandes de recouvrement
+    // déjà découpées.
     //
     // Réglages, lus dans le JSON du constructeur (valeur par défaut si absent) :
     //   max_features (500), lowe_ratio (0.75), contrast_threshold (0.01), clahe_clip_limit (2.0 ; 0 = sans CLAHE).

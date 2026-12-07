@@ -1,3 +1,7 @@
+#include "algorithms/stitching/match_refinement.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/robust_normalization.h"
+#include "algorithms/stitching/sift/sift_matcher.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/data_store.h"
 #include "steps/sift_step.h"
@@ -7,6 +11,7 @@
 #include "steps/import_step.h"
 #include "core/pipeline/pipeline.h"
 #include "core/data/tile.h"
+#include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -15,9 +20,12 @@
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -298,4 +306,204 @@ TEST(SiftStepTest, JsonRegistryAndRoundTrip) {
     EXPECT_NE(dynamic_cast<StepsNs::SiftStepClass*>(pipeline.getSteps()[1].get()), nullptr);
     EXPECT_EQ(pipeline.getSteps()[1]->getConfigJson()["parameters"].size(), PARAMETER_COUNT);
     EXPECT_EQ(PipelineNs::buildPipeline(pipeline.exportConfig()).exportConfig(), pipeline.exportConfig());
+}
+
+TEST(SiftStepTest, RobustNormalizationIgnoresHotPixelAndBlackBorder) {
+    constexpr int IMAGE_SIDE = 256;
+    constexpr int BORDER_WIDTH = 24;
+    constexpr int ARTWORK_LOW = 2000;
+    constexpr int ARTWORK_HIGH = 6000;
+    constexpr int HOT_PIXEL_VALUE = 65535;
+    constexpr int INTERIOR_SHADOW_POS = 128;
+    constexpr int MIN_DYNAMIC_RANGE = 200;
+    constexpr uchar MASK_ACTIVE = 255;
+
+    cv::Mat image(IMAGE_SIDE, IMAGE_SIDE, CV_16UC1, cv::Scalar(0));
+    cv::RNG random(TEXTURE_SEED);
+    cv::Mat interior = image(cv::Rect(BORDER_WIDTH, BORDER_WIDTH,
+                                      IMAGE_SIDE - 2 * BORDER_WIDTH, IMAGE_SIDE - 2 * BORDER_WIDTH));
+    random.fill(interior, cv::RNG::UNIFORM, ARTWORK_LOW, ARTWORK_HIGH);
+    image.at<std::uint16_t>(INTERIOR_SHADOW_POS, INTERIOR_SHADOW_POS) = 0;   // ombre interne : reste masquée à 255
+    image.at<std::uint16_t>(BORDER_WIDTH + 4, BORDER_WIDTH + 4) = HOT_PIXEL_VALUE;
+
+    const cv::Mat mask = StitchingNs::computeArtworkMask(image);
+    EXPECT_EQ(mask.at<uchar>(0, 0), 0);
+    EXPECT_EQ(mask.at<uchar>(INTERIOR_SHADOW_POS, INTERIOR_SHADOW_POS), MASK_ACTIVE);
+
+    const cv::Mat normalized = StitchingNs::robustTo8Bit(image, mask);
+    ASSERT_EQ(normalized.type(), CV_8UC1);
+    double minVal = 0.0;
+    double maxVal = 0.0;
+    cv::minMaxLoc(normalized, &minVal, &maxVal, nullptr, nullptr, mask);
+    EXPECT_GE(maxVal - minVal, MIN_DYNAMIC_RANGE);
+}
+
+TEST(SiftStepTest, HotPixelPreservesSiftMatches) {
+    constexpr int ARTWORK_LOW = 2000;
+    constexpr int ARTWORK_HIGH = 6000;
+    constexpr int HOT_PIXEL_VALUE = 65535;
+    constexpr int HOT_PIXEL_MARGIN = 10;
+    constexpr std::size_t MIN_HOT_PIXEL_MATCHES = 20;
+    constexpr double CLAHE_LIMIT = 2.0;
+
+    cv::Mat source(TEXTURE_SIZE, TEXTURE_SIZE, CV_16UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(source, cv::RNG::UNIFORM, ARTWORK_LOW, ARTWORK_HIGH);
+    cv::GaussianBlur(source, source, cv::Size(3, 3), TEXTURE_SIGMA);
+
+    cv::Mat stripA = source(cv::Rect(TILE_SHIFT, 0, TILE_SHIFT, TILE_WIDTH)).clone();
+    cv::Mat stripB = source(cv::Rect(TILE_SHIFT, 0, TILE_SHIFT, TILE_WIDTH)).clone();
+    stripA.at<std::uint16_t>(HOT_PIXEL_MARGIN, HOT_PIXEL_MARGIN) = HOT_PIXEL_VALUE;
+    stripB.at<std::uint16_t>(TILE_WIDTH - HOT_PIXEL_MARGIN, TILE_SHIFT - HOT_PIXEL_MARGIN) = HOT_PIXEL_VALUE;
+
+    SiftNs::SiftMatcherClass matcher(Json{{"max_features", MAXIMUM_FEATURES}, {"clahe_clip_limit", CLAHE_LIMIT}});
+    DataNs::Matches matches;
+    ASSERT_TRUE(matcher.match(stripA, stripB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, matches));
+    EXPECT_GE(matches.pointsInA.size(), MIN_HOT_PIXEL_MATCHES);
+    EXPECT_LT(std::abs(matches.translationX), TRANSLATION_TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY), TRANSLATION_TOLERANCE);
+}
+
+TEST(SiftStepTest, RepeatedPatternHasNoManyToOneMatches) {
+    constexpr int MOTIF_SIZE = 48;
+    constexpr int REPEAT_COUNT = 6;
+    constexpr int PATTERN_SIDE = MOTIF_SIZE * REPEAT_COUNT;
+    constexpr int PERTURB_AMPLITUDE = 5;
+    constexpr float QUANTIZE_SCALE = 100.f;
+
+    cv::Mat motif(MOTIF_SIZE, MOTIF_SIZE, CV_8UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(motif, cv::RNG::UNIFORM, TEXTURE_MINIMUM, TEXTURE_MAXIMUM);
+    cv::GaussianBlur(motif, motif, cv::Size(3, 3), TEXTURE_SIGMA);
+
+    cv::Mat repeatedA;
+    cv::repeat(motif, REPEAT_COUNT, REPEAT_COUNT, repeatedA);
+    cv::Mat noise(PATTERN_SIDE, PATTERN_SIDE, CV_8SC1);
+    random.fill(noise, cv::RNG::UNIFORM, -PERTURB_AMPLITUDE, PERTURB_AMPLITUDE);
+    cv::Mat repeatedB;
+    cv::add(repeatedA, noise, repeatedB, cv::noArray(), CV_8UC1);
+
+    SiftNs::SiftMatcherClass matcher(Json{{"max_features", MAXIMUM_FEATURES}, {"clahe_clip_limit", 0.0}});
+    DataNs::Matches matches;
+    matcher.match(repeatedA, repeatedB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, matches);
+
+    auto quantize = [QUANTIZE_SCALE](const cv::Point2f& point) {
+        return std::pair<int, int>{static_cast<int>(std::lround(point.x * QUANTIZE_SCALE)),
+                                   static_cast<int>(std::lround(point.y * QUANTIZE_SCALE))};
+    };
+    std::set<std::pair<int, int>> uniqueInA;
+    std::set<std::pair<int, int>> uniqueInB;
+    for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
+        EXPECT_TRUE(uniqueInA.insert(quantize(matches.pointsInA[index])).second);
+        EXPECT_TRUE(uniqueInB.insert(quantize(matches.pointsInB[index])).second);
+    }
+}
+
+TEST(SiftStepTest, GridDistributionPreventsCornerConcentration) {
+    constexpr int CORNER_SIDE = 96;
+    constexpr int GRID_DIVISIONS = 4;
+    constexpr int BUDGET = 160;
+    constexpr int LOW_MIN = 110;
+    constexpr int LOW_MAX = 145;
+    constexpr int HIGH_MAX = 255;
+    constexpr int MIN_POPULATED_CELLS = 8;
+
+    cv::Mat image(TILE_WIDTH, TILE_WIDTH, CV_8UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(image, cv::RNG::UNIFORM, LOW_MIN, LOW_MAX);
+    cv::GaussianBlur(image, image, cv::Size(3, 3), TEXTURE_SIGMA);
+    cv::Mat corner = image(cv::Rect(0, 0, CORNER_SIDE, CORNER_SIDE));
+    random.fill(corner, cv::RNG::UNIFORM, 0, HIGH_MAX);
+
+    SiftNs::SiftMatcherClass matcher(Json{{"max_features", BUDGET}, {"clahe_clip_limit", 0.0}});
+    DataNs::Matches matches;
+    ASSERT_TRUE(matcher.match(image, image, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, matches));
+
+    std::set<int> populatedCells;
+    for (const auto& point : matches.pointsInA) {
+        const int col = std::clamp(static_cast<int>(point.x * GRID_DIVISIONS / TILE_WIDTH), 0, GRID_DIVISIONS - 1);
+        const int row = std::clamp(static_cast<int>(point.y * GRID_DIVISIONS / TILE_WIDTH), 0, GRID_DIVISIONS - 1);
+        populatedCells.insert(row * GRID_DIVISIONS + col);
+    }
+    EXPECT_GE(static_cast<int>(populatedCells.size()), MIN_POPULATED_CELLS);
+}
+
+TEST(SiftStepTest, LocalRefinementRecoversFullResSubpixelShift) {
+    constexpr int TRUE_DX = 100;
+    constexpr int TRUE_DY = 5;
+    constexpr int SEARCH_RADIUS = 8;
+    constexpr int ROW_START = 80;
+    constexpr int ROW_END = 280;
+    constexpr int ROW_STEP = 50;
+    constexpr int COL_START = 160;
+    constexpr int COL_END = 300;
+    constexpr int COL_STEP = 70;
+    constexpr float INITIAL_ERROR_X = 3.f;
+    constexpr float INITIAL_ERROR_Y = -4.f;
+    constexpr float SAMPLE_CONFIDENCE = 0.9f;
+    constexpr float REFINED_TOLERANCE = 0.25f;
+
+    const cv::Mat source = texture(CV_16U, false);
+    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)).clone();
+    const cv::Mat imageB = source(cv::Rect(TRUE_DX, TRUE_DY, TILE_WIDTH, TILE_WIDTH)).clone();
+
+    DataNs::Matches matches;
+    for (int row = ROW_START; row <= ROW_END; row += ROW_STEP) {
+        for (int col = COL_START; col <= COL_END; col += COL_STEP) {
+            matches.pointsInA.emplace_back(static_cast<float>(col), static_cast<float>(row));
+            matches.pointsInB.emplace_back(static_cast<float>(col - TRUE_DX) + INITIAL_ERROR_X,
+                                           static_cast<float>(row - TRUE_DY) + INITIAL_ERROR_Y);
+            matches.confidenceScores.push_back(SAMPLE_CONFIDENCE);
+        }
+    }
+
+    StitchingNs::refineMatchesInRegions({imageA, {0, 0}}, {imageB, {0, 0}}, SEARCH_RADIUS, matches);
+    EXPECT_NEAR(matches.translationX, static_cast<float>(TRUE_DX), REFINED_TOLERANCE);
+    EXPECT_NEAR(matches.translationY, static_cast<float>(TRUE_DY), REFINED_TOLERANCE);
+}
+
+TEST(SiftStepTest, PyramidDetectionAndFullResRefinement) {
+    constexpr int LARGE_TILE_SIDE = 1280;
+    constexpr int SHIFT_X = 637;   // non multiple de 4 : teste la précision pleine résolution après niveau 2
+    constexpr int SHIFT_Y = 3;
+    constexpr int BLUR_KERNEL = 5;
+    constexpr double LARGE_SIGMA = 1.2;
+    constexpr double PEAK_RATIO = 10.0;
+    constexpr float STRICT_TOLERANCE = 1.0f;
+
+    cv::Mat source(LARGE_TILE_SIDE + SHIFT_Y, LARGE_TILE_SIDE + SHIFT_X, CV_8UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(source, cv::RNG::UNIFORM, TEXTURE_MINIMUM, TEXTURE_MAXIMUM);
+    cv::GaussianBlur(source, source, cv::Size(BLUR_KERNEL, BLUR_KERNEL), LARGE_SIGMA);
+
+    Directory dir;
+    const auto pathA = dir.path / "img_C0_R0.tif";
+    const auto pathB = dir.path / "img_C1_R0.tif";
+    const cv::Mat pixelsA = source(cv::Rect(0, 0, LARGE_TILE_SIDE, LARGE_TILE_SIDE)).clone();
+    const cv::Mat pixelsB = source(cv::Rect(SHIFT_X, SHIFT_Y, LARGE_TILE_SIDE, LARGE_TILE_SIDE)).clone();
+    require(cv::imwrite(pathA.string(), pixelsA) && cv::imwrite(pathB.string(), pixelsB), "write large fixtures");
+
+    auto tileA = std::make_shared<DataNs::TileClass>(TILE_ID_A, pathA, std::filesystem::path{},
+                                                     LARGE_TILE_SIDE, LARGE_TILE_SIDE, pixelsA.type());
+    auto tileB = std::make_shared<DataNs::TileClass>(TILE_ID_B, pathB, std::filesystem::path{},
+                                                     LARGE_TILE_SIDE, LARGE_TILE_SIDE, pixelsB.type());
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+
+    const cv::Point2d approxTranslation(SHIFT_X + 1.0, SHIFT_Y - 1.0);
+    const auto commonAreas = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+        pixelsA.size(), pixelsB.size(), approxTranslation);
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    data.replace("overlapEstimates", DataNs::OverlapEstimates{{
+        TILE_ID_A, TILE_ID_B, DataNs::Direction::Right,
+        {approxTranslation, TEST_OVERLAP, PEAK_RATIO}, commonAreas.first, commonAreas.second
+    }});
+
+    StepsNs::SiftStepClass step(parameters());
+    step.setDataStore(data);
+    runStep(step, "pyramid level 2 + local refinement");
+    const auto& pairs = data.get<std::vector<DataNs::PairMatches>>("matches");
+    ASSERT_EQ(pairs.size(), 1U);
+    EXPECT_NEAR(pairs[0].featureMatches.translationX, static_cast<float>(SHIFT_X), STRICT_TOLERANCE);
+    EXPECT_NEAR(pairs[0].featureMatches.translationY, static_cast<float>(SHIFT_Y), STRICT_TOLERANCE);
 }

@@ -10,7 +10,9 @@ namespace SiftNs {
 
     bool SiftMatcherClass::match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
                                  DataNs::Matches& matches) {
-        return runSiftMatching(imageA, imageB, context, parameters, matches);
+        // Les images transmises sont déjà les bandes de recouvrement prédécoupées.
+        (void)context;
+        return runSiftMatching(imageA, imageB, parameters, matches);
     }
 
 }
