@@ -1,21 +1,22 @@
 // src/backend/steps/fusion_step.cpp
 #include "steps/fusion_step.h"
 
-#include "algorithms/brightness_equalization/output.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/data/mosaic_corners.h"
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
+#include "core/io/icc_transform.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "core/step/data_store.h"
+#include "steps/fusion_renderer.h"
 
 #include <nlohmann/json.hpp>
-#include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
@@ -43,11 +44,8 @@ namespace StepsNs {
 
     namespace {
 
-        constexpr int VALID_PIXEL = 255;   // valeur du masque pour un pixel fourni par une tuile
         constexpr int MAXIMUM_PROVENANCE_ID = std::numeric_limits<std::uint16_t>::max();
-        constexpr int CHANNEL_COUNT_GRAY = 1;
         constexpr int CHANNEL_COUNT_COLOR = 3;
-        constexpr int CHANNEL_COUNT_COLOR_ALPHA = 4;
 
         // Les trois fichiers de la mosaïque, écrits en parallèle bloc par bloc.
         struct MosaicWriters {
@@ -131,7 +129,7 @@ namespace StepsNs {
             if (std::find(isolated.begin(), isolated.end(), static_cast<int>(tileIndex)) != isolated.end()) return;
             placedTile.gain = correction.tileGains[tileIndex];
             placedTile.fieldStrength = correction.fieldStrength;
-            if (!(placedTile.gain > 0.0) || !std::isfinite(placedTile.gain))
+            if (!(placedTile.gain > 0.0) || !std::isfinite(placedTile.gain) || !std::isfinite(placedTile.fieldStrength))
                 throw std::runtime_error("fusion: invalid intensity gain for tile index " + std::to_string(tileIndex));
         }
 
@@ -161,105 +159,87 @@ namespace StepsNs {
             return placedTile;
         }
 
+        cv::Mat makeArtworkMask(const DataNs::TileClass& tile) {
+            int level = 0;
+            constexpr int MAXIMUM_MASK_SIDE = 1024;
+            while (level < DataNs::LEVEL_COUNT - 1 &&
+                   std::max(tile.getLevel(level).width, tile.getLevel(level).height) > MAXIMUM_MASK_SIDE) ++level;
+            const auto reduced = IONs::readTileLevel(tile.getSource(), tile.getTiff(), level);
+            if (reduced.empty()) throw std::runtime_error("fusion: cannot read artwork mask for tile " + std::to_string(tile.getId()));
+            return DataNs::computeArtworkMask(reduced);
+        }
+
+        std::vector<cv::Mat> indexArtworkMasks(const FusionInputs& inputs) {
+            std::vector<cv::Mat> masks(inputs.tiles.size());
+            for (const auto& territory : inputs.territories) {
+                const auto index = static_cast<std::size_t>(territory.tileIndex);
+                if (!territory.artworkMask.empty()) {
+                    if (territory.artworkMask.type() != CV_8UC1)
+                        throw std::runtime_error("fusion: invalid artwork mask type");
+                    masks.at(index) = territory.artworkMask;
+                }
+            }
+            return masks;
+        }
+
+        std::vector<std::uint8_t> readTileProfile(const DataNs::TileClass& tile) {
+            std::vector<std::uint8_t> profile;
+            double scaleX = 1.0, scaleY = 1.0;
+            std::string error;
+            std::error_code fileError;
+            if (!tile.getSource().empty() && fs::exists(tile.getSource(), fileError))
+                IONs::PyramidalTiffReaderClass(tile.getSource()).readMetadata(profile, scaleX, scaleY, error);
+            if (profile.empty())
+                IONs::PyramidalTiffReaderClass(tile.getTiff()).readMetadata(profile, scaleX, scaleY, error);
+            return profile;
+        }
+
+        void initializeProfiles(FusionContext& context) {
+            std::size_t tagged = 0;
+            for (const auto& tile : context.tiles) {
+                if (tile.iccProfile.empty()) continue;
+                ++tagged;
+                std::string error;
+                const int channels = IONs::getIccChannelCount(tile.iccProfile, error);
+                if (!channels) throw std::runtime_error("fusion: tile " + std::to_string(tile.tileId) + ": " + error);
+                if (context.iccProfile.empty() && channels == CHANNEL_COUNT_COLOR) context.iccProfile = tile.iccProfile;
+            }
+            if (!tagged) return;   // toutes non étiquetées : conserver le comportement et ne pas inventer de profil
+            if (tagged != context.tiles.size())
+                throw std::runtime_error("fusion: cannot mix tagged and untagged tiles without an explicit source profile");
+            if (context.iccProfile.empty()) context.iccProfile = IONs::makeSrgbProfile();
+            const auto converted = std::count_if(context.tiles.begin(), context.tiles.end(), [&](const PlacedTile& tile) {
+                return tile.iccProfile != context.iccProfile;
+            });
+            if (converted) context.warnings.push_back("Different ICC profiles: " + std::to_string(converted) +
+                                                     " tiles are converted to the RGB reference profile");
+        }
+
         FusionContext buildFusionContext(const FusionInputs& inputs) {
             validateInputs(inputs);
             const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(findTilePositions(inputs));
             std::vector<std::vector<TerritoryPolygon>> polygonsByTileIndex = indexTerritories(inputs);
+            const auto masks = indexArtworkMasks(inputs);
             FusionContext context;
+            std::error_code fileError;
+            context.metadataSource = fs::exists(inputs.tiles.front()->getSource(), fileError)
+                ? inputs.tiles.front()->getSource() : inputs.tiles.front()->getTiff();
             for (std::size_t tileIndex = 0; tileIndex < inputs.tiles.size(); ++tileIndex) {
                 PlacedTile placedTile = placeTile(*inputs.tiles[tileIndex], corners[tileIndex]);
                 if (inputs.intensityCorrection) applyIntensityCorrection(*inputs.intensityCorrection, tileIndex, placedTile);
                 placedTile.territory = std::move(polygonsByTileIndex[tileIndex]);
+                placedTile.artworkMask = masks[tileIndex].empty() ? makeArtworkMask(*inputs.tiles[tileIndex]) : masks[tileIndex];
+                placedTile.iccProfile = readTileProfile(*inputs.tiles[tileIndex]);
                 context.canvasSize.width = std::max(context.canvasSize.width, placedTile.mosaicRect.br().x);
                 context.canvasSize.height = std::max(context.canvasSize.height, placedTile.mosaicRect.br().y);
                 context.tiles.push_back(std::move(placedTile));
             }
 
-            // Récupère le profil ICC de la première tuile pour le transmettre à la mosaïque finale
-            if (!inputs.tiles.empty()) {
-                const auto& firstTile = *inputs.tiles.front();
-                double scaleX = 1.0;
-                double scaleY = 1.0;
-                std::string metaErr;
-                if (!firstTile.getSource().empty()) {
-                    IONs::PyramidalTiffReaderClass(firstTile.getSource()).readMetadata(context.iccProfile, scaleX, scaleY, metaErr);
-                }
-                if (context.iccProfile.empty() && !firstTile.getTiff().empty()) {
-                    IONs::PyramidalTiffReaderClass(firstTile.getTiff()).readMetadata(context.iccProfile, scaleX, scaleY, metaErr);
-                }
-            }
 
+            initializeProfiles(context);
             return context;
         }
 
-        // Même règle que GraphCutSeamFinderClass::verifyTiling : le trou est vidé, mais son contour appartient au
-        // territoire (findContours place le contour d'un trou sur les pixels du territoire qui le bordent).
-        void eraseHoles(cv::Mat& polygonMask, const std::vector<std::vector<cv::Point>>& holes, cv::Point offset) {
-            if (holes.empty()) return;
-            cv::drawContours(polygonMask, holes, -1, cv::Scalar(0), cv::FILLED, cv::LINE_8, cv::noArray(),
-                             std::numeric_limits<int>::max(), offset);
-            cv::drawContours(polygonMask, holes, -1, cv::Scalar(VALID_PIXEL), 1, cv::LINE_8, cv::noArray(),
-                             std::numeric_limits<int>::max(), offset);
-        }
-
-        // Masque (VALID_PIXEL = pixel du territoire) de la zone `area` de la mosaïque. Chaque polygone est dessiné à
-        // part puis ajouté : les trous d'un polygone n'effacent pas un autre polygone posé dedans.
-        cv::Mat rasterizeTerritory(const std::vector<TerritoryPolygon>& territory, const cv::Rect& area) {
-            cv::Mat territoryMask = cv::Mat::zeros(area.size(), CV_8UC1);
-            cv::Mat polygonMask(area.size(), CV_8UC1);
-            const cv::Point offset = -area.tl();
-            for (const TerritoryPolygon& polygon : territory) {
-                if ((polygon.boundingBox & area).empty()) continue;
-                polygonMask.setTo(cv::Scalar(0));
-                cv::drawContours(polygonMask, std::vector<std::vector<cv::Point>>{polygon.outline}, -1,
-                                 cv::Scalar(VALID_PIXEL), cv::FILLED, cv::LINE_8, cv::noArray(),
-                                 std::numeric_limits<int>::max(), offset);
-                eraseHoles(polygonMask, polygon.holes, offset);
-                territoryMask |= polygonMask;
-            }
-            return territoryMask;
-        }
-
-        // Le TIFF pyramidal contient ce qu'il déclare : du RGB à 3 canaux, du RGBA à 4 (core/io/pyramid_cache.h),
-        // et la mosaïque est en RGB.
-        // Il n'y a donc plus d'échange à faire ici, seulement le gris à étaler et l'alpha à laisser tomber.
-        cv::Mat convertToRgb(const cv::Mat& image) {
-            cv::Mat rgb;
-            switch (image.channels()) {
-                case CHANNEL_COUNT_GRAY: cv::cvtColor(image, rgb, cv::COLOR_GRAY2RGB); break;
-                case CHANNEL_COUNT_COLOR: return image;
-                case CHANNEL_COUNT_COLOR_ALPHA: cv::cvtColor(image, rgb, cv::COLOR_RGBA2RGB); break;
-                default: throw std::runtime_error("fusion: unsupported tile channel count");
-            }
-            return rgb;
-        }
-
-        // Pixels de la tuile qui tombent dans `overlap` (repère de la mosaïque), corrigés et en RGB 16 bits.
-        // Les tuiles 8 bits passent en 16 bits (× 257) dans la correction.
-        cv::Mat readCorrectedRgb(const PlacedTile& tile, const cv::Rect& overlap) {
-            const cv::Rect regionInTile(overlap.tl() - tile.mosaicRect.tl(), overlap.size());
-            cv::Mat region;
-            std::string errorMessage;
-            const IONs::TilePixelReaderClass reader(tile.sourcePath, tile.tiffPath, tile.levelZeroInSource);
-            if (!reader.readRegion(0, regionInTile, region, errorMessage))
-                throw std::runtime_error("fusion: cannot read tile " + std::to_string(tile.tileId) + ": " + errorMessage);
-            if (region.depth() != CV_8U && region.depth() != CV_16U)
-                throw std::runtime_error("fusion: tile " + std::to_string(tile.tileId) + " is not an 8 or 16-bit image");
-            const BrightnessEqualizationNs::RegionInTile placement{regionInTile.tl(), tile.mosaicRect.size()};
-            return convertToRgb(BrightnessEqualizationNs::OutputClass::correctRegion(region, placement, tile.gain,
-                                                                                     tile.fieldStrength));
-        }
-
-        void renderTileInBlock(const PlacedTile& tile, DataNs::CompositeBlock& block) {
-            const cv::Rect overlap = block.blockRect & tile.mosaicRect;
-            if (overlap.empty()) return;
-            const cv::Mat territoryMask = rasterizeTerritory(tile.territory, overlap);
-            if (cv::countNonZero(territoryMask) == 0) return;   // aucun pixel de cette tuile ici : rien à lire
-            const cv::Rect target(overlap.tl() - block.blockRect.tl(), overlap.size());
-            readCorrectedRgb(tile, overlap).copyTo(block.imageRgb(target), territoryMask);
-            block.provenance(target).setTo(cv::Scalar(tile.tileId), territoryMask);
-            block.mask(target).setTo(cv::Scalar(VALID_PIXEL), territoryMask);
-        }
 
         // Grille des blocs, ligne par ligne, depuis (0, 0) ; les blocs du bord droit et du bas sont plus petits.
         std::vector<cv::Rect> blockRectangles(cv::Size canvasSize) {
@@ -272,8 +252,9 @@ namespace StepsNs {
         }
 
         bool openWriters(MosaicWriters& writers, const DataNs::Mosaic& mosaic, std::string& errorMessage,
-                         const std::vector<std::uint8_t>& iccProfile = {}) {
-            writers.image.setIccProfile(iccProfile);
+                         const FusionContext& context) {
+            writers.image.setIccProfile(context.iccProfile);
+            writers.image.setResolution(IONs::readTiffResolution(context.metadataSource));
             return writers.image.open(mosaic.imagePath, mosaic.canvasSize, CV_16UC3, errorMessage) &&
                    writers.provenance.open(mosaic.provenancePath, mosaic.canvasSize, CV_16UC1, errorMessage) &&
                    writers.mask.open(mosaic.maskPath, mosaic.canvasSize, CV_8UC1, errorMessage);
@@ -293,16 +274,18 @@ namespace StepsNs {
 
         // Un bloc à la fois : calculé, écrit dans les trois fichiers, puis libéré. Après un échec, les writers
         // détruits suppriment leurs temporaires.
-        void writeMosaic(const FusionContext& context, const DataNs::Mosaic& mosaic) {
+        FusionRenderStatistics writeMosaic(const FusionContext& context, const DataNs::Mosaic& mosaic) {
             MosaicWriters writers;
+            FusionRendererClass renderer(context);
             std::string errorMessage;
-            bool isWritten = openWriters(writers, mosaic, errorMessage, context.iccProfile);
+            bool isWritten = openWriters(writers, mosaic, errorMessage, context);
             for (const cv::Rect& blockRect : blockRectangles(context.canvasSize)) {
                 if (!isWritten) break;
-                isWritten = writeBlock(writers, renderBlock(blockRect, context), errorMessage);
+                isWritten = writeBlock(writers, renderer.render(blockRect), errorMessage);
             }
             if (!isWritten || !closeWriters(writers, errorMessage))
                 throw std::runtime_error("fusion: cannot write the mosaic: " + errorMessage);
+            return renderer.getStatistics();
         }
 
         FusionInputs readInputs(const StepNs::DataStoreClass& dataStore) {
@@ -313,15 +296,18 @@ namespace StepsNs {
                     hasIntensityCorrection ? &dataStore.get<DataNs::IntensityCorrection>("intensityCorrection") : nullptr};
         }
 
+        Json renderReport(const FusionRenderStatistics& statistics) {
+            const double clippingRate = statistics.validPixelCount
+                ? static_cast<double>(statistics.clippedPixelCount) / static_cast<double>(statistics.validPixelCount) : 0.0;
+            return {{"openCount", statistics.openCount}, {"tileDecodeCount", statistics.tileDecodeCount},
+                    {"stripDecodeCount", statistics.stripDecodeCount}, {"cacheHitCount", statistics.cacheHitCount},
+                    {"tileVisitCount", statistics.tileVisitCount}, {"peakCacheBytes", statistics.peakCacheBytes},
+                    {"peakOpenReaders", statistics.peakOpenReaders}, {"validPixelCount", statistics.validPixelCount},
+                    {"intensityClippedPixelCount", statistics.clippedPixelCount}, {"intensityClippedPixelRate", clippingRate}};
+        }
+
     }
 
-    DataNs::CompositeBlock renderBlock(const cv::Rect& blockRect, const FusionContext& context) {
-        DataNs::CompositeBlock block{cv::Mat::zeros(blockRect.size(), CV_16UC3),
-                                     cv::Mat::zeros(blockRect.size(), CV_16UC1),
-                                     cv::Mat::zeros(blockRect.size(), CV_8UC1), blockRect};
-        for (const PlacedTile& tile : context.tiles) renderTileInBlock(tile, block);
-        return block;
-    }
 
     FusionStepClass::FusionStepClass(const FusionInput& initialInput) {
         ConfigNs::StepConfig stepConfig;
@@ -336,7 +322,7 @@ namespace StepsNs {
     // nouveau processus, et une reprise saute fusion tant que les trois fichiers n'ont pas changé.
     Json FusionStepClass::externalInputsFingerprint() const {
         const DataNs::Mosaic mosaic = makeMosaicPaths(resolveMosaicDirectory(configJson), {});
-        return Json::array({IONs::computeFileFingerprint(mosaic.imagePath),
+        return Json::array({Json{{"fusionVersion", 2}}, IONs::computeFileFingerprint(mosaic.imagePath),
                             IONs::computeFileFingerprint(mosaic.provenancePath),
                             IONs::computeFileFingerprint(mosaic.maskPath)});
     }
@@ -353,11 +339,15 @@ namespace StepsNs {
             const fs::path mosaicDirectory = resolveMosaicDirectory(configJson);
             markAsMosaicCache(mosaicDirectory);
             output.value = makeMosaicPaths(mosaicDirectory, context.canvasSize);
-            writeMosaic(context, output.value);
+            const auto statistics = writeMosaic(context, output.value);
             dataStore->replace(output.key, output.value);
             result["image"] = output.value.imagePath.u8string();
             result["canvasSize"] = {output.value.canvasSize.width, output.value.canvasSize.height};
             result["blockCount"] = blockRectangles(output.value.canvasSize).size();
+            result["rendering"] = renderReport(statistics);
+            result["warnings"] = context.warnings;
+            if (statistics.clippedPixelCount)
+                result["warnings"].push_back("Intensity correction clips highlights; see intensityClippedPixelRate");
             return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();

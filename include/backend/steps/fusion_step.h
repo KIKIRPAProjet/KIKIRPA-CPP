@@ -4,6 +4,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/step/step.h"
 
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
 #include <cstdint>
@@ -46,6 +47,8 @@ namespace StepsNs {
         double gain = 1.0;                      // correction : pixels divisés par gain · exp(fieldStrength · r²)
         double fieldStrength = 0.0;
         std::vector<TerritoryPolygon> territory;
+        cv::Mat artworkMask;                    // repère local réduit, 255 = contenu valide
+        std::vector<std::uint8_t> iccProfile;
     };
 
     // Tuiles placées et dimensions de la mosaïque, dans le repère des territoires (DataNs::computeMosaicCorners).
@@ -53,6 +56,8 @@ namespace StepsNs {
         std::vector<PlacedTile> tiles;
         cv::Size canvasSize;
         std::vector<std::uint8_t> iccProfile;
+        std::vector<std::string> warnings;
+        std::filesystem::path metadataSource;    // résolution physique de la première tuile
     };
 
     // Calcule le bloc `blockRect` de la mosaïque : chaque pixel prend la valeur de la tuile dont le territoire le

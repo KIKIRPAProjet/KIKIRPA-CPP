@@ -103,6 +103,9 @@ namespace DataNs {
         int tileIndex = 0;   // indice de la tuile dans la liste des tuiles
         std::vector<std::vector<cv::Point>> polygons;
         std::vector<std::vector<std::vector<cv::Point>>> holes;
+        // Masque d'œuvre dans le repère local réduit de la tuile (255 = valide), indépendant de la couture.
+        // Vide dans les anciens checkpoints : la fusion le recalcule sans changer les territoires.
+        cv::Mat artworkMask;
     };
 
     // Correction d'intensité de chaque tuile (type "IntensityCorrection", clé "intensityCorrection"),
