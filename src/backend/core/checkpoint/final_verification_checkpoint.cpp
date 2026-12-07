@@ -1,37 +1,80 @@
 // src/backend/core/checkpoint/final_verification_checkpoint.cpp
 #include "core/checkpoint/final_verification_checkpoint.h"
 
+#include "algorithms/verification/quality_metrics.h"
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/verification_report.h"
 #include "core/step/data_store.h"
 
 #include <nlohmann/json_fwd.hpp>
 #include <nlohmann/json.hpp> // NOLINT(misc-include-cleaner): parse nécessite le type JSON complet.
+#include <opencv2/imgcodecs.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace CheckpointNs {
 
     namespace {
 
-        // Écrit le JSON du rapport dans un fichier dédié au checkpoint.
+        // Écrit le JSON du rapport et sa vignette annotée dans le dossier du checkpoint.
         void saveReport(const StepNs::DataStoreClass& dataStore, const std::string& key, const std::filesystem::path& directory) {
-            // Le rapport est déjà du JSON; le checkpoint conserve son contenu complet dans un fichier dédié.
+            const auto& report = dataStore.get<DataNs::VerificationReport>(key);
+            const nlohmann::json payload = {
+                {"details", report.details.is_object() ? report.details : nlohmann::json::object()},
+                {"quality", VerificationNs::qualityReportToJson(report.quality)}
+            };
+
             std::ofstream output(directory / (key + ".json"), std::ios::binary);
-            output << dataStore.get<DataNs::VerificationReport>(key).details.dump(2);
+            output << payload.dump(2);
             if (!output) throw std::runtime_error("cannot write verification report checkpoint");
+
+            if (!report.quality.annotatedThumbnail.empty()) {
+                std::vector<std::uint8_t> pngBytes;
+                if (cv::imencode(".png", report.quality.annotatedThumbnail, pngBytes)) {
+                    std::ofstream thumbOut(directory / (key + "_thumbnail.png"), std::ios::binary);
+                    thumbOut.write(reinterpret_cast<const char*>(pngBytes.data()),
+                                   static_cast<std::streamsize>(pngBytes.size()));
+                    if (!thumbOut) throw std::runtime_error("cannot write verification thumbnail checkpoint");
+                }
+            }
         }
 
-        // Relit le JSON et le republie sous le même type dans le DataStore restauré.
+        // Relit le JSON et la vignette, puis republie VerificationReport dans le DataStore restauré.
         void loadReport(StepNs::DataStoreClass& dataStore, const std::string& key, const std::filesystem::path& directory) {
             std::ifstream input(directory / (key + ".json"), std::ios::binary);
             if (!input) throw std::runtime_error("cannot read verification report checkpoint");
-            // Reconstruire le même type que celui publié par le step pour qu'il reste lisible après reprise.
-            dataStore.replace(key, DataNs::VerificationReport{nlohmann::json::parse(input)});
+
+            nlohmann::json payload = nlohmann::json::parse(input);
+            DataNs::VerificationReport report;
+            if (payload.contains("details")) {
+                report.details = payload["details"];
+            } else {
+                report.details = payload;
+            }
+            if (payload.contains("quality")) {
+                report.quality = VerificationNs::qualityReportFromJson(payload["quality"]);
+            }
+
+            const std::filesystem::path thumbPath = directory / (key + "_thumbnail.png");
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(thumbPath, ec)) {
+                std::ifstream thumbIn(thumbPath, std::ios::binary);
+                const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(thumbIn)),
+                                                      std::istreambuf_iterator<char>());
+                if (!bytes.empty()) {
+                    report.quality.annotatedThumbnail = cv::imdecode(bytes, cv::IMREAD_COLOR);
+                    report.thumbnailPath = thumbPath;
+                }
+            }
+
+            dataStore.replace(key, std::move(report));
         }
 
     }

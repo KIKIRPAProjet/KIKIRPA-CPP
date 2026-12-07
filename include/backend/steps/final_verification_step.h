@@ -12,10 +12,10 @@ namespace StepsNs {
 
     using Json = nlohmann::json;
 
-    // Chemins des deux images passés au step de vérification.
+    // Chemins optionnels (référence client pour comparaison de métadonnées).
     struct FinalVerificationInput {
-        std::string inputImagePath;   // Chemin de la référence client (TIFF/JPEG).
-        std::string outputImagePath;  // Chemin du TIFF reconstruit à contrôler.
+        std::string inputImagePath;   // Chemin de la référence client (optionnel).
+        std::string outputImagePath;  // Chemin de repli si aucune mosaïque n'est dans le DataStore.
     };
 
     // Rapport publié par le step dans le DataStore sous la clé verificationReport.

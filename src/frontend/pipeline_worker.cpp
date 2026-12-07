@@ -3,6 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/data/verification_report.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/pipeline/run_state.h"
@@ -682,6 +683,15 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
                 FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
                 results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
             }
+        }
+        if (dataStore.has("mosaic")) {
+            const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+            results.mosaicCanvasSize = QSize(mosaic.canvasSize.width, mosaic.canvasSize.height);
+        }
+        if (dataStore.has("verificationReport")) {
+            results.hasVerification = true;
+            results.verificationQuality =
+                dataStore.get<DataNs::VerificationReport>("verificationReport").quality;
         }
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));

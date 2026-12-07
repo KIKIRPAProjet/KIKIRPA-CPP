@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QSize>
 #include <QTabWidget>
 #include <QVector>
 #include "projectgrid.h"
@@ -11,6 +12,9 @@ class GridTab;
 class AlignmentTab;
 class MasksTab;
 class AssemblyTab;
+class QLabel;
+class QListWidget;
+struct PipelineResults;
 
 class RightPanel : public QTabWidget
 {
@@ -27,6 +31,7 @@ public:
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setActiveStep(int stepNumber);
+    void updateVerificationReport(const PipelineResults &results);
 
 private:
     MainWindow *m_mainWindow;
@@ -37,5 +42,14 @@ private:
     AlignmentTab *m_alignmentTab = nullptr;
     MasksTab *m_masksTab = nullptr;
     AssemblyTab *m_assemblyTab = nullptr;
+    QLabel *m_verificationSummaryLabel = nullptr;
+    QLabel *m_verificationCoverageLabel = nullptr;
+    QLabel *m_verificationPositioningLabel = nullptr;
+    QLabel *m_verificationSeamsLabel = nullptr;
+    QLabel *m_verificationSaturationLabel = nullptr;
+    QLabel *m_verificationThumbLabel = nullptr;
+    QLabel *m_verificationIssuesTitle = nullptr;
+    QListWidget *m_verificationIssuesList = nullptr;
+    QSize m_mosaicFullSize;
     int m_alignmentTabIndex = -1;   // index de l'onglet Paire (sa page est une zone de défilement)
 };

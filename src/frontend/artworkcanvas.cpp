@@ -212,6 +212,27 @@ void ArtworkCanvas::fitToWindow()
     update();
 }
 
+void ArtworkCanvas::centerOnMosaicPoint(const QPointF &fullResPos, const QSize &mosaicFullSize,
+                                        qreal targetZoomPercent)
+{
+    const QRect displayed = mosaicDisplayedRect();
+    const QSize fullSize = !mosaicFullSize.isEmpty() ? mosaicFullSize : m_mosaicFullDimensions;
+    if (displayed.isEmpty() || fullSize.isEmpty())
+        return;
+
+    const QPointF scenePoint(
+        displayed.left() + (fullResPos.x() / fullSize.width()) * displayed.width(),
+        displayed.top() + (fullResPos.y() / fullSize.height()) * displayed.height());
+
+    zoomPercent = qBound(qreal(kMinZoomPercent), targetZoomPercent, qreal(kMaxZoomPercent));
+    const qreal scale = zoomPercent / 100.0;
+    const QPointF viewCenter(width() / 2.0, height() / 2.0);
+    m_panOffset = (viewCenter - scenePoint) * scale;
+
+    emit zoomChanged(zoomPercent);
+    update();
+}
+
 void ArtworkCanvas::setGridState(int rows, int columns,
     const QVector<GridTile>& tiles,
     int selectedCell)

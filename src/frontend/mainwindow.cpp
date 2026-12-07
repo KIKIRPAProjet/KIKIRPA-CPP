@@ -1015,6 +1015,9 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->updateVerificationReport(results);
+    }
     refreshPairViews();
     refreshResultNavigation();
 }
@@ -1345,7 +1348,7 @@ void MainWindow::setMode(int mode)
             if (currentMode == kModePair)
                 return index == 2;
             if (currentMode == kModeExport)
-                return index == 3;
+                return index == 3 || index == 4;
             return false;
         };
         for (int index = 0; index < tabs->count(); ++index) {
