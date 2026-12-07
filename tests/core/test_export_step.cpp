@@ -105,6 +105,7 @@ namespace {
     DataNs::Mosaic makeMosaic(const fs::path& directory, int imageType) {
         DataNs::Mosaic mosaic;
         mosaic.imagePath = directory / "mosaic_image.tif";
+        mosaic.maskPath = directory / "mosaic_mask.tif";
         mosaic.canvasSize = testCanvasSize();
         writeTiledImage(mosaic.imagePath, makeReferenceImage(imageType));
         return mosaic;
@@ -149,6 +150,40 @@ namespace {
         step.importConfig(config);
     }
 
+    void configurePyramidalAlphaPreview(StepsNs::ExportStepClass& step, const fs::path& directory,
+                                         bool pyramid, bool alpha, bool preview,
+                                         const std::string& compression) {
+        const Json config = {{"name", "export"},
+                             {"parameters", Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"},
+                                                               {"value", directory.u8string()}},
+                                                          Json{{"valueType", "bool"}, {"name", "pyramid"},
+                                                               {"value", pyramid}},
+                                                          Json{{"valueType", "bool"}, {"name", "alpha"},
+                                                               {"value", alpha}},
+                                                          Json{{"valueType", "bool"}, {"name", "preview"},
+                                                               {"value", preview}},
+                                                          Json{{"valueType", "string"}, {"name", "compression"},
+                                                               {"value", compression}}})}};
+        step.importConfig(config);
+    }
+
+    void writeValidityMask(const fs::path& path, const cv::Size& size, const cv::Rect& invalid) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, size, CV_8UC1, errorMessage)) << errorMessage;
+        for (int top = 0; top < size.height; top += DataNs::BLOCK_SIZE) {
+            for (int left = 0; left < size.width; left += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, size.width - left),
+                                         std::min(DataNs::BLOCK_SIZE, size.height - top));
+                cv::Mat block(blockRect.size(), CV_8UC1, cv::Scalar(255));
+                const cv::Rect clipped = (invalid - blockRect.tl()) & cv::Rect(0, 0, block.cols, block.rows);
+                if (!clipped.empty()) block(clipped).setTo(0);
+                ASSERT_TRUE(writer.writeBlock(blockRect.tl(), block, errorMessage)) << errorMessage;
+            }
+        }
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
         // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
@@ -179,7 +214,7 @@ namespace {
 
 }
 
-TEST(ExportStepTest, PublishesOnlyTheMosaicImage) {
+TEST(ExportStepTest, PublishesMosaicAndPreview) {
     ExportFixture fixture(CV_16UC3);
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
@@ -193,9 +228,40 @@ TEST(ExportStepTest, PublishesOnlyTheMosaicImage) {
     ASSERT_TRUE(IONs::PyramidalTiffReaderClass(output.imagePath)
                     .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), published, errorMessage)) << errorMessage;
     EXPECT_EQ(cv::norm(published, makeReferenceImage(CV_16UC3), cv::NORM_INF), 0.0);
-    EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
+    std::vector<std::string> names = fileNames(fixture.outputDirectory);
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"mosaic.tif", "mosaic_preview.jpg"}));
     // La sortie de l'assemblage reste en place : l'export peut être refait sans refaire l'assemblage.
     EXPECT_TRUE(fs::exists(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath));
+}
+
+TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
+    ExportFixture fixture(CV_16UC3);
+    const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
+    writeValidityMask(mosaic.maskPath, mosaic.canvasSize, cv::Rect(10, 10, 20, 20));
+    configurePyramidalAlphaPreview(fixture.step, fixture.outputDirectory, true, true, true, "lzw");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const IONs::PyramidalTiffReaderClass reader(fixture.step.getOutput().imagePath);
+    std::vector<cv::Size> dimensions;
+    std::string errorMessage;
+    ASSERT_TRUE(reader.readPyramidDimensions(dimensions, errorMessage)) << errorMessage;
+    ASSERT_EQ(dimensions.size(), 3U);
+    EXPECT_LT(dimensions[1].width, dimensions[0].width);
+    EXPECT_LT(dimensions[2].width, dimensions[1].width);
+
+    cv::Mat pixels;
+    ASSERT_TRUE(reader.readRegion(0, cv::Rect(0, 0, mosaic.canvasSize.width, mosaic.canvasSize.height),
+                                  pixels, errorMessage)) << errorMessage;
+    ASSERT_EQ(pixels.type(), CV_16UC4);
+    EXPECT_EQ(pixels.at<cv::Vec<std::uint16_t, 4>>(15, 15)[3], 0);
+    EXPECT_EQ(pixels.at<cv::Vec<std::uint16_t, 4>>(50, 50)[3], 65535);
+
+    const cv::Mat preview = IONs::readImage(fixture.outputDirectory / "mosaic_preview.jpg", cv::IMREAD_COLOR);
+    ASSERT_FALSE(preview.empty());
+    EXPECT_LE(preview.cols, 4000);
+    EXPECT_LE(preview.rows, 4000);
+    EXPECT_EQ(preview.size(), mosaic.canvasSize);
 }
 
 TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
@@ -215,7 +281,7 @@ TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
 
     std::vector<std::string> names = fileNames(fixture.outputDirectory);
     std::sort(names.begin(), names.end());
-    const std::vector<std::string> expectedNames = {"mosaic (1).tif", "mosaic.tif"};
+    const std::vector<std::string> expectedNames = {"mosaic (1).tif", "mosaic (1)_preview.jpg", "mosaic.tif"};
     EXPECT_EQ(names, expectedNames);
 
     // Une exécution suivante incrémente vers (2)
@@ -485,7 +551,9 @@ TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
     EXPECT_FALSE(fs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
     // L'export, lui, est bien là : c'est tout l'intérêt.
     EXPECT_TRUE(fs::exists(fixture.step.getOutput().imagePath));
-    EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
+    std::vector<std::string> names = fileNames(fixture.outputDirectory);
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"mosaic.tif", "mosaic_preview.jpg"}));
 }
 
 namespace {

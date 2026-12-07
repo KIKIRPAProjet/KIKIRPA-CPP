@@ -86,6 +86,22 @@ void MainWindow::showExportDialog()
     format->addItems({tr("TIFF 16 bits"), tr("JPEG, perte de précision")});
     constexpr int JPEG_FORMAT_INDEX = 1;
 
+    auto *pyramidCheck = new QCheckBox(tr("Créer une pyramide TIFF"), &dialog);
+    pyramidCheck->setChecked(true);
+    auto *alphaCheck = new QCheckBox(tr("Ajouter le masque comme canal alpha"), &dialog);
+    auto *previewCheck = new QCheckBox(tr("Créer un aperçu JPEG (max. 4 000 px)"), &dialog);
+    previewCheck->setChecked(true);
+    auto *compression = new QComboBox(&dialog);
+    compression->addItem(tr("Deflate"), QStringLiteral("deflate"));
+    compression->addItem(tr("LZW"), QStringLiteral("lzw"));
+    compression->addItem(tr("Aucune"), QStringLiteral("none"));
+    compression->addItem(tr("ZSTD"), QStringLiteral("zstd"));
+    layout.addWidget(pyramidCheck);
+    layout.addWidget(alphaCheck);
+    layout.addWidget(previewCheck);
+    layout.addWidget(new QLabel(tr("Compression TIFF"), &dialog));
+    layout.addWidget(compression);
+
     connect(browseButton, &QPushButton::clicked, &dialog, [this, &dialog, imagePathEdit, format]() {
         const QString filter = format->currentIndex() == JPEG_FORMAT_INDEX
             ? tr("Image JPEG (*.jpg *.jpeg);;Tous les fichiers (*.*)")
@@ -111,6 +127,14 @@ void MainWindow::showExportDialog()
         }
         imagePathEdit->setText(path + targetExt);
     });
+    connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
+            [pyramidCheck, alphaCheck, previewCheck, compression](int index) {
+        const bool tiff = index != JPEG_FORMAT_INDEX;
+        pyramidCheck->setEnabled(tiff);
+        alphaCheck->setEnabled(tiff);
+        previewCheck->setEnabled(tiff);
+        compression->setEnabled(tiff);
+    });
 
     auto *report = new QCheckBox(tr("Générer le rapport d'assemblage (HTML)"), &dialog);
     report->setChecked(true);
@@ -128,7 +152,8 @@ void MainWindow::showExportDialog()
     layout.addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, report, imagePathEdit]() {
+    connect(exportButton, &QPushButton::clicked, &dialog,
+            [this, &dialog, format, report, imagePathEdit, pyramidCheck, alphaCheck, previewCheck, compression]() {
         const bool isJpeg = format->currentIndex() == JPEG_FORMAT_INDEX;
         const QString chosenPath = imagePathEdit->text().trimmed();
         if (chosenPath.isEmpty()) {
@@ -234,26 +259,36 @@ void MainWindow::showExportDialog()
                     tr("Impossible d'enregistrer le JPEG : %1").arg(errorText));
                 return;
             }
-        } else if (isCropped) {
-
-            // Recopie bloc par bloc (IONs::copyRegionToTiledTiff) : lire la zone recadrée d'un seul coup
-            // demanderait des dizaines de Go sur une grande mosaïque, alors qu'un bloc suffit. Le fichier
-            // produit a le même format que l'export non recadré, qui est une simple copie.
+        } else {
+            IONs::TiledTiffOptions writerOptions;
+            const QString compressionName = compression->currentData().toString();
+            if (compressionName == QStringLiteral("none")) writerOptions.compression = IONs::TiffCompression::None;
+            else if (compressionName == QStringLiteral("lzw")) writerOptions.compression = IONs::TiffCompression::Lzw;
+            else if (compressionName == QStringLiteral("zstd")) writerOptions.compression = IONs::TiffCompression::Zstd;
+            const auto sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
+            const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
+            const auto maskPath = IONs::pathFromUtf8(
+                QFileInfo(mosaicFilePath).dir().filePath(QStringLiteral("mosaic_mask.tif")).toStdString());
             std::string writeError;
-            if (!IONs::copyRegionToTiledTiff(IONs::pathFromUtf8(mosaicFilePath.toStdString()), cropRegion,
-                                             IONs::pathFromUtf8(destination.toStdString()), writeError)) {
+            bool outputIsBigTiff = false;
+            if (!IONs::createPyramidalTiledTiffFromTiff(sourcePath, maskPath, destinationPath,
+                    alphaCheck->isChecked(), pyramidCheck->isChecked(), writerOptions, writeError, cropRegion,
+                    &outputIsBigTiff)) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le TIFF recadré : %1")
-                        .arg(QString::fromStdString(writeError)));
+                    tr("Impossible de créer le TIFF : %1").arg(QString::fromStdString(writeError)));
                 return;
             }
-        } else {
-            QFile sourceFile(mosaicFilePath);
-            if (!sourceFile.copy(destination)) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible de copier le TIFF : %1")
-                        .arg(sourceFile.errorString()));
-                return;
+            if (previewCheck->isChecked()) {
+                const QFileInfo exportedFile(destination);
+                const QString previewPath = exportedFile.dir().filePath(
+                    exportedFile.completeBaseName() + QStringLiteral("_preview.jpg"));
+                if (!StepsNs::exportTiffRegionToBaselineJpeg(destinationPath, cv::Rect(),
+                        IONs::pathFromUtf8(previewPath.toStdString()), writeError, 4000)) {
+                    QFile::remove(destination);
+                    QMessageBox::warning(&dialog, tr("Export impossible"),
+                        tr("Impossible de créer l'aperçu JPEG : %1").arg(QString::fromStdString(writeError)));
+                    return;
+                }
             }
         }
 

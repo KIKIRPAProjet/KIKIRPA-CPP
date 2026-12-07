@@ -12,6 +12,7 @@
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -128,6 +130,33 @@ namespace StepsNs {
             return false;
         }
 
+        bool configuredBool(const Json& configJson, const std::string& name, bool fallback) {
+            if (!configJson.contains("parameters") || !configJson.at("parameters").is_array()) return fallback;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == name && parameter.contains("value") &&
+                    parameter["value"].is_boolean()) return parameter["value"].get<bool>();
+            }
+            return fallback;
+        }
+
+        IONs::TiffCompression configuredCompression(const Json& configJson) {
+            std::string compression = "deflate";
+            if (configJson.contains("parameters") && configJson.at("parameters").is_array()) {
+                for (const Json& parameter : configJson.at("parameters")) {
+                    if (parameter.value("name", "") == "compression" && parameter.contains("value") &&
+                        parameter["value"].is_string()) {
+                        compression = parameter["value"].get<std::string>();
+                        break;
+                    }
+                }
+            }
+            if (compression == "none") return IONs::TiffCompression::None;
+            if (compression == "lzw") return IONs::TiffCompression::Lzw;
+            if (compression == "deflate") return IONs::TiffCompression::Deflate;
+            if (compression == "zstd") return IONs::TiffCompression::Zstd;
+            throw std::runtime_error("unsupported TIFF compression: " + compression);
+        }
+
         std::string configuredFilename(const Json& configJson) {
             if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
                 return "mosaic.tif";
@@ -191,10 +220,21 @@ namespace StepsNs {
         }
 
         // Fichier du prochain export : <nom><ext> s'il n'existe aucun export de ce nom, sinon le rang suivant.
-        fs::path nextExportPath(const fs::path& directory, const std::string& filename) {
+        fs::path nextExportPath(const fs::path& directory, const std::string& filename, bool reservePreview = false) {
             const ExportName name = splitExportName(directory, filename);
             const auto latest = latestExportRank(name);
-            return exportPath(name, latest ? *latest + 1 : 0);
+            std::uint64_t rank = latest ? *latest + 1 : 0;
+            while (true) {
+                const fs::path candidate = exportPath(name, rank);
+                const fs::path preview = candidate.parent_path() /
+                    IONs::pathFromUtf8(IONs::pathToUtf8(candidate.stem()) + "_preview.jpg");
+                std::error_code errorCode;
+                if (!fs::exists(candidate, errorCode) &&
+                    (!reservePreview || !fs::exists(preview, errorCode))) return candidate;
+                if (rank == std::numeric_limits<std::uint64_t>::max())
+                    throw std::runtime_error("no unused export filename is available");
+                ++rank;
+            }
         }
 
         bool readTiffHeader(const fs::path& path, TiffHeader& header, std::string& errorMessage) {
@@ -315,7 +355,7 @@ namespace StepsNs {
         };
 
         bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
-                                 JpegStreamPlan& plan, std::string& errorMessage) {
+                                 JpegStreamPlan& plan, std::string& errorMessage, int maximumSide) {
             int fullWidth = 0;
             int fullHeight = 0;
             if (!reader.getLevelDimensions(0, fullWidth, fullHeight, errorMessage)) return false;
@@ -327,7 +367,8 @@ namespace StepsNs {
                 return false;
             }
             const int maxSide = std::max(plan.region.width, plan.region.height);
-            plan.scale = maxSide > JPEG_MAX_SIDE ? static_cast<double>(JPEG_MAX_SIDE) / maxSide : 1.0;
+            const int outputMaximumSide = std::max(1, maximumSide);
+            plan.scale = maxSide > outputMaximumSide ? static_cast<double>(outputMaximumSide) / maxSide : 1.0;
             plan.outputSize = {std::max(1, static_cast<int>(std::round(plan.region.width * plan.scale))),
                                std::max(1, static_cast<int>(std::round(plan.region.height * plan.scale)))};
             double scaleX = 1.0;
@@ -336,16 +377,18 @@ namespace StepsNs {
         }
 
         bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
-            if (block.channels() != RGB_CHANNELS) {
-                errorMessage = "TIFF image must have 3 RGB channels for JPEG export";
+            cv::Mat rgb = block;
+            if (block.channels() == 4) cv::cvtColor(block, rgb, cv::COLOR_RGBA2RGB);
+            if (rgb.channels() != RGB_CHANNELS) {
+                errorMessage = "TIFF image must have 3 RGB channels or 4 RGBA channels for JPEG export";
                 return false;
             }
-            if (block.depth() == CV_16U) {
-                block.convertTo(output, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+            if (rgb.depth() == CV_16U) {
+                rgb.convertTo(output, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
                 return true;
             }
-            if (block.depth() == CV_8U) {
-                output = block;
+            if (rgb.depth() == CV_8U) {
+                output = rgb;
                 return true;
             }
             errorMessage = "TIFF image depth must be 8-bit or 16-bit for JPEG export";
@@ -461,6 +504,7 @@ namespace StepsNs {
             fs::path tiffPath;
             cv::Rect region;
             fs::path outputPath;
+            int maximumSide = JPEG_MAX_SIDE;
         };
 
         bool ensureParentDirectory(const fs::path& outputPath, std::string& errorMessage) {
@@ -477,7 +521,7 @@ namespace StepsNs {
         bool runJpegExport(const JpegExportRequest& request, cv::Size& exportedSize, std::string& errorMessage) {
             const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
             JpegStreamPlan plan;
-            if (!buildJpegStreamPlan(reader, request.region, plan, errorMessage) ||
+            if (!buildJpegStreamPlan(reader, request.region, plan, errorMessage, request.maximumSide) ||
                 !ensureParentDirectory(request.outputPath, errorMessage)) {
                 return false;
             }
@@ -543,9 +587,9 @@ namespace StepsNs {
         }
 
         bool publishJpegMosaic(const fs::path& sourcePath, const fs::path& imagePath, ExportOutput& output,
-                               std::string& errorMessage) {
+                               std::string& errorMessage, int maximumSide = JPEG_MAX_SIDE) {
             cv::Size exportedSize;
-            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath};
+            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath, maximumSide};
             if (!exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage)) return false;
             output = {imagePath, exportedSize, false};
             return true;
@@ -560,15 +604,42 @@ namespace StepsNs {
             }
             fs::path directory;
             if (!prepareOutputDirectory(config, directory, result)) return false;
-            const fs::path imagePath = nextExportPath(directory, configuredFilename(config));
+            const bool wantsPreview = configuredBool(config, "preview", true);
+            const fs::path imagePath = nextExportPath(directory, configuredFilename(config), wantsPreview);
             const bool isJpeg = hasJpegExtension(imagePath);
-            const bool published = isJpeg ? publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage)
-                                          : IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            bool published = false;
+            if (isJpeg) {
+                published = publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage);
+            } else {
+                IONs::TiledTiffOptions writerOptions;
+                writerOptions.compression = configuredCompression(config);
+                bool outputIsBigTiff = false;
+                published = IONs::createPyramidalTiledTiffFromTiff(
+                    mosaic.imagePath, mosaic.maskPath, imagePath,
+                    configuredBool(config, "alpha", false), configuredBool(config, "pyramid", true),
+                    writerOptions, errorMessage, {}, &outputIsBigTiff);
+                if (published) {
+                    output = {imagePath, mosaic.canvasSize, outputIsBigTiff};
+                    if (wantsPreview) {
+                        const fs::path previewPath = imagePath.parent_path() /
+                            IONs::pathFromUtf8(IONs::pathToUtf8(imagePath.stem()) + "_preview.jpg");
+                        const JpegExportRequest previewRequest{imagePath, cv::Rect(), previewPath, 4000};
+                        cv::Size previewSize;
+                        if (!exportTiffRegionToBaselineJpegImpl(previewRequest, previewSize, errorMessage)) {
+                            std::error_code ignored;
+                            fs::remove(imagePath, ignored);
+                            published = false;
+                        } else {
+                            result["preview"] = {{"path", IONs::pathToUtf8(previewPath)},
+                                                 {"canvasSize", {previewSize.width, previewSize.height}}};
+                        }
+                    }
+                }
+            }
             if (!published) {
                 result["error"] = errorMessage;
                 return false;
             }
-            if (!isJpeg) output = {imagePath, mosaic.canvasSize, header.isBigTiff};
             result["image"] = {{"path", IONs::pathToUtf8(imagePath)}, {"bigTiff", output.isBigTiff}};
             result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
             // Après une copie TIFF seulement : un JPEG 8 bits avec perte ne remplace pas la mosaïque 16 bits.
@@ -582,9 +653,10 @@ namespace StepsNs {
     bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
-                                        std::string& errorMessage) {
+                                        std::string& errorMessage,
+                                        int maximumSide) {
         cv::Size exportedSize;
-        const JpegExportRequest request{tiffPath, region, outputPath};
+        const JpegExportRequest request{tiffPath, region, outputPath, maximumSide};
         return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
     }
 
@@ -593,7 +665,11 @@ namespace StepsNs {
         stepConfig.name = "export";
         stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
                                  {"string", "filename", initialInput.filename},
-                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache}};
+                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache},
+                                 {"bool", "pyramid", initialInput.pyramid},
+                                 {"bool", "alpha", initialInput.alpha},
+                                 {"bool", "preview", initialInput.preview},
+                                 {"string", "compression", initialInput.compression}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}};
         configJson = stepConfig;
     }
@@ -604,10 +680,21 @@ namespace StepsNs {
     // dossier : la reprise ne refait pas une copie de plus. Fichier supprimé ou modifié : l'export est refait.
     Json ExportStepClass::externalInputsFingerprint() const {
         try {
-            if (!output.imagePath.empty()) return IONs::computeFileFingerprint(output.imagePath);
-            const ExportName name = splitExportName(configuredOutputDirectory(configJson), configuredFilename(configJson));
-            const auto latest = latestExportRank(name);
-            return latest ? IONs::computeFileFingerprint(exportPath(name, *latest)) : Json();
+            fs::path imagePath = output.imagePath;
+            if (imagePath.empty()) {
+                const ExportName name = splitExportName(configuredOutputDirectory(configJson), configuredFilename(configJson));
+                const auto latest = latestExportRank(name);
+                if (!latest) return Json();
+                imagePath = exportPath(name, *latest);
+            }
+            const Json imageFingerprint = IONs::computeFileFingerprint(imagePath);
+            if (!hasJpegExtension(imagePath) && configuredBool(configJson, "preview", true)) {
+                const fs::path previewPath = imagePath.parent_path() /
+                    IONs::pathFromUtf8(IONs::pathToUtf8(imagePath.stem()) + "_preview.jpg");
+                return {{"image", imageFingerprint},
+                        {"preview", fs::exists(previewPath) ? IONs::computeFileFingerprint(previewPath) : Json()}};
+            }
+            return imageFingerprint;
         } catch (const std::exception&) {
             return Json();   // dossier introuvable ou illisible : checkpoint périmé, execute() dira pourquoi
         }

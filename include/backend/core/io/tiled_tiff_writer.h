@@ -16,9 +16,26 @@
 
 namespace IONs {
 
+    enum class TiffCompression { None, Lzw, Deflate, Zstd };
+
+    struct TiledTiffOptions {
+        TiffCompression compression = TiffCompression::Deflate;
+        std::vector<std::uint8_t> iccProfile;
+        double xResolution = 1.0;
+        double yResolution = 1.0;
+        std::uint16_t resolutionUnit = RESUNIT_NONE;
+        int pyramidLevelCount = 1;
+        std::string imageDescription;
+        std::string dateTime;
+        std::string artist;
+        std::string copyright;
+        std::string cameraMake;
+        std::string cameraModel;
+    };
+
     // Écrit une image pleine résolution dans un TIFF tuilé, bloc par bloc, sans jamais l'avoir entière en mémoire.
-    // Blocs de DataNs::BLOCK_SIZE pixels de côté, compression Deflate avec prédicteur horizontal, TIFF classique
-    // ou BigTIFF selon la taille estimée.
+    // Blocs de DataNs::BLOCK_SIZE pixels de côté, compression sélectionnée (Deflate par défaut) et prédicteur
+    // horizontal quand il est pris en charge, TIFF classique ou BigTIFF selon la taille estimée.
     //
     // Utilisation : open(), writeBlock() une fois par bloc de la grille, dans n'importe quel ordre, puis close().
     // Le fichier est écrit sous un nom temporaire à côté de la destination, et renommé par close() seulement :
@@ -38,19 +55,24 @@ namespace IONs {
             TiledTiffWriterClass& operator=(TiledTiffWriterClass&&) = delete;
 
             // Prépare l'écriture de `outputPath`, image de `imageSize` pixels et de type OpenCV `imageType`.
-            // Types acceptés : CV_8U ou CV_16U, 1 canal (niveaux de gris) ou 3 canaux, écrits dans l'ordre reçu et
-            // déclarés RGB : l'appelant fournit des blocs déjà en RGB (pas en BGR d'OpenCV).
+            // Types acceptés : CV_8U ou CV_16U, 1 canal (niveaux de gris), 3 canaux RGB ou 4 canaux RGBA,
+            // écrits dans l'ordre reçu (pas en BGR d'OpenCV).
             // Crée le dossier de destination si besoin. Renvoie false avec la cause dans errorMessage.
             bool open(const std::filesystem::path& outputPath, cv::Size imageSize, int imageType,
                       std::string& errorMessage);
 
+            void setOptions(TiledTiffOptions writerOptions) { options = std::move(writerOptions); }
+
             // Profil ICC à embarquer dans le fichier : à appeler avant open(). Vide (par défaut) : aucun profil.
-            void setIccProfile(std::vector<std::uint8_t> profile) { iccProfile = std::move(profile); }
+            void setIccProfile(std::vector<std::uint8_t> profile) { options.iccProfile = std::move(profile); }
 
             // Écrit le bloc dont le coin haut-gauche est `blockOrigin` (multiple de BLOCK_SIZE, dans l'image).
             // `block` a le type donné à open() et la taille du bloc : BLOCK_SIZE, ou moins sur les bords droit et bas.
             // Un bloc ne peut être écrit qu'une fois. Renvoie false avec la cause dans errorMessage.
             bool writeBlock(cv::Point blockOrigin, const cv::Mat& block, std::string& errorMessage);
+
+            // Termine le répertoire courant et commence le prochain niveau de la pyramide dans le même TIFF.
+            bool nextDirectory(cv::Size imageSize, int imageType, std::string& errorMessage);
 
             // Termine le fichier et le renomme en `outputPath`. Échoue si un bloc de la grille n'a pas été écrit.
             // Après un échec, le temporaire est supprimé et la destination n'est pas touchée.
@@ -61,6 +83,8 @@ namespace IONs {
 
         private:
             bool validateBlock(cv::Point blockOrigin, const cv::Mat& block, std::string& errorMessage) const;
+            bool finishCurrentDirectory(std::string& errorMessage);
+            bool configureDirectory(cv::Size imageSize, int imageType, std::string& errorMessage);
             std::size_t blockIndex(cv::Point blockOrigin) const;
             void abandon();
 
@@ -70,10 +94,11 @@ namespace IONs {
             int pixelType = -1;
             int columnCount = 0;   // nombre de blocs par ligne de la grille
             bool bigTiff = false;
+            int subDirectoriesRemaining = 0;
             std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
             cv::Mat tileBuffer;               // un bloc complet : libtiff n'écrit que des blocs entiers
             std::vector<bool> writtenBlocks;  // un indicateur par bloc de la grille, ligne par ligne
-            std::vector<std::uint8_t> iccProfile;   // profil ICC à embarquer ; vide : aucun
+            TiledTiffOptions options;
 
     };
 
@@ -83,6 +108,17 @@ namespace IONs {
     // `region` doit être non vide et entièrement contenue dans le niveau 0. La destination est publiée par
     // renommage : elle n'est remplacée que par un fichier complet. Renvoie false avec la cause dans errorMessage.
     bool copyRegionToTiledTiff(const std::filesystem::path& sourcePath, cv::Rect region,
-                               const std::filesystem::path& destinationPath, std::string& errorMessage);
+                               const std::filesystem::path& destinationPath, std::string& errorMessage,
+                               const TiledTiffOptions& options = {});
+
+    // Re-encode a tiled 16-bit RGB mosaic into a tiled TIFF pyramid. Pixels and optional mask are read by
+    // 512-pixel blocks; each reduced level is staged as a tiled TIFF so memory use stays bounded.
+    bool createPyramidalTiledTiffFromTiff(const std::filesystem::path& sourcePath,
+                                          const std::filesystem::path& maskPath,
+                                          const std::filesystem::path& destinationPath,
+                                          bool includeAlpha, bool includePyramid,
+                                          const TiledTiffOptions& options,
+                                          std::string& errorMessage,
+                                          const cv::Rect& region = {}, bool* outputIsBigTiff = nullptr);
 
 }

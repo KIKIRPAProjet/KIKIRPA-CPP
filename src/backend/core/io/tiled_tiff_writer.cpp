@@ -41,7 +41,8 @@ namespace IONs {
         bool isSupportedType(int imageType) {
             const int depth = CV_MAT_DEPTH(imageType);
             const int channelCount = CV_MAT_CN(imageType);
-            return (depth == CV_8U || depth == CV_16U) && (channelCount == 1 || channelCount == 3);
+            return (depth == CV_8U || depth == CV_16U) &&
+                   (channelCount == 1 || channelCount == 3 || channelCount == 4);
         }
 
         // Nombre de blocs nécessaires pour couvrir `length` pixels (le dernier peut être incomplet).
@@ -59,13 +60,27 @@ namespace IONs {
         }
 
         // Dimensions, canaux, bits par canal, origine en haut à gauche, canaux entrelacés (RGBRGB), modèle
-        // colorimétrique, compression Deflate avec prédicteur horizontal (posé après la compression : c'est un
+        // colorimétrique, compression sélectionnée avec prédicteur horizontal (posé après la compression : c'est un
         // champ du codec) et taille des blocs.
-        bool configureTiff(TIFF* tiffFile, cv::Size imageSize, int imageType, std::string& errorMessage) {
+        bool configureTiff(TIFF* tiffFile, cv::Size imageSize, int imageType, const TiledTiffOptions& options,
+                           std::string& errorMessage) {
             const auto channelCount = static_cast<std::uint16_t>(CV_MAT_CN(imageType));
             const auto bitsPerSample = static_cast<std::uint16_t>(CV_ELEM_SIZE1(imageType) * BITS_PER_BYTE);
             const std::uint16_t photometric = channelCount == 1 ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_RGB;
             const auto blockSize = static_cast<std::uint32_t>(DataNs::BLOCK_SIZE);
+            std::uint16_t compression = COMPRESSION_ADOBE_DEFLATE;
+            switch (options.compression) {
+                case TiffCompression::None: compression = COMPRESSION_NONE; break;
+                case TiffCompression::Lzw: compression = COMPRESSION_LZW; break;
+                case TiffCompression::Deflate: compression = COMPRESSION_ADOBE_DEFLATE; break;
+#ifdef COMPRESSION_ZSTD
+                case TiffCompression::Zstd: compression = COMPRESSION_ZSTD; break;
+#else
+                case TiffCompression::Zstd:
+                    errorMessage = "this libtiff build does not support ZSTD compression";
+                    return false;
+#endif
+            }
             if (!TIFFSetField(tiffFile, TIFFTAG_IMAGEWIDTH, static_cast<std::uint32_t>(imageSize.width)) ||
                 !TIFFSetField(tiffFile, TIFFTAG_IMAGELENGTH, static_cast<std::uint32_t>(imageSize.height)) ||
                 !TIFFSetField(tiffFile, TIFFTAG_SAMPLESPERPIXEL, channelCount) ||
@@ -74,11 +89,43 @@ namespace IONs {
                 !TIFFSetField(tiffFile, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) ||
                 !TIFFSetField(tiffFile, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) ||
                 !TIFFSetField(tiffFile, TIFFTAG_PHOTOMETRIC, photometric) ||
-                !TIFFSetField(tiffFile, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE) ||
-                !TIFFSetField(tiffFile, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL) ||
+                !TIFFSetField(tiffFile, TIFFTAG_COMPRESSION, compression) ||
                 !TIFFSetField(tiffFile, TIFFTAG_TILEWIDTH, blockSize) ||
                 !TIFFSetField(tiffFile, TIFFTAG_TILELENGTH, blockSize)) {
                 errorMessage = "cannot configure TIFF image";
+                return false;
+            }
+            if (channelCount == 4) {
+                const std::uint16_t alpha = EXTRASAMPLE_UNASSALPHA;
+                if (!TIFFSetField(tiffFile, TIFFTAG_EXTRASAMPLES, 1, &alpha)) {
+                    errorMessage = "cannot configure TIFF alpha channel";
+                    return false;
+                }
+            }
+            if (compression != COMPRESSION_NONE &&
+                (compression == COMPRESSION_LZW || compression == COMPRESSION_ADOBE_DEFLATE
+#ifdef COMPRESSION_ZSTD
+                 || compression == COMPRESSION_ZSTD
+#endif
+                ) && !TIFFSetField(tiffFile, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL)) {
+                errorMessage = "cannot configure TIFF horizontal predictor";
+                return false;
+            }
+            if (options.xResolution > 0.0 && options.yResolution > 0.0 &&
+                (!TIFFSetField(tiffFile, TIFFTAG_XRESOLUTION, static_cast<float>(options.xResolution)) ||
+                 !TIFFSetField(tiffFile, TIFFTAG_YRESOLUTION, static_cast<float>(options.yResolution)) ||
+                 !TIFFSetField(tiffFile, TIFFTAG_RESOLUTIONUNIT, options.resolutionUnit))) {
+                errorMessage = "cannot configure TIFF resolution";
+                return false;
+            }
+            const auto setTextTag = [tiffFile](ttag_t tag, const std::string& value) {
+                return value.empty() || TIFFSetField(tiffFile, tag, value.c_str()) != 0;
+            };
+            if (!setTextTag(TIFFTAG_IMAGEDESCRIPTION, options.imageDescription) ||
+                !setTextTag(TIFFTAG_DATETIME, options.dateTime) || !setTextTag(TIFFTAG_ARTIST, options.artist) ||
+                !setTextTag(TIFFTAG_COPYRIGHT, options.copyright) || !setTextTag(TIFFTAG_MAKE, options.cameraMake) ||
+                !setTextTag(TIFFTAG_MODEL, options.cameraModel)) {
+                errorMessage = "cannot configure TIFF descriptive metadata";
                 return false;
             }
             return true;
@@ -101,7 +148,7 @@ namespace IONs {
                 return false;
             }
             if (!isSupportedType(imageType)) {
-                errorMessage = "only CV_8U/CV_16U images with 1 or 3 channels are supported";
+                errorMessage = "only CV_8U/CV_16U images with 1, 3, or 4 channels are supported";
                 return false;
             }
             return true;
@@ -130,8 +177,13 @@ namespace IONs {
         if (!validateImageFormat(imageSize, imageType, errorMessage) ||
             !createParentDirectory(outputPath, errorMessage))
             return false;
+        if (options.pyramidLevelCount < 1 || options.pyramidLevelCount > 32) {
+            errorMessage = "pyramid level count must be between 1 and 32";
+            return false;
+        }
 
-        bigTiff = shouldUseBigTiff(imageSize, CV_ELEM_SIZE(imageType));
+        const std::size_t pyramidSizeFactor = options.pyramidLevelCount > 1 ? 2 : 1;
+        bigTiff = shouldUseBigTiff(imageSize, CV_ELEM_SIZE(imageType) * pyramidSizeFactor);
         temporaryPath = makeTemporaryPath(outputPath);
         tiffFile.reset(IONs::openTiff(temporaryPath, bigTiff ? "w8" : "w"));
         if (!tiffFile) {
@@ -139,10 +191,19 @@ namespace IONs {
             abandon();
             return false;
         }
-        if (!configureTiff(tiffFile.get(), imageSize, imageType, errorMessage) ||
-            !embedIccProfile(tiffFile.get(), iccProfile, errorMessage)) {
+        if (!configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
+            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
             abandon();
             return false;
+        }
+        if (options.pyramidLevelCount > 1) {
+            std::vector<toff_t> subIfdOffsets(static_cast<std::size_t>(options.pyramidLevelCount - 1), 0);
+            if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBIFD, static_cast<std::uint16_t>(subIfdOffsets.size()),
+                              subIfdOffsets.data())) {
+                errorMessage = "cannot configure TIFF pyramid directories";
+                abandon();
+                return false;
+            }
         }
         destinationPath = outputPath;
         canvasSize = imageSize;
@@ -150,6 +211,57 @@ namespace IONs {
         columnCount = blockCountAlong(canvasSize.width);
         tileBuffer = cv::Mat::zeros(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, pixelType);
         writtenBlocks.assign(static_cast<std::size_t>(columnCount) * blockCountAlong(canvasSize.height), false);
+        subDirectoriesRemaining = options.pyramidLevelCount - 1;
+        return true;
+    }
+
+    bool TiledTiffWriterClass::finishCurrentDirectory(std::string& errorMessage) {
+        const auto missingBlockCount = std::count(writtenBlocks.begin(), writtenBlocks.end(), false);
+        if (missingBlockCount > 0) {
+            errorMessage = std::to_string(missingBlockCount) + " block(s) of the grid were not written";
+            return false;
+        }
+        if (!TIFFWriteDirectory(tiffFile.get())) {
+            errorMessage = "cannot finalize TIFF directory";
+            return false;
+        }
+        writtenBlocks.clear();
+        return true;
+    }
+
+    bool TiledTiffWriterClass::configureDirectory(cv::Size imageSize, int imageType, std::string& errorMessage) {
+        if (!validateImageFormat(imageSize, imageType, errorMessage) ||
+            !configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
+            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
+            return false;
+        }
+        canvasSize = imageSize;
+        pixelType = imageType;
+        columnCount = blockCountAlong(canvasSize.width);
+        tileBuffer = cv::Mat::zeros(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, pixelType);
+        writtenBlocks.assign(static_cast<std::size_t>(columnCount) * blockCountAlong(canvasSize.height), false);
+        return true;
+    }
+
+    bool TiledTiffWriterClass::nextDirectory(cv::Size imageSize, int imageType, std::string& errorMessage) {
+        if (!tiffFile) {
+            errorMessage = "TIFF writer is not open";
+            return false;
+        }
+        if (subDirectoriesRemaining <= 0) {
+            errorMessage = "the configured TIFF pyramid has no more subdirectories";
+            abandon();
+            return false;
+        }
+        if (!finishCurrentDirectory(errorMessage)) {
+            abandon();
+            return false;
+        }
+        --subDirectoriesRemaining;
+        if (!configureDirectory(imageSize, imageType, errorMessage)) {
+            abandon();
+            return false;
+        }
         return true;
     }
 
@@ -205,14 +317,12 @@ namespace IONs {
             errorMessage = "TIFF writer is not open";
             return false;
         }
-        const auto missingBlockCount = std::count(writtenBlocks.begin(), writtenBlocks.end(), false);
-        if (missingBlockCount > 0) {
-            errorMessage = std::to_string(missingBlockCount) + " block(s) of the grid were not written";
+        if (subDirectoriesRemaining != 0) {
+            errorMessage = "not all configured TIFF pyramid levels were written";
             abandon();
             return false;
         }
-        if (!TIFFWriteDirectory(tiffFile.get())) {
-            errorMessage = "cannot finalize TIFF directory";
+        if (!finishCurrentDirectory(errorMessage)) {
             abandon();
             return false;
         }
@@ -229,6 +339,7 @@ namespace IONs {
     void TiledTiffWriterClass::abandon() {
         tiffFile.reset();
         writtenBlocks.clear();
+        subDirectoriesRemaining = 0;
         if (temporaryPath.empty()) return;
         std::error_code ignoredError;   // rien à faire de plus si le temporaire ne peut pas être supprimé
         fs::remove(temporaryPath, ignoredError);
@@ -238,7 +349,7 @@ namespace IONs {
     // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
     // incomplet, et writeBlock l'accepte tel quel.
     bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,
-                               std::string& errorMessage) {
+                               std::string& errorMessage, const TiledTiffOptions& options) {
         errorMessage.clear();
         if (region.width <= 0 || region.height <= 0 || region.x < 0 || region.y < 0) {
             errorMessage = "region to copy must be non-empty and inside the image";
@@ -255,7 +366,13 @@ namespace IONs {
         if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
 
         TiledTiffWriterClass writer;
-        writer.setIccProfile(iccProfile);
+        TiledTiffOptions outputOptions = options;
+        if (outputOptions.iccProfile.empty()) outputOptions.iccProfile = std::move(iccProfile);
+        if (outputOptions.xResolution == 1.0 && outputOptions.yResolution == 1.0) {
+            outputOptions.xResolution = scaleX;
+            outputOptions.yResolution = scaleY;
+        }
+        writer.setOptions(std::move(outputOptions));
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
         for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
             for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
@@ -268,6 +385,155 @@ namespace IONs {
             }
         }
         return writer.close(errorMessage);
+    }
+
+    bool createPyramidalTiledTiffFromTiff(const fs::path& sourcePath, const fs::path& maskPath,
+                                          const fs::path& destinationPath, bool includeAlpha,
+                                          bool includePyramid, const TiledTiffOptions& requestedOptions,
+                                          std::string& errorMessage, const cv::Rect& requestedRegion,
+                                          bool* outputIsBigTiff) {
+        errorMessage.clear();
+        const PyramidalTiffReaderClass sourceReader(sourcePath);
+        int width = 0;
+        int height = 0;
+        if (!sourceReader.getLevelDimensions(0, width, height, errorMessage)) return false;
+        const cv::Rect fullCanvas(0, 0, width, height);
+        const cv::Rect region = requestedRegion.empty() ? fullCanvas : requestedRegion;
+        if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 ||
+            (region & fullCanvas) != region) {
+            errorMessage = "export region must be non-empty and inside the mosaic";
+            return false;
+        }
+        const cv::Size fullSize = region.size();
+
+        TiledTiffOptions options = requestedOptions;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        if (!sourceReader.readMetadata(options.iccProfile, scaleX, scaleY, errorMessage)) return false;
+        if (options.xResolution <= 1.0 && options.yResolution <= 1.0) {
+            options.xResolution = scaleX;
+            options.yResolution = scaleY;
+        }
+        TIFF* sourceTiff = openTiff(sourcePath, "r");
+        if (sourceTiff) {
+            std::uint16_t resolutionUnit = RESUNIT_NONE;
+            if (TIFFGetField(sourceTiff, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit)) options.resolutionUnit = resolutionUnit;
+            const auto readTextTag = [sourceTiff](ttag_t tag, std::string& value) {
+                char* text = nullptr;
+                if (TIFFGetField(sourceTiff, tag, &text) && text) value = text;
+            };
+            readTextTag(TIFFTAG_IMAGEDESCRIPTION, options.imageDescription);
+            readTextTag(TIFFTAG_DATETIME, options.dateTime);
+            readTextTag(TIFFTAG_ARTIST, options.artist);
+            readTextTag(TIFFTAG_COPYRIGHT, options.copyright);
+            readTextTag(TIFFTAG_MAKE, options.cameraMake);
+            readTextTag(TIFFTAG_MODEL, options.cameraModel);
+            TIFFClose(sourceTiff);
+        }
+
+        PyramidalTiffReaderClass maskReader(maskPath);
+        if (includeAlpha) {
+            int maskWidth = 0;
+            int maskHeight = 0;
+            cv::Mat sample;
+            if (maskPath.empty() || !maskReader.getLevelDimensions(0, maskWidth, maskHeight, errorMessage) ||
+                maskWidth != width || maskHeight != height ||
+                !maskReader.readRegion(0, cv::Rect(region.x, region.y, 1, 1), sample, errorMessage) ||
+                sample.type() != CV_8UC1) {
+                if (errorMessage.empty()) errorMessage = "alpha mask must be an 8-bit single-channel image matching the mosaic";
+                return false;
+            }
+        }
+
+        std::vector<cv::Size> dimensions{fullSize};
+        while (includePyramid && std::max(dimensions.back().width, dimensions.back().height) > 1024) {
+            dimensions.emplace_back((dimensions.back().width + 1) / 2, (dimensions.back().height + 1) / 2);
+        }
+        options.pyramidLevelCount = static_cast<int>(dimensions.size());
+
+        struct TemporaryFiles {
+            std::vector<fs::path> paths;
+            ~TemporaryFiles() {
+                std::error_code ignored;
+                for (const fs::path& path : paths) fs::remove(path, ignored);
+            }
+        } temporaryFiles;
+
+        const fs::path basePath = makeTemporaryPath(destinationPath);
+        temporaryFiles.paths.push_back(basePath);
+        TiledTiffOptions stageOptions = options;
+        stageOptions.pyramidLevelCount = 1;
+        const int baseType = includeAlpha ? CV_16UC4 : CV_16UC3;
+        TiledTiffWriterClass baseWriter;
+        baseWriter.setOptions(stageOptions);
+        if (!baseWriter.open(basePath, fullSize, baseType, errorMessage)) return false;
+        for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
+            for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
+                                         std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
+                cv::Mat pixels;
+                if (!sourceReader.readRegion(0, blockRect + region.tl(), pixels, errorMessage)) return false;
+                if (includeAlpha) {
+                    cv::Mat mask;
+                    if (!maskReader.readRegion(0, blockRect + region.tl(), mask, errorMessage)) return false;
+                    cv::Mat alpha;
+                    mask.convertTo(alpha, CV_16U, 257.0);
+                    std::vector<cv::Mat> channels;
+                    cv::split(pixels, channels);
+                    channels.push_back(std::move(alpha));
+                    cv::merge(channels, pixels);
+                }
+                if (!baseWriter.writeBlock(blockRect.tl(), pixels, errorMessage)) return false;
+            }
+        }
+        if (!baseWriter.close(errorMessage)) return false;
+
+        TiledTiffWriterClass outputWriter;
+        outputWriter.setOptions(options);
+        if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
+        if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
+        const PyramidalTiffReaderClass baseReader(basePath);
+        for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
+            for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
+                                         std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
+                cv::Mat block;
+                if (!baseReader.readRegion(0, blockRect, block, errorMessage) ||
+                    !outputWriter.writeBlock(blockRect.tl(), block, errorMessage)) return false;
+            }
+        }
+
+        fs::path previousPath = basePath;
+        for (std::size_t level = 1; level < dimensions.size(); ++level) {
+            const cv::Size levelSize = dimensions[level];
+            if (!outputWriter.nextDirectory(levelSize, baseType, errorMessage)) return false;
+            const fs::path levelPath = makeTemporaryPath(destinationPath);
+            temporaryFiles.paths.push_back(levelPath);
+            TiledTiffWriterClass levelWriter;
+            levelWriter.setOptions(stageOptions);
+            if (!levelWriter.open(levelPath, levelSize, baseType, errorMessage)) return false;
+            const PyramidalTiffReaderClass previousReader(previousPath);
+            for (int top = 0; top < levelSize.height; top += DataNs::BLOCK_SIZE) {
+                for (int left = 0; left < levelSize.width; left += DataNs::BLOCK_SIZE) {
+                    const cv::Rect outputRect(left, top, std::min(DataNs::BLOCK_SIZE, levelSize.width - left),
+                                              std::min(DataNs::BLOCK_SIZE, levelSize.height - top));
+                    const int sourceX = left * 2;
+                    const int sourceY = top * 2;
+                    const cv::Rect sourceRect(sourceX, sourceY,
+                        std::min(outputRect.width * 2, dimensions[level - 1].width - sourceX),
+                        std::min(outputRect.height * 2, dimensions[level - 1].height - sourceY));
+                    cv::Mat sourceBlock;
+                    cv::Mat reducedBlock;
+                    if (!previousReader.readRegion(0, sourceRect, sourceBlock, errorMessage)) return false;
+                    cv::resize(sourceBlock, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                    if (!outputWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage) ||
+                        !levelWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage)) return false;
+                }
+            }
+            if (!levelWriter.close(errorMessage)) return false;
+            previousPath = levelPath;
+        }
+        return outputWriter.close(errorMessage);
     }
 
 }
