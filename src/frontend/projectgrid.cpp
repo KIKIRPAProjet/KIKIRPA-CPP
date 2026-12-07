@@ -24,11 +24,14 @@
 #include <QFuture>
 #include <QImage>
 #include <QPromise>
+#include <QRegularExpression>
 #include <QSet>
 #include <QtConcurrentRun>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -40,6 +43,28 @@ struct PyramidTask
     std::filesystem::path source;
     std::filesystem::path cacheDirectory;
 };
+
+struct TileCoordinates
+{
+    int column;
+    int row;
+};
+
+std::optional<TileCoordinates> tileCoordinates(const QString &path)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^img_C([0-9]+)_R([0-9]+)$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = pattern.match(QFileInfo(path).completeBaseName());
+    if (!match.hasMatch())
+        return std::nullopt;
+
+    bool columnIsValid = false;
+    bool rowIsValid = false;
+    const int column = match.captured(1).toInt(&columnIsValid);
+    const int row = match.captured(2).toInt(&rowIsValid);
+    return columnIsValid && rowIsValid ? std::optional<TileCoordinates>{{column, row}} : std::nullopt;
+}
 
 // Exécutée dans le pool de threads, sans accès à ProjectGrid : une image à la fois, et arrêt entre deux images si la
 // tâche est annulée. Chaque résultat est remis au thread de l'interface par le QFutureWatcher.
@@ -157,8 +182,52 @@ void ProjectGrid::importTiles(const QString &directoryPath)
         return;
     }
 
+    const bool isNewGrid = gridState.tilePaths.isEmpty()
+        && std::all_of(gridState.gridTiles.cbegin(), gridState.gridTiles.cend(),
+                       [](const GridTile &tile) { return tile.path.isEmpty(); });
     gridState.tilePaths.append(paths);
     gridState.tileDirectory = directoryPath;
+
+    QVector<TileCoordinates> coordinates;
+    coordinates.reserve(paths.size());
+    QSet<int> occupiedCells;
+    bool coordinatesAreValid = true;
+    int maximumColumn = -1;
+    int maximumRow = -1;
+    for (const QString &path : paths) {
+        const std::optional<TileCoordinates> parsedCoordinates = tileCoordinates(path);
+        if (!parsedCoordinates || parsedCoordinates->column >= 20 || parsedCoordinates->row >= 20) {
+            coordinatesAreValid = false;
+            break;
+        }
+        const int cell = parsedCoordinates->row * 20 + parsedCoordinates->column;
+        if (!occupiedCells.insert(cell).second) {
+            coordinatesAreValid = false;
+            break;
+        }
+        coordinates.append(*parsedCoordinates);
+        maximumColumn = qMax(maximumColumn, parsedCoordinates->column);
+        maximumRow = qMax(maximumRow, parsedCoordinates->row);
+    }
+
+    if (coordinatesAreValid && isNewGrid) {
+        gridState.gridRows = maximumRow + 1;
+        gridState.gridColumns = maximumColumn + 1;
+        gridState.gridTiles = QVector<GridTile>(gridState.gridRows * gridState.gridColumns);
+        for (int index = 0; index < paths.size(); ++index) {
+            const TileCoordinates &coordinate = coordinates.at(index);
+            gridState.gridTiles[coordinate.row * gridState.gridColumns + coordinate.column].path = paths.at(index);
+        }
+        gridState.selectedGridCell = 0;
+        gridState.gridValidated = false;
+        gridState.pipelineChoices.manualCorrections.clear();
+        emit gridUpdated();
+        emit gridChanged();
+        emit tilesImported(directoryPath, paths.size());
+        startBackgroundPyramidGeneration();
+        return;
+    }
+
     const int requiredRows = (static_cast<int>(gridState.tilePaths.size())
                               + gridState.gridColumns - 1)
                              / gridState.gridColumns;
@@ -323,15 +392,7 @@ void ProjectGrid::setGridRows(int rows)
     const int bounded = qBound(1, rows, 20);
     if (bounded == gridState.gridRows)
         return;
-    gridState.gridRows = bounded;
-    while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
-        gridState.gridTiles.append(GridTile{});
-    gridState.selectedGridCell = qMin(gridState.selectedGridCell,
-                                    gridState.gridRows * gridState.gridColumns - 1);
-    gridState.gridValidated = false;
-    gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
-    emit gridUpdated();
-    emit gridChanged();
+    resizeGrid(bounded, gridState.gridColumns);
 }
 
 void ProjectGrid::setGridColumns(int columns)
@@ -339,11 +400,37 @@ void ProjectGrid::setGridColumns(int columns)
     const int bounded = qBound(1, columns, 20);
     if (bounded == gridState.gridColumns)
         return;
-    gridState.gridColumns = bounded;
-    while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
-        gridState.gridTiles.append(GridTile{});
-    gridState.selectedGridCell = qMin(gridState.selectedGridCell,
-                                    gridState.gridRows * gridState.gridColumns - 1);
+    resizeGrid(gridState.gridRows, bounded);
+}
+
+void ProjectGrid::resizeGrid(int rows, int columns)
+{
+    const int oldCellCount = gridState.gridRows * gridState.gridColumns;
+    const QVector<int> oldOrder = captureOrderCells(
+        gridState.gridRows, gridState.gridColumns, gridState.captureOrder);
+    const QVector<int> newOrder = captureOrderCells(rows, columns, gridState.captureOrder);
+    const int newCellCount = rows * columns;
+
+    QVector<GridTile> resizedTiles(newCellCount);
+    const int activeTileCount = qMin(oldCellCount, static_cast<int>(gridState.gridTiles.size()));
+    for (int orderIndex = 0; orderIndex < activeTileCount; ++orderIndex) {
+        const int oldCell = oldOrder.at(orderIndex);
+        const int newCell = orderIndex < newOrder.size() ? newOrder.at(orderIndex) : -1;
+        if (newCell >= 0)
+            resizedTiles[newCell] = gridState.gridTiles.at(oldCell);
+        else
+            resizedTiles.append(gridState.gridTiles.at(oldCell));
+    }
+    for (int index = activeTileCount; index < gridState.gridTiles.size(); ++index)
+        resizedTiles.append(gridState.gridTiles.at(index));
+
+    const int selectedOrderIndex = oldOrder.indexOf(gridState.selectedGridCell);
+    gridState.gridRows = rows;
+    gridState.gridColumns = columns;
+    gridState.gridTiles = std::move(resizedTiles);
+    gridState.selectedGridCell = selectedOrderIndex >= 0 && selectedOrderIndex < newOrder.size()
+        ? newOrder.at(selectedOrderIndex)
+        : qMin(gridState.selectedGridCell, newCellCount - 1);
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();

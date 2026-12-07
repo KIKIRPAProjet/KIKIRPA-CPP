@@ -44,6 +44,52 @@ protected:
     QTemporaryDir directory;
 };
 
+TEST_F(ProjectGridTest, ImportingNamedTilesBuildsGridFromCoordinates)
+{
+    ASSERT_TRUE(directory.isValid());
+    const QStringList fileNames = {
+        QStringLiteral("img_C2_R1.tif"), QStringLiteral("img_C0_R0.tif"),
+        QStringLiteral("img_C1_R1.tif"), QStringLiteral("img_C1_R0.tif"),
+        QStringLiteral("img_C0_R1.tif"), QStringLiteral("img_C2_R0.tif")};
+    for (const QString &fileName : fileNames) {
+        const std::filesystem::path path = IONs::pathFromUtf8(
+            directory.filePath(fileName).toStdString());
+        ASSERT_TRUE(IONs::writeImage(path, cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30))));
+    }
+
+    ProjectGrid grid;
+    grid.importTiles(directory.path());
+
+    EXPECT_EQ(grid.state().gridRows, 2);
+    EXPECT_EQ(grid.state().gridColumns, 3);
+    for (int row = 0; row < 2; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const int cell = row * 3 + column;
+            EXPECT_EQ(QFileInfo(grid.state().gridTiles.at(cell).path).completeBaseName(),
+                      QStringLiteral("img_C%1_R%2").arg(column).arg(row));
+        }
+    }
+}
+
+TEST_F(ProjectGridTest, ImportingUnnamedTilesKeepsSequentialFallback)
+{
+    ASSERT_TRUE(directory.isValid());
+    const QStringList fileNames = {QStringLiteral("first.tif"), QStringLiteral("second.tif")};
+    for (const QString &fileName : fileNames) {
+        const std::filesystem::path path = IONs::pathFromUtf8(
+            directory.filePath(fileName).toStdString());
+        ASSERT_TRUE(IONs::writeImage(path, cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30))));
+    }
+
+    ProjectGrid grid;
+    grid.importTiles(directory.path());
+
+    EXPECT_EQ(grid.state().gridRows, 3);
+    EXPECT_EQ(grid.state().gridColumns, 2);
+    EXPECT_EQ(QFileInfo(grid.state().gridTiles.at(0).path).completeBaseName(), QStringLiteral("first"));
+    EXPECT_EQ(QFileInfo(grid.state().gridTiles.at(1).path).completeBaseName(), QStringLiteral("second"));
+}
+
 TEST_F(ProjectGridTest, AddingTileUpdatesGridAndInvalidatesPipelineState)
 {
     ASSERT_TRUE(directory.isValid());
