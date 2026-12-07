@@ -1,4 +1,5 @@
 #include "right_panel.h"
+#include "frontendutils.h"
 #include "mainwindow.h"
 #include "workspace_center.h"
 #include "artworkcanvas.h"
@@ -10,6 +11,7 @@
 #include <QFrame>
 #include <QFontMetrics>
 #include <QScrollArea>
+#include <QStyle>
 
 namespace {
 
@@ -19,13 +21,16 @@ namespace {
 // paraît disparaître quand on le redimensionne.
 constexpr int kMinimumPanelWidth = 300;
 constexpr int kMinimumPanelCharacterCount = 36;
+constexpr int TAB_FRAME_MARGIN_PX = 6;
 
 QScrollArea *makeScrollable(QWidget *page, QWidget *parent)
 {
     auto *scrollArea = new QScrollArea(parent);
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scrollArea->setWidget(page);
+    FrontendUtils::installAutoHideScrollBars(scrollArea);
     return scrollArea;
 }
 }
@@ -86,5 +91,28 @@ void RightPanel::setActiveStep(int stepNumber)
 {
     if (m_assemblyTab) {
         m_assemblyTab->setActiveStep(stepNumber);
+    }
+}
+
+void RightPanel::updateMinimumWidthFromContent()
+{
+    const int readableWidth =
+        fontMetrics().horizontalAdvance(
+            QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
+    int requiredWidth = qMax(kMinimumPanelWidth, readableWidth);
+
+    // Réserve la largeur d'une éventuelle barre de défilement verticale et des bordures du QTabWidget.
+    const int scrollMargin = style()->pixelMetric(QStyle::PM_ScrollBarExtent) + TAB_FRAME_MARGIN_PX;
+    for (QWidget *page : {m_gridTab ? m_gridTab->widget() : nullptr,
+                          static_cast<QWidget *>(m_assemblyTab),
+                          static_cast<QWidget *>(m_alignmentTab),
+                          static_cast<QWidget *>(m_masksTab)}) {
+        if (page) {
+            requiredWidth = qMax(requiredWidth, page->minimumSizeHint().width() + scrollMargin);
+        }
+    }
+
+    if (minimumWidth() != requiredWidth) {
+        setMinimumWidth(requiredWidth);
     }
 }

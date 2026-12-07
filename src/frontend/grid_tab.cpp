@@ -37,6 +37,8 @@ constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
 constexpr double kMaxUncertainty = 1000000.0;
 constexpr int kUncertaintyDecimals = 3;
+constexpr int ADVANCED_TOP_MARGIN_PX = 4;
+constexpr int ADVANCED_SPACING_PX = 6;
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -57,6 +59,8 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
 {
     setWidgetResizable(true);
     setFrameShape(QFrame::NoFrame);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    FrontendUtils::installAutoHideScrollBars(this);
 
     m_gridTabPage = new QWidget(this);
     auto *gridLayout = new QVBoxLayout(m_gridTabPage);
@@ -241,8 +245,7 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     auto *layout = new QVBoxLayout(container);
     layout->setContentsMargins(0, 0, 0, 0);
 
-    auto *dimensions = new QFormLayout;
-    dimensions->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    auto *dimensions = FrontendUtils::makePanelFormLayout();
     m_gridRowsSpin = new QSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
@@ -265,8 +268,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 {
     auto *captureGroup = new QGroupBox(tr("Prise de vue"), parent);
     auto *groupLayout = new QVBoxLayout(captureGroup);
-    auto *captureForm = new QFormLayout;
-    captureForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    auto *captureForm = FrontendUtils::makePanelFormLayout();
 
     m_horizontalOverlapSpin = new QSpinBox(captureGroup);
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
@@ -283,7 +285,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 
     captureForm->addRow(tr("Recouvrement horizontal"), m_horizontalOverlapSpin);
     captureForm->addRow(tr("Recouvrement vertical"), m_verticalOverlapSpin);
-    captureForm->addRow(QString(), m_linkedOverlapCheck);
+    captureForm->addRow(m_linkedOverlapCheck);
     groupLayout->addLayout(captureForm);
 
     auto *advancedToggle = new QPushButton(tr("Afficher les paramètres avancés"), captureGroup);
@@ -293,10 +295,12 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     groupLayout->addWidget(advancedToggle);
 
     auto *advancedWidget = new QWidget(captureGroup);
+    advancedWidget->setProperty("transparent", true);
     advancedWidget->setVisible(false);
-    auto *advancedForm = new QFormLayout(advancedWidget);
-    advancedForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    advancedForm->setContentsMargins(0, 4, 0, 0);
+    // QVBoxLayout plutôt que QFormLayout::WrapLongRows : évite un mauvais calcul de hauteur à l'affichage.
+    auto *advancedLayout = new QVBoxLayout(advancedWidget);
+    advancedLayout->setContentsMargins(0, ADVANCED_TOP_MARGIN_PX, 0, 0);
+    advancedLayout->setSpacing(ADVANCED_SPACING_PX);
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
@@ -307,8 +311,9 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_uncertaintySpin->setSuffix(tr(" px"));
     m_uncertaintySpin->setEnabled(!m_projectGrid->state().automaticUncertainty);
 
-    advancedForm->addRow(tr("Marge d'incertitude"), m_uncertaintySpin);
-    advancedForm->addRow(QString(), m_automaticUncertaintyCheck);
+    advancedLayout->addWidget(new QLabel(tr("Marge d'incertitude"), advancedWidget));
+    advancedLayout->addWidget(m_uncertaintySpin);
+    advancedLayout->addWidget(m_automaticUncertaintyCheck);
     groupLayout->addWidget(advancedWidget);
 
     connect(advancedToggle, &QPushButton::toggled, advancedWidget, [advancedToggle, advancedWidget](bool checked) {

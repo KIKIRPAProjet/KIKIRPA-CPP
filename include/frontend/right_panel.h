@@ -27,6 +27,8 @@ public:
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setActiveStep(int stepNumber);
+    // Ajuste la largeur minimale au contenu réel des onglets (après application du QSS) pour éviter tout rognage.
+    void updateMinimumWidthFromContent();
 
 private:
     MainWindow *m_mainWindow;

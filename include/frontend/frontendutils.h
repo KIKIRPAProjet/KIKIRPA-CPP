@@ -22,6 +22,7 @@
 #include <system_error>
 #include <vector>
 
+class QFormLayout;
 class QLabel;
 class QPushButton;
 class QWidget;
@@ -128,6 +129,10 @@ struct PairAlignmentInfo {
 
 QPushButton *makeButton(const QString &text, QWidget *parent, bool primary = false);
 QLabel *mutedLabel(const QString &text, QWidget *parent);
+// Formulaire aligné à gauche avec champs extensibles, pour uniformiser les onglets du panneau latéral.
+QFormLayout *makePanelFormLayout(QWidget *parent = nullptr);
+// Masque automatiquement les poignées des QScrollBar enfants quand le curseur quitte `container`.
+void installAutoHideScrollBars(QWidget *container);
 // Logo du projet dans un carré de sideInPixels pixels logiques, net sur écran haute densité.
 // resourcePath : ":/logo/logo.png" (avec fond, en-têtes) ou ":/logo/logo_home.png" (gris sans fond, accueil).
 // Sans la ressource (cible qui n'embarque pas resources.qrc, comme les tests), le label est vide et caché.

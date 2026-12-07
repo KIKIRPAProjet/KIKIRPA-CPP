@@ -8,6 +8,7 @@
 #include <QVector>
 
 class QComboBox;
+class QEvent;
 class QLabel;
 class QProgressBar;
 class QPushButton;
@@ -65,10 +66,13 @@ public:
     void appendLog(const QString &message, const QString &level = QStringLiteral("info"));
     void setActiveStep(int stepNumber);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
     void createWorkspace();
-
+    void updateRightPanelMaxWidth();
 
     MainWindow *m_mainWindow = nullptr;
     ProjectGrid *m_projectGrid = nullptr;

@@ -1,6 +1,7 @@
 #include "masks_tab.h"
 #include "mainwindow.h"
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 
 #include <QVBoxLayout>
 #include <QLabel>
@@ -14,12 +15,15 @@
 
 namespace {
 constexpr int MAX_OPACITY_PERCENT = 100;
+constexpr int LAYERS_LAYOUT_SPACING_PX = 8;
+constexpr int LAYER_FORM_VERTICAL_SPACING_PX = 8;
 }
 
 MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
     : QWidget(parent), m_mainWindow(mainWindow), m_canvas(canvas)
 {
     auto *layersLayout = new QVBoxLayout(this);
+    layersLayout->setSpacing(LAYERS_LAYOUT_SPACING_PX);
     layersLayout->addWidget(new QLabel(tr("Calques")));
     const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement")};
     for (const QString &name : layerNames) {
@@ -42,7 +46,8 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         });
     }
     imageLayerControls = new QGroupBox(tr("Images superposées"), this);
-    auto *opacityForm = new QFormLayout(imageLayerControls);
+    auto *opacityForm = FrontendUtils::makePanelFormLayout(imageLayerControls);
+    opacityForm->setVerticalSpacing(LAYER_FORM_VERTICAL_SPACING_PX);
     fusedMosaicCheck = new QCheckBox(tr("Afficher la mosaïque fusionnée"), imageLayerControls);
     fusedMosaicCheck->setObjectName(QStringLiteral("fusedMosaicCheck"));
     globalOpacitySlider = new QSlider(Qt::Horizontal, imageLayerControls);

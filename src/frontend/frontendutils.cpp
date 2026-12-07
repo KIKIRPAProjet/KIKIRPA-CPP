@@ -37,13 +37,18 @@
 #include <vector>
 
 #include <QCoreApplication>
+#include <QEvent>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QLabel>
 #include <QObject>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QStyle>
+#include <QWidget>
 #include <QtMath>
 
 namespace {
@@ -51,6 +56,45 @@ namespace {
 // de calcul (aperçus) : protégé par un verrou.
 std::mutex projectCacheMutex;
 std::filesystem::path currentProjectCacheDirectory;
+
+void setScrollBarHoverState(QWidget *container, bool hovered)
+{
+    for (QScrollBar *scrollBar : container->findChildren<QScrollBar *>()) {
+        const bool wasAutoHide = scrollBar->property("autoHide").toBool();
+        const bool wasHovered = scrollBar->property("hostHovered").toBool();
+        if (wasAutoHide && wasHovered == hovered)
+            continue;
+        scrollBar->setProperty("autoHide", true);
+        scrollBar->setProperty("hostHovered", hovered);
+        scrollBar->style()->unpolish(scrollBar);
+        scrollBar->style()->polish(scrollBar);
+        scrollBar->update();
+    }
+}
+
+// Filtre d'événements lié au conteneur : Qt ne rafraîchit pas de manière fiable `:hover` d'un parent sur ses QScrollBar enfants.
+class AutoHideScrollBarFilterClass : public QObject
+{
+    public:
+        explicit AutoHideScrollBarFilterClass(QWidget *container)
+            : QObject(container), m_container(container) {}
+
+    protected:
+        bool eventFilter(QObject *watched, QEvent *event) override
+        {
+            if (watched == m_container) {
+                if (event->type() == QEvent::Enter) {
+                    setScrollBarHoverState(m_container, true);
+                } else if (event->type() == QEvent::Leave) {
+                    setScrollBarHoverState(m_container, false);
+                }
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        QWidget *m_container = nullptr;
+};
 }
 
 namespace FrontendUtils {
@@ -110,6 +154,24 @@ QLabel *mutedLabel(const QString &text, QWidget *parent)
     auto *label = new QLabel(text, parent);
     label->setProperty("muted", true);
     return label;
+}
+
+QFormLayout *makePanelFormLayout(QWidget *parent)
+{
+    auto *form = new QFormLayout(parent);
+    // Sous macOS, QMacStyle centre les QFormLayout et ferre les labels à droite par défaut.
+    form->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    return form;
+}
+
+void installAutoHideScrollBars(QWidget *container)
+{
+    if (!container)
+        return;
+    setScrollBarHoverState(container, container->underMouse());
+    container->installEventFilter(new AutoHideScrollBarFilterClass(container));
 }
 
 QLabel *logoLabel(int sideInPixels, QWidget *parent, const QString &resourcePath)
