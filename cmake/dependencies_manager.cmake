@@ -33,6 +33,15 @@ endif()
 find_package(TIFF REQUIRED)
 find_package(JPEG REQUIRED)
 
+# Gestion des profils ICC sans conversion intermédiaire en 8 bits (vcpkg : lcms).
+find_path(LCMS2_INCLUDE_DIR NAMES lcms2.h REQUIRED)
+find_library(LCMS2_LIBRARY NAMES lcms2 lcms2_static REQUIRED)
+add_library(LCMS2::LCMS2 UNKNOWN IMPORTED)
+set_target_properties(LCMS2::LCMS2 PROPERTIES
+    IMPORTED_LOCATION "${LCMS2_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${LCMS2_INCLUDE_DIR}"
+)
+
 # Recherche Qt 6 et ses modules nécessaires à l'interface graphique.
 #
 # - Widgets : composants graphiques de l'application.
