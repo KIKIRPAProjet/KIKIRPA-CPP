@@ -203,13 +203,15 @@ namespace IONs {
             return false;
         }
         if (options.pyramidLevelCount > 1) {
-            std::vector<toff_t> subIfdOffsets(static_cast<std::size_t>(options.pyramidLevelCount - 1), 0);
+            subIfdOffsets.assign(static_cast<std::size_t>(options.pyramidLevelCount - 1), 0);
             if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBIFD, static_cast<std::uint16_t>(subIfdOffsets.size()),
                               subIfdOffsets.data())) {
                 errorMessage = "cannot configure TIFF pyramid directories";
                 abandon();
                 return false;
             }
+        } else {
+            subIfdOffsets.clear();
         }
         destinationPath = outputPath;
         canvasSize = imageSize;

@@ -389,7 +389,7 @@ TEST(ExportStepTest, FingerprintFollowsThePublishedFile) {
 
     const auto fingerprint = fixture.step.externalInputsFingerprint();
     ASSERT_TRUE(fingerprint.is_object());
-    EXPECT_TRUE(fingerprint.at("exists").get<bool>());
+    EXPECT_TRUE(fingerprint.at("image").at("exists").get<bool>());
 }
 
 TEST(ExportStepTest, PublishesBaselineJpegWhenFilenameIsJpg) {

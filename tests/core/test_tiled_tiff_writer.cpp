@@ -202,7 +202,7 @@ TEST(TiledTiffWriterTest, RejectsUnsupportedTypesAndEmptyImages) {
     std::string errorMessage;
 
     EXPECT_FALSE(writer.open(temporaryDirectory.path / "image.tif", testCanvasSize(), CV_32FC1, errorMessage));
-    EXPECT_FALSE(writer.open(temporaryDirectory.path / "image.tif", testCanvasSize(), CV_16UC4, errorMessage));
+    EXPECT_FALSE(writer.open(temporaryDirectory.path / "image.tif", testCanvasSize(), CV_16UC2, errorMessage));
     EXPECT_FALSE(writer.open(temporaryDirectory.path / "image.tif", {0, 1}, CV_16UC3, errorMessage));
     EXPECT_TRUE(fileNames(temporaryDirectory.path).empty());
 }
