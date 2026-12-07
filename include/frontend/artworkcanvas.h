@@ -101,6 +101,8 @@ public:
         globalImageLayerOpacity = 1.0;
         update();
     }
+    const QVector<ImageLayer> &imageLayerList() const { return imageLayers; }
+    const QRectF &imageLayerWorldBounds() const { return imageLayerBounds; }
 
     // Facteur de rendu commun aux couches TIFF en mode Image finale.
     void setGlobalImageLayerOpacity(qreal opacity)

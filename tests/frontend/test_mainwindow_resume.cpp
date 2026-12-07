@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "pipeline_runner.h"
 #include "projectgrid.h"
+#include "workspace_ui.h"
 
 #include <gtest/gtest.h>
 
@@ -72,12 +73,12 @@ public:
 
     static QVector<ImageLayer> imageLayers(const MainWindow &window)
     {
-        return static_cast<ArtworkCanvas *>(window.workspaceUI->canvas())->imageLayers;
+        return static_cast<ArtworkCanvas *>(window.workspaceUI->canvas())->imageLayerList();
     }
 
     static QRectF imageLayerBounds(const MainWindow &window)
     {
-        return static_cast<ArtworkCanvas *>(window.workspaceUI->canvas())->imageLayerBounds;
+        return static_cast<ArtworkCanvas *>(window.workspaceUI->canvas())->imageLayerWorldBounds();
     }
 
     static void setSavedLoadScript(MainWindow &window, const QString &script)

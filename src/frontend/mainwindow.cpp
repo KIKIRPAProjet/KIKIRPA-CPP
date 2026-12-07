@@ -2247,8 +2247,8 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
         snapshot.resultTiles = canvasView->resultTiles();
         snapshot.cropState = canvasView->mosaicCropState();
         snapshot.originalMosaicPreview = canvasView->originalMosaicPreview();
-        snapshot.imageLayers = canvasView->imageLayers;
-        snapshot.imageLayerBounds = canvasView->imageLayerBounds;
+        snapshot.imageLayers = canvasView->imageLayerList();
+        snapshot.imageLayerBounds = canvasView->imageLayerWorldBounds();
     }
     const QFileInfo mosaicInfo(snapshot.mosaicFilePath);
     const QDateTime mosaicModified = mosaicInfo.lastModified();
