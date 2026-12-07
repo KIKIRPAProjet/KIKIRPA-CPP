@@ -299,7 +299,6 @@ std::vector<std::string> pipelineStepNames(const PipelineChoices &choices) {
   names.push_back(choices.seamStep);
   names.emplace_back("fusion");
   names.emplace_back("export");
-  names.emplace_back("final-verification");
   return names;
 }
 

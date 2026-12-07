@@ -1777,6 +1777,12 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     model.setSetup(buildCurrentProjectSetup());
 
     nlohmann::json script = model.createBackendScript();
+    if (script.contains("pipeline") && script["pipeline"].contains("steps") &&
+        script["pipeline"]["steps"].is_array()) {
+        if (auto verifStep = PipelineNs::createStep("final-verification")) {
+            script["pipeline"]["steps"].push_back(verifStep->getConfigJson());
+        }
+    }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     if (firstStep > 1 && firstStep <= static_cast<int>(steps.size())) {

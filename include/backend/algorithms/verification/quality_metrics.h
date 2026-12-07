@@ -15,11 +15,26 @@
 
 namespace VerificationNs {
 
+    constexpr int DEFAULT_MIN_HOLE_PIXELS = 100;
+    constexpr double DEFAULT_MAX_SEAM_INTENSITY_DIFF = 0.08;
+    constexpr double DEFAULT_MAX_SEAM_GRADIENT_DIFF = 0.10;
+    constexpr double DEFAULT_MAX_CLIPPED_RATE = 0.01;
+    constexpr double DEFAULT_MAX_RESIDUAL_TO_CHECK_PX = 2.0;
+    constexpr double DEFAULT_MAX_RESIDUAL_FAILED_PX = 5.0;
+    constexpr double DEFAULT_MIN_COVERAGE_PERCENT = 99.0;
+
     // Verdict commun à chaque critère et au résultat global.
     enum class QualityVerdict : std::uint8_t {
         Ok,
         ToCheck,   // "à vérifier"
         Failed     // "échec"
+    };
+
+    // État d'exécution de l'analyse qualité.
+    enum class QualityStatus : std::uint8_t {
+        NotComputed,
+        Completed,
+        Failed
     };
 
     // Un trou détecté dans mask.tif (zone de pixels à 0 de taille > N px).
@@ -40,6 +55,8 @@ namespace VerificationNs {
 
     // Résultat complet de l'audit qualité d'une mosaïque.
     struct QualityReport {
+        QualityStatus status = QualityStatus::NotComputed;
+
         // Couverture
         double validCoveragePercent = 0.0;
         std::vector<HoleIssue> holes;
@@ -67,13 +84,13 @@ namespace VerificationNs {
 
     // Seuils configurables (avec valeurs par défaut).
     struct QualityThresholds {
-        int minHolePixels = 100;             // taille min d'un trou signalé
-        double maxSeamIntensityDiff = 0.08;  // 8 % d'écart d'intensité locale sur la bande de 3 px
-        double maxSeamGradientDiff = 0.10;
-        double maxClippedRate = 0.01;        // 1 % de saturation
-        double maxResidualToCheckPx = 2.0;
-        double maxResidualFailedPx = 5.0;
-        double minCoveragePercent = 99.0;
+        int minHolePixels = DEFAULT_MIN_HOLE_PIXELS;             // taille min d'un trou signalé
+        double maxSeamIntensityDiff = DEFAULT_MAX_SEAM_INTENSITY_DIFF;  // 8 % d'écart d'intensité locale sur la bande de 3 px
+        double maxSeamGradientDiff = DEFAULT_MAX_SEAM_GRADIENT_DIFF;
+        double maxClippedRate = DEFAULT_MAX_CLIPPED_RATE;        // 1 % de saturation
+        double maxResidualToCheckPx = DEFAULT_MAX_RESIDUAL_TO_CHECK_PX;
+        double maxResidualFailedPx = DEFAULT_MAX_RESIDUAL_FAILED_PX;
+        double minCoveragePercent = DEFAULT_MIN_COVERAGE_PERCENT;
     };
 
     // Entrées provenant du DataStore.

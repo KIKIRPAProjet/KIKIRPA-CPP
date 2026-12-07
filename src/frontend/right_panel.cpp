@@ -148,9 +148,14 @@ void RightPanel::updateVerificationReport(const PipelineResults &results)
     m_mosaicFullSize = results.mosaicCanvasSize;
     m_verificationIssuesList->clear();
 
-    if (!results.hasVerification) {
-        m_verificationSummaryLabel->setText(tr("Lancez le calcul pour afficher la vérification."));
-        m_verificationSummaryLabel->setStyleSheet(QStringLiteral("font-weight:600; padding:6px 8px; border-radius:4px; background:#262626;"));
+    const auto &q = results.verificationQuality;
+    if (!results.hasVerification || q.status != VerificationNs::QualityStatus::Completed) {
+        const bool isFailed = results.hasVerification && q.status == VerificationNs::QualityStatus::Failed;
+        m_verificationSummaryLabel->setText(
+            isFailed ? tr("Vérification qualité : Échec") : tr("Lancez le calcul pour afficher la vérification."));
+        m_verificationSummaryLabel->setStyleSheet(
+            QStringLiteral("font-weight:600; padding:6px 8px; border-radius:4px; background:#262626; color:%1;")
+                .arg(isFailed ? QStringLiteral("#e06c75") : QStringLiteral("#d5d5d5")));
         for (QLabel *lbl : {m_verificationCoverageLabel, m_verificationPositioningLabel,
                             m_verificationSeamsLabel, m_verificationSaturationLabel}) {
             if (lbl) lbl->setVisible(false);
@@ -178,7 +183,6 @@ void RightPanel::updateVerificationReport(const PipelineResults &results)
         return QStringLiteral("#66c98a");
     };
 
-    const auto &q = results.verificationQuality;
     m_verificationSummaryLabel->setText(tr("Verdict global : %1").arg(verdictLabel(q.overallVerdict)));
     m_verificationSummaryLabel->setStyleSheet(
         QStringLiteral("font-weight:600; padding:6px 8px; border-radius:4px; background:#262626; color:%1;")

@@ -14,8 +14,8 @@
 
 #include <nlohmann/json.hpp>
 
-#include <filesystem>
 #include <exception>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -24,6 +24,42 @@
 namespace StepsNs {
 
     namespace fs = std::filesystem;
+
+    namespace {
+
+        VerificationNs::QualityInputs buildQualityInputs(const StepNs::DataStoreClass& store,
+                                                           const DataNs::Mosaic& mosaic) {
+            VerificationNs::QualityInputs inputs;
+            inputs.mosaic = mosaic;
+            if (store.has("tiles")) inputs.tiles = &store.get<DataNs::TileList>("tiles");
+            if (store.has("matches")) inputs.matches = &store.get<std::vector<DataNs::PairMatches>>("matches");
+            if (store.has("pairResiduals")) {
+                inputs.pairResiduals = &store.get<std::vector<DataNs::PairResidual>>("pairResiduals");
+            }
+            if (store.has("intensityCorrection")) {
+                inputs.intensityCorrection = &store.get<DataNs::IntensityCorrection>("intensityCorrection");
+            }
+            return inputs;
+        }
+
+        Json fingerprintForFile(const fs::path& imagePath) {
+            std::error_code errorCode;
+            if (!fs::is_regular_file(imagePath, errorCode) || errorCode) {
+                return {{"path", IONs::pathToUtf8(imagePath)}, {"exists", false}};
+            }
+            const auto fileSize = fs::file_size(imagePath, errorCode);
+            if (errorCode) {
+                return {{"path", IONs::pathToUtf8(imagePath)}, {"exists", true}, {"sizeError", errorCode.message()}};
+            }
+            const auto modifiedTime = fs::last_write_time(imagePath, errorCode);
+            const std::string modified = errorCode
+                ? std::string()
+                : std::to_string(static_cast<long long>(modifiedTime.time_since_epoch().count()));
+            return {{"path", IONs::pathToUtf8(imagePath)}, {"exists", true},
+                    {"size", fileSize}, {"modified", modified}};
+        }
+
+    } // namespace
 
     // Configure le step et s'assure que le type de rapport est connu du système de checkpoint.
     FinalVerificationStepClass::FinalVerificationStepClass(const FinalVerificationInput& input) {
@@ -35,7 +71,6 @@ namespace StepsNs {
             {"string", "inputImagePath", input.inputImagePath},
             {"string", "outputImagePath", input.outputImagePath}
         };
-        stepConfig.inputs = {{"Mosaic", "mosaic"}};
         stepConfig.outputs = {{output.type, output.key}};
         configJson = stepConfig;
     }
@@ -54,23 +89,8 @@ namespace StepsNs {
 
             if (dataStore->has("mosaic")) {
                 const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
-                VerificationNs::QualityInputs qualityInputs;
-                qualityInputs.mosaic = mosaic;
-                if (dataStore->has("tiles")) {
-                    qualityInputs.tiles = &dataStore->get<DataNs::TileList>("tiles");
-                }
-                if (dataStore->has("matches")) {
-                    qualityInputs.matches = &dataStore->get<std::vector<DataNs::PairMatches>>("matches");
-                }
-                if (dataStore->has("pairResiduals")) {
-                    qualityInputs.pairResiduals = &dataStore->get<std::vector<DataNs::PairResidual>>("pairResiduals");
-                }
-                if (dataStore->has("intensityCorrection")) {
-                    qualityInputs.intensityCorrection =
-                        &dataStore->get<DataNs::IntensityCorrection>("intensityCorrection");
-                }
-
-                output.value.quality = VerificationNs::computeQualityMetrics(qualityInputs);
+                output.value.quality =
+                    VerificationNs::computeQualityMetrics(buildQualityInputs(*dataStore, mosaic));
                 if (!inputImagePath.empty()) {
                     output.value.details = VerificationNs::compareImages(inputImagePath, mosaic.imagePath);
                 }
@@ -91,6 +111,8 @@ namespace StepsNs {
             dataStore->replace(output.key, output.value);
             return true;
         } catch (const std::exception& exception) {
+            output.value.quality.status = VerificationNs::QualityStatus::Failed;
+            if (dataStore) dataStore->replace(output.key, output.value);
             result["error"] = exception.what();
             return false;
         }
@@ -98,36 +120,23 @@ namespace StepsNs {
 
     // Décrit l'identité et les métadonnées des fichiers utilisés pour invalider une reprise obsolète.
     Json FinalVerificationStepClass::externalInputsFingerprint() const {
+        const fs::path inputImagePath = IONs::pathFromUtf8(getParameter("inputImagePath").get<std::string>());
         if (dataStore && dataStore->has("mosaic")) {
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
-            return Json::array({
+            Json fingerprint = Json::array({
                 IONs::computeFileFingerprint(mosaic.imagePath),
                 IONs::computeFileFingerprint(mosaic.provenancePath),
                 IONs::computeFileFingerprint(mosaic.maskPath)
             });
+            if (!inputImagePath.empty()) fingerprint.push_back(fingerprintForFile(inputImagePath));
+            return fingerprint;
         }
 
         Json fingerprint = Json::array();
-        // Le résultat dépend des fichiers externes s'ils sont fournis en paramètres.
-        for (const char* parameterName : {"inputImagePath", "outputImagePath"}) {
-            const fs::path imagePath = IONs::pathFromUtf8(getParameter(parameterName).get<std::string>());
-            if (imagePath.empty()) continue;
-            std::error_code errorCode;
-            const bool exists = fs::is_regular_file(imagePath, errorCode);
-            if (!exists || errorCode) {
-                fingerprint.push_back({{"path", IONs::pathToUtf8(imagePath)}, {"exists", false}});
-                continue;
-            }
-            const auto fileSize = fs::file_size(imagePath, errorCode);
-            if (errorCode) {
-                fingerprint.push_back({{"path", IONs::pathToUtf8(imagePath)}, {"exists", true}, {"sizeError", errorCode.message()}});
-                continue;
-            }
-            const auto modifiedTime = fs::last_write_time(imagePath, errorCode);
-            fingerprint.push_back({{"path", IONs::pathToUtf8(imagePath)}, {"exists", true}, {"size", fileSize},
-                                   {"modified", errorCode ? std::string() : std::to_string(static_cast<long long>(modifiedTime.time_since_epoch().count()))}});
-        }
+        if (!inputImagePath.empty()) fingerprint.push_back(fingerprintForFile(inputImagePath));
+        const fs::path outputImagePath = IONs::pathFromUtf8(getParameter("outputImagePath").get<std::string>());
+        if (!outputImagePath.empty()) fingerprint.push_back(fingerprintForFile(outputImagePath));
         return fingerprint;
     }
 
-}
+} // namespace StepsNs
