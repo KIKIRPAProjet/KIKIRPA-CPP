@@ -198,7 +198,12 @@ void AssemblyTab::applyChoices()
     m_mainWindow->applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, choices]() {
         m_projectGrid->setPipelineChoices(choices);   // le projet prévient l'interface, qui rappelle updateChoices
     });
-    m_mainWindow->updateStatus(tr("Méthodes modifiées : les résultats précédents sont périmés. Relancez les étapes concernées."));
+    if (m_mainWindow->pipelineResultsStale) {
+        m_mainWindow->updateStatus(
+            tr("Méthodes modifiées : les résultats précédents sont périmés. Relancez les étapes concernées."));
+    } else {
+        m_mainWindow->updateStatus(tr("Méthodes modifiées : résultats de cette configuration restaurés."));
+    }
 }
 
 void AssemblyTab::updateChoices(const FrontendNs::PipelineChoices &requestedChoices)

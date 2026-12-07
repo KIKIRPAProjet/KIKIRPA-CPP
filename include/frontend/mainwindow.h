@@ -1,6 +1,7 @@
 // include/frontend/mainwindow.h
 #pragma once
 
+#include <QCache>
 #include <QMainWindow>
 #include <QPointF>
 #include <QString>
@@ -44,6 +45,7 @@ public slots:
 
 private:
     friend class UndoRedoTestFixture;
+    friend class MainWindowPipelineViewCacheTestFixture;
     friend class WorkspaceUI;
     friend class GridTab;
     friend class AssemblyTab;
@@ -126,6 +128,14 @@ private:
     };
 
     PipelineViewSnapshot capturePipelineViewSnapshot() const;
+    void cacheCompletedPipelineView();
+    void restoreCachedPipelineView(const QString &configurationKey);
+    void restoreCurrentPipelineViewIfAvailable();
+    QString currentPipelineConfigurationKey() const;
+
+    QCache<QString, PipelineViewSnapshot> m_pipelineViewCache;
+    QString m_activePipelineConfigurationKey;
+
     void restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                 const PipelineViewSnapshot &results,
                                 const QString &statusMessage);

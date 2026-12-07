@@ -98,10 +98,18 @@ bool samePipelineConfiguration(const nlohmann::json &current, const nlohmann::js
     return PipelineNs::buildPipeline(current).exportConfig()
         == PipelineNs::buildPipeline(saved).exportConfig();
 }
+
+QString pipelineConfigurationKey(const QString &script)
+{
+    const nlohmann::json configuration = nlohmann::json::parse(script.toStdString());
+    return QString::fromStdString(PipelineNs::buildPipeline(configuration).exportConfig().dump());
+}
+
 using FrontendUtils::kModeExport;
 using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
 using FrontendUtils::kModeSeam;
+constexpr int kPipelineViewCacheBudgetBytes = 128 * 1024 * 1024;
 
 bool hasVisibleParameterTab(const QTabWidget *tabs)
 {
@@ -137,6 +145,7 @@ void applyWindowsDarkTitleBar(QWidget *widget)
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
+    m_pipelineViewCache.setMaxCost(kPipelineViewCacheBudgetBytes);
     refreshWindowTitle();
     resize(1228, 780);
     setMinimumSize(920, 600);
@@ -261,10 +270,12 @@ void MainWindow::setupProjectGridConnections()
         }
     });
     connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
+        cacheCompletedPipelineView();
         markPipelineResultsStale();
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
         refreshManualCorrectionState();
+        restoreCurrentPipelineViewIfAvailable();
     });
     connect(projectGrid, &ProjectGrid::gridValidated,
             this, [this](bool) {
@@ -311,6 +322,14 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
+        try {
+            m_activePipelineConfigurationKey = pipelineConfigurationKey(pipelineRunner->getScriptJson());
+        } catch (const std::exception &exception) {
+            m_activePipelineConfigurationKey.clear();
+            workspaceUI->appendLog(tr("Impossible d'identifier la configuration du calcul : %1")
+                                       .arg(QString::fromUtf8(exception.what())),
+                                   QStringLiteral("warning"));
+        }
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -370,18 +389,25 @@ void MainWindow::setupPipelineConnections()
         }
         if (hasFinalMosaic)
             resultsNeedRecalculation = false;
+        cacheCompletedPipelineView();
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::removeCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::updateActiveUndoStack);
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, [this]() {
+        if (pipelineResultsStale)
+            restoreCurrentPipelineViewIfAvailable();
+    });
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
                 pendingResumeScriptJson.clear();
                 continuingFromValidatedCheckpoint = false;
                 removeCancelRunButton();
                 updateActiveUndoStack();
+                if (pipelineResultsStale)
+                    restoreCurrentPipelineViewIfAvailable();
             });
     connect(pipelineRunner, &PipelineRunnerClass::runFailed,
             this, &MainWindow::showPipelineError);
@@ -1040,6 +1066,8 @@ void MainWindow::markPipelineResultsStale()
 
 void MainWindow::invalidatePipelineResults()
 {
+    m_pipelineViewCache.clear();
+    m_activePipelineConfigurationKey.clear();
     markPipelineResultsStale();
     appliedManualCorrections.clear();
     hasResultTiles = false;
@@ -1074,6 +1102,8 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     }
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
+    m_pipelineViewCache.clear();
+    m_activePipelineConfigurationKey.clear();
     switchingProject = true;
     appliedManualCorrections.clear();
     pipelineResultsStale = false;
@@ -1217,6 +1247,8 @@ void MainWindow::applyLoadedProject(const QString &path)
 
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
+    m_pipelineViewCache.clear();
+    m_activePipelineConfigurationKey.clear();
     switchingProject = true;
     appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
@@ -2200,6 +2232,76 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
         snapshot.exportVisible = top->isExportVisible();
     }
     return snapshot;
+}
+
+QString MainWindow::currentPipelineConfigurationKey() const
+{
+    return pipelineConfigurationKey(generatePipelineScript(1));
+}
+
+void MainWindow::restoreCurrentPipelineViewIfAvailable()
+{
+    if (pipelineRunner->isBusy())
+        return;
+    try {
+        restoreCachedPipelineView(currentPipelineConfigurationKey());
+    } catch (const std::exception &exception) {
+        workspaceUI->appendLog(tr("Impossible de vérifier le cache des résultats : %1")
+                                   .arg(QString::fromUtf8(exception.what())),
+                               QStringLiteral("warning"));
+    }
+}
+
+void MainWindow::cacheCompletedPipelineView()
+{
+    if (m_activePipelineConfigurationKey.isEmpty() || pipelineResultsStale || !hasFinalMosaic ||
+        mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile())
+        return;
+
+    const PipelineViewSnapshot snapshot = capturePipelineViewSnapshot();
+    const qsizetype imageBytes = snapshot.originalMosaicPreview.sizeInBytes() +
+                                 snapshot.cropState.mosaicPreview.sizeInBytes();
+    if (imageBytes <= 0 || imageBytes > kPipelineViewCacheBudgetBytes)
+        return;
+    const int cost = static_cast<int>(imageBytes);
+    m_pipelineViewCache.insert(m_activePipelineConfigurationKey,
+                               new PipelineViewSnapshot(snapshot), cost);
+}
+
+void MainWindow::restoreCachedPipelineView(const QString &configurationKey)
+{
+    const PipelineViewSnapshot *cached = m_pipelineViewCache.object(configurationKey);
+    if (!cached)
+        return;
+    if (cached->originalMosaicPreview.isNull() || cached->mosaicFilePath.isEmpty() ||
+        !QFileInfo(cached->mosaicFilePath).isFile()) {
+        m_pipelineViewCache.remove(configurationKey);
+        return;
+    }
+
+    const PipelineViewSnapshot results = *cached;
+    m_activePipelineConfigurationKey = configurationKey;
+    m_pairs = results.pairs;
+    m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, results.currentPairIndex, m_pairs.size() - 1);
+    pipelineResultsStale = results.pipelineResultsStale;
+    resultsNeedRecalculation = results.resultsNeedRecalculation;
+    appliedManualCorrections = results.appliedManualCorrections;
+    hasResultTiles = !results.resultTiles.isEmpty();
+    hasSeamResults = !results.seams.isEmpty();
+    hasFinalMosaic = true;
+    mosaicFilePath = results.mosaicFilePath;
+
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setMosaicFilePath(mosaicFilePath);
+        canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
+        canvasView->setSeamLines(results.seams);
+        canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
+    }
+    if (auto *top = workspaceUI->topToolbars())
+        top->setExportVisible(results.exportVisible);
+    refreshPairViews();
+    refreshResultNavigation();
+    updateStatus(tr("Résultats restaurés pour cette configuration."));
 }
 
 void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,

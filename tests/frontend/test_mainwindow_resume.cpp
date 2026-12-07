@@ -1,14 +1,51 @@
 #include "mainwindow.h"
 #include "pipeline_runner.h"
+#include "projectgrid.h"
 
 #include <gtest/gtest.h>
 
 #include <QApplication>
 #include <QEventLoop>
+#include <QFile>
 #include <QMetaObject>
 #include <QProgressBar>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QWidget>
+
+class MainWindowPipelineViewCacheTestFixture
+{
+public:
+    static QString configurationKey(const MainWindow &window)
+    {
+        return window.currentPipelineConfigurationKey();
+    }
+
+    static void seedCachedView(MainWindow &window, const QString &key, const QString &mosaicPath,
+                               const QImage &image)
+    {
+        auto *canvas = static_cast<ArtworkCanvas *>(window.workspaceUI->canvas());
+        canvas->setMosaicPreview(image);
+
+        MainWindow::PipelineViewSnapshot snapshot;
+        snapshot.originalMosaicPreview = image;
+        snapshot.cropState = canvas->mosaicCropState();
+        snapshot.mosaicFilePath = mosaicPath;
+        snapshot.exportVisible = true;
+        window.m_pipelineViewCache.insert(key, new MainWindow::PipelineViewSnapshot(snapshot),
+                                          static_cast<int>(image.sizeInBytes()));
+    }
+
+    static bool hasCurrentMosaic(const MainWindow &window)
+    {
+        return window.hasFinalMosaic;
+    }
+
+    static bool resultsAreStale(const MainWindow &window)
+    {
+        return window.pipelineResultsStale;
+    }
+};
 
 TEST(MainWindowResumeTest, SavedResumeWaitsForGridValidation)
 {
@@ -72,6 +109,49 @@ TEST(MainWindowResumeTest, SavedResultsProgressDoesNotOverwritePyramidProgress)
     emit runner->progressAdvanced(0);
 
     EXPECT_EQ(progressBar->value(), PYRAMIDS_READY);
+}
+
+TEST(MainWindowPipelineViewCacheTest, RestoresResultsWhenReturningToACompletedConfiguration)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString tilePath = directory.filePath(QStringLiteral("tile.tif"));
+    QFile tile(tilePath);
+    ASSERT_TRUE(tile.open(QIODevice::WriteOnly));
+    tile.close();
+
+    const QString mosaicPath = directory.filePath(QStringLiteral("mosaic.tif"));
+    QFile mosaic(mosaicPath);
+    ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly));
+    mosaic.close();
+
+    MainWindow window;
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(grid, nullptr);
+    ProjectGrid::State state;
+    state.tileDirectory = directory.path();
+    state.tilePaths = {tilePath};
+    state.gridRows = 1;
+    state.gridColumns = 1;
+    state.gridTiles = {{tilePath, false}};
+    grid->setState(state);
+
+    const QString originalConfiguration = MainWindowPipelineViewCacheTestFixture::configurationKey(window);
+    QImage expectedImage(8, 8, QImage::Format_RGB32);
+    expectedImage.fill(Qt::red);
+    MainWindowPipelineViewCacheTestFixture::seedCachedView(
+        window, originalConfiguration, mosaicPath, expectedImage);
+
+    FrontendNs::PipelineChoices changedChoices = state.pipelineChoices;
+    changedChoices.estimateOverlap = !changedChoices.estimateOverlap;
+    grid->setPipelineChoices(changedChoices);
+    EXPECT_TRUE(MainWindowPipelineViewCacheTestFixture::resultsAreStale(window));
+
+    grid->setPipelineChoices(state.pipelineChoices);
+
+    EXPECT_FALSE(MainWindowPipelineViewCacheTestFixture::resultsAreStale(window));
+    EXPECT_TRUE(MainWindowPipelineViewCacheTestFixture::hasCurrentMosaic(window));
+    EXPECT_EQ(static_cast<ArtworkCanvas *>(window.workspaceUI->canvas())->mosaicPreview(), expectedImage);
 }
 
 int main(int argc, char **argv)
