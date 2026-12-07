@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -166,15 +167,9 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::remove_all(tempDir, ec);
 }
 
-void ensureQApplication() {
-    if (!QApplication::instance()) {
-        qputenv("QT_QPA_PLATFORM", "offscreen");
-        static int argc = 1;
-        static char appName[] = "test_preview_benchmark";
-        static char* argv[] = {appName, nullptr};
-        // Garde la plateforme Qt hors écran en vie jusqu'à la fin des événements synthétiques.
-        static QApplication app(argc, argv);
-    }
+std::unique_ptr<QApplication> ensureQApplication(int &argc, char **argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    return std::make_unique<QApplication>(argc, argv);
 }
 
 // Observe les véritables tâches de lecture, sans ajouter de compteur dans le code de production.
@@ -257,7 +252,6 @@ public:
 };
 
 TEST(ThumbnailCacheTest, RepeatedGridRefreshesReuseGrayAndColorThumbnails) {
-    ensureQApplication();
     const QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     for (const int channels : {1, 3}) {
@@ -306,7 +300,6 @@ bool containsColor(const QImage& image, const QColor& color)
 }
 
 TEST(ThumbnailCacheTest, SourceModificationAndDeletionNeverShowAnOldThumbnail) {
-    ensureQApplication();
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("œuvre_作品_pyramid.tif"));
     const fs::path file = IONs::pathFromUtf8(path.toStdString());
@@ -339,7 +332,6 @@ TEST(ThumbnailCacheTest, SourceModificationAndDeletionNeverShowAnOldThumbnail) {
 }
 
 TEST(ThumbnailCacheTest, LateResultDoesNotOverwriteTheNewSourceVersion) {
-    ensureQApplication();
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("late_pyramid.tif"));
     ASSERT_TRUE(writeThumbnail(path, cv::Scalar(4096, 8192, 12288)));
@@ -361,7 +353,6 @@ TEST(ThumbnailCacheTest, LateResultDoesNotOverwriteTheNewSourceVersion) {
 }
 
 TEST(ThumbnailCacheTest, CacheNotificationRetriesAnEarlierFailureOnlyOnce) {
-    ensureQApplication();
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("invalid_pyramid.tif"));
     std::ofstream(IONs::pathFromUtf8(path.toStdString())) << "invalid TIFF";
@@ -380,7 +371,6 @@ TEST(ThumbnailCacheTest, CacheNotificationRetriesAnEarlierFailureOnlyOnce) {
 }
 
 TEST(ThumbnailCacheTest, PublishedPyramidKeepsTheSuccessfulThumbnail) {
-    ensureQApplication();
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("source.tif"));
     const auto previousCache = FrontendUtils::projectCacheDirectory();
@@ -404,7 +394,6 @@ TEST(ThumbnailCacheTest, PublishedPyramidKeepsTheSuccessfulThumbnail) {
 }
 
 TEST(ThumbnailCacheTest, ChangedPyramidalFileReloadsTheZoomedRegion) {
-    ensureQApplication();
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("mosaic_pyramid.tif"));
     const fs::path file = IONs::pathFromUtf8(path.toStdString());
@@ -436,7 +425,6 @@ void sendMouseEvent(QWidget &widget, QEvent::Type type, const QPointF &position,
 }
 
 TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
-    ensureQApplication();
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
 
@@ -470,7 +458,6 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
 }
 
 TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
-    ensureQApplication();
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
     canvas.setMode(FrontendUtils::kModeGrid);
@@ -584,4 +571,11 @@ TEST(PyramidalPreviewQuality, ZoomLevelSelectionScalesQuality) {
     fs::remove_all(tempDir, ec);
 }
 
+}
+
+int main(int argc, char **argv) {
+    // Détruire Qt avant les objets statiques de la plateforme, notamment après les événements souris.
+    const auto application = ensureQApplication(argc, argv);
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }
