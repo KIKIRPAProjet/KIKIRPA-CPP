@@ -56,6 +56,21 @@ public:
         return window.m_pipelineViewCache.contains(key);
     }
 
+    static bool configureSingleTileGrid(MainWindow &window, const QString &directory, const QString &tilePath)
+    {
+        auto *grid = window.findChild<ProjectGrid *>();
+        if (!grid)
+            return false;
+        ProjectGrid::State state;
+        state.tileDirectory = directory;
+        state.tilePaths = {tilePath};
+        state.gridRows = 1;
+        state.gridColumns = 1;
+        state.gridTiles = {{tilePath, false}};
+        grid->setState(state);
+        return true;
+    }
+
     static bool hasCurrentMosaic(const MainWindow &window)
     {
         return window.hasFinalMosaic;
@@ -245,8 +260,14 @@ TEST(MainWindowPipelineViewCacheTest, RejectsCachedResultsAfterMosaicFileIsRepla
     ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly));
     ASSERT_EQ(mosaic.write(QByteArrayLiteral("original")), 8);
     mosaic.close();
+    const QString tilePath = directory.filePath(QStringLiteral("tile.tif"));
+    QFile tile(tilePath);
+    ASSERT_TRUE(tile.open(QIODevice::WriteOnly));
+    tile.close();
 
     MainWindow window;
+    ASSERT_TRUE(MainWindowPipelineViewCacheTestFixture::configureSingleTileGrid(
+        window, directory.path(), tilePath));
     const QString configuration = MainWindowPipelineViewCacheTestFixture::configurationKey(window);
     QImage preview(8, 8, QImage::Format_RGB32);
     preview.fill(Qt::blue);
@@ -270,8 +291,14 @@ TEST(MainWindowResumeTest, SuccessfulSavedResultsSetActiveConfigurationKey)
     QFile mosaic(mosaicPath);
     ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly));
     mosaic.close();
+    const QString tilePath = directory.filePath(QStringLiteral("tile.tif"));
+    QFile tile(tilePath);
+    ASSERT_TRUE(tile.open(QIODevice::WriteOnly));
+    tile.close();
 
     MainWindow window;
+    ASSERT_TRUE(MainWindowPipelineViewCacheTestFixture::configureSingleTileGrid(
+        window, directory.path(), tilePath));
     auto *runner = window.findChild<PipelineRunnerClass *>();
     ASSERT_NE(runner, nullptr);
     const QString script = MainWindowPipelineViewCacheTestFixture::currentScript(window);
