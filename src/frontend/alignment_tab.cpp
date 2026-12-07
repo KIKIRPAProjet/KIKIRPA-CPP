@@ -235,6 +235,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
 
     auto *headerRow = new QHBoxLayout;
     m_pairTitleLabel = new QLabel(m_details);
+    m_pairTitleLabel->setWordWrap(true);
     m_pairTitleLabel->setStyleSheet(QStringLiteral("font-weight:600; color:#ececec;"));
     m_stateLabel = new QLabel(m_details);
     headerRow->addWidget(m_pairTitleLabel, 1);
