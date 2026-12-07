@@ -4,8 +4,9 @@
 #include "algorithms/stitching/feature_matcher.h"
 #include "core/data/algorithm_types.h"
 
-#include <nlohmann/json.hpp>
-#include <opencv2/core.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (type complet de SiftMatcherClass::parameters)
+#include <nlohmann/json_fwd.hpp>
+#include <opencv2/core/mat.hpp>
 
 namespace SiftNs {
 

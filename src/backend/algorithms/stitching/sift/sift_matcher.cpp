@@ -2,6 +2,9 @@
 #include "algorithms/stitching/sift/sift_matcher.h"
 
 #include "algorithms/stitching/sift/sift_matcher_algorithm.h"
+#include "core/data/algorithm_types.h"
+
+#include <opencv2/core/mat.hpp>
 
 namespace SiftNs {
 

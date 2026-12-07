@@ -67,14 +67,19 @@ namespace StitchingNs {
             return count;
         }
 
+        struct MaskedImage {
+            const cv::Mat& image;
+            const cv::Mat& mask;
+        };
+
         template <typename SampleT>
-        std::uint64_t accumulateHistogram(const cv::Mat& image, const cv::Mat& mask,
-                                          std::vector<std::uint64_t>& histogram) {
-            const RowLayout layout{image.cols, image.channels(), std::min(image.channels(), CHANNEL_COUNT_RGB)};
+        std::uint64_t accumulateHistogram(const MaskedImage& input, std::vector<std::uint64_t>& histogram) {
+            const RowLayout layout{input.image.cols, input.image.channels(),
+                                   std::min(input.image.channels(), CHANNEL_COUNT_RGB)};
             std::uint64_t totalSamples = 0;
-            for (int row = 0; row < image.rows; ++row) {
-                const auto* rowPtr = image.ptr<SampleT>(row);
-                const uchar* maskPtr = mask.empty() ? nullptr : mask.ptr<uchar>(row);
+            for (int row = 0; row < input.image.rows; ++row) {
+                const auto* rowPtr = input.image.ptr<SampleT>(row);
+                const uchar* maskPtr = input.mask.empty() ? nullptr : input.mask.ptr<uchar>(row);
                 totalSamples += accumulateRow(rowPtr, maskPtr, layout, histogram);
             }
             return totalSamples;
@@ -117,9 +122,10 @@ namespace StitchingNs {
 
         const bool is16Bit = image.depth() == CV_16U;
         std::vector<std::uint64_t> histogram(is16Bit ? HISTOGRAM_SIZE_16BIT : HISTOGRAM_SIZE_8BIT, 0);
+        const MaskedImage maskedInput{image, mask};
         const std::uint64_t totalSamples = is16Bit
-            ? accumulateHistogram<std::uint16_t>(image, mask, histogram)
-            : accumulateHistogram<std::uint8_t>(image, mask, histogram);
+            ? accumulateHistogram<std::uint16_t>(maskedInput, histogram)
+            : accumulateHistogram<std::uint8_t>(maskedInput, histogram);
 
         const int outputType = CV_MAKETYPE(CV_8U, image.channels());
         if (totalSamples == 0) return cv::Mat::zeros(image.size(), outputType);

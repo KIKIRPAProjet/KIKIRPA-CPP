@@ -4,8 +4,8 @@
 #include "algorithms/stitching/robust_normalization.h"
 #include "core/data/algorithm_types.h"
 
-#include <nlohmann/json.hpp>
-#include <opencv2/core.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (méthode .value() sur nlohmann::json)
+#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
@@ -123,7 +123,10 @@ namespace SiftNs {
                 const int row = std::clamp(
                     static_cast<int>(keypoint.pt.y * static_cast<float>(GRID_ROWS) / static_cast<float>(imageSize.height)),
                     0, GRID_ROWS - 1);
-                cells[static_cast<std::size_t>(row * GRID_COLS + column)].push_back(keypoint);
+                const std::size_t cellIndex =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(GRID_COLS) +
+                    static_cast<std::size_t>(column);
+                cells[cellIndex].push_back(keypoint);
             }
             for (auto& cell : cells) {
                 std::sort(cell.begin(), cell.end(), isStrongerKeypoint);
@@ -131,30 +134,36 @@ namespace SiftNs {
             return cells;
         }
 
-        void fillRemainderRoundRobin(const std::array<std::vector<cv::KeyPoint>, GRID_CELL_COUNT>& cells,
-                                     std::array<std::size_t, GRID_CELL_COUNT>& consumed,
-                                     std::size_t maxFeatures, std::vector<cv::KeyPoint>& selected) {
+        struct RoundRobinState {
+            const std::array<std::vector<cv::KeyPoint>, GRID_CELL_COUNT>& cells;
+            std::array<std::size_t, GRID_CELL_COUNT>& consumed;
+            std::size_t maxFeatures = 0;
+        };
+
+        bool takeOneRoundRobinPass(const std::array<std::size_t, GRID_CELL_COUNT>& order,
+                                   RoundRobinState& state, std::vector<cv::KeyPoint>& selected) {
+            bool progress = false;
+            for (const std::size_t cellIndex : order) {
+                if (selected.size() >= state.maxFeatures) break;
+                if (state.consumed[cellIndex] >= state.cells[cellIndex].size()) continue;
+                selected.push_back(state.cells[cellIndex][state.consumed[cellIndex]++]);
+                progress = true;
+            }
+            return progress;
+        }
+
+        void fillRemainderRoundRobin(RoundRobinState& state, std::vector<cv::KeyPoint>& selected) {
             std::array<std::size_t, GRID_CELL_COUNT> order{};
             std::iota(order.begin(), order.end(), 0);
             std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-                const bool hasA = consumed[a] < cells[a].size();
-                const bool hasB = consumed[b] < cells[b].size();
+                const bool hasA = state.consumed[a] < state.cells[a].size();
+                const bool hasB = state.consumed[b] < state.cells[b].size();
                 if (hasA != hasB) return hasA;
                 if (!hasA) return a < b;
-                return isStrongerKeypoint(cells[a][consumed[a]], cells[b][consumed[b]]);
+                return isStrongerKeypoint(state.cells[a][state.consumed[a]], state.cells[b][state.consumed[b]]);
             });
 
-            bool progress = true;
-            while (selected.size() < maxFeatures && progress) {
-                progress = false;
-                for (const std::size_t cellIndex : order) {
-                    if (selected.size() >= maxFeatures) break;
-                    if (consumed[cellIndex] < cells[cellIndex].size()) {
-                        selected.push_back(cells[cellIndex][consumed[cellIndex]++]);
-                        progress = true;
-                    }
-                }
-            }
+            while (selected.size() < state.maxFeatures && takeOneRoundRobinPass(order, state, selected)) {}
         }
 
         // Répartit le budget `maxFeatures` sur une grille 4×4 (quota par cellule + complément équilibré)
@@ -175,7 +184,8 @@ namespace SiftNs {
                                 cells[cellIndex].begin() + static_cast<std::ptrdiff_t>(count));
                 consumed[cellIndex] = count;
             }
-            fillRemainderRoundRobin(cells, consumed, targetCount, selected);
+            RoundRobinState state{cells, consumed, targetCount};
+            fillRemainderRoundRobin(state, selected);
             return selected;
         }
 

@@ -64,6 +64,7 @@ constexpr double ALTERNATE_OVERLAP = 0.3;
 constexpr double INVALID_OVERLAP_MAGNITUDE = 0.1;
 constexpr int LIGHTGLUE_PARAMETER_COUNT = 6;
 constexpr float ALTERNATE_MIN_CONFIDENCE = 0.65f;
+constexpr float CONFIDENCE_EPSILON = 1e-6f;
 constexpr double INVALID_HIGH_CONFIDENCE = 1.1;
 constexpr double INVALID_LOW_CONFIDENCE = -0.1;
 
@@ -176,13 +177,13 @@ void cropsAndCoordinates(Fixtures& fixtures) {
         checkCoordinates(pairs);
         checkOutput(step, data);
         require(step.execute() && state->creations == 1, "reuse model session");
-        require(std::abs(state->lastMinConfidence - StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE) < 1e-6f,
+        require(std::abs(state->lastMinConfidence - StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE) < CONFIDENCE_EPSILON,
                 "default minConfidence forwarded");
         step.importConfig({{"parameters", {{{"name", "modelPath"}, {"valueType", "string"}, {"value", "other.onnx"}}}}});
         require(step.execute() && state->creations == 2, "reload changed model");
         step.importConfig({{"parameters", {{{"name", "minConfidence"}, {"valueType", "float"}, {"value", ALTERNATE_MIN_CONFIDENCE}}}}});
         require(step.execute() && state->creations == 3, "reload changed minConfidence");
-        require(std::abs(state->lastMinConfidence - ALTERNATE_MIN_CONFIDENCE) < 1e-6f, "updated minConfidence forwarded");
+        require(std::abs(state->lastMinConfidence - ALTERNATE_MIN_CONFIDENCE) < CONFIDENCE_EPSILON, "updated minConfidence forwarded");
     }
 }
 void checkMatcherFailures(StepsNs::LightGlueStepClass& step, const std::shared_ptr<State>& state,

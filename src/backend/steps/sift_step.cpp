@@ -261,26 +261,31 @@ namespace StepsNs {
             return {std::move(pairOutput), {}};
         }
 
+        PairMeasurement measurePairImpl(const NeighborPair& pair, const PairProcessingContext& context,
+                                        ImageCache& cache) {
+            const auto estimated = findEstimatedTranslation(
+                context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
+            if (estimated) {
+                const cv::Size sizeA(pair.tileA->getLevel(0).width, pair.tileA->getLevel(0).height);
+                const cv::Size sizeB(pair.tileB->getLevel(0).width, pair.tileB->getLevel(0).height);
+                if (sizeA.width > 0 && sizeA.height > 0 && sizeB.width > 0 && sizeB.height > 0) {
+                    return matchAtLevel(pair, {sizeA, sizeB, *estimated, nullptr, nullptr}, context, cache);
+                }
+            }
+            // Copie d'en-tête cv::Mat (sans dupliquer les pixels) pour rester valide si cache change de niveau.
+            const cv::Mat fullA = readCachedTileA(*pair.tileA, 0, cache);
+            const cv::Mat fullB = readImage(*pair.tileB);
+            const auto firstPass = estimated ? estimated : estimateFirstPass(pair, fullA, fullB, context);
+            if (!firstPass) {
+                return {std::nullopt, "overlap estimation failed: " + context.estimator.getFailureReason()};
+            }
+            return matchAtLevel(pair, {fullA.size(), fullB.size(), *firstPass, &fullA, &fullB}, context, cache);
+        }
+
         PairMeasurement tryMeasurePair(const NeighborPair& pair, const PairProcessingContext& context,
                                        ImageCache& cache) {
             try {
-                const auto estimated = findEstimatedTranslation(
-                    context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
-                if (estimated) {
-                    const cv::Size sizeA(pair.tileA->getLevel(0).width, pair.tileA->getLevel(0).height);
-                    const cv::Size sizeB(pair.tileB->getLevel(0).width, pair.tileB->getLevel(0).height);
-                    if (sizeA.width > 0 && sizeA.height > 0 && sizeB.width > 0 && sizeB.height > 0) {
-                        return matchAtLevel(pair, {sizeA, sizeB, *estimated, nullptr, nullptr}, context, cache);
-                    }
-                }
-                // Copie d'en-tête cv::Mat (sans dupliquer les pixels) pour rester valide si cache change de niveau.
-                const cv::Mat fullA = readCachedTileA(*pair.tileA, 0, cache);
-                const cv::Mat fullB = readImage(*pair.tileB);
-                const auto firstPass = estimated ? estimated : estimateFirstPass(pair, fullA, fullB, context);
-                if (!firstPass) {
-                    return {std::nullopt, "overlap estimation failed: " + context.estimator.getFailureReason()};
-                }
-                return matchAtLevel(pair, {fullA.size(), fullB.size(), *firstPass, &fullA, &fullB}, context, cache);
+                return measurePairImpl(pair, context, cache);
             } catch (const std::exception& exception) {
                 return {std::nullopt, exception.what()};
             }

@@ -6,7 +6,8 @@
 #include "core/data/algorithm_types.h"
 #include "core/io/unicode_path.h"
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (méthodes .value(), .is_null(), Json::object())
+#include <nlohmann/json_fwd.hpp>
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/core/hal/interface.h>
@@ -438,12 +439,21 @@ namespace LightGlueNs {
             }
         }
 
-        float parseMinConfidence(const nlohmann::json& parameters) {
+        float parseMinConfidence(const Json& parameters) {
             const float value = parameters.value("min_confidence", DEFAULT_MINIMUM_CONFIDENCE_SCORE);
             if (!std::isfinite(value) || value < 0.f || value > 1.f) {
                 throw std::invalid_argument("LightGlue: min_confidence must be finite and in [0, 1]");
             }
             return value;
+        }
+
+        double computeReductionScale(const MatchExtractionContext& extraction) {
+            return std::max({
+                1.0 / static_cast<double>(extraction.imageA.scaleX),
+                1.0 / static_cast<double>(extraction.imageA.scaleY),
+                1.0 / static_cast<double>(extraction.imageB.scaleX),
+                1.0 / static_cast<double>(extraction.imageB.scaleY),
+            });
         }
 
     }
@@ -483,17 +493,10 @@ namespace LightGlueNs {
 
     bool LightGlueMatcherClass::match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
                                       DataNs::Matches& matches) {
-        // On supprime les anciens résultats si la sortie est réutilisée.
         matches = DataNs::Matches{};
-
-        if (imageA.empty() || imageB.empty()) {
-            return false;
-        }
-        if (!state->session) {
-            throw std::runtime_error("LightGlue: the ONNX session is not initialized.");
-        }
-
-        // Les images transmises sont déjà les bandes d'overlap prédécoupées
+        if (imageA.empty() || imageB.empty()) return false;
+        if (!state->session) throw std::runtime_error("LightGlue: the ONNX session is not initialized.");
+        // Les images transmises sont déjà les bandes d'overlap prédécoupées.
         (void)context;
 
         Ort::Session& session = *state->session;
@@ -503,19 +506,9 @@ namespace LightGlueNs {
             preprocessImage(imageB, useGreyscale),
             state->minConfidence,
         };
-
         collectMatches(session, extraction, matches);
-        if (matches.pointsInA.empty()) {
-            return false;
-        }
-        const double reductionScale = std::max({
-            1.0 / static_cast<double>(extraction.imageA.scaleX),
-            1.0 / static_cast<double>(extraction.imageA.scaleY),
-            1.0 / static_cast<double>(extraction.imageB.scaleX),
-            1.0 / static_cast<double>(extraction.imageB.scaleY),
-        });
-        // Affinage local en pleine résolution (fenêtre 32×32 px) + calcul de la médiane de la translation.
-        StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, reductionScale);
+        if (matches.pointsInA.empty()) return false;
+        StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, computeReductionScale(extraction));
         return true;
     }
 

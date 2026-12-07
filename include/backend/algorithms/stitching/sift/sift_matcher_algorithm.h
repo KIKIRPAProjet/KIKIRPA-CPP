@@ -3,7 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
 
 namespace SiftNs {
