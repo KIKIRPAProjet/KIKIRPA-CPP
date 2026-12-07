@@ -168,7 +168,8 @@ namespace StepsNs {
             ReaderEntry entry;
             entry.reader = std::make_unique<IONs::CachedTiffReaderClass>(path, options.cacheBytesPerReader);
             std::string error;
-            if (!entry.reader->open(error) || entry.reader->getSize() != tile.mosaicRect.size())
+            if (!entry.reader->open(error) || entry.reader->getSize() != tile.mosaicRect.size() ||
+                (!tile.levelZeroInSource && entry.reader->getLevelCount() != DataNs::LEVEL_COUNT))
                 throw std::runtime_error("fusion: invalid full-resolution reader for tile " + std::to_string(tile.tileId) + ": " + error);
             const int imageChannels = CV_MAT_CN(entry.reader->getType());
             if (!tile.iccProfile.empty() && IONs::getIccChannelCount(tile.iccProfile, error) !=

@@ -31,6 +31,14 @@ namespace IONs {
         constexpr int EIGHT_BITS = 8;
         constexpr int SIXTEEN_BITS = 16;
 
+        bool canReadDirectRows(TIFF* file) {
+            std::uint16_t compression = COMPRESSION_NONE;
+            std::uint16_t fillOrder = FILLORDER_MSB2LSB;
+            TIFFGetFieldDefaulted(file, TIFFTAG_COMPRESSION, &compression);
+            TIFFGetFieldDefaulted(file, TIFFTAG_FILLORDER, &fillOrder);
+            return compression == COMPRESSION_NONE && fillOrder == FILLORDER_MSB2LSB && TIFFIsByteSwapped(file) == 0;
+        }
+
         struct DecodedBlock {
             cv::Rect rectangle;
             std::vector<std::uint8_t> bytes;
@@ -79,6 +87,7 @@ namespace IONs {
         std::unique_ptr<TIFF, decltype(&TIFFClose)> file{nullptr, &TIFFClose};
         cv::Size size;
         int type = 0;
+        int levelCount = 0;
         cv::Size chunkSize;
         bool tiled = false;
         bool directRows = false;
@@ -103,9 +112,8 @@ namespace IONs {
                 return false;
             }
             chunkSize = cv::Size(static_cast<int>(width), static_cast<int>(height));
-            std::uint16_t compression = COMPRESSION_NONE;
-            TIFFGetFieldDefaulted(file.get(), TIFFTAG_COMPRESSION, &compression);
-            directRows = !tiled && compression == COMPRESSION_NONE && TIFFIsByteSwapped(file.get()) == 0;
+            // LSB2MSB doit passer par libtiff : une copie brute rendrait des pixels aux bits inversés.
+            directRows = !tiled && canReadDirectRows(file.get());
             return true;
         }
 
@@ -224,7 +232,13 @@ namespace IONs {
             return false;
         }
         ++implementation->statistics.openCount;
-        if (implementation->readLayout(errorMessage)) return true;
+        if (implementation->readLayout(errorMessage)) {
+            std::uint16_t count = 0;
+            toff_t* offsets = nullptr;
+            TIFFGetField(implementation->file.get(), TIFFTAG_SUBIFD, &count, &offsets);
+            implementation->levelCount = 1 + count;
+            return true;
+        }
         implementation->file.reset();
         return false;
     }
@@ -246,6 +260,7 @@ namespace IONs {
 
     cv::Size CachedTiffReaderClass::getSize() const { return implementation->size; }
     int CachedTiffReaderClass::getType() const { return implementation->type; }
+    int CachedTiffReaderClass::getLevelCount() const { return implementation->levelCount; }
     const TiffReadStatistics& CachedTiffReaderClass::getStatistics() const { return implementation->statistics; }
 
 }

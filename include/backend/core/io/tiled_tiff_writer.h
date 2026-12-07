@@ -20,10 +20,13 @@ namespace IONs {
         double horizontal = 0.0;
         double vertical = 0.0;
         std::uint16_t unit = RESUNIT_NONE;
+        std::uint16_t orientation = ORIENTATION_TOPLEFT;
     };
 
     // Tags physiques inchangés par un recadrage ; aucune résolution inventée si le fichier n'en porte pas.
     TiffResolution readTiffResolution(const std::filesystem::path& path);
+    // Pour les pixels réorientés à l'import : les orientations 5–8 échangent les axes physiques.
+    TiffResolution readDecodedTiffResolution(const std::filesystem::path& path);
 
     // Écrit une image pleine résolution dans un TIFF tuilé, bloc par bloc, sans jamais l'avoir entière en mémoire.
     // Blocs de DataNs::BLOCK_SIZE pixels de côté, compression Deflate avec prédicteur horizontal, TIFF classique

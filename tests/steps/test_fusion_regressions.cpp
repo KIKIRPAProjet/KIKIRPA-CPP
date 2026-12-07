@@ -74,6 +74,7 @@ namespace {
     struct StripOptions {
         std::uint16_t compression = COMPRESSION_ADOBE_DEFLATE;
         std::uint32_t rows = 4;
+        std::uint16_t fillOrder = FILLORDER_MSB2LSB;
     };
 
     void writeStrips(const fs::path& path, const cv::Mat& image, const StripOptions& options = {}) {
@@ -88,6 +89,7 @@ namespace {
         TIFFSetField(file.get(), TIFFTAG_PHOTOMETRIC, image.channels() == 1 ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_RGB);
         TIFFSetField(file.get(), TIFFTAG_COMPRESSION, options.compression);
         TIFFSetField(file.get(), TIFFTAG_ROWSPERSTRIP, options.rows);
+        TIFFSetField(file.get(), TIFFTAG_FILLORDER, options.fillOrder);
         for (int row = 0; row < image.rows; row += static_cast<int>(options.rows)) {
             const auto bytes = static_cast<tmsize_t>(std::min(static_cast<int>(options.rows), image.rows - row) * image.step);
             ASSERT_EQ(TIFFWriteEncodedStrip(file.get(), row / options.rows, const_cast<unsigned char*>(image.ptr(row)), bytes), bytes);
@@ -208,6 +210,33 @@ namespace {
             EXPECT_FALSE(tiny.readRegion({0, 0, 1, 1}, region, error));
             EXPECT_NE(error.find("bounded"), std::string::npos);
         }
+    }
+
+    TEST_F(FusionRegressionTestClass, LeastSignificantBitFillOrderUsesTheDecoder) {
+        const auto file = directory / "lsb.tif";
+        const cv::Mat pixels(SMALL_SIDE, REGION_SIDE, CV_8UC1, cv::Scalar(1));
+        writeStrips(file, pixels, {COMPRESSION_NONE, SMALL_SIDE, FILLORDER_LSB2MSB});
+        IONs::CachedTiffReaderClass reader(file, TILE_CACHE_BYTES);
+        cv::Mat result;
+        std::string error;
+        ASSERT_TRUE(reader.readRegion({0, 0, REGION_SIDE, SMALL_SIDE}, result, error)) << error;
+        EXPECT_EQ(cv::countNonZero(cv::Mat(result != 1)), 0);
+        EXPECT_EQ(reader.getStatistics().stripDecodeCount, 1);
+    }
+
+    TEST_F(FusionRegressionTestClass, ARepublishedReducedCacheOfTheSameSizeIsRejectedAfterLruReopen) {
+        const cv::Mat pixels(REGION_SIDE, REGION_SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        const auto first = makeTile(directory, OWNER_ID, pixels);
+        const auto second = makeTile(directory, NEIGHBOR_ID, pixels);
+        StepsNs::FusionContext context;
+        context.canvasSize = {3 * REGION_SIDE, REGION_SIDE};
+        context.tiles = {place(*first), place(*second, {2 * REGION_SIDE, 0})};
+        StepsNs::FusionRendererClass renderer(context, {1, TILE_CACHE_BYTES});
+        renderer.render({0, 0, REGION_SIDE, REGION_SIDE});
+        renderer.render({2 * REGION_SIDE, 0, REGION_SIDE, REGION_SIDE});
+        std::string error;
+        ASSERT_TRUE(IONs::createPyramidalTiledTiff(pixels, first->getTiff(), error, {{}, DataNs::LEVEL_COUNT - 1}));
+        EXPECT_THROW(renderer.render({0, 0, REGION_SIDE, REGION_SIDE}), std::runtime_error);
     }
 
     TEST_F(FusionRegressionTestClass, ReaderLruEvictsHandlesAndSpatialIndexSkipsDistantTiles) {
@@ -403,6 +432,31 @@ namespace {
         double horizontal = 0, vertical = 0;
         ASSERT_TRUE(IONs::PyramidalTiffReaderClass(output).readMetadata(embedded, horizontal, vertical, error));
         EXPECT_EQ(embedded, profile);
+    }
+
+    TEST_F(FusionRegressionTestClass, FusionResolutionFollowsTheOrientedSourceRaster) {
+        const auto source = directory / "oriented.tif";
+        const cv::Mat pixels(REGION_SIDE, SMALL_SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        writeStrips(source, pixels);
+        {
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(source, "r+"), &TIFFClose);
+            ASSERT_NE(file, nullptr);
+            TIFFSetField(file.get(), TIFFTAG_XRESOLUTION, static_cast<double>(HORIZONTAL_DPI));
+            TIFFSetField(file.get(), TIFFTAG_YRESOLUTION, static_cast<double>(VERTICAL_DPI));
+            TIFFSetField(file.get(), TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
+            TIFFSetField(file.get(), TIFFTAG_ORIENTATION, ORIENTATION_RIGHTTOP);
+            ASSERT_TRUE(TIFFRewriteDirectory(file.get()));
+        }
+        const auto cached = makeTile(directory, OWNER_ID, cv::Mat(SMALL_SIDE, REGION_SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE)));
+        auto tile = std::make_shared<DataNs::TileClass>(OWNER_ID, source, cached->getTiff(), REGION_SIDE, SMALL_SIDE, CV_16UC3);
+        StepNs::DataStoreClass store;
+        fillStore(store, {tile});
+        StepsNs::FusionStepClass fusion({IONs::pathToUtf8(directory / "cache")});
+        fusion.setDataStore(store);
+        ASSERT_TRUE(fusion.execute()) << fusion.getResult();
+        const auto resolution = IONs::readTiffResolution(fusion.getOutput().value.imagePath);
+        EXPECT_EQ(resolution.horizontal, VERTICAL_DPI);
+        EXPECT_EQ(resolution.vertical, HORIZONTAL_DPI);
     }
 
 }

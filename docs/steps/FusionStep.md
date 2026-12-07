@@ -90,11 +90,15 @@ Le LRU conserve au maximum quatre lecteurs ouverts, avec 64 Mio de pixels décod
 
 Les TIFF tuilés sont lus dans le cache pleine résolution lorsqu'il est présent. Si l'import n'y a conservé que les niveaux réduits, le lecteur garde la source pleine résolution : les bandes compressées sont décodées puis réutilisées dans son LRU, et les bandes brutes sont lues directement par décalage sur le handle ouvert. Aucun niveau réduit n'est utilisé pour les pixels finaux. Un bloc décodé dépassant la limite du lecteur est refusé avec un message demandant un cache tuilé pleine résolution, plutôt que d'allouer sans borne.
 
+Le nombre de niveaux et les dimensions sont vérifiés sur le handle qui fournit les pixels, y compris après éviction puis réouverture. Une publication concurrente d'un cache réduit ne peut donc pas passer pour la pleine résolution. L'ordre des bits LSB2MSB est décodé par libtiff, sans copie brute.
+
 ## Masques, couleurs et écrêtage
 
 Le masque hors œuvre réutilise l'heuristique de corrélation : seuls les pixels nuls reliés au bord sont exclus. Un noir intérieur reste une donnée. La connexité est calculée sur la tuile réduite entière, puis le masque est projeté par voisin le plus proche dans les blocs ; il n'est pas recalculé indépendamment sur chaque bloc. Une peinture noire qui atteint le bord demeure ambiguë et la précision du bord dépend du niveau réduit.
 
 Tous les profils ICC sont examinés. Des profils RGB différents sont convertis vers le premier profil RGB valide avec Little CMS 2, en 16 bits. Des sources grises étiquetées sont converties vers cette référence, ou vers sRGB si toutes sont grises. Des profils invalides, incompatibles avec les canaux, ou un mélange de tuiles étiquetées et non étiquetées font échouer la fusion avec une raison explicite. Si toutes sont non étiquetées, la mosaïque reste non étiquetée. Le profil de référence et la résolution physique de la première tuile sont transmis au TIFF et conservés lors d'un export TIFF recadré.
+
+Pour une source transposée à l'import (orientations TIFF 5 à 8), les axes de résolution physique sont échangés avant écriture du raster TOPLEFT.
 
 La correction conserve sa formule et ses couleurs par défaut : elle **divise** par le gain. Un gain inférieur à 1 ou un champ éclaircissant peut donc écrêter. Le masque d'écrêtage est calculé avant bornage, sans compter l'alpha, puis compté uniquement sur les pixels effectivement retenus dans la mosaïque. Le rapport le signale sans normalisation automatique. Ce taux décrit la correction d'intensité, pas les éventuels changements de gamut de la conversion ICC.
 

@@ -34,6 +34,7 @@ namespace IONs {
             bool readRegion(const cv::Rect& region, cv::Mat& output, std::string& errorMessage);
             cv::Size getSize() const;
             int getType() const;
+            int getLevelCount() const;   // compté sur le handle qui fournit les pixels, sans rouvrir le fichier
             const TiffReadStatistics& getStatistics() const;
 
         private:

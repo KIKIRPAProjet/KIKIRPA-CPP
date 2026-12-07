@@ -162,8 +162,17 @@ namespace IONs {
             !TIFFGetField(file.get(), TIFFTAG_YRESOLUTION, &vertical) ||
             !std::isfinite(horizontal) || !std::isfinite(vertical) || horizontal <= 0.0F || vertical <= 0.0F) return {};
         TIFFGetFieldDefaulted(file.get(), TIFFTAG_RESOLUTIONUNIT, &resolution.unit);
+        TIFFGetFieldDefaulted(file.get(), TIFFTAG_ORIENTATION, &resolution.orientation);
         resolution.horizontal = horizontal;
         resolution.vertical = vertical;
+        return resolution;
+    }
+
+    TiffResolution readDecodedTiffResolution(const fs::path& path) {
+        auto resolution = readTiffResolution(path);
+        if (resolution.orientation >= ORIENTATION_LEFTTOP && resolution.orientation <= ORIENTATION_LEFTBOT)
+            std::swap(resolution.horizontal, resolution.vertical);
+        resolution.orientation = ORIENTATION_TOPLEFT;
         return resolution;
     }
 

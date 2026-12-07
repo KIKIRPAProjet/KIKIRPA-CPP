@@ -254,7 +254,7 @@ namespace StepsNs {
         bool openWriters(MosaicWriters& writers, const DataNs::Mosaic& mosaic, std::string& errorMessage,
                          const FusionContext& context) {
             writers.image.setIccProfile(context.iccProfile);
-            writers.image.setResolution(IONs::readTiffResolution(context.metadataSource));
+            writers.image.setResolution(IONs::readDecodedTiffResolution(context.metadataSource));
             return writers.image.open(mosaic.imagePath, mosaic.canvasSize, CV_16UC3, errorMessage) &&
                    writers.provenance.open(mosaic.provenancePath, mosaic.canvasSize, CV_16UC1, errorMessage) &&
                    writers.mask.open(mosaic.maskPath, mosaic.canvasSize, CV_8UC1, errorMessage);
