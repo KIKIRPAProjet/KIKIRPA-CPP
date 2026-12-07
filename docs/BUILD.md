@@ -96,9 +96,7 @@ qui n'est pas pris en charge. C'est la configuration de la CI
 
 ### Vérifications clang-tidy
 
-Le guide [CLANG_TIDY.md](CLANG_TIDY.md) détaille l'installation et les commandes
-pour lancer sous Linux le même contrôle strict que la CI. Pour activer
-clang-tidy pendant l'ensemble d'une compilation locale :
+Pour activer clang-tidy pendant l'ensemble d'une compilation locale :
 
 ```bash
 sudo apt-get install clang clang-tidy

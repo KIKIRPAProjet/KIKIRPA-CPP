@@ -1,27 +1,38 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
 
+#include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace DynamicProgrammingDijkstraNs {
 
     namespace {
+        constexpr double LOCAL_VARIANCE_FLOOR = 1e-4;
+        constexpr double PERCENTILE_CEILING = 99.0;
+        constexpr double AVERAGE_OF_TWO = 0.5;
 
         // Outils de la section 3 nécessaires au catalogue
 
         // Valeur maximale positive du type (np.iinfo(dtype).max), 1 pour les flottants.
         double getMaximumValueOfType(const cv::Mat& image) {
             switch (image.depth()) {
-                case CV_8U: return 255.0;
-                case CV_8S: return 127.0;
-                case CV_16U: return 65535.0;
-                case CV_16S: return 32767.0;
-                case CV_32S: return 2147483647.0;
+                case CV_8U: return std::numeric_limits<std::uint8_t>::max();
+                case CV_8S: return std::numeric_limits<std::int8_t>::max();
+                case CV_16U: return std::numeric_limits<std::uint16_t>::max();
+                case CV_16S: return std::numeric_limits<std::int16_t>::max();
+                case CV_32S: return std::numeric_limits<std::int32_t>::max();
                 default: return 1.0;
             }
         }
@@ -44,13 +55,13 @@ namespace DynamicProgrammingDijkstraNs {
             matrix.reshape(1, 1).convertTo(flatValues, CV_64F);   // matrice aplatie en une liste de doubles
             std::vector<double> values(flatValues.begin<double>(), flatValues.end<double>());
             const double rank = percentileRank / 100.0 * double(values.size() - 1);   // position du percentile
-            const size_t lowerIndex = size_t(std::floor(rank));
-            const size_t upperIndex = std::min(lowerIndex + 1, values.size() - 1);
-            std::nth_element(values.begin(), values.begin() + lowerIndex, values.end());   // valeurs encadrantes
-            const double lowerValue = values[lowerIndex];
-            const double upperValue = (upperIndex == lowerIndex)
+            const auto lowerIndex = static_cast<std::vector<double>::difference_type>(std::floor(rank));
+            const auto lowerPosition = values.begin() + lowerIndex;
+            std::nth_element(values.begin(), lowerPosition, values.end());   // valeurs encadrantes
+            const double lowerValue = *lowerPosition;
+            const double upperValue = (lowerPosition + 1 == values.end())
                                           ? lowerValue
-                                          : *std::min_element(values.begin() + lowerIndex + 1, values.end());
+                                          : *std::min_element(lowerPosition + 1, values.end());
             return lowerValue + (upperValue - lowerValue) * (rank - double(lowerIndex));   // interpolation si besoin
         }
 
@@ -68,7 +79,7 @@ namespace DynamicProgrammingDijkstraNs {
             cv::blur(grey, localMean, cv::Size(windowSize, windowSize));                      // moyenne locale
             cv::blur(grey.mul(grey), localMeanSquare, cv::Size(windowSize, windowSize));      // moyenne locale des carrés
             cv::Mat localVariance = localMeanSquare - localMean.mul(localMean);              // variance locale
-            localVariance = cv::max(localVariance, 1e-4);   // empêche la variance de devenir trop petite
+            localVariance = cv::max(localVariance, LOCAL_VARIANCE_FLOOR);   // empêche la variance de devenir trop petite
             cv::Mat localStandardDeviation;
             cv::sqrt(localVariance, localStandardDeviation);
             return (grey - localMean) / localStandardDeviation;   // image normalisée localement
@@ -117,10 +128,10 @@ namespace DynamicProgrammingDijkstraNs {
         const cv::Mat normalizedA = normalizeLocally(greyA, windowSize), normalizedB = normalizeLocally(greyB, windowSize);
 
         cv::Mat colorTerm = cv::abs(normalizedA - normalizedB);   // écart entre les deux images normalisées
-        colorTerm = cv::min(colorTerm, computePercentileValue(colorTerm, 99));   // écrête les valeurs aberrantes
+        colorTerm = cv::min(colorTerm, computePercentileValue(colorTerm, PERCENTILE_CEILING));   // écrête les valeurs aberrantes
         // Force moyenne du gradient
-        cv::Mat gradientTerm = 0.5 * (computeGradientMagnitude(normalizedA) + computeGradientMagnitude(normalizedB));
-        gradientTerm = cv::min(gradientTerm, computePercentileValue(gradientTerm, 99));
+        cv::Mat gradientTerm = AVERAGE_OF_TWO * (computeGradientMagnitude(normalizedA) + computeGradientMagnitude(normalizedB));
+        gradientTerm = cv::min(gradientTerm, computePercentileValue(gradientTerm, PERCENTILE_CEILING));
         colorTerm = normalizeMinMax(colorTerm);
         gradientTerm = normalizeMinMax(gradientTerm);
 
@@ -137,15 +148,17 @@ namespace DynamicProgrammingDijkstraNs {
     }
 
     // Pénalité dans les zones claires : la couture évite de traverser les reflets.
-    CostMaps computeHighlightPenaltyCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
-                                         double threshold, double weight) {
+    CostMaps computeHighlightPenaltyCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                         const CostMapParameters& parameters,
+                                         const HighlightPenaltyParameters& highlightParameters) {
         // Pénalité sur les pixels proches de la saturation dans A ou B : la seamline contourne les reflets de vernis.
         cv::Mat brightest;
         cv::max(convertToUnitGrey(overlapA), convertToUnitGrey(overlapB), brightest);   // gris le plus clair des deux
-        cv::Mat penalty = (brightest - threshold) / (1.0 - threshold);                 // pénalité ramenée dans [0, 1]
+        cv::Mat penalty = (brightest - highlightParameters.threshold) /
+                          (1.0 - highlightParameters.threshold);                       // pénalité ramenée dans [0, 1]
         penalty = cv::max(penalty, 0.0);
         penalty = cv::min(penalty, 1.0);
-        return addToTreated(computeCostMaps(overlapA, overlapB, parameters), weight * penalty);
+        return addToTreated(computeCostMaps(overlapA, overlapB, parameters), highlightParameters.weight * penalty);
     }
 
     // Pénalité qui croît vers les bords gauche et droit.

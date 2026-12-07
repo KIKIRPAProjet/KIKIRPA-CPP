@@ -1,7 +1,7 @@
 // include/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_map.h
 #pragma once
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include <string>
 

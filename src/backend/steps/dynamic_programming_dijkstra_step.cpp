@@ -64,10 +64,41 @@ namespace StepsNs {
 
             NeighbourPair pair;
             cv::Rect overlap;
-            cv::Rect areaA;
             cv::Mat cost;
             std::string error;
             std::string edgeKey;
+        };
+
+        struct PairReadContext {
+            IONs::TilePixelReaderClass& readerA;
+            IONs::TilePixelReaderClass& readerB;
+            cv::Rect rectangleA;
+            cv::Rect rectangleB;
+            cv::Rect areaA;
+            cv::Rect areaB;
+            cv::Mat regionA;
+            cv::Mat regionB;
+        };
+
+        struct NeighbourRequest {
+            const DataNs::TileClass& tileA;
+            const DataNs::TileClass& tileB;
+            std::size_t indexA;
+            DataNs::Direction direction;
+        };
+
+        struct SeamlineWork {
+            std::vector<cv::Rect> tileRects;
+            std::vector<std::unique_ptr<IONs::TilePixelReaderClass>> readers;
+            DP::SeamGrid grid;
+            std::vector<PairWork> pairs;
+            DP::JunctionSet junctions;
+            std::map<std::string, std::string> junctionErrors;
+        };
+
+        struct SeamlineOutput {
+            DataNs::Seamlines& seamlines;
+            std::vector<std::pair<int, int>>& fallbackPairs;
         };
 
         // Renvoie la cause d'un échec, vide si les dimensions sont cohérentes.
@@ -130,45 +161,56 @@ namespace StepsNs {
             return seamline;
         }
 
-        bool readCorrectedOverlap(const DynamicProgrammingDijkstraData& inputs, const NeighbourPair& pair,
-            IONs::TilePixelReaderClass& readerA, IONs::TilePixelReaderClass& readerB,
-            const cv::Rect& rectangleA, const cv::Rect& rectangleB, PairWork& work) {
-            work.overlap = rectangleA & rectangleB;
+        bool readOverlapRegions(PairWork& work, PairReadContext& context) {
+            work.overlap = context.rectangleA & context.rectangleB;
             if (work.overlap.empty()) {
                 work.error = "neighbouring tiles do not overlap";
                 return false;
             }
-            work.areaA = work.overlap - rectangleA.tl();
-            const cv::Rect areaB = work.overlap - rectangleB.tl();
-            cv::Mat regionA, regionB;
+            context.areaA = work.overlap - context.rectangleA.tl();
+            context.areaB = work.overlap - context.rectangleB.tl();
             std::string readError;
-            if (!readerA.readRegion(0, work.areaA, regionA, readError)) {
-                work.error = "cannot read tile " + std::to_string(pair.tileA.getId()) + ": " + readError;
+            if (!context.readerA.readRegion(0, context.areaA, context.regionA, readError)) {
+                work.error = "cannot read tile " + std::to_string(work.pair.tileA.getId()) + ": " + readError;
                 return false;
             }
-            if (!readerB.readRegion(0, areaB, regionB, readError)) {
-                work.error = "cannot read tile " + std::to_string(pair.tileB.getId()) + ": " + readError;
+            if (!context.readerB.readRegion(0, context.areaB, context.regionB, readError)) {
+                work.error = "cannot read tile " + std::to_string(work.pair.tileB.getId()) + ": " + readError;
                 return false;
             }
-            const int depth = regionA.depth();
-            if (regionA.type() != regionB.type() ||
-                (regionA.channels() != 1 && regionA.channels() != 3) ||
+            return true;
+        }
+
+        bool validateOverlapRegions(PairWork& work, const PairReadContext& context) {
+            const int depth = context.regionA.depth();
+            if (context.regionA.type() != context.regionB.type() ||
+                (context.regionA.channels() != 1 && context.regionA.channels() != 3) ||
                 (depth != CV_8U && depth != CV_16U && depth != CV_32F)) {
                 work.error = "neighbouring tiles must have matching grayscale or three-channel image types";
                 return false;
             }
+            return true;
+        }
 
+        bool computeCorrectedCost(const DynamicProgrammingDijkstraData& inputs,
+                                  PairWork& work, const PairReadContext& context) {
             try {
-                const BrightnessEqualizationNs::RegionInTile placementA{ work.areaA.tl(),
-                    cv::Size(pair.tileA.getLevel(0).width, pair.tileA.getLevel(0).height) };
-                const BrightnessEqualizationNs::RegionInTile placementB{ areaB.tl(),
-                    cv::Size(pair.tileB.getLevel(0).width, pair.tileB.getLevel(0).height) };
+                const BrightnessEqualizationNs::RegionInTile placementA{
+                    context.areaA.tl(),
+                    cv::Size(work.pair.tileA.getLevel(0).width, work.pair.tileA.getLevel(0).height)
+                };
+                const BrightnessEqualizationNs::RegionInTile placementB{
+                    context.areaB.tl(),
+                    cv::Size(work.pair.tileB.getLevel(0).width, work.pair.tileB.getLevel(0).height)
+                };
                 cv::Mat correctedA = BrightnessEqualizationNs::OutputClass::correctRegion(
-                    regionA, placementA, inputs.correction.tileGains[pair.indexA], inputs.correction.fieldStrength);
+                    context.regionA, placementA, inputs.correction.tileGains[work.pair.indexA],
+                    inputs.correction.fieldStrength);
                 cv::Mat correctedB = BrightnessEqualizationNs::OutputClass::correctRegion(
-                    regionB, placementB, inputs.correction.tileGains[pair.indexB], inputs.correction.fieldStrength);
+                    context.regionB, placementB, inputs.correction.tileGains[work.pair.indexB],
+                    inputs.correction.fieldStrength);
                 cv::Mat solverA, solverB;
-                if (pair.direction == DataNs::Direction::Bottom) {
+                if (work.pair.direction == DataNs::Direction::Bottom) {
                     cv::transpose(correctedA, solverA);
                     cv::transpose(correctedB, solverB);
                 } else {
@@ -183,6 +225,13 @@ namespace StepsNs {
             return true;
         }
 
+        bool readCorrectedOverlap(const DynamicProgrammingDijkstraData& inputs,
+                                  PairWork& work, PairReadContext& context) {
+            return readOverlapRegions(work, context) &&
+                   validateOverlapRegions(work, context) &&
+                   computeCorrectedCost(inputs, work, context);
+        }
+
         int junctionDepth(const DP::SeamGrid& grid, const std::string& firstKey, const std::string& secondKey,
             int rows) {
             const auto first = grid.edges.find(firstKey);
@@ -193,60 +242,66 @@ namespace StepsNs {
             return std::max(2, std::min(rows, depth));
         }
 
+        struct EndpointContext {
+            const DP::SeamGrid& grid;
+            const DP::JunctionSet& junctions;
+            const cv::Mat& cost;
+            bool horizontal;
+            DP::Endpoints endpoints;
+        };
+
+        void addAvailableEndpoint(EndpointContext& context, int junctionRow,
+                                  int junctionColumn, bool isStart) {
+            const auto junction = context.junctions.points.find({junctionRow, junctionColumn});
+            if (junction == context.junctions.points.end()) return;
+            const char edgeDirection = context.horizontal ? 'V' : 'H';
+            const std::string firstKey = DP::buildEdgeKey(edgeDirection, junctionRow, junctionColumn);
+            const std::string secondKey = context.horizontal
+                ? DP::buildEdgeKey(edgeDirection, junctionRow, junctionColumn + 1)
+                : DP::buildEdgeKey(edgeDirection, junctionRow + 1, junctionColumn);
+            const int depth = junctionDepth(context.grid, firstKey, secondKey, context.cost.rows);
+            if (depth == 0) return;
+
+            const DP::Junction& point = junction->second;
+            const double along = context.horizontal ? point.normalizedColumn : point.normalizedRow;
+            const double across = context.horizontal ? point.normalizedRow : point.normalizedColumn;
+            const int x = static_cast<int>(std::nearbyint(along * (context.cost.cols - 1)));
+            const int y = isStart
+                ? static_cast<int>(std::nearbyint(across * (depth - 1)))
+                : static_cast<int>(std::nearbyint(context.cost.rows - depth + across * (depth - 1)));
+            (isStart ? context.endpoints.start : context.endpoints.goal) = cv::Point(x, y);
+        }
+
         DP::Endpoints endpointsAtAvailableJunctions(const DP::SeamGrid& grid, const std::string& key,
             const DP::JunctionSet& junctions, const cv::Mat& cost) {
-            DP::Endpoints endpoints;
-            const auto edge = grid.edges.find(key);
-            if (edge == grid.edges.end()) return endpoints;
-            const bool horizontal = key[0] == 'H';
+            if (grid.edges.find(key) == grid.edges.end()) return {};
+            const bool horizontal = key.front() == 'H';
             const std::size_t separator = key.find('_', 2);
             const int row = std::stoi(key.substr(2, separator - 2));
             const int column = std::stoi(key.substr(separator + 1));
-            auto addEndpoint = [&](int junctionRow, int junctionColumn, bool isStart,
-                                   const std::string& depthKeyA, const std::string& depthKeyB) {
-                const auto junction = junctions.points.find({junctionRow, junctionColumn});
-                if (junction == junctions.points.end()) return;
-                const DP::Junction& point = junction->second;
-                const int depth = junctionDepth(grid, depthKeyA, depthKeyB, cost.rows);
-                if (depth == 0) return;
-                if (horizontal) {
-                    const int x = static_cast<int>(std::nearbyint(point.normalizedColumn * (cost.cols - 1)));
-                    const int y = isStart
-                        ? static_cast<int>(std::nearbyint(point.normalizedRow * (depth - 1)))
-                        : static_cast<int>(std::nearbyint(cost.rows - depth + point.normalizedRow * (depth - 1)));
-                    (isStart ? endpoints.start : endpoints.goal) = cv::Point(x, y);
-                } else {
-                    const int x = static_cast<int>(std::nearbyint(point.normalizedRow * (cost.cols - 1)));
-                    const int y = isStart
-                        ? static_cast<int>(std::nearbyint(point.normalizedColumn * (depth - 1)))
-                        : static_cast<int>(std::nearbyint(cost.rows - depth + point.normalizedColumn * (depth - 1)));
-                    (isStart ? endpoints.start : endpoints.goal) = cv::Point(x, y);
-                }
-            };
+            EndpointContext context{grid, junctions, cost, horizontal, {}};
             if (horizontal) {
-                if (row > 0) addEndpoint(row - 1, column, true,
-                    DP::buildEdgeKey('V', row - 1, column), DP::buildEdgeKey('V', row - 1, column + 1));
-                if (row < grid.rowCount - 1) addEndpoint(row, column, false,
-                    DP::buildEdgeKey('V', row, column), DP::buildEdgeKey('V', row, column + 1));
+                if (row > 0) addAvailableEndpoint(context, row - 1, column, true);
+                if (row < grid.rowCount - 1) addAvailableEndpoint(context, row, column, false);
             } else {
-                if (column > 0) addEndpoint(row, column - 1, true,
-                    DP::buildEdgeKey('H', row, column - 1), DP::buildEdgeKey('H', row + 1, column - 1));
-                if (column < grid.columnCount - 1) addEndpoint(row, column, false,
-                    DP::buildEdgeKey('H', row, column), DP::buildEdgeKey('H', row + 1, column));
+                if (column > 0) addAvailableEndpoint(context, row, column - 1, true);
+                if (column < grid.columnCount - 1) addAvailableEndpoint(context, row, column, false);
             }
-            return endpoints;
+            return context.endpoints;
         }
 
         std::vector<cv::Point> fallbackPath(const cv::Size& size, const DP::Endpoints& endpoints) {
             if (size.empty()) return {};
             const int firstY = endpoints.start ? endpoints.start->y : 0;
             const int lastY = endpoints.goal ? endpoints.goal->y : size.height - 1;
-            if (firstY > lastY) return {};
+            if (firstY < 0 || lastY >= size.height || firstY > lastY) return {};
             const double centerX = (size.width - 1) / 2.0;
             const double firstX = endpoints.start ? endpoints.start->x : centerX;
             const double lastX = endpoints.goal ? endpoints.goal->x : centerX;
             std::vector<cv::Point> path;
-            path.reserve(static_cast<std::size_t>(lastY - firstY + 1));
+            const std::size_t pathLength =
+                static_cast<std::size_t>(lastY) - static_cast<std::size_t>(firstY) + std::size_t{1};
+            path.reserve(pathLength);
             for (int y = firstY; y <= lastY; ++y) {
                 const double fraction = lastY == firstY ? 0.0 : double(y - firstY) / (lastY - firstY);
                 const int x = std::clamp(static_cast<int>(std::nearbyint(firstX + fraction * (lastX - firstX))),
@@ -258,117 +313,169 @@ namespace StepsNs {
             return path;
         }
 
-        // Seules les voisines de droite et du dessous sont parcourues pour calculer chaque paire une seule fois.
-        std::string computeSeamlines(const DynamicProgrammingDijkstraData& inputs,
-            const TileIndexById& tileIndexById, DataNs::Seamlines& seamlines,
-            std::vector<std::pair<int, int>>& fallbackPairs) {
-            std::vector<cv::Point2d> positions;
-            positions.reserve(inputs.positions.size());
-            for (const auto& position : inputs.positions) positions.push_back(position.position);
-            const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(positions);
-            std::vector<cv::Rect> tileRects;
-            tileRects.reserve(inputs.tiles.size());
-            DP::SeamGrid grid;
+        void initializeSeamlineWork(const DynamicProgrammingDijkstraData& inputs,
+                                    const std::vector<cv::Point>& corners, SeamlineWork& work) {
+            work.tileRects.reserve(inputs.tiles.size());
             for (std::size_t i = 0; i < inputs.tiles.size(); ++i) {
                 const DataNs::Level& level = inputs.tiles[i]->getLevel(0);
-                tileRects.emplace_back(corners[i], cv::Size(level.width, level.height));
-                grid.rowCount = std::max(grid.rowCount, inputs.tiles[i]->getGridRow() + 1);
-                grid.columnCount = std::max(grid.columnCount, inputs.tiles[i]->getGridColumn() + 1);
+                work.tileRects.emplace_back(corners[i], cv::Size(level.width, level.height));
+                work.grid.rowCount = std::max(work.grid.rowCount, inputs.tiles[i]->getGridRow() + 1);
+                work.grid.columnCount = std::max(work.grid.columnCount, inputs.tiles[i]->getGridColumn() + 1);
             }
-
-            std::vector<std::unique_ptr<IONs::TilePixelReaderClass>> readers;
-            readers.reserve(inputs.tiles.size());
+            work.readers.reserve(inputs.tiles.size());
             for (const auto& tile : inputs.tiles)
-                readers.push_back(std::make_unique<IONs::TilePixelReaderClass>(tile->getSource(), tile->getTiff()));
+                work.readers.push_back(
+                    std::make_unique<IONs::TilePixelReaderClass>(tile->getSource(), tile->getTiff()));
+        }
 
-            std::vector<PairWork> workItems;
+        std::string validateNeighbourGridPositions(const NeighbourRequest& request) {
+            const int row = request.tileA.getGridRow();
+            const int column = request.tileA.getGridColumn();
+            const bool horizontal = request.direction == DataNs::Direction::Right;
+            const bool expectedNeighbour = horizontal
+                ? request.tileB.getGridRow() == row && request.tileB.getGridColumn() == column + 1
+                : request.tileB.getGridRow() == row + 1 && request.tileB.getGridColumn() == column;
+            return expectedNeighbour ? std::string{} : "tile neighbours do not match their grid positions";
+        }
+
+        std::string appendNeighbourWork(const DynamicProgrammingDijkstraData& inputs,
+                                        const TileIndexById& tileIndexById, SeamlineWork& work,
+                                        const NeighbourRequest& request) {
+            const auto entryB = tileIndexById.find(request.tileB.getId());
+            if (entryB == tileIndexById.end()) return "a tile neighbour is missing from the tile list";
+            std::string validationError = validateNeighbourGridPositions(request);
+            if (!validationError.empty()) return validationError;
+
+            const int row = request.tileA.getGridRow();
+            const int column = request.tileA.getGridColumn();
+            const bool horizontal = request.direction == DataNs::Direction::Right;
+            PairWork pairWork(NeighbourPair{request.tileA, request.indexA, request.tileB, entryB->second,
+                                            request.direction});
+            pairWork.edgeKey = DP::buildEdgeKey(horizontal ? 'H' : 'V', row, column);
+            PairReadContext readContext{
+                *work.readers[request.indexA], *work.readers[entryB->second],
+                work.tileRects[request.indexA], work.tileRects[entryB->second]
+            };
+            readCorrectedOverlap(inputs, pairWork, readContext);
+
+            if (!pairWork.overlap.empty()) {
+                if (pairWork.cost.empty()) {
+                    const cv::Size overlapSize = pairWork.overlap.size();
+                    const cv::Size solverSize = horizontal
+                        ? overlapSize : cv::Size(overlapSize.height, overlapSize.width);
+                    pairWork.cost = cv::Mat(solverSize, CV_32F, cv::Scalar(0));
+                }
+                const double overlapPixels = horizontal ? pairWork.overlap.width : pairWork.overlap.height;
+                work.grid.edges[pairWork.edgeKey] = {pairWork.cost, overlapPixels, 1.0};
+            }
+            work.pairs.push_back(std::move(pairWork));
+            return {};
+        }
+
+        std::string collectNeighbourWork(const DynamicProgrammingDijkstraData& inputs,
+                                         const TileIndexById& tileIndexById, SeamlineWork& work) {
             for (std::size_t indexA = 0; indexA < inputs.tiles.size(); ++indexA) {
                 const DataNs::TileClass& tileA = *inputs.tiles[indexA];
                 const std::pair<const DataNs::TileClass*, DataNs::Direction> neighbours[] = {
                     {tileA.getRight(), DataNs::Direction::Right}, {tileA.getBottom(), DataNs::Direction::Bottom}};
                 for (const auto& [tileB, direction] : neighbours) {
                     if (!tileB) continue;
-                    const auto entryB = tileIndexById.find(tileB->getId());
-                    if (entryB == tileIndexById.end()) return "a tile neighbour is missing from the tile list";
-                    const int row = tileA.getGridRow(), column = tileA.getGridColumn();
-                    const bool horizontal = direction == DataNs::Direction::Right;
-                    if ((horizontal && (tileB->getGridRow() != row || tileB->getGridColumn() != column + 1)) ||
-                        (!horizontal && (tileB->getGridRow() != row + 1 || tileB->getGridColumn() != column)))
-                        return "tile neighbours do not match their grid positions";
-                    PairWork work(NeighbourPair{tileA, indexA, *tileB, entryB->second, direction});
-                    work.edgeKey = DP::buildEdgeKey(horizontal ? 'H' : 'V', row, column);
-                    work.overlap = tileRects[indexA] & tileRects[entryB->second];
-                    if (!work.overlap.empty())
-                        readCorrectedOverlap(inputs, work.pair, *readers[indexA], *readers[entryB->second],
-                                             tileRects[indexA], tileRects[entryB->second], work);
-                    else
-                        work.error = "neighbouring tiles do not overlap";
-
-                    if (!work.overlap.empty()) {
-                        if (work.cost.empty()) {
-                            const cv::Size overlapSize = work.overlap.size();
-                    const cv::Size solverSize = horizontal ? overlapSize :
-                        cv::Size(overlapSize.height, overlapSize.width);
-                            work.cost = cv::Mat(solverSize, CV_32F, cv::Scalar(0));
-                        }
-                        const double overlapPixels = horizontal ? work.overlap.width : work.overlap.height;
-                        grid.edges[work.edgeKey] = {work.cost, overlapPixels, 1.0};
-                    }
-                    workItems.push_back(std::move(work));
+                    const NeighbourRequest request{tileA, *tileB, indexA, direction};
+                    std::string error = appendNeighbourWork(inputs, tileIndexById, work, request);
+                    if (!error.empty()) return error;
                 }
             }
+            return {};
+        }
 
-            DP::JunctionSet junctions;
-            junctions.method = inputs.method;
-            std::map<std::string, std::string> junctionErrors;
-            for (int row = 0; row + 1 < grid.rowCount; ++row)
-                for (int column = 0; column + 1 < grid.columnCount; ++column) {
-                    const std::string keys[] = {
-                        DP::buildEdgeKey('H', row, column), DP::buildEdgeKey('H', row + 1, column),
-                        DP::buildEdgeKey('V', row, column), DP::buildEdgeKey('V', row, column + 1)};
-                    bool complete = true;
-                    for (const std::string& key : keys) complete = complete && grid.edges.count(key) != 0;
-                    if (!complete) continue;
-                    try {
-                        junctions.points[{row, column}] = DP::chooseJunctionPoint(grid, row, column, inputs.method);
-                    } catch (const std::exception& exception) {
-                        const std::string error = std::string("junction computation failed: ") + exception.what();
-                        for (const std::string& key : keys) junctionErrors[key] = error;
-                    }
-                }
-
-            for (auto& edge : grid.edges) edge.second.cost.release();
-
-            for (PairWork& work : workItems) {
-                if (work.error.empty()) {
-                    const auto junctionError = junctionErrors.find(work.edgeKey);
-                    if (junctionError != junctionErrors.end()) work.error = junctionError->second;
-                }
-                DP::Endpoints endpoints;
-                if (!work.overlap.empty())
-                    endpoints = endpointsAtAvailableJunctions(grid, work.edgeKey, junctions, work.cost);
-                std::vector<cv::Point> path;
-                if (work.error.empty()) {
-                    try {
-                        path = DP::solveEdge(work.cost, inputs.method, endpoints.getStartPointer(),
-                                             endpoints.getGoalPointer(), inputs.corridorRadius).path;
-                        if (path.empty()) work.error = "seamline computation returned an empty path";
-                    } catch (const std::exception& exception) {
-                        work.error = std::string("seamline computation failed: ") + exception.what();
-                    }
-                }
-                if (!work.error.empty()) {
-                    fallbackPairs.emplace_back(work.pair.tileA.getId(), work.pair.tileB.getId());
-                    if (!work.overlap.empty()) path = fallbackPath(work.cost.size(), endpoints);
-                }
-                if (path.empty()) continue;
-                const cv::Point2d originInMosaic =
-                    inputs.positions[work.pair.indexA].position +
-                    cv::Point2d(work.overlap.x - tileRects[work.pair.indexA].x,
-                                work.overlap.y - tileRects[work.pair.indexA].y);
-                seamlines.push_back(toSeamline(work.pair, path, originInMosaic));
-                work.cost.release();
+        void chooseJunctionAt(SeamlineWork& work, int row, int column) {
+            const std::string keys[] = {
+                DP::buildEdgeKey('H', row, column), DP::buildEdgeKey('H', row + 1, column),
+                DP::buildEdgeKey('V', row, column), DP::buildEdgeKey('V', row, column + 1)};
+            bool complete = true;
+            for (const std::string& key : keys) complete = complete && work.grid.edges.count(key) != 0;
+            if (!complete) return;
+            try {
+                work.junctions.points[{row, column}] =
+                    DP::chooseJunctionPoint(work.grid, row, column, work.junctions.method);
+            } catch (const std::exception& exception) {
+                const std::string error = std::string("junction computation failed: ") + exception.what();
+                for (const std::string& key : keys) work.junctionErrors[key] = error;
             }
+        }
+
+        void chooseAvailableJunctions(SeamlineWork& work, DP::SolverMethod method) {
+            work.junctions.method = method;
+            for (int row = 0; row + 1 < work.grid.rowCount; ++row)
+                for (int column = 0; column + 1 < work.grid.columnCount; ++column)
+                    chooseJunctionAt(work, row, column);
+        }
+
+        void releaseJunctionCosts(SeamlineWork& work) {
+            for (auto& edge : work.grid.edges) edge.second.cost.release();
+        }
+
+        std::vector<cv::Point> resolvePairPath(const DynamicProgrammingDijkstraData& inputs,
+                                               SeamlineWork& seamlineWork, PairWork& pairWork) {
+            if (pairWork.error.empty()) {
+                const auto junctionError = seamlineWork.junctionErrors.find(pairWork.edgeKey);
+                if (junctionError != seamlineWork.junctionErrors.end())
+                    pairWork.error = junctionError->second;
+            }
+            DP::Endpoints endpoints;
+            if (!pairWork.overlap.empty())
+                endpoints = endpointsAtAvailableJunctions(
+                    seamlineWork.grid, pairWork.edgeKey, seamlineWork.junctions, pairWork.cost);
+            std::vector<cv::Point> path;
+            if (pairWork.error.empty()) {
+                try {
+                    path = DP::solveEdge(pairWork.cost, inputs.method, endpoints.getStartPointer(),
+                                         endpoints.getGoalPointer(), inputs.corridorRadius).path;
+                    if (path.empty()) pairWork.error = "seamline computation returned an empty path";
+                } catch (const std::exception& exception) {
+                    pairWork.error = std::string("seamline computation failed: ") + exception.what();
+                }
+            }
+            if (!pairWork.error.empty() && !pairWork.overlap.empty())
+                path = fallbackPath(pairWork.cost.size(), endpoints);
+            return path;
+        }
+
+        void appendResolvedSeamline(const DynamicProgrammingDijkstraData& inputs,
+                                    SeamlineWork& work, PairWork& pairWork,
+                                    SeamlineOutput& output) {
+            const std::vector<cv::Point> path = resolvePairPath(inputs, work, pairWork);
+            if (!pairWork.error.empty())
+                output.fallbackPairs.emplace_back(pairWork.pair.tileA.getId(), pairWork.pair.tileB.getId());
+            if (path.empty()) return;
+            const cv::Point2d originInMosaic =
+                inputs.positions[pairWork.pair.indexA].position +
+                cv::Point2d(pairWork.overlap.x - work.tileRects[pairWork.pair.indexA].x,
+                            pairWork.overlap.y - work.tileRects[pairWork.pair.indexA].y);
+            output.seamlines.push_back(toSeamline(pairWork.pair, path, originInMosaic));
+            pairWork.cost.release();
+        }
+
+        void resolveAllPairs(const DynamicProgrammingDijkstraData& inputs, SeamlineWork& work,
+                             SeamlineOutput& output) {
+            for (PairWork& pairWork : work.pairs)
+                appendResolvedSeamline(inputs, work, pairWork, output);
+        }
+
+        // Seules les voisines de droite et du dessous sont parcourues pour calculer chaque paire une seule fois.
+        std::string computeSeamlines(const DynamicProgrammingDijkstraData& inputs,
+                                     const TileIndexById& tileIndexById, SeamlineOutput& output) {
+            std::vector<cv::Point2d> positions;
+            positions.reserve(inputs.positions.size());
+            for (const auto& position : inputs.positions) positions.push_back(position.position);
+            const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(positions);
+            SeamlineWork work;
+            initializeSeamlineWork(inputs, corners, work);
+            std::string pairError = collectNeighbourWork(inputs, tileIndexById, work);
+            if (!pairError.empty()) return pairError;
+            chooseAvailableJunctions(work, inputs.method);
+            releaseJunctionCosts(work);
+            resolveAllPairs(inputs, work, output);
             return {};
         }
 
@@ -379,7 +486,10 @@ namespace StepsNs {
             TileIndexById tileIndexById;
             std::string error = validateInputs(inputs);
             if (error.empty()) error = indexTiles(inputs, tileIndexById);
-            if (error.empty()) error = computeSeamlines(inputs, tileIndexById, output.seamlines, output.fallbackPairs);
+            if (error.empty()) {
+                SeamlineOutput seamlineOutput{output.seamlines, output.fallbackPairs};
+                error = computeSeamlines(inputs, tileIndexById, seamlineOutput);
+            }
             if (error.empty()) {
                 const DP::TerritoryInput territoryInput{ inputs.tiles, inputs.positions, output.seamlines };
                 DP::buildTerritories(territoryInput, output.territories, error);

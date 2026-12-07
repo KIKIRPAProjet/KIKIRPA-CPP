@@ -1,17 +1,47 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_map.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
 
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace DynamicProgrammingDijkstraNs {
 
     namespace {
+        constexpr double BYTE_PIXEL_MAX = std::numeric_limits<std::uint8_t>::max();
+        constexpr double UINT16_PIXEL_MAX = std::numeric_limits<std::uint16_t>::max();
+        constexpr double MEDIAN_WEIGHT = 0.5;
+        constexpr double MAD_TO_STANDARD_DEVIATION = 1.4826;
+        constexpr double TWO_GRADIENT_AXES = 2.0;
+        constexpr double MIN_GRADIENT_NOISE_MULTIPLIER = 4.0;
+        constexpr double PERCENTILE_CEILING = 99.0;
+        constexpr double SIGMOID_CENTER = 3.0;
+        constexpr double SIGMOID_SLOPE = -4.0;
+        constexpr double MAX_TREATED_COST = 5.0;
+        constexpr double RECALL_HALF_WIDTH = 0.5;
+
+        struct OverlapPair {
+            const cv::Mat& first;
+            const cv::Mat& second;
+        };
+
+        struct DifferenceTerms {
+            cv::Mat color;
+            cv::Mat gradient;
+            double gradientNoise = 1.0;
+        };
 
         // Copie toutes les valeurs (tous canaux) dans un vecteur de doubles.
         std::vector<double> toVector(const cv::Mat& matrix) {
@@ -25,25 +55,27 @@ namespace DynamicProgrammingDijkstraNs {
         // Équivalent de np.median. Réordonne `values` sur place au lieu d'en faire une copie.
         double computeMedianInPlace(std::vector<double>& values) {
             if (values.empty()) throw std::invalid_argument("median: empty array");
-            const size_t middleIndex = values.size() / 2;
-            std::nth_element(values.begin(), values.begin() + middleIndex, values.end());
-            const double upperValue = values[middleIndex];
+            const auto middlePosition =
+                values.begin() + static_cast<std::vector<double>::difference_type>(values.size() / 2);
+            std::nth_element(values.begin(), middlePosition, values.end());
+            const double upperValue = *middlePosition;
             if (values.size() % 2 == 1) return upperValue;
-            const double lowerValue = *std::max_element(values.begin(), values.begin() + middleIndex);
-            return 0.5 * (lowerValue + upperValue);
+            const double lowerValue = *std::max_element(values.begin(), middlePosition);
+            return MEDIAN_WEIGHT * (lowerValue + upperValue);
         }
 
         // Équivalent de np.percentile (méthode par défaut : interpolation linéaire).
         double computePercentile(std::vector<double> values, double percentileRank) {
             if (values.empty()) throw std::invalid_argument("percentile: empty array");
             const double rank = percentileRank / 100.0 * double(values.size() - 1);
-            const size_t lowerIndex = size_t(std::floor(rank));
-            const size_t upperIndex = std::min(lowerIndex + 1, values.size() - 1);
-            std::nth_element(values.begin(), values.begin() + lowerIndex, values.end());
-            const double lowerValue = values[lowerIndex];
-            const double upperValue = (upperIndex == lowerIndex)
+            const auto lowerIndex =
+                static_cast<std::vector<double>::difference_type>(std::floor(rank));
+            const auto lowerPosition = values.begin() + lowerIndex;
+            std::nth_element(values.begin(), lowerPosition, values.end());
+            const double lowerValue = *lowerPosition;
+            const double upperValue = (lowerPosition + 1 == values.end())
                                           ? lowerValue
-                                          : *std::min_element(values.begin() + lowerIndex + 1, values.end());
+                                          : *std::min_element(lowerPosition + 1, values.end());
             return lowerValue + (upperValue - lowerValue) * (rank - double(lowerIndex));
         }
 
@@ -55,9 +87,9 @@ namespace DynamicProgrammingDijkstraNs {
 
         // Integer inputs use their nominal range; floats support either [0, 1] or [0, 255] image units.
         double usefulMaximum(const cv::Mat& image) {
-            if (image.depth() == CV_8U) return 255.0;
-            if (image.depth() == CV_16U) return 65535.0;
-            return cv::norm(image, cv::NORM_INF) <= 1.0 ? 1.0 : 255.0;
+            if (image.depth() == CV_8U) return BYTE_PIXEL_MAX;
+            if (image.depth() == CV_16U) return UINT16_PIXEL_MAX;
+            return cv::norm(image, cv::NORM_INF) <= 1.0 ? 1.0 : BYTE_PIXEL_MAX;
         }
 
         cv::Mat computeImageGradientMagnitude(const cv::Mat& image) {
@@ -67,6 +99,131 @@ namespace DynamicProgrammingDijkstraNs {
             cv::Sobel(grey, gradientY, CV_32F, 0, 1, 3);
             cv::magnitude(gradientX, gradientY, magnitude);
             return magnitude;
+        }
+
+        void validateCostMapInputs(const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                   const CostMapParameters& parameters) {
+            if (!isOneOf(parameters.normalization, {"noise", "percentile"}))
+                throw std::invalid_argument("normalization must be 'noise' or 'percentile'.");
+            if (!isOneOf(parameters.colorNorm, {"manhattan", "euclidian"}))
+                throw std::invalid_argument("colorNorm must be 'manhattan' or 'euclidian'.");
+            if (!isOneOf(parameters.treatment, {"sigmoid", "linear", "squared", "caped"}))
+                throw std::invalid_argument("treatment must be sigmoid, linear, squared or caped");
+            CV_Assert((overlapA.channels() == 1 || overlapA.channels() == 3) &&
+                      overlapA.channels() == overlapB.channels() && overlapA.size() == overlapB.size());
+        }
+
+        cv::Mat computeColorTerm(const cv::Mat& colorDifference, bool isNoiseNormalization,
+                                 bool isManhattanNorm, double noiseFloor) {
+            const int channelCount = colorDifference.channels();
+            cv::Mat colorTerm = cv::Mat::zeros(colorDifference.size(), CV_32F);
+            double medianAbsoluteDeviationSum = 0.0;
+            cv::Mat channel;
+            for (int channelIndex = 0; channelIndex < channelCount; ++channelIndex) {
+                cv::extractChannel(colorDifference, channel, channelIndex);
+                if (isNoiseNormalization)
+                    medianAbsoluteDeviationSum += computeMedianAbsoluteDeviation(channel);
+                if (isManhattanNorm)
+                    colorTerm += cv::abs(channel);
+                else
+                    colorTerm += channel.mul(channel);
+            }
+            if (isManhattanNorm)
+                colorTerm /= static_cast<double>(channelCount);
+            else
+                cv::sqrt(colorTerm, colorTerm);
+
+            if (isNoiseNormalization) {
+                const double medianAbsoluteDeviation =
+                    medianAbsoluteDeviationSum / static_cast<double>(channelCount);
+                const double colorNoise = std::max(medianAbsoluteDeviation * MAD_TO_STANDARD_DEVIATION, noiseFloor);
+                return colorTerm / colorNoise;
+            }
+            return normalizeByPercentile(colorTerm, PERCENTILE_CEILING);
+        }
+
+        cv::Mat computeGradientTerm(cv::Mat& colorDifference, bool isNoiseNormalization,
+                                   double noiseFloor, double& gradientNoise) {
+            const cv::Mat greyDifference = convertToRawGrey(colorDifference);
+            colorDifference.release();
+            Gradients gradients = computeGradients(greyDifference);
+            gradientNoise = std::max(
+                (computeMedianAbsoluteDeviation(gradients.gradientX) +
+                 computeMedianAbsoluteDeviation(gradients.gradientY)) *
+                    MAD_TO_STANDARD_DEVIATION / TWO_GRADIENT_AXES,
+                MIN_GRADIENT_NOISE_MULTIPLIER * noiseFloor);
+            gradients.gradientX.release();
+            gradients.gradientY.release();
+            if (isNoiseNormalization) return gradients.magnitude / gradientNoise;
+            return normalizeByPercentile(gradients.magnitude, PERCENTILE_CEILING);
+        }
+
+        DifferenceTerms computeDifferenceTerms(cv::Mat& colorDifference, bool isNoiseNormalization,
+                                               bool isManhattanNorm, double noiseFloor) {
+            DifferenceTerms terms;
+            terms.color = computeColorTerm(
+                colorDifference, isNoiseNormalization, isManhattanNorm, noiseFloor);
+            terms.gradient = computeGradientTerm(
+                colorDifference, isNoiseNormalization, noiseFloor, terms.gradientNoise);
+            return terms;
+        }
+
+        cv::Mat computeTextureFactor(const OverlapPair& overlaps, double gradientNoise) {
+            cv::Mat textureA = computeImageGradientMagnitude(overlaps.first);
+            cv::Mat textureB = computeImageGradientMagnitude(overlaps.second);
+            cv::Mat texture, textureFactor;
+            cv::min(textureA, textureB, texture);
+            cv::divide(gradientNoise, gradientNoise + texture, textureFactor);
+            textureA.release();
+            textureB.release();
+            texture.release();
+            return textureFactor;
+        }
+
+        cv::Mat computeCombinedCost(const DifferenceTerms& terms, const OverlapPair& overlaps,
+                                    const CostMapParameters& parameters) {
+            cv::Mat weightedColor, weightedGradient, combined;
+            terms.color.convertTo(weightedColor, CV_32F, parameters.colorWeight);
+            terms.gradient.convertTo(weightedGradient, CV_32F, 1.0 - parameters.colorWeight);
+            cv::add(weightedColor, weightedGradient, combined);
+            weightedColor.release();
+            weightedGradient.release();
+            return combined.mul(computeTextureFactor(overlaps, terms.gradientNoise));
+        }
+
+        cv::Mat applyTreatment(const cv::Mat& combined, const CostMapParameters& parameters,
+                               bool isNoiseNormalization) {
+            if (parameters.treatment == "sigmoid" && isNoiseNormalization) {
+                cv::Mat exponentialInput, exponential;
+                cv::subtract(combined, cv::Scalar::all(SIGMOID_CENTER), exponentialInput);
+                cv::multiply(exponentialInput, cv::Scalar::all(SIGMOID_SLOPE), exponentialInput);
+                cv::exp(exponentialInput, exponential);
+                cv::Mat denominator = cv::Mat::ones(exponential.size(), CV_32F);
+                cv::add(denominator, exponential, denominator);
+                cv::Mat treated;
+                cv::divide(cv::Mat::ones(exponential.size(), CV_32F), denominator, treated);
+                return treated;
+            }
+            if (parameters.treatment == "squared") return combined.mul(combined);
+            if (parameters.treatment == "caped") return cv::min(cv::max(combined, 0.0), MAX_TREATED_COST);
+            return combined;
+        }
+
+        void applyCenterRecall(cv::Mat& treated, const CostMapParameters& parameters) {
+            if (!parameters.recall) return;
+            const int width = treated.cols;
+            const double halfWidth = std::max((width - 1) / 2.0, 1.0);
+            cv::Mat recallRow(1, width, CV_32F);
+            for (int column = 0; column < width; ++column) {
+                const double distanceToCenter = std::abs(column - (width - 1) / 2.0) / halfWidth;
+                const double excess = std::max(
+                    (distanceToCenter - RECALL_HALF_WIDTH) / RECALL_HALF_WIDTH, 0.0);
+                recallRow.at<float>(0, column) = static_cast<float>(excess * excess);
+            }
+            cv::Mat recallPenalty;
+            cv::repeat(recallRow, treated.rows, 1).convertTo(
+                recallPenalty, CV_32F, parameters.recallWeight);
+            cv::add(treated, recallPenalty, treated);
         }
 
     }
@@ -127,23 +284,11 @@ namespace DynamicProgrammingDijkstraNs {
     // Mémoire : chaque matrice intermédiaire vit dans un bloc { } ou est libérée par release()
     // dès sa dernière utilisation. Les calculs et leur ordre sont ceux de la version d'origine.
     CostMaps computeCostMaps(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters) {
-        if (!isOneOf(parameters.normalization, {"noise", "percentile"}))
-            throw std::invalid_argument("normalization must be 'noise' or 'percentile'.");
-        if (!isOneOf(parameters.colorNorm, {"manhattan", "euclidian"}))
-            throw std::invalid_argument("colorNorm must be 'manhattan' or 'euclidian'.");
-        if (!isOneOf(parameters.treatment, {"sigmoid", "linear", "squared", "caped"}))
-            throw std::invalid_argument("treatment must be sigmoid, linear, squared or caped");
-        // 1 canal (gris, ex. IRR) ou 3 canaux (RGB). En gris, l'écart de couleur se réduit à |A − B|.
-        CV_Assert((overlapA.channels() == 1 || overlapA.channels() == 3) && overlapA.channels() == overlapB.channels() &&
-                  overlapA.size() == overlapB.size());
-
+        validateCostMapInputs(overlapA, overlapB, parameters);
         const bool isNoiseNormalization = (parameters.normalization == "noise");
         const int channelCount = overlapA.channels();
         const double noiseFloor =
-            std::max(usefulMaximum(overlapA), usefulMaximum(overlapB)) / 255.0;
-
-        // 1a. Écart de couleur
-        // colorDifference = A − B, calculé dans le buffer de A : deux images float au lieu de trois.
+            std::max(usefulMaximum(overlapA), usefulMaximum(overlapB)) / BYTE_PIXEL_MAX;
         cv::Mat colorDifference;
         overlapA.convertTo(colorDifference, CV_MAKETYPE(CV_32F, channelCount));
         {
@@ -152,115 +297,18 @@ namespace DynamicProgrammingDijkstraNs {
             colorDifference -= floatOverlapB;
         }   // floatOverlapB libéré
 
-        // Un canal à la fois (au lieu de split, qui garde les 3 en mémoire) : norme et MAD.
-        cv::Mat colorTerm = cv::Mat::zeros(colorDifference.size(), CV_32F);
-        double medianAbsoluteDeviationSum = 0.0;
-        {
-            cv::Mat channel;
-            for (int channelIndex = 0; channelIndex < channelCount; ++channelIndex) {
-                cv::extractChannel(colorDifference, channel, channelIndex);
-                if (parameters.colorNorm == "manhattan")
-                    colorTerm += cv::abs(channel);
-                else
-                    colorTerm += channel.mul(channel);
-                if (isNoiseNormalization) medianAbsoluteDeviationSum += computeMedianAbsoluteDeviation(channel);
-            }
-        }   // canal libéré
-        if (parameters.colorNorm == "manhattan")
-            colorTerm /= double(channelCount);
-        else
-            cv::sqrt(colorTerm, colorTerm);
-
-        // 2. Normalisation de la couleur
-        if (isNoiseNormalization) {
-            const double medianAbsoluteDeviation = medianAbsoluteDeviationSum / double(channelCount);   // moyenne des MAD par canal
-            const double colorNoise = std::max(medianAbsoluteDeviation * 1.4826, noiseFloor);
-            colorTerm = colorTerm / colorNoise;
-        } else {
-            colorTerm = normalizeByPercentile(colorTerm, 99);
-        }
-
-        // 1b. Écart de gradient + normalisation
-        double gradientNoise = 1.0;
-        cv::Mat gradientTerm;
-        {
-            Gradients gradients;
-            {
-                const cv::Mat greyDifference = convertToRawGrey(colorDifference);
-                colorDifference.release();                                   // dernière utilisation de A − B
-                gradients = computeGradients(greyDifference);
-            }   // greyDifference libéré
-            gradientNoise = std::max((computeMedianAbsoluteDeviation(gradients.gradientX) +
-                                      computeMedianAbsoluteDeviation(gradients.gradientY)) * 1.4826 / 2.0,
-                                     4.0 * noiseFloor);
-            gradients.gradientX.release();                                   // Gx et Gy ne servaient qu'au bruit
-            gradients.gradientY.release();
-            if (isNoiseNormalization)
-                gradientTerm = gradients.magnitude / gradientNoise;
-            else
-                gradientTerm = normalizeByPercentile(gradients.magnitude, 99);
-        }   // norme du gradient libérée
-
-        // 3. Combinaison
-        cv::Mat weightedColor, weightedGradient, combined;
-        colorTerm.convertTo(weightedColor, CV_32F, parameters.colorWeight);
-        gradientTerm.convertTo(weightedGradient, CV_32F, 1.0 - parameters.colorWeight);
-        cv::add(weightedColor, weightedGradient, combined);
-
-        // 4. Texture : le gradient dans les deux directions pondère les hautes fréquences
-        {
-            cv::Mat textureA = computeImageGradientMagnitude(overlapA);
-            cv::Mat textureB = computeImageGradientMagnitude(overlapB);
-            cv::Mat texture;
-            cv::min(textureA, textureB, texture);
-            cv::Mat textureFactor;
-            cv::divide(gradientNoise, gradientNoise + texture, textureFactor);
-            texture.release();
-            textureA.release();
-            textureB.release();
-            combined = combined.mul(textureFactor);
-        }   // textureFactor libéré
-
-        // 5. Traitement
-        cv::Mat treated;
-        if (parameters.treatment == "sigmoid" && isNoiseNormalization) {
-            cv::Mat exponentialInput, exponential;
-            cv::subtract(combined, cv::Scalar::all(3.0), exponentialInput);
-            cv::multiply(exponentialInput, cv::Scalar::all(-4.0), exponentialInput);
-            cv::exp(exponentialInput, exponential);
-            cv::Mat denominator = cv::Mat::ones(exponential.size(), CV_32F);
-            cv::add(denominator, exponential, denominator);
-            cv::divide(cv::Mat::ones(exponential.size(), CV_32F), denominator, treated);
-            combined.release();
-        } else if (parameters.treatment == "squared") {
-            treated = combined.mul(combined);
-        } else if (parameters.treatment == "caped") {
-            treated = cv::max(combined, 0.0);
-            treated = cv::min(treated, 5.0);
-        } else {
-            treated = combined;
-        }
+        const bool isManhattanNorm = (parameters.colorNorm == "manhattan");
+        DifferenceTerms terms = computeDifferenceTerms(
+            colorDifference, isNoiseNormalization, isManhattanNorm, noiseFloor);
+        const OverlapPair overlaps{overlapA, overlapB};
+        cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
+        cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
-
-        // 6. Rappel vers le centre
-        if (parameters.recall) {
-            // Rappel vers le centre : nul sur la moitié centrale, quadratique jusqu'au bord, recallWeight par ligne
-            const int width = treated.cols;
-            const double halfWidth = std::max((width - 1) / 2.0, 1.0);
-            cv::Mat recallRow(1, width, CV_32F);
-            for (int column = 0; column < width; ++column) {
-                const double distanceToCenter = std::abs(column - (width - 1) / 2.0) / halfWidth;   // 0 au centre, 1 au bord
-                const double excess = std::max((distanceToCenter - 0.5) / 0.5, 0.0);
-                recallRow.at<float>(0, column) = static_cast<float>(excess * excess);
-            }
-            cv::Mat recallPenalty;
-            cv::repeat(recallRow, treated.rows, 1).convertTo(recallPenalty, CV_32F, parameters.recallWeight);
-            cv::add(treated, recallPenalty, treated);
-        }
+        applyCenterRecall(treated, parameters);
 
         CostMaps maps;
-        maps.colorTerm = colorTerm;
-        maps.gradientTerm = gradientTerm;
+        maps.colorTerm = terms.color;
+        maps.gradientTerm = terms.gradient;
         treated.convertTo(maps.treated, CV_32F);
         return maps;
     }

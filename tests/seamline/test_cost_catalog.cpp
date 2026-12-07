@@ -1,21 +1,46 @@
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
+#include <opencv2/core/types.hpp>
 
+#include <cstdint>
 #include <stdexcept>
 
-using namespace DynamicProgrammingDijkstraNs;
+using DynamicProgrammingDijkstraNs::CostFunction;
+using DynamicProgrammingDijkstraNs::CostMapParameters;
+using DynamicProgrammingDijkstraNs::CostMaps;
+using DynamicProgrammingDijkstraNs::computeCost;
+using DynamicProgrammingDijkstraNs::computeCostMaps;
+using DynamicProgrammingDijkstraNs::getAllCostFunctions;
+using DynamicProgrammingDijkstraNs::getCostFunctionName;
+using DynamicProgrammingDijkstraNs::parseCostFunctionName;
 
 namespace {
 
-    void random_pair(cv::Mat& a, cv::Mat& b, int h = 40, int w = 21) {
-        a.create(h, w, CV_16UC3);
-        b.create(h, w, CV_16UC3);
-        cv::randu(a, cv::Scalar::all(10000), cv::Scalar::all(50000));
-        cv::randu(b, cv::Scalar::all(10000), cv::Scalar::all(50000));
+    constexpr int RANDOM_IMAGE_HEIGHT = 40;
+    constexpr int RANDOM_IMAGE_WIDTH = 21;
+    constexpr int SMALL_IMAGE_HEIGHT = 10;
+    constexpr int RANDOM_VALUE_MINIMUM = 10000;
+    constexpr int RANDOM_VALUE_MAXIMUM = 50000;
+    constexpr double UNUSED_COLOR_WEIGHT = 0.3;
+    constexpr double GRAY_PIXEL_VALUE = 100.0;
+    constexpr std::uint8_t SATURATED_PIXEL_VALUE = 255;
+
+    void randomPair(cv::Mat& a, cv::Mat& b,
+                    int height = RANDOM_IMAGE_HEIGHT, int width = RANDOM_IMAGE_WIDTH) {
+        a.create(height, width, CV_16UC3);
+        b.create(height, width, CV_16UC3);
+        cv::randu(a, cv::Scalar::all(RANDOM_VALUE_MINIMUM), cv::Scalar::all(RANDOM_VALUE_MAXIMUM));
+        cv::randu(b, cv::Scalar::all(RANDOM_VALUE_MINIMUM), cv::Scalar::all(RANDOM_VALUE_MAXIMUM));
     }
 
-    double max_abs_diff(const cv::Mat& x, const cv::Mat& y) {
+    double maxAbsDiff(const cv::Mat& x, const cv::Mat& y) {
         return cv::norm(x, y, cv::NORM_INF);
     }
 
@@ -23,7 +48,7 @@ namespace {
 
 TEST(CostCatalog, EveryFunctionRunsWithEveryMode) {
     cv::Mat a, b;
-    random_pair(a, b);
+    randomPair(a, b);
     for (CostFunction fn : getAllCostFunctions())
         for (const char* n : { "noise", "percentile" })
             for (const char* c : { "manhattan", "euclidian" })
@@ -43,43 +68,44 @@ TEST(CostCatalog, EveryFunctionRunsWithEveryMode) {
 
 TEST(CostCatalog, ExampleNoiseEuclidianSigmoidRecall) {
     cv::Mat a, b;
-    random_pair(a, b);
+    randomPair(a, b);
     CostMapParameters p;
     p.normalization = "noise";
     p.colorNorm = "euclidian";
     p.treatment = "sigmoid";
     p.recall = true;
     const CostMaps m = computeCost(a, b, CostFunction::ColorGradient, p);
-    EXPECT_EQ(max_abs_diff(m.treated, computeCostMaps(a, b, p).treated), 0.0);
+    EXPECT_EQ(maxAbsDiff(m.treated, computeCostMaps(a, b, p).treated), 0.0);
 }
 
 TEST(CostCatalog, ColorOnlyAndGradientOnlyFixTheWeight) {
     cv::Mat a, b;
-    random_pair(a, b);
+    randomPair(a, b);
     CostMapParameters p;
-    p.colorWeight = 0.3;   // doit être ignoré
+    p.colorWeight = UNUSED_COLOR_WEIGHT;   // doit être ignoré
     CostMapParameters p1 = p, p0 = p;
     p1.colorWeight = 1.0;
     p0.colorWeight = 0.0;
-    EXPECT_EQ(max_abs_diff(computeCost(a, b, CostFunction::ColorOnly, p).treated, computeCostMaps(a, b, p1).treated), 0.0);
-    EXPECT_EQ(max_abs_diff(computeCost(a, b, CostFunction::GradientOnly, p).treated, computeCostMaps(a, b, p0).treated), 0.0);
+    EXPECT_EQ(maxAbsDiff(computeCost(a, b, CostFunction::ColorOnly, p).treated, computeCostMaps(a, b, p1).treated), 0.0);
+    EXPECT_EQ(maxAbsDiff(computeCost(a, b, CostFunction::GradientOnly, p).treated, computeCostMaps(a, b, p0).treated), 0.0);
 }
 
 TEST(CostCatalog, CenterPriorIsZeroAtCenterAndWeightAtBorders) {
     cv::Mat a, b;
-    random_pair(a, b, 10, 21);
+    randomPair(a, b, SMALL_IMAGE_HEIGHT, RANDOM_IMAGE_WIDTH);
     CostMapParameters p;
     p.treatment = "linear";
     const cv::Mat base = computeCostMaps(a, b, p).treated;
     const cv::Mat with = computeCost(a, b, CostFunction::CenterPrior, p).treated;
     EXPECT_NEAR(with.at<float>(3, 10) - base.at<float>(3, 10), 0.0, 1e-5);
-    EXPECT_NEAR(with.at<float>(3, 0) - base.at<float>(3, 0), 0.15, 1e-5);
-    EXPECT_NEAR(with.at<float>(3, 20) - base.at<float>(3, 20), 0.15, 1e-5);
+    EXPECT_NEAR(with.at<float>(3, 0) - base.at<float>(3, 0), DynamicProgrammingDijkstraNs::DEFAULT_CENTER_PRIOR_WEIGHT, 1e-5);
+    EXPECT_NEAR(with.at<float>(3, 20) - base.at<float>(3, 20), DynamicProgrammingDijkstraNs::DEFAULT_CENTER_PRIOR_WEIGHT, 1e-5);
 }
 
 TEST(CostCatalog, HighlightPenaltyAddsWeightOnSaturatedPixels) {
-    cv::Mat a(10, 10, CV_8UC3, cv::Scalar(100, 100, 100)), b = a.clone();
-    b.at<cv::Vec3b>(4, 4) = cv::Vec3b(255, 255, 255);   // reflet saturé dans B
+    cv::Mat a(SMALL_IMAGE_HEIGHT, SMALL_IMAGE_HEIGHT, CV_8UC3,
+              cv::Scalar::all(GRAY_PIXEL_VALUE)), b = a.clone();
+    b.at<cv::Vec3b>(4, 4) = cv::Vec3b(SATURATED_PIXEL_VALUE, SATURATED_PIXEL_VALUE, SATURATED_PIXEL_VALUE);
     CostMapParameters p;
     p.treatment = "linear";
     const cv::Mat base = computeCostMaps(a, b, p).treated;
@@ -90,12 +116,12 @@ TEST(CostCatalog, HighlightPenaltyAddsWeightOnSaturatedPixels) {
 
 TEST(CostCatalog, LocalNormIgnoresTreatmentAndStaysInUnitInterval) {
     cv::Mat a, b;
-    random_pair(a, b);
+    randomPair(a, b);
     CostMapParameters s, l;
     s.treatment = "sigmoid";
     l.treatment = "linear";
     const cv::Mat ms = computeCost(a, b, CostFunction::LocalNormalization, s).treated;
-    EXPECT_EQ(max_abs_diff(ms, computeCost(a, b, CostFunction::LocalNormalization, l).treated), 0.0);
+    EXPECT_EQ(maxAbsDiff(ms, computeCost(a, b, CostFunction::LocalNormalization, l).treated), 0.0);
     double lo = 0.0, hi = 0.0;
     cv::minMaxLoc(ms, &lo, &hi);
     EXPECT_GE(lo, 0.0);

@@ -3,6 +3,7 @@
 #include "core/data/algorithm_types.h"
 #include "algorithms/brightness_equalization/output.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/solver.h"
 #include "core/data/tile.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -22,8 +23,10 @@
 #include <opencv2/imgproc.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,6 +46,8 @@ namespace {
     constexpr double TEXTURE_MAX = 40000.0;
     constexpr double TILE_B_GAIN = 1.25;      // B est 25 % plus lumineuse que A
     constexpr double GAIN_TOLERANCE = 0.02;   // erreur relative acceptée sur le rapport des gains
+    constexpr double DIJKSTRA_FIELD_STRENGTH = 0.75;
+    constexpr double NO_OVERLAP_GAP = 10.0;
 
     // Deux tuiles 16 bits img_C00_R00.tif et img_C01_R00.tif découpées dans la même texture : dans le recouvrement,
     // B vaut exactement TILE_B_GAIN fois A.
@@ -187,7 +192,7 @@ TEST(IntensityCorrectionStepTest, FeedsDynamicProgrammingDijkstraStep) {
         {0, cv::Point2d(0.0, 0.0), 0.0}, {1, cv::Point2d(TILE_OFFSET_X, 0.0), 0.0} });
     DataNs::IntensityCorrection correction =
         pipelineStore.get<DataNs::IntensityCorrection>("intensityCorrection");
-    correction.fieldStrength = 0.75;
+    correction.fieldStrength = DIJKSTRA_FIELD_STRENGTH;
     dijkstraStore.add("intensityCorrection", correction);
 
     StepsNs::DynamicProgrammingDijkstraStepClass dijkstraStep;
@@ -229,7 +234,7 @@ TEST(IntensityCorrectionStepTest, IsolatesPairsWithoutOverlap) {
     dijkstraStore.add("tiles", tiles);
     dijkstraStore.add("positions", std::vector<DataNs::TilePositionData>{
         {tiles[0]->getId(), {0.0, 0.0}, 0.0},
-        {tiles[1]->getId(), {TILE_WIDTH + 10.0, 0.0}, 0.0}
+        {tiles[1]->getId(), {TILE_WIDTH + NO_OVERLAP_GAP, 0.0}, 0.0}
     });
     dijkstraStore.add("intensityCorrection",
         store.get<DataNs::IntensityCorrection>("intensityCorrection"));
