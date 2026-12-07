@@ -106,3 +106,40 @@ TEST(TerritoryBuilderTest, PreservesSeamlinesAndPartitionsTranslatedTiles) {
     EXPECT_EQ(cv::countNonZero(maskA), TERRITORY_WIDTH * TILE_HEIGHT);
     EXPECT_EQ(cv::countNonZero(maskB), TERRITORY_WIDTH * TILE_HEIGHT);
 }
+
+TEST(TerritoryBuilderTest, UsesRoundedMosaicCornersForHalfPixelTranslation) {
+    constexpr int width = 8;
+    constexpr int height = 6;
+    DataNs::TileList tiles{
+        std::make_shared<DataNs::TileClass>(
+            TILE_ID_A, std::filesystem::path{}, std::filesystem::path{},
+            width, height, CV_16UC3),
+        std::make_shared<DataNs::TileClass>(
+            TILE_ID_B, std::filesystem::path{}, std::filesystem::path{},
+            width, height, CV_16UC3)
+    };
+    const std::vector<DataNs::TilePositionData> positions{
+        {TILE_ID_A, {0.0, 0.0}, 0.0},
+        {TILE_ID_B, {4.5, 0.0}, 0.0}
+    };
+    DataNs::Seamline seamline;
+    seamline.tileIdA = TILE_ID_A;
+    seamline.tileIdB = TILE_ID_B;
+    seamline.direction = DataNs::Direction::Right;
+    for (int row = 0; row < height; ++row)
+        seamline.points.emplace_back(6.0, static_cast<double>(row));
+
+    std::vector<DataNs::TileTerritory> territories;
+    std::string error;
+    ASSERT_TRUE(DynamicProgrammingDijkstraNs::buildTerritories(
+        {tiles, positions, {seamline}}, territories, error)) << error;
+
+    const cv::Size canvasSize(12, height);
+    const cv::Mat maskA = rasterizeTerritory(territories[0], canvasSize);
+    const cv::Mat maskB = rasterizeTerritory(territories[1], canvasSize);
+    cv::Mat coverage, overlap;
+    cv::bitwise_or(maskA, maskB, coverage);
+    cv::bitwise_and(maskA, maskB, overlap);
+    EXPECT_EQ(cv::countNonZero(coverage), canvasSize.area());
+    EXPECT_EQ(cv::countNonZero(overlap), 0);
+}

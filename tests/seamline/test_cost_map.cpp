@@ -10,7 +10,7 @@ using namespace DynamicProgrammingDijkstraNs;
 TEST(CostMap, GradientOfConstantImageIsZero) {
     const cv::Mat img(20, 20, CV_32F, cv::Scalar(7.0));
     const Gradients g = computeGradients(img);
-    EXPECT_EQ(g.gradientX.type(), CV_64F);
+    EXPECT_EQ(g.gradientX.type(), CV_32F);
     EXPECT_EQ(cv::countNonZero(g.magnitude), 0);
 }
 
@@ -20,9 +20,9 @@ TEST(CostMap, SobelOfHorizontalRampIsEight) {
         for (int x = 0; x < 10; ++x) img.at<float>(y, x) = float(x);   // pente de 1 par pixel
     const Gradients g = computeGradients(img);
     // Noyau de Sobel non normalisé : 1 + 2 + 1 lignes × écart de 2 pixels = 8, à l'intérieur de l'image.
-    EXPECT_DOUBLE_EQ(g.gradientX.at<double>(5, 5), 8.0);
-    EXPECT_DOUBLE_EQ(g.gradientY.at<double>(5, 5), 0.0);
-    EXPECT_DOUBLE_EQ(g.magnitude.at<double>(5, 5), 8.0);
+    EXPECT_FLOAT_EQ(g.gradientX.at<float>(5, 5), 8.0f);
+    EXPECT_FLOAT_EQ(g.gradientY.at<float>(5, 5), 0.0f);
+    EXPECT_FLOAT_EQ(g.magnitude.at<float>(5, 5), 8.0f);
 }
 
 TEST(CostMap, MinmaxMapsToUnitIntervalAndConstantToZero) {
@@ -55,12 +55,32 @@ TEST(CostMap, GrayRawKeepsSignAndUnits) {
     EXPECT_NEAR(g.at<float>(0, 0), -1000.f, 1e-2);
 }
 
+TEST(CostMap, NoiseFloorScalesForNormalizedFloatPixels) {
+    const cv::Mat a(8, 8, CV_32F, cv::Scalar(0.5f));
+    const cv::Mat b(8, 8, CV_32F, cv::Scalar(0.501f));
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+    const CostMaps maps = computeCostMaps(a, b, parameters);
+    EXPECT_NEAR(maps.colorTerm.at<float>(4, 4), 0.001 / (1.0 / 255.0), 0.02);
+}
+
+TEST(CostMap, TextureFactorIncludesVerticalGradient) {
+    cv::Mat a(40, 40, CV_16U, cv::Scalar(0));
+    for (int row = 0; row < a.rows; ++row)
+        a.colRange(15, 25).row(row).setTo(cv::Scalar(row * 100));
+    const cv::Mat b = a + 100;
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+    const CostMaps maps = computeCostMaps(a, b, parameters);
+    EXPECT_LT(maps.treated.at<float>(20, 20), maps.treated.at<float>(20, 5) * 0.8f);
+}
+
 TEST(CostMap, IdenticalOverlapsGiveFlatSigmoidCost) {
     cv::Mat a(40, 12, CV_16UC3);
     cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(65535));
     const CostMaps m = computeCostMaps(a, a.clone());
     EXPECT_EQ(m.colorTerm.type(), CV_32F);
-    EXPECT_EQ(m.gradientTerm.type(), CV_64F);
+    EXPECT_EQ(m.gradientTerm.type(), CV_32F);
     EXPECT_EQ(m.treated.type(), CV_32F);
     EXPECT_EQ(m.treated.size(), a.size());
     // A = B : combined = 0, donc sigmoïde = 1 / (1 + e^12) partout.

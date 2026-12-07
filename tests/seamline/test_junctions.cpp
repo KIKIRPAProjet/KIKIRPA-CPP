@@ -177,6 +177,32 @@ TEST(Junctions, GlobalNetworkRespectsJunctions) {
     }
 }
 
+TEST(Junctions, FourEdgesOfTwoByTwoGridMeetAtOnePoint) {
+    SeamGrid grid;
+    grid.rowCount = 2;
+    grid.columnCount = 2;
+    const cv::Mat horizontalCost(40, 20, CV_32F, cv::Scalar(1.0f));
+    const cv::Mat verticalCost(40, 20, CV_32F, cv::Scalar(1.0f));
+    grid.edges["H_0_0"] = {horizontalCost, 20.0, 1.0};
+    grid.edges["H_1_0"] = {horizontalCost, 20.0, 1.0};
+    grid.edges["V_0_0"] = {verticalCost, 20.0, 1.0};
+    grid.edges["V_0_1"] = {verticalCost, 20.0, 1.0};
+
+    for (SolverMethod method : {SolverMethod::DynamicProgramming, SolverMethod::Dijkstra8}) {
+        const JunctionSet junctions = chooseAllJunctions(grid, method);
+        const auto seams = solveGlobalNetwork(grid, method, junctions);
+        const cv::Point horizontalTop = seams.at("H_0_0").path.back() + cv::Point(20, 0);
+        const cv::Point horizontalBottom = seams.at("H_1_0").path.front() + cv::Point(20, 20);
+        const cv::Point verticalLeft = cv::Point(seams.at("V_0_0").path.back().y,
+                                                 seams.at("V_0_0").path.back().x) + cv::Point(0, 20);
+        const cv::Point verticalRight = cv::Point(seams.at("V_0_1").path.front().y,
+                                                  seams.at("V_0_1").path.front().x) + cv::Point(20, 20);
+        EXPECT_EQ(horizontalTop, horizontalBottom) << getMethodName(method);
+        EXPECT_EQ(horizontalTop, verticalLeft) << getMethodName(method);
+        EXPECT_EQ(horizontalTop, verticalRight) << getMethodName(method);
+    }
+}
+
 // --- Extrémités : grille 3×2 calculée à la main ---------------------------------------------------
 
 namespace {

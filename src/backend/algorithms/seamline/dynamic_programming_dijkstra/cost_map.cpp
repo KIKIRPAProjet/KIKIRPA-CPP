@@ -14,7 +14,6 @@ namespace DynamicProgrammingDijkstraNs {
     namespace {
 
         // Copie toutes les valeurs (tous canaux) dans un vecteur de doubles.
-        // La conversion écrit directement dans le vecteur : pas de cv::Mat intermédiaire.
         std::vector<double> toVector(const cv::Mat& matrix) {
             const cv::Mat flatMatrix = matrix.reshape(1, 1);
             std::vector<double> values(flatMatrix.total());
@@ -54,12 +53,20 @@ namespace DynamicProgrammingDijkstraNs {
             return false;
         }
 
-        // |Gx| du gris d'une image RGB ou déjà grise. Seul Gx sert au facteur de texture : on ne calcule ni Gy ni la norme.
-        cv::Mat computeAbsoluteSobelX(const cv::Mat& image) {
-            cv::Mat gradientX;
-            cv::Sobel(convertToRawGrey(image), gradientX, CV_64F, 1, 0, 3);   // mêmes réglages que computeGradients()
-            cv::absdiff(gradientX, cv::Scalar::all(0), gradientX);            // = cv::abs(gradientX), sur place
-            return gradientX;
+        // Integer inputs use their nominal range; floats support either [0, 1] or [0, 255] image units.
+        double usefulMaximum(const cv::Mat& image) {
+            if (image.depth() == CV_8U) return 255.0;
+            if (image.depth() == CV_16U) return 65535.0;
+            return cv::norm(image, cv::NORM_INF) <= 1.0 ? 1.0 : 255.0;
+        }
+
+        cv::Mat computeImageGradientMagnitude(const cv::Mat& image) {
+            const cv::Mat grey = convertToRawGrey(image);
+            cv::Mat gradientX, gradientY, magnitude;
+            cv::Sobel(grey, gradientX, CV_32F, 1, 0, 3);
+            cv::Sobel(grey, gradientY, CV_32F, 0, 1, 3);
+            cv::magnitude(gradientX, gradientY, magnitude);
+            return magnitude;
         }
 
     }
@@ -67,8 +74,8 @@ namespace DynamicProgrammingDijkstraNs {
     Gradients computeGradients(const cv::Mat& grey) {
         CV_Assert(grey.channels() == 1);
         Gradients gradients;
-        cv::Sobel(grey, gradients.gradientX, CV_64F, 1, 0, 3);
-        cv::Sobel(grey, gradients.gradientY, CV_64F, 0, 1, 3);
+        cv::Sobel(grey, gradients.gradientX, CV_32F, 1, 0, 3);
+        cv::Sobel(grey, gradients.gradientY, CV_32F, 0, 1, 3);
         cv::magnitude(gradients.gradientX, gradients.gradientY, gradients.magnitude);   // sqrt(Gx^2 + Gy^2) élément par élément
         return gradients;
     }
@@ -132,6 +139,8 @@ namespace DynamicProgrammingDijkstraNs {
 
         const bool isNoiseNormalization = (parameters.normalization == "noise");
         const int channelCount = overlapA.channels();
+        const double noiseFloor =
+            std::max(usefulMaximum(overlapA), usefulMaximum(overlapB)) / 255.0;
 
         // 1a. Écart de couleur
         // colorDifference = A − B, calculé dans le buffer de A : deux images float au lieu de trois.
@@ -165,8 +174,7 @@ namespace DynamicProgrammingDijkstraNs {
         // 2. Normalisation de la couleur
         if (isNoiseNormalization) {
             const double medianAbsoluteDeviation = medianAbsoluteDeviationSum / double(channelCount);   // moyenne des MAD par canal
-            // Plancher pour ne pas diviser par quelque chose < 1
-            const double colorNoise = std::max(medianAbsoluteDeviation * 1.4826, 1.0);
+            const double colorNoise = std::max(medianAbsoluteDeviation * 1.4826, noiseFloor);
             colorTerm = colorTerm / colorNoise;
         } else {
             colorTerm = normalizeByPercentile(colorTerm, 99);
@@ -184,7 +192,7 @@ namespace DynamicProgrammingDijkstraNs {
             }   // greyDifference libéré
             gradientNoise = std::max((computeMedianAbsoluteDeviation(gradients.gradientX) +
                                       computeMedianAbsoluteDeviation(gradients.gradientY)) * 1.4826 / 2.0,
-                                     1.0);
+                                     4.0 * noiseFloor);
             gradients.gradientX.release();                                   // Gx et Gy ne servaient qu'au bruit
             gradients.gradientY.release();
             if (isNoiseNormalization)
@@ -194,31 +202,36 @@ namespace DynamicProgrammingDijkstraNs {
         }   // norme du gradient libérée
 
         // 3. Combinaison
-        // combined = colorWeight * colorTerm + (1 - colorWeight) * gradientTerm   (en CV_64F, comme NumPy)
-        cv::Mat combined;
-        {
-            cv::Mat weightedColorTerm;
-            cv::Mat(colorTerm * parameters.colorWeight).convertTo(weightedColorTerm, CV_64F);
-            combined = weightedColorTerm + (1.0 - parameters.colorWeight) * gradientTerm;
-        }   // weightedColorTerm libéré
+        cv::Mat weightedColor, weightedGradient, combined;
+        colorTerm.convertTo(weightedColor, CV_32F, parameters.colorWeight);
+        gradientTerm.convertTo(weightedGradient, CV_32F, 1.0 - parameters.colorWeight);
+        cv::add(weightedColor, weightedGradient, combined);
 
-        // 4. Texture : on favorise les hautes fréquences en divisant par Gx de A et Gx de B
+        // 4. Texture : le gradient dans les deux directions pondère les hautes fréquences
         {
-            cv::Mat texture = computeAbsoluteSobelX(overlapA);
-            cv::min(texture, computeAbsoluteSobelX(overlapB), texture);
+            cv::Mat textureA = computeImageGradientMagnitude(overlapA);
+            cv::Mat textureB = computeImageGradientMagnitude(overlapB);
+            cv::Mat texture;
+            cv::min(textureA, textureB, texture);
             cv::Mat textureFactor;
-            cv::divide(gradientNoise, gradientNoise + texture, textureFactor);   // = 1 si les gradients horizontaux sont nuls
+            cv::divide(gradientNoise, gradientNoise + texture, textureFactor);
             texture.release();
+            textureA.release();
+            textureB.release();
             combined = combined.mul(textureFactor);
         }   // textureFactor libéré
 
         // 5. Traitement
         cv::Mat treated;
         if (parameters.treatment == "sigmoid" && isNoiseNormalization) {
-            cv::Mat exponential;
-            cv::exp(-4.0 * (combined - 3.0), exponential);
+            cv::Mat exponentialInput, exponential;
+            cv::subtract(combined, cv::Scalar::all(3.0), exponentialInput);
+            cv::multiply(exponentialInput, cv::Scalar::all(-4.0), exponentialInput);
+            cv::exp(exponentialInput, exponential);
+            cv::Mat denominator = cv::Mat::ones(exponential.size(), CV_32F);
+            cv::add(denominator, exponential, denominator);
+            cv::divide(cv::Mat::ones(exponential.size(), CV_32F), denominator, treated);
             combined.release();
-            cv::divide(1.0, 1.0 + exponential, treated);
         } else if (parameters.treatment == "squared") {
             treated = combined.mul(combined);
         } else if (parameters.treatment == "caped") {
@@ -234,13 +247,15 @@ namespace DynamicProgrammingDijkstraNs {
             // Rappel vers le centre : nul sur la moitié centrale, quadratique jusqu'au bord, recallWeight par ligne
             const int width = treated.cols;
             const double halfWidth = std::max((width - 1) / 2.0, 1.0);
-            cv::Mat recallRow(1, width, CV_64F);
+            cv::Mat recallRow(1, width, CV_32F);
             for (int column = 0; column < width; ++column) {
                 const double distanceToCenter = std::abs(column - (width - 1) / 2.0) / halfWidth;   // 0 au centre, 1 au bord
                 const double excess = std::max((distanceToCenter - 0.5) / 0.5, 0.0);
-                recallRow.at<double>(0, column) = excess * excess;
+                recallRow.at<float>(0, column) = static_cast<float>(excess * excess);
             }
-            treated = treated + parameters.recallWeight * cv::repeat(recallRow, treated.rows, 1);
+            cv::Mat recallPenalty;
+            cv::repeat(recallRow, treated.rows, 1).convertTo(recallPenalty, CV_32F, parameters.recallWeight);
+            cv::add(treated, recallPenalty, treated);
         }
 
         CostMaps maps;

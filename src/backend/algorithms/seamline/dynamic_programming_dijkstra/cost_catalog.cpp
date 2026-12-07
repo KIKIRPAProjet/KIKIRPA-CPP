@@ -124,9 +124,10 @@ namespace DynamicProgrammingDijkstraNs {
         colorTerm = normalizeMinMax(colorTerm);
         gradientTerm = normalizeMinMax(gradientTerm);
 
-        cv::Mat weightedColorTerm;
-        cv::Mat(colorTerm * parameters.colorWeight).convertTo(weightedColorTerm, CV_64F);
-        const cv::Mat combined = weightedColorTerm + (1.0 - parameters.colorWeight) * gradientTerm;
+        cv::Mat weightedColorTerm, weightedGradientTerm, combined;
+        colorTerm.convertTo(weightedColorTerm, CV_32F, parameters.colorWeight);
+        gradientTerm.convertTo(weightedGradientTerm, CV_32F, 1.0 - parameters.colorWeight);
+        cv::add(weightedColorTerm, weightedGradientTerm, combined);
 
         CostMaps maps;
         maps.colorTerm = colorTerm;                            // CV_32F, écarts d'apparence

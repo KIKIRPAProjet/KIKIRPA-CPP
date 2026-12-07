@@ -1,10 +1,14 @@
 // tests/intensity_correction/test_intensity_correction.cpp
 // Step intensity-correction : paramètres, échecs et estimation d'un gain connu sur de vraies tuiles 16 bits.
 #include "core/data/algorithm_types.h"
+#include "algorithms/brightness_equalization/output.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
 #include "core/data/tile.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/step/data_store.h"
+#include "core/io/tile_pixel_reader.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "steps/dynamic_programming_dijkstra_step.h"
 #include "steps/intensity_correction_step.h"
 
@@ -181,11 +185,62 @@ TEST(IntensityCorrectionStepTest, FeedsDynamicProgrammingDijkstraStep) {
     dijkstraStore.add("tiles", pipelineStore.get<DataNs::TileList>("tiles"));
     dijkstraStore.add("positions", std::vector<DataNs::TilePositionData>{
         {0, cv::Point2d(0.0, 0.0), 0.0}, {1, cv::Point2d(TILE_OFFSET_X, 0.0), 0.0} });
-    dijkstraStore.add("intensityCorrection", pipelineStore.get<DataNs::IntensityCorrection>("intensityCorrection"));
+    DataNs::IntensityCorrection correction =
+        pipelineStore.get<DataNs::IntensityCorrection>("intensityCorrection");
+    correction.fieldStrength = 0.75;
+    dijkstraStore.add("intensityCorrection", correction);
 
     StepsNs::DynamicProgrammingDijkstraStepClass dijkstraStep;
     dijkstraStep.setDataStore(dijkstraStore);
     EXPECT_TRUE(dijkstraStep.execute()) << dijkstraStep.getResult().dump();
     EXPECT_EQ(dijkstraStep.getOutput().seamlines.size(), 1u);
+    EXPECT_TRUE(dijkstraStep.getOutput().fallbackPairs.empty());
+
+    const DataNs::TileList tiles = pipelineStore.get<DataNs::TileList>("tiles");
+    const cv::Mat imageA = IONs::readTileLevel(tiles[0]->getSource(), tiles[0]->getTiff(), 0);
+    const cv::Mat imageB = IONs::readTileLevel(tiles[1]->getSource(), tiles[1]->getTiff(), 0);
+    const auto [areaA, areaB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+        imageA.size(), imageB.size(), cv::Point2d(TILE_OFFSET_X, 0.0));
+    const cv::Mat correctedA = BrightnessEqualizationNs::OutputClass::correctRegion(
+        imageA(areaA), {areaA.tl(), imageA.size()}, correction.tileGains[0], correction.fieldStrength);
+    const cv::Mat correctedB = BrightnessEqualizationNs::OutputClass::correctRegion(
+        imageB(areaB), {areaB.tl(), imageB.size()}, correction.tileGains[1], correction.fieldStrength);
+    const auto expectedPath = DynamicProgrammingDijkstraNs::solveEdge(
+        DynamicProgrammingDijkstraNs::computeCost(correctedA, correctedB,
+            DynamicProgrammingDijkstraNs::CostFunction::ColorGradient,
+            DynamicProgrammingDijkstraNs::CostMapParameters()).treated,
+        DynamicProgrammingDijkstraNs::SolverMethod::DynamicProgramming).path;
+    ASSERT_EQ(dijkstraStep.getOutput().seamlines.front().points.size(), expectedPath.size());
+    for (std::size_t i = 0; i < expectedPath.size(); ++i)
+        EXPECT_EQ(dijkstraStep.getOutput().seamlines.front().points[i],
+                  cv::Point2d(TILE_OFFSET_X + expectedPath[i].x, expectedPath[i].y));
+    fs::remove_all(directory);
+}
+
+TEST(IntensityCorrectionStepTest, IsolatesPairsWithoutOverlap) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_pair_without_overlap";
+    createTiles(directory);
+    PipelineNs::PipelineClass pipeline = PipelineNs::buildPipeline(buildScript(directory, "gain"));
+    ASSERT_TRUE(pipeline.run([](const std::string&) {}));
+
+    const StepNs::DataStoreClass& store = pipeline.getDataStore();
+    const DataNs::TileList tiles = store.get<DataNs::TileList>("tiles");
+    StepNs::DataStoreClass dijkstraStore;
+    dijkstraStore.add("tiles", tiles);
+    dijkstraStore.add("positions", std::vector<DataNs::TilePositionData>{
+        {tiles[0]->getId(), {0.0, 0.0}, 0.0},
+        {tiles[1]->getId(), {TILE_WIDTH + 10.0, 0.0}, 0.0}
+    });
+    dijkstraStore.add("intensityCorrection",
+        store.get<DataNs::IntensityCorrection>("intensityCorrection"));
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    step.setDataStore(dijkstraStore);
+    EXPECT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_TRUE(step.getOutput().seamlines.empty());
+    ASSERT_EQ(step.getOutput().fallbackPairs.size(), 1u);
+    EXPECT_EQ(step.getOutput().fallbackPairs.front(),
+              std::make_pair(tiles[0]->getId(), tiles[1]->getId()));
+    ASSERT_EQ(step.getResult()["fallbackPairs"].size(), 1u);
     fs::remove_all(directory);
 }

@@ -170,13 +170,14 @@ namespace DynamicProgrammingDijkstraNs {
             for (const cv::Point2d& point : input.seamline.points) {
                 const cv::Point2d localPoint = point - input.positionA;
                 if (!std::isfinite(localPoint.x) || !std::isfinite(localPoint.y) ||
-                    localPoint.x < 0.0 || localPoint.y < 0.0 ||
-                    localPoint.x >= input.rectangleA.width || localPoint.y >= input.rectangleA.height) {
+                    localPoint.x < -1.0 || localPoint.y < -1.0 ||
+                    localPoint.x > input.rectangleA.width || localPoint.y > input.rectangleA.height) {
                     error = "territories: seamline point is outside tile A";
                     return false;
                 }
-                cut.polygonA.emplace_back(input.rectangleA.x + cvRound(localPoint.x),
-                    input.rectangleA.y + cvRound(localPoint.y));
+                const int localX = std::clamp(cvRound(localPoint.x), 0, input.rectangleA.width - 1);
+                const int localY = std::clamp(cvRound(localPoint.y), 0, input.rectangleA.height - 1);
+                cut.polygonA.emplace_back(input.rectangleA.x + localX, input.rectangleA.y + localY);
             }
             return true;
         }
@@ -279,6 +280,12 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat buildBlockOwners(const TerritoryGeometry& geometry,
             const PairCuts& cuts, const cv::Rect& block) {
             cv::Mat owners(block.size(), CV_32SC1, cv::Scalar(NO_TILE));
+            std::vector<std::vector<const PairCut*>> cutsByCandidate(geometry.tileRects.size());
+            for (const auto& entry : cuts) {
+                const PairCut& cut = entry.second;
+                const int candidateIndex = std::max(cut.tileIndexA, cut.tileIndexB);
+                cutsByCandidate[static_cast<std::size_t>(candidateIndex)].push_back(&cut);
+            }
             for (std::size_t tileIndex = 0;
                 tileIndex < geometry.tileRects.size(); ++tileIndex) {
                 const cv::Rect area = block & geometry.tileRects[tileIndex];
@@ -288,13 +295,8 @@ namespace DynamicProgrammingDijkstraNs {
                 cv::Mat areaOwners = owners(cv::Rect(area.tl() - block.tl(), area.size()));
                 areaOwners.setTo(candidateIndex, areaOwners == NO_TILE);
 
-                for (std::size_t previousIndex = 0;
-                    previousIndex < tileIndex; ++previousIndex) {
-                    const auto cut = cuts.find(buildPairKey(
-                        static_cast<int>(previousIndex), candidateIndex));
-                    if (cut != cuts.end())
-                        applyPairCut(owners, block, cut->second, candidateIndex);
-                }
+                for (const PairCut* cut : cutsByCandidate[tileIndex])
+                    applyPairCut(owners, block, *cut, candidateIndex);
             }
             return owners;
         }
