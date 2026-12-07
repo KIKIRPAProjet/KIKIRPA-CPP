@@ -43,6 +43,7 @@ namespace FrontendNs {
         struct PairVerdict {
             std::string state;   // "fiable", "ambigu", "non_verifie" ou "rejete" (phase-correlation)
             double ncc = -1.0;   // -1 : non mesuré
+            bool ambiguityTestSkipped = false;   // second pic non contrôlé : marge du rail trop étroite
         };
 
         struct StepFindings {
@@ -64,6 +65,8 @@ namespace FrontendNs {
                 if (!hasPairIds(entry) || !entry.value("etat", nlohmann::json()).is_string()) continue;
                 PairVerdict verdict{entry.at("etat").get<std::string>()};
                 if (entry.value("ncc", nlohmann::json()).is_number()) verdict.ncc = entry.at("ncc").get<double>();
+                if (entry.value("ambiguityTestSkipped", nlohmann::json()).is_boolean())
+                    verdict.ambiguityTestSkipped = entry.at("ambiguityTestSkipped").get<bool>();
                 findings.verdicts[pairKey(entry)] = verdict;
             }
         }
@@ -130,6 +133,9 @@ namespace FrontendNs {
                 info.statusReason = verdict.state == "ambigu" ? QObject::tr("pic de corrélation ambigu")
                                                               : QObject::tr("contrôle de confiance impossible");
             }
+            // La paire peut être fausse d'une période sans que rien ne le signale
+            if (verdict.ambiguityTestSkipped)
+                info.statusReason += QObject::tr(" (test du second pic non fait : marge du rail trop étroite)");
         }
 
         // Sans verdict (SIFT, LightGlue, ou step repris depuis un checkpoint) : une paire présente dans `matches` a servi

@@ -89,12 +89,12 @@ namespace StepsNs {
             return *middle;
         }
 
-        // Zone commune de A quand B (supposée de la taille de A) est placée à `translation`, en gris float, réduite de
+        // Zone commune de A quand B (de taille `sizeB`) est placée à `translation`, en gris float, réduite de
         // SELF_SIMILARITY_SCALE. Vide si les tuiles ne se superposent pas.
-        cv::Mat extractReducedGreyArea(const cv::Mat& imageA, cv::Point2d translation) {
+        cv::Mat extractReducedGreyArea(const cv::Mat& imageA, cv::Size sizeB, cv::Point2d translation) {
             // Même découpe (et même arrondi) que la zone commune de l'algorithme
             const cv::Rect area =
-                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(imageA.size(), imageA.size(), translation).first;
+                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(imageA.size(), sizeB, translation).first;
             if (area.width < 2 || area.height < 2) return {};
             cv::Mat grey = imageA(area);
             // Les pixels arrivent en RGB (core/io/tile_pixel_reader.h) ; la luminance est la même qu'avec du BGR
@@ -149,7 +149,7 @@ namespace StepsNs {
         }
 
         // Tous les indicateurs mesurables d'une paire, sans décision.
-        PairConfidence measureIndicators(const DataNs::Matches& matches, const cv::Mat& imageA,
+        PairConfidence measureIndicators(const DataNs::Matches& matches, const cv::Mat& imageA, cv::Size sizeB,
                                          const ConfidenceContext& context) {
             PairConfidence confidence;
             confidence.direction = context.direction;
@@ -164,23 +164,24 @@ namespace StepsNs {
                 confidence.dispersion = computeMedian(gaps);
             }
             const double autosim = PhaseCorrelationStepClass::selfSimilarity(
-                imageA, context.direction, {matches.translationX, matches.translationY}, context.parameters.railMargin);
+                imageA, sizeB, context.direction, {matches.translationX, matches.translationY}, context.parameters.railMargin);
             if (!std::isnan(autosim)) confidence.autosim = autosim;
             return confidence;
         }
 
         // Pas de point : soit la zone commune est trop petite pour un patch (rien à vérifier, la paire est gardée), soit
         // elle est assez grande mais aucun point n'a été jugé fiable (bruit, zone sans texture) : rejet. Taille minimale :
-        // celle qu'exige PreparationClass::extractOverlap pour chercher des points.
-        std::string findMissingPointsReason(const DataNs::Matches& matches, const cv::Mat& imageA,
+        // celle qu'exige PreparationClass::extractOverlap pour chercher des points, sur la même zone commune.
+        std::string findMissingPointsReason(const DataNs::Matches& matches, const cv::Mat& imageA, cv::Size sizeB,
                                             const ConfidenceContext& context) {
             const auto& parameters = context.parameters;
             const bool checksPoints = context.control.nccMin > 0 || context.control.dispersionMax > 0;
             if (!checksPoints || parameters.maximumPointCount <= 0) return {};
             const int patchMargin = parameters.patchSize / 2 + static_cast<int>(std::ceil(parameters.maximumLocalDeviation)) + 1;
             const int minimum = parameters.patchSize + 2 * patchMargin;
-            const int width = imageA.cols - static_cast<int>(std::lround(std::abs(matches.translationX)));
-            const int height = imageA.rows - static_cast<int>(std::lround(std::abs(matches.translationY)));
+            const cv::Rect area = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+                imageA.size(), sizeB, {matches.translationX, matches.translationY}).first;
+            const int width = area.width, height = area.height;
             if (width < minimum || height < minimum) return {};
             return "confiance : aucun point local fiable alors que la zone commune (" + std::to_string(width) + " x " +
                    std::to_string(height) + " px) permet d'en placer : bruit ou zone sans texture, translation non vérifiable";
@@ -211,11 +212,14 @@ namespace StepsNs {
 
         // Après une mesure réussie (record.pair.featureMatches, au niveau analysé) : contrôles de confiance, recouvrement
         // observé (record.observation) et conversion en pleine résolution. Renvoie la confiance de la paire.
-        PairConfidence checkMeasuredPair(const MeasureContext& context, const cv::Mat& imageA, float overlap, PairRecord& record) {
+        // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, le contexte, la paire d'images et son résultat
+        PairConfidence checkMeasuredPair(const MeasureContext& context, const cv::Mat& imageA, cv::Size sizeB, float overlap,
+                                         PairRecord& record) {
             const PhaseCorrelationInput& input = context.input;
             DataNs::PairMatches& pair = record.pair;
             const ConfidenceContext confidenceContext{pair.direction, overlap, input.parameters, input.confiance};
-            PairConfidence confidence = PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, confidenceContext);
+            PairConfidence confidence =
+                PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, sizeB, confidenceContext);
             confidence.ambiguityTestSkipped = context.matcher.isAmbiguityTestSkipped();
             // Seule une paire gardée témoigne du recouvrement réel (une paire ambiguë peut être fausse d'une période)
             if (confidence.reason.empty()) {
@@ -249,7 +253,7 @@ namespace StepsNs {
             if (estimatedTranslation) *estimatedTranslation /= static_cast<double>(1 << input.level);
             if (context.matcher.match(imageA, imageB, DataNs::PairContext{pair.direction, overlap, estimatedTranslation},
                                       pair.featureMatches)) {
-                confidence = checkMeasuredPair(context, imageA, overlap, record);
+                confidence = checkMeasuredPair(context, imageA, imageB.size(), overlap, record);
             } else {
                 confidence.state = ConfidenceState::Rejected;
                 confidence.reason = context.matcher.getFailureReason();
@@ -439,12 +443,15 @@ namespace StepsNs {
         StepClass::importConfig(renamedConfig);   // contrôles habituels (structure, nom, types)
     }
 
-    double PhaseCorrelationStepClass::selfSimilarity(const cv::Mat& imageA, DataNs::Direction direction, cv::Point2d translation,
-                                                     double margin) {
-        cv::Mat band = extractReducedGreyArea(imageA, translation);
+    // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, la tuile A, la taille de B, leur position et la marge
+    double PhaseCorrelationStepClass::selfSimilarity(const cv::Mat& imageA, cv::Size sizeB, DataNs::Direction direction,
+                                                     cv::Point2d translation, double margin) {
+        cv::Mat band = extractReducedGreyArea(imageA, sizeB, translation);
         if (band.empty()) return NAN;
         const cv::Mat notEmpty = (band != 0);   // noir exact = hors de l'œuvre
-        if (cv::countNonZero(notEmpty) < static_cast<int>(band.total() / 4)) return NAN;
+        // Aucun pixel gardé : rien à mesurer (le quart de la bande vaut 0 quand elle a moins de 4 px)
+        const int keptCount = cv::countNonZero(notEmpty);
+        if (keptCount == 0 || keptCount < static_cast<int>(band.total() / 4)) return NAN;
         highPassAndClip(band, notEmpty);
         const int side = direction == DataNs::Direction::Bottom ? imageA.rows : imageA.cols;
         return computeBestShiftedCorrelation(band, margin, side);
@@ -480,12 +487,13 @@ namespace StepsNs {
     }
 
     PairConfidence PhaseCorrelationStepClass::checkConfidence(const DataNs::Matches& matches, const cv::Mat& imageA,
-                                                              const ConfidenceContext& context) {
-        PairConfidence confidence = measureIndicators(matches, imageA, context);
+                                                              cv::Size sizeB, const ConfidenceContext& context) {
+        PairConfidence confidence = measureIndicators(matches, imageA, sizeB, context);
         const bool hasPoints = !matches.pointsInA.empty();
         const ConfidenceControl& control = context.control;
 
-        std::string reason = hasPoints ? findPointsReason(confidence, control) : findMissingPointsReason(matches, imageA, context);
+        std::string reason =
+            hasPoints ? findPointsReason(confidence, control) : findMissingPointsReason(matches, imageA, sizeB, context);
         if (!reason.empty()) {
             confidence.state = ConfidenceState::Rejected;
             confidence.reason = std::move(reason);

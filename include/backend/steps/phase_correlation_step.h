@@ -142,20 +142,20 @@ namespace StepsNs {
             // Ramène une mesure faite au niveau `level` vers la pleine résolution (voir « Niveau réduit » ci-dessus).
             static void scaleToFullResolution(DataNs::Matches& matches, int level);
 
-            // Auto-similarité de la zone commune de A, B (supposée de la taille de A, côté Right ou Bottom) placée à
+            // Auto-similarité de la zone commune de A, B (de taille `sizeB`, côté Right ou Bottom) placée à
             // `translation` (coin de B dans A, px de imageA) : la zone ressemble-t-elle à elle-même à un décalage non nul
             // de la marge du rail (hors ±10 px) ? 1 = motif répété (plusieurs positions de B possibles), proche de 0 =
-            // aucune répétition. NaN si la zone est vide à plus de 75 % ou trop étroite. Calculée sur la zone réduite de
-            // moitié. margin : Parameters::railMargin (0 = automatique, même règle que l'algorithme).
-            static double selfSimilarity(const cv::Mat& imageA, DataNs::Direction direction, cv::Point2d translation,
-                                         double margin);
+            // aucune répétition. NaN si la zone est vide (ou à plus de 75 %) ou trop étroite. Calculée sur la zone
+            // réduite de moitié. margin : Parameters::railMargin (0 = automatique, même règle que l'algorithme).
+            static double selfSimilarity(const cv::Mat& imageA, cv::Size sizeB, DataNs::Direction direction,
+                                         cv::Point2d translation, double margin);
 
-            // Indicateurs et état de confiance d'une paire mesurée (matches et imageA au niveau analysé ; tileIdA, tileIdB
-            // et points ne sont pas remplis). Tous les indicateurs mesurables sont calculés, puis la décision est prise :
+            // Indicateurs et état de confiance d'une paire mesurée (matches, imageA et sizeB, la taille de la tuile B, au
+            // niveau analysé ; tileIdA, tileIdB et points ne sont pas remplis). Tous les indicateurs mesurables sont calculés, puis la décision est prise :
             // Rejected (NCC < nccMin, dispersion > dispersionMax, aucun point alors que la zone commune en permettait),
             // Ambiguous (auto-similarité >= autosimMax), sinon Unverified (sans point) ou Reliable.
             // Ici, dispersion est en px du niveau analysé (comparée à dispersionMax) ; execute() la ramène en pleine résolution.
-            static PairConfidence checkConfidence(const DataNs::Matches& matches, const cv::Mat& imageA,
+            static PairConfidence checkConfidence(const DataNs::Matches& matches, const cv::Mat& imageA, cv::Size sizeB,
                                                   const ConfidenceContext& context);
 
             static const char* stateName(ConfidenceState state);   // "fiable", "non_verifie", "ambigu", "rejete"

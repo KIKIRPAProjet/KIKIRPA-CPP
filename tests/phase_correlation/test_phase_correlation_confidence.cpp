@@ -20,6 +20,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -50,6 +51,8 @@ namespace {
     constexpr double REPEATED_LIMIT = 0.6;
     constexpr int SMALL_ZONE = 5;              // px : zone commune trop petite pour un patch
     constexpr int ROOMY_TRANSLATION = 100;     // px : la zone commune permet de placer des patchs
+    constexpr int NARROW_WIDTH = 120;          // px : largeur d'une tuile B étroite, trop petite pour un patch
+    constexpr int TINY_TILE_SIZE = 64;         // px : tuile noire dont la zone commune n'a que 2 × 2 px
     constexpr double ROUNDED_VALUE = 0.12346;
     constexpr double EXPECTED_ROUNDED_VALUE = 0.123;
     constexpr double SMALL_RAIL_MARGIN = 4.0;  // px : trop petite pour chercher un second pic (lissage de 3 px)
@@ -123,7 +126,7 @@ namespace {
 
     TEST(PhaseCorrelationConfidence, DispersionIsReportedButDoesNotRejectByDefault) {
         const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(LARGE_GAP, RELIABLE_SCORE), image, {});
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(LARGE_GAP, RELIABLE_SCORE), image, image.size(), {});
         EXPECT_EQ(confidence.state, ConfidenceState::Reliable) << confidence.reason;
         ASSERT_TRUE(confidence.dispersion.has_value());
         EXPECT_NEAR(confidence.dispersion.value_or(0.0), LARGE_GAP, GAP_TOLERANCE);
@@ -133,44 +136,79 @@ namespace {
         const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
         StepsNs::ConfidenceContext context;
         context.control.dispersionMax = DISPERSION_LIMIT;
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(LARGE_GAP, RELIABLE_SCORE), image, context);
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(LARGE_GAP, RELIABLE_SCORE), image, image.size(), context);
         EXPECT_EQ(confidence.state, ConfidenceState::Rejected);
         EXPECT_NE(confidence.reason.find("dispersionMax"), std::string::npos);
     }
 
     TEST(PhaseCorrelationConfidence, PoorPatchesAreRejected) {
         const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(0.f, POOR_SCORE), image, {});
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(0.f, POOR_SCORE), image, image.size(), {});
         EXPECT_EQ(confidence.state, ConfidenceState::Rejected);
         EXPECT_NE(confidence.reason.find("nccMin"), std::string::npos);
     }
 
     TEST(PhaseCorrelationConfidence, RepeatedPatternIsAmbiguous) {
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(0.f, RELIABLE_SCORE), createRepeatedPattern(), {});
+        const cv::Mat pattern = createRepeatedPattern();
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(createMatches(0.f, RELIABLE_SCORE), pattern, pattern.size(), {});
         EXPECT_EQ(confidence.state, ConfidenceState::Ambiguous);
         ASSERT_TRUE(confidence.autosim.has_value());
         EXPECT_GE(confidence.autosim.value_or(0.0), REPEATED_LIMIT);
     }
 
     TEST(PhaseCorrelationConfidence, TextureIsNotRepeated) {
-        const double autosim = PhaseCorrelationStepClass::selfSimilarity(createTexture({TILE_SIZE, TILE_SIZE}), DataNs::Direction::Right,
+        const cv::Mat texture = createTexture({TILE_SIZE, TILE_SIZE});
+        const double autosim = PhaseCorrelationStepClass::selfSimilarity(texture, texture.size(), DataNs::Direction::Right,
                                                                          {TILE_SHIFT, 0}, 0.0);
         EXPECT_LT(autosim, REPEATED_LIMIT);
+    }
+
+    // B plus étroite que A : l'auto-similarité ne porte que sur la zone commune réelle, pas sur les colonnes de A hors de B
+    TEST(PhaseCorrelationConfidence, SelfSimilarityUsesTheSizeOfB) {
+        cv::Mat image = createRepeatedPattern();
+        createTexture({NARROW_WIDTH, TILE_SIZE}).copyTo(image.colRange(0, NARROW_WIDTH));   // seule partie vue par B
+        const cv::Size narrowB(NARROW_WIDTH, TILE_SIZE);
+        const cv::Point2d translation(0, ROOMY_TRANSLATION);
+        const double autosim = PhaseCorrelationStepClass::selfSimilarity(image, narrowB, DataNs::Direction::Bottom, translation, 0.0);
+        const cv::Mat croppedA = image.colRange(0, NARROW_WIDTH).clone();
+        EXPECT_DOUBLE_EQ(autosim, PhaseCorrelationStepClass::selfSimilarity(croppedA, narrowB, DataNs::Direction::Bottom,
+                                                                            translation, 0.0));
+        EXPECT_LT(autosim, REPEATED_LIMIT);
+    }
+
+    // Zone commune de moins de 4 px réduite, entièrement noire : NaN, sans lire de médiane vide
+    TEST(PhaseCorrelationConfidence, SelfSimilarityOfEmptyTinyAreaIsNan) {
+        const cv::Mat black = cv::Mat::zeros(TINY_TILE_SIZE, TINY_TILE_SIZE, CV_8UC1);
+        const cv::Point2d translation(TINY_TILE_SIZE - 2, TINY_TILE_SIZE - 2);   // zone commune de 2 × 2 px
+        EXPECT_TRUE(std::isnan(PhaseCorrelationStepClass::selfSimilarity(black, black.size(), DataNs::Direction::Right,
+                                                                         translation, 0.0)));
     }
 
     TEST(PhaseCorrelationConfidence, NoPointInRoomyZoneIsRejected) {
         const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
         DataNs::Matches matches;
         matches.translationX = static_cast<float>(ROOMY_TRANSLATION);
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(matches, image, {});
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(matches, image, image.size(), {});
         EXPECT_EQ(confidence.state, ConfidenceState::Rejected);
+    }
+
+    // B trop étroite : la zone commune réelle (NARROW_WIDTH px de large) ne permet pas de placer un patch, même si A
+    // le permettrait
+    TEST(PhaseCorrelationConfidence, NoPointInNarrowBIsKeptUnverified) {
+        const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
+        DataNs::Matches matches;
+        matches.translationY = static_cast<float>(ROOMY_TRANSLATION);
+        StepsNs::ConfidenceContext context;
+        context.direction = DataNs::Direction::Bottom;
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(matches, image, {NARROW_WIDTH, TILE_SIZE}, context);
+        EXPECT_EQ(confidence.state, ConfidenceState::Unverified) << confidence.reason;
     }
 
     TEST(PhaseCorrelationConfidence, NoPointInSmallZoneIsKeptUnverified) {
         const cv::Mat image = createTexture({TILE_SIZE, TILE_SIZE});
         DataNs::Matches matches;
         matches.translationX = static_cast<float>(TILE_SIZE - SMALL_ZONE);
-        const auto confidence = PhaseCorrelationStepClass::checkConfidence(matches, image, {});
+        const auto confidence = PhaseCorrelationStepClass::checkConfidence(matches, image, image.size(), {});
         EXPECT_EQ(confidence.state, ConfidenceState::Unverified) << confidence.reason;
     }
 
