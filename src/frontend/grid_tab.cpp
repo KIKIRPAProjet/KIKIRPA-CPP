@@ -128,7 +128,6 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
 
     m_emptyCellsLabel = new QLabel(m_gridTabPage);
     m_emptyCellsLabel->setWordWrap(true);
-    m_emptyCellsLabel->setStyleSheet(QStringLiteral("color:#e0a850;"));
     layout->addWidget(m_emptyCellsLabel);
     layout->addWidget(m_validateGridButton);
 }
