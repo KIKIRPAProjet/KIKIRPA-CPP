@@ -58,6 +58,8 @@ namespace PhaseCorrelationNs {
     struct OrientedPair {
         cv::Mat imageA, imageB;               // en-têtes OpenCV : les pixels ne sont pas copiés
         cv::Mat outsideMaskA, outsideMaskB;   // zones extérieures (masques 8 bits, 255 = hors de l'œuvre)
+        double clippingCeilingA, clippingCeilingB;   // plafond du capteur déduit de chaque tuile entière (255, 1023,
+                                                     // 4095, 16383, 65535 ; 1 en flottant ; 0 = aucun) : saturation
         DataNs::Direction direction;          // Bottom ou Right
         bool isSwapped;                       // true si A et B ont été échangées (B était en haut ou à gauche)
     };

@@ -13,16 +13,17 @@ namespace PhaseCorrelationNs {
 
     // Étape 1 : des tuiles brutes (8 ou 16 bits, gris ou couleur) aux images de travail
     // (gris float32, NaN = pixel vide). Aucune conversion en 8 bits, les tuiles ne sont jamais modifiées.
-    // Pixel saturé (reflet, retiré) : gris ≥ 99,8 % du plus clair de la zone découpée.
+    // Pixel saturé (reflet, retiré) : gris ≥ 99,8 % du plafond du capteur, déduit de la tuile entière (voir
+    // OrientedPair::clippingCeilingA), en plaques d'au moins 3 × 3 px.
     class PreparationClass {
 
         public:
             // Lève std::invalid_argument si un paramètre est hors de son domaine (patchSize < 8, valeur négative…).
             static void validateParameters(const Parameters& parameters);
 
-            // Vérifie la paire, la ramène au cas « B en bas / à droite » (échange A et B si besoin)
-            // et calcule les zones extérieures. Vide si une tuile est vide ou si le recouvrement n'est pas dans ]0, 1].
-            // Les tuiles peuvent être de tailles différentes.
+            // Vérifie la paire, la ramène au cas « B en bas / à droite » (échange A et B si besoin) et calcule les zones
+            // extérieures et le plafond de saturation de chaque tuile. Vide si une tuile est vide ou si le recouvrement
+            // n'est pas dans ]0, 1]. Les tuiles peuvent être de tailles différentes.
             static std::optional<OrientedPair> orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                           const DataNs::PairContext& context);
 
@@ -30,9 +31,10 @@ namespace PhaseCorrelationNs {
             // l'inverse : opposée si A et B ont été échangées, inchangée sinon.
             static cv::Point2d orientTranslation(const OrientedPair& pair, cv::Point2d translation);
 
-            // Première passe : bandes censées se recouvrir (recouvrement nominal, en part de la plus petite des deux
-            // tuiles, arrondi au pixel), en gris, découpées sur la zone où les deux ont du contenu, avec la marge du rail. Vide si pas assez de contenu commun
-            // (moins de parameters.minimumValidFraction pixels exploitables dans les deux bandes, ou zone trop petite).
+            // Première passe : bandes censées se recouvrir (recouvrement nominal, en part de la tuile A orientée, borné
+            // à la plus petite des deux tuiles, arrondi au pixel), en gris, découpées sur la zone où les deux ont du
+            // contenu, avec la marge du rail. Vide si pas assez de contenu commun (moins de
+            // parameters.minimumValidFraction pixels exploitables dans les deux bandes, ou zone trop petite).
             static std::optional<Strips> extractNominalStrips(const OrientedPair& pair, double overlapFraction,
                                                               const Parameters& parameters);
 

@@ -96,33 +96,33 @@ namespace PhaseCorrelationNs {
             return emptyMask == BORDER_CONNECTED;
         }
 
-        // Plafond d'écrêtage d'une zone de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1
-        // pour une tuile flottante) au moins égale au pixel le plus clair de la zone ; 0 si aucune.
-        double clippingCeiling(const cv::Mat& tile, double brightestValue) {
+        // Plafond d'écrêtage de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1 pour une
+        // tuile flottante) au moins égale à sa valeur la plus claire, tous canaux ; 0 si aucune (rien n'est retiré).
+        double computeClippingCeiling(const cv::Mat& tile) {
+            // La profondeur réelle du capteur n'est connue nulle part (un TIFF ne dit que 8 ou 16 bits) : elle est
+            // déduite de la tuile. Un capteur 12 bits rangé en 16 bits écrête à 4095, pas à 65 535. Prise sur la tuile
+            // entière, pas sur la bande : une bande sombre d'une tuile 16 bits, avec une plage plate à 4095, n'est pas
+            // prise pour du 12 bits. Limite : une tuile 16 bits dont aucun pixel ne dépasse 4095 l'est encore.
+            double brightestValue = 0;
+            cv::minMaxLoc(tile.reshape(1), nullptr, &brightestValue);
             if (tile.depth() == CV_32F || tile.depth() == CV_64F) return brightestValue <= 1.0 ? 1.0 : 0.0;
             for (const double sensorMaximum : SENSOR_MAXIMA)
                 if (brightestValue <= sensorMaximum) return sensorMaximum;
             return 0.0;
         }
 
-        // Pixels saturés (reflets) de `luminance` (gris de `tile`) → NaN.
-        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'image modifiée, puis la tuile et son masque extérieur
-        void removeSaturatedPixels(cv::Mat& luminance, const cv::Mat& tile, const cv::Mat& outsideMask) {
+        // Pixels saturés (reflets) de `luminance` (gris d'une zone de la tuile) → NaN : gris ≥ SATURATION_FRACTION ×
+        // `clippingCeiling` (plafond de la tuile, voir computeClippingCeiling), en plaques d'au moins 3 × 3 px.
+        void removeSaturatedPixels(cv::Mat& luminance, double clippingCeiling) {
             // Pixels saturés (reflets) : l'écrêtage efface la texture, et la tache claire n'est pas au même endroit
-            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Le seuil suit le plafond du capteur
-            // (8, 10, 12, 14 ou 16 bits) et non celui du type : un capteur 12 bits rangé en 16 bits écrête à 4095.
-            // Une zone claire qui n'atteint pas ce plafond (papier blanc, ciel) n'est pas retirée.
+            // dans les deux tuiles ; elle attirerait le pic vers un faux décalage. Une zone claire qui n'atteint pas le
+            // plafond (papier blanc, ciel) n'est pas retirée.
             // Un reflet forme une plaque ; des pixels isolés au plafond (bruit d'une zone presque écrêtée) sont écartés
             // par l'ouverture 3 × 3 : leurs trous, différents dans A et B, biaiseraient le sous-pixel.
-            const cv::Mat insideMask = ~outsideMask;
-            double brightestValue = 0;
-            if (cv::countNonZero(insideMask) > 0) cv::minMaxLoc(luminance, nullptr, &brightestValue, nullptr, nullptr, insideMask);
-            const double ceiling = clippingCeiling(tile, brightestValue);
-            if (ceiling > 0) {
-                cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * ceiling;
-                cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
-                luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
-            }
+            if (clippingCeiling <= 0) return;
+            cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * clippingCeiling;
+            cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
+            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
         }
 
         // NaN de `luminance` étendu de EROSION_RADIUS px ; renvoie le masque des pixels restés valides.
@@ -141,10 +141,10 @@ namespace PhaseCorrelationNs {
             return validMask;
         }
 
-        // Gris float32 (moyenne des canaux) ; zone extérieure et pixels saturés → NaN, puis NaN étendu de
-        // EROSION_RADIUS px ; zone uniforme → tout NaN.
-        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : la tuile, puis son masque extérieur
-        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask) {
+        // Gris float32 (moyenne des canaux) d'une zone de la tuile ; zone extérieure et pixels saturés (plafond
+        // `clippingCeiling` de la tuile) → NaN, puis NaN étendu de EROSION_RADIUS px ; zone uniforme → tout NaN.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : la zone, puis son masque extérieur
+        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask, double clippingCeiling) {
             // Pas de normalisation par percentiles comme dans le Python : la corrélation de phase (phase seule)
             // et la NCC sont insensibles à une transformation affine de l'intensité.
             cv::Mat luminance;
@@ -156,7 +156,7 @@ namespace PhaseCorrelationNs {
                 luminance = std::move(grey);
             }
             luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
-            removeSaturatedPixels(luminance, tile, outsideMask);
+            removeSaturatedPixels(luminance, clippingCeiling);
             const cv::Mat validMask = erodeAroundEmptyPixels(luminance);
 
             // Zone vide ou uniforme : aucune information de position
@@ -229,8 +229,8 @@ namespace PhaseCorrelationNs {
         std::optional<Strips> prepareStrips(const OrientedPair& pair, cv::Rect rectangleA, cv::Rect rectangleB,
                                             cv::Point2d origin, double searchMargin, const Parameters& parameters) {
             if (rectangleA.width < 2 || rectangleA.height < 2) return std::nullopt;
-            const cv::Mat stripA = convertToGrey(pair.imageA(rectangleA), pair.outsideMaskA(rectangleA));
-            const cv::Mat stripB = convertToGrey(pair.imageB(rectangleB), pair.outsideMaskB(rectangleB));
+            const cv::Mat stripA = convertToGrey(pair.imageA(rectangleA), pair.outsideMaskA(rectangleA), pair.clippingCeilingA);
+            const cv::Mat stripB = convertToGrey(pair.imageB(rectangleB), pair.outsideMaskB(rectangleB), pair.clippingCeilingB);
 
             // Bandes surtout faites de fond ou de reflets : le peu qui reste ne suffit pas à une mesure fiable
             const double validFraction = cv::countNonZero(cv::Mat(PreparationClass::computeValidMask(stripA) &
@@ -281,6 +281,8 @@ namespace PhaseCorrelationNs {
         pair.imageB = isSwapped ? imageA : imageB;
         pair.outsideMaskA = computeOutsideMask(pair.imageA);
         pair.outsideMaskB = computeOutsideMask(pair.imageB);
+        pair.clippingCeilingA = computeClippingCeiling(pair.imageA);
+        pair.clippingCeilingB = computeClippingCeiling(pair.imageB);
         pair.direction = isSwapped ? oppositeDirection(context.direction) : context.direction;
         pair.isSwapped = isSwapped;
         return pair;
@@ -296,12 +298,14 @@ namespace PhaseCorrelationNs {
         // On corrèle seulement les deux bandes censées se recouvrir (recouvrement nominal du rail),
         // pas les tuiles entières : ailleurs, le contenu est différent et brouillerait le pic.
         // Même taille dans les deux tuiles, prise sur la plus petite : B est posée contre le bord gauche (Bottom) ou
-        // haut (Right) de A.
+        // haut (Right) de A. L'épaisseur est une part de A, comme le recouvrement que mesurent overlap-estimation et
+        // le recalage (tuiles de tailles différentes), bornée à la plus petite tuile.
         const cv::Size commonSize(std::min(pair.imageA.cols, pair.imageB.cols), std::min(pair.imageA.rows, pair.imageB.rows));
-        const cv::Size stripSize =
-            pair.direction == Direction::Bottom
-                ? cv::Size(commonSize.width, static_cast<int>(std::lround(commonSize.height * overlapFraction)))
-                : cv::Size(static_cast<int>(std::lround(commonSize.width * overlapFraction)), commonSize.height);
+        const bool isBottom = pair.direction == Direction::Bottom;
+        const int lengthA = isBottom ? pair.imageA.rows : pair.imageA.cols;
+        const int thickness = std::min(static_cast<int>(std::lround(lengthA * overlapFraction)),
+                                       isBottom ? commonSize.height : commonSize.width);
+        const cv::Size stripSize = isBottom ? cv::Size(commonSize.width, thickness) : cv::Size(thickness, commonSize.height);
         const cv::Rect rectangleA = stripRectangle(pair.imageA.size(), stripSize, pair.direction);
         const cv::Rect rectangleB = stripRectangle(pair.imageB.size(), stripSize, oppositeDirection(pair.direction));
         // Les bandes sont prises au recouvrement nominal : le décalage résiduel attendu est nul (B en
@@ -334,8 +338,8 @@ namespace PhaseCorrelationNs {
             return std::nullopt;
 
         Overlap overlap;
-        overlap.regionA = convertToGrey(pair.imageA(areaA), pair.outsideMaskA(areaA));
-        overlap.regionB = convertToGrey(pair.imageB(areaB), pair.outsideMaskB(areaB));
+        overlap.regionA = convertToGrey(pair.imageA(areaA), pair.outsideMaskA(areaA), pair.clippingCeilingA);
+        overlap.regionB = convertToGrey(pair.imageB(areaB), pair.outsideMaskB(areaB), pair.clippingCeilingB);
         overlap.originInA = areaA.tl();
         overlap.roundedTranslation = areaA.tl() - areaB.tl();
         overlap.borderMargin = borderMargin;

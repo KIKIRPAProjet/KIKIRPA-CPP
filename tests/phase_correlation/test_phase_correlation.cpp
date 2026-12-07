@@ -607,6 +607,49 @@ void testerPlafondSaturation(const cv::Mat& source) {
     }
 }
 
+// Plafond pris sur la tuile entière, pas sur la bande : la bande du bas d'une tuile 16 bits est sombre, avec une plage
+// plate à 4095 sur 80 % de sa largeur (le plus clair de la bande). Le reste de la tuile monte plus haut : ce n'est pas
+// un capteur 12 bits, la plage reste une donnée.
+void testerPlafondTuileEntiere(const cv::Mat& source) {
+    std::cout << "\n=== Plafond pris sur la tuile entière ===\n";
+    cv::Mat imageA = source(cv::Rect(coinA(), cv::Size(COTE_TUILE, COTE_TUILE))).clone();
+    const int debutBande = static_cast<int>(std::lround(COTE_TUILE * (1 - RECOUVREMENT)));
+    cv::Mat bande = imageA.rowRange(debutBande, COTE_TUILE);   // en-tête : écrire dans bande modifie imageA
+    cv::Mat bandeSombre;
+    bande.convertTo(bandeSombre, CV_16U, PASSAGE_12_BITS_SOMBRE);   // bande sous 2000
+    bandeSombre.colRange(0, static_cast<int>(COTE_TUILE * PART_SATUREE)).setTo(cv::Scalar::all(MAXIMUM_12_BITS));
+    bandeSombre.copyTo(bande);
+    const cv::Mat imageB = source(cv::Rect(coinA() + cv::Point(0, debutBande), imageA.size())).clone();
+    const auto pair = PhaseCorrelationNs::PreparationClass::orientPair(imageA, imageB,
+                                                                       {Direction::Bottom, static_cast<float>(RECOUVREMENT)});
+    const auto strips = pair ? PhaseCorrelationNs::PreparationClass::extractNominalStrips(*pair, RECOUVREMENT, {})
+                             : std::nullopt;
+    if (!strips) {   // pas d'ASSERT_TRUE : clang-tidy ne voit pas qu'il arrête le test (bugprone-unchecked-optional-access)
+        verifier(false, "bandes non extraites : la plage à 4095 a été prise pour une saturation");
+        return;
+    }
+    const cv::Mat validMask = PhaseCorrelationNs::PreparationClass::computeValidMask(strips->stripA);
+    EXPECT_EQ(cv::countNonZero(validMask), static_cast<int>(validMask.total())) << "pixels de la plage retirés";
+}
+
+// B moins haute dans le sens du déplacement (tuile de bord recadrée) : l'épaisseur de la bande nominale est une part de
+// A, comme le recouvrement que mesurent overlap-estimation et le recalage, et non de la plus petite des deux tuiles.
+void testerEpaisseurBandeNominale(const cv::Mat& source) {
+    std::cout << "\n=== Épaisseur de la bande nominale, B moins haute ===\n";
+    const int debutB = static_cast<int>(std::lround(COTE_TUILE * (1 - RECOUVREMENT)));
+    const cv::Mat imageA = source(cv::Rect(coinA(), cv::Size(COTE_TUILE, COTE_TUILE)));
+    const cv::Mat imageB = source(cv::Rect(coinA() + cv::Point(0, debutB), cv::Size(COTE_TUILE, COTE_TUILE / 2)));
+    const auto pair = PhaseCorrelationNs::PreparationClass::orientPair(imageA, imageB,
+                                                                       {Direction::Bottom, static_cast<float>(RECOUVREMENT)});
+    const auto strips = pair ? PhaseCorrelationNs::PreparationClass::extractNominalStrips(*pair, RECOUVREMENT, {})
+                             : std::nullopt;
+    if (!strips) {
+        verifier(false, "bandes non extraites");
+        return;
+    }
+    EXPECT_EQ(strips->stripA.rows, COTE_TUILE - debutB);
+}
+
 // Deuxième passe : le second pic est contrôlé comme à la première, même quand celle-ci a été faite ailleurs
 // (estimatedTranslation fournie par overlap-estimation). Motif de 30 px mêlé d'un peu de texture, position fournie
 // fausse d'une période : à ±4 px, le pic du motif seul est franc, mais le vrai pic, 30 px plus loin et dans la marge du
@@ -638,6 +681,8 @@ TEST(PhaseCorrelation, TaillesDifferentes) { testerTaillesDifferentes(textureGen
 TEST(PhaseCorrelation, PetiteMarge) { testerPetiteMarge(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_PETITE_MARGE)); }
 TEST(PhaseCorrelation, Saturation12Bits) { testerSaturation12Bits(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_12_BITS)); }
 TEST(PhaseCorrelation, PlafondSaturation) { testerPlafondSaturation(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_12_BITS)); }
+TEST(PhaseCorrelation, PlafondTuileEntiere) { testerPlafondTuileEntiere(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_12_BITS)); }
+TEST(PhaseCorrelation, EpaisseurBandeNominale) { testerEpaisseurBandeNominale(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_TAILLES)); }
 TEST(PhaseCorrelation, SecondPicDeuxiemePasse) { testerSecondPicDeuxiemePasse(textureGeneree({COTE_SOURCE, COTE_SOURCE}, GRAINE_MOTIF)); }
 
 }
