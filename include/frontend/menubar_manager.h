@@ -1,3 +1,4 @@
+// include/frontend/menubar_manager.h
 #pragma once
 
 #include <QObject>
@@ -12,9 +13,13 @@ class MenuBarManager : public QObject
 public:
     explicit MenuBarManager(QObject *parent = nullptr);
 
-    void setupMenus(QMenuBar *menuBar);
+    void setupMenus(QMenuBar *menuBar, QAction *undoAction = nullptr, QAction *redoAction = nullptr);
     void setResumeAvailable(bool available);
     void setPauseAvailable(bool available);
+    // Reflète les ouvertures automatiques et la réduction du journal dans le menu.
+    void setLogVisible(bool visible);
+    // Synchronise la case du menu avec la visibilité des paramètres.
+    void setParametersState(bool available, bool visible);
 
 signals:
     void newProjectRequested();
@@ -25,7 +30,7 @@ signals:
     void homeRequested();
     void quitRequested();
     void toggleSideBar();
-    void toggleLog();
+    void toggleLog(bool visible);
     void zoomInRequested();
     void zoomOutRequested();
     void fitToWindowRequested();
@@ -39,4 +44,6 @@ signals:
 private:
     QAction *m_resumeAction = nullptr;
     QAction *m_pauseAction = nullptr;
+    QAction *logAction = nullptr;
+    QAction *parametersAction = nullptr;
 };

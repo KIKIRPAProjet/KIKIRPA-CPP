@@ -464,4 +464,53 @@ TEST_F(Reprise, Pause) { testerPause(dossier); }
 TEST_F(Reprise, Script) { testerScript(dossier); }
 TEST_F(Reprise, TypesDuPipeline) { testerTypesDuPipeline(dossier); }
 
+TEST_F(Reprise, RestoreCompletedResultsWithoutExecutingOrWriting) {
+    declarerCompteur();
+    Banc initial(dossier);
+    ASSERT_TRUE(initial.lancer());
+    const auto manifest = dossier / "01_b" / "manifest.json";
+    const auto modified = fs::last_write_time(manifest);
+    Banc reopened(dossier);
+    reopened.p.setRunState(initial.p.getRunState());
+    EXPECT_EQ(reopened.p.restoreCompletedCheckpoints(), 2u);
+    EXPECT_EQ(reopened.y(), VALEUR_A + VALEUR_B);
+    EXPECT_EQ(reopened.p.getSteps()[1]->getResult().at("valeur"), VALEUR_A + VALEUR_B);
+    EXPECT_EQ(reopened.execA + reopened.execB, 0);
+    EXPECT_EQ(fs::last_write_time(manifest), modified);
+    EXPECT_EQ(reopened.p.getRunState().status, PipelineNs::RunStatus::Completed);
+}
+
+TEST_F(Reprise, RestoreStopsAtMissingOutputAndKeepsEarlierResults) {
+    declarerCompteur();
+    Banc initial(dossier);
+    ASSERT_TRUE(initial.lancer());
+    fs::remove(dossier / "01_b" / "y.txt");
+    Banc reopened(dossier);
+    reopened.p.setRunState(initial.p.getRunState());
+    EXPECT_EQ(reopened.p.restoreCompletedCheckpoints(), 1u);
+    EXPECT_EQ(reopened.p.getDataStore().get<int>("x"), VALEUR_A);
+    EXPECT_FALSE(reopened.p.getDataStore().has("y"));
+    EXPECT_EQ(reopened.execA + reopened.execB, 0);
+    EXPECT_TRUE(fs::exists(dossier / "01_b" / "manifest.json"));
+}
+
+TEST_F(Reprise, RestoreAcceptsLegacyCheckpointWithoutStepResult) {
+    declarerCompteur();
+    Banc initial(dossier);
+    ASSERT_TRUE(initial.lancer());
+    const auto path = dossier / "01_b" / "manifest.json";
+    Json manifest;
+    {
+        std::ifstream input(path);
+        input >> manifest;
+    }
+    manifest.erase("result");
+    std::ofstream(path) << manifest.dump();
+    Banc reopened(dossier);
+    reopened.p.setRunState(initial.p.getRunState());
+    EXPECT_EQ(reopened.p.restoreCompletedCheckpoints(), 2u);
+    EXPECT_EQ(reopened.y(), VALEUR_A + VALEUR_B);
+    EXPECT_TRUE(reopened.p.getSteps()[1]->getResult().is_null());
+}
+
 }

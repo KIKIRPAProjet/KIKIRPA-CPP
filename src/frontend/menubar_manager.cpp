@@ -1,3 +1,4 @@
+// src/frontend/menubar_manager.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : isoler la barre de menus réduit le couplage avec la fenêtre principale ;
@@ -19,13 +20,32 @@
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
+#include <QSignalBlocker>
 
 MenuBarManager::MenuBarManager(QObject *parent)
     : QObject(parent)
 {
 }
 
-void MenuBarManager::setupMenus(QMenuBar *menuBar)
+void MenuBarManager::setLogVisible(bool visible)
+{
+    if (!logAction) return;
+    // Une mise à jour de l'affichage ne doit pas émettre une seconde demande de visibilité.
+    const QSignalBlocker blocker(logAction);
+    logAction->setChecked(visible);
+}
+
+void MenuBarManager::setParametersState(bool available, bool visible)
+{
+    if (!parametersAction)
+        return;
+
+    const QSignalBlocker blocker(parametersAction);
+    parametersAction->setEnabled(available);
+    parametersAction->setChecked(visible);
+}
+
+void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction *redoAction)
 {
     auto *fileMenu = menuBar->addMenu(tr("Fichier"));
     auto *newAction = fileMenu->addAction(tr("Nouveau projet…"));
@@ -34,7 +54,7 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     auto *openAction = fileMenu->addAction(tr("Ouvrir un projet…"));
     openAction->setShortcut(QKeySequence::Open);
     connect(openAction, &QAction::triggered, this, &MenuBarManager::openProjectRequested);
-    auto *importAction = fileMenu->addAction(tr("Importer un dossier de photos…"));
+    auto *importAction = fileMenu->addAction(tr("Importer un dossier de tuiles…"));
     importAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
     connect(importAction, &QAction::triggered, this, &MenuBarManager::importTilesRequested);
     auto *saveAction = fileMenu->addAction(tr("Enregistrer le projet"));
@@ -45,22 +65,33 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     exportAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
     connect(exportAction, &QAction::triggered, this, &MenuBarManager::exportRequested);
     fileMenu->addSeparator();
-    connect(fileMenu->addAction(tr("Retour à l’accueil")),
-            &QAction::triggered, this, &MenuBarManager::homeRequested);
+    auto *homeAction = fileMenu->addAction(tr("Retour à l’accueil"));
+    homeAction->setObjectName(QStringLiteral("homeAction"));
+    connect(homeAction, &QAction::triggered, this, &MenuBarManager::homeRequested);
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
+    if (undoAction || redoAction) {
+        auto *editMenu = menuBar->addMenu(tr("Édition"));
+        if (undoAction)
+            editMenu->addAction(undoAction);
+        if (redoAction)
+            editMenu->addAction(redoAction);
+    }
+
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-	auto *pannelMenu = viewMenu->addMenu(tr("Pannels"));
-	auto *toggleSideBar = pannelMenu->addAction(tr("Paneau"));
-	toggleSideBar->setCheckable(true);
-	toggleSideBar->setChecked(true);
-    connect(toggleSideBar, &QAction::toggled, this, &MenuBarManager::toggleSideBar);
-    auto *toggleLog = pannelMenu->addAction(tr("Journal"));
-	toggleLog->setCheckable(true);
-	toggleLog->setChecked(false);
-    connect(toggleLog, &QAction::toggled, this, &MenuBarManager::toggleLog);
+    auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+    parametersAction = pannelMenu->addAction(tr("Panneau latéral"));
+    parametersAction->setCheckable(true);
+    setParametersState(false, false);
+    connect(parametersAction, &QAction::toggled,
+        this, &MenuBarManager::toggleSideBar);
+    logAction = pannelMenu->addAction(tr("Journal"));
+    logAction->setObjectName(QStringLiteral("toggleLogAction"));
+    logAction->setCheckable(true);
+    logAction->setChecked(false);
+    connect(logAction, &QAction::toggled, this, &MenuBarManager::toggleLog);
 	viewMenu->addSeparator();
     auto *zoomIn = viewMenu->addAction(tr("Zoom avant"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);

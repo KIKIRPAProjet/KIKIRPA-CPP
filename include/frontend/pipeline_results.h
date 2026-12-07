@@ -11,7 +11,9 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <QMetaType>
+#include <QPainterPath>
 #include <QPolygonF>
+#include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QVector>
@@ -26,6 +28,9 @@ struct ResultTile {
     QSize size;
     int row = 0;
     int column = 0;
+    QRectF mosaicRect;           // rectangle de la tuile dans le repère de l'aperçu (vide si non positionnée)
+    QPainterPath territoryClip;  // territoire de la tuile dans le repère de l'aperçu (vide si non calculé)
+    bool hasTerritory = false;   // true dès que les territoires ont été calculés (distingue 0 pixel de non calculé)
 };
 
 // Lignes de couture dans le repère de l'aperçu de la mosaïque (pixels de `frame`). Le canevas les trace en vecteur,
@@ -79,6 +84,9 @@ namespace FrontendNs {
     // `corrections` avec `correction` à la place de celle de la même paire (dans un sens ou l'autre), ou ajoutée.
     std::vector<ManualCorrection> withCorrection(std::vector<ManualCorrection> corrections, const ManualCorrection &correction);
 
+    // `corrections` sans la correction de la paire (tileIdA, tileIdB), dans un sens ou l'autre.
+    std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB);
+
     // Texte de la paire pour l'opérateur : la raison des steps (phase-correlation, contrôle de confiance, interface) est
     // reconnue par mots-clés et reformulée ; une raison inconnue est reprise telle quelle.
     PairOperatorText describePairForOperator(const FrontendUtils::PairAlignmentInfo &pair);
@@ -88,5 +96,13 @@ namespace FrontendNs {
     // l'aperçu (`previewSize`) en est une réduction de facteur `previewScale`. Vide si rien n'est à dessiner.
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale);
+
+    // Renseigne le rectangle de chaque tuile dans le repère de l'aperçu (DataNs::computeMosaicCorners × previewScale).
+    void attachMosaicPositions(QVector<ResultTile> &tiles, const std::vector<DataNs::TilePositionData> &positions,
+                               double previewScale);
+
+    // Renseigne le contour de découpe (polygones et trous) de chaque tuile dans le repère de l'aperçu.
+    void attachTileTerritories(QVector<ResultTile> &tiles, const std::vector<DataNs::TileTerritory> &territories,
+                               double previewScale);
 
 }

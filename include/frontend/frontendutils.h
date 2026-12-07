@@ -7,6 +7,7 @@
 #include <QImage>
 #include <QPointF>
 #include <QRect>
+#include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QStringList>
@@ -33,10 +34,19 @@ namespace FrontendUtils {
 
 extern const QStringList MODE_NAMES;
 
+// Index des modes de l'espace de travail dans MODE_NAMES.
+constexpr int kModeGrid = 1;     // Tuiles
+constexpr int kModePair = 2;     // Alignement
+constexpr int kModeSeam = 3;     // Ligne de couture
+constexpr int kModeExport = 4;   // Image finale
+
 struct PipelineStepInfo {
     std::string technicalName;
     QString displayName;
 };
+
+// Libellé lisible d'un step à partir de son nom technique dans le script ; renvoie le nom technique s'il est inconnu.
+QString stepDisplayName(const std::string &technicalName);
 
 // Étapes du script pour ces méthodes, dans l'ordre (liste de l'onglet Chaîne, relance, étape de départ).
 std::vector<PipelineStepInfo> pipelineSteps(const FrontendNs::PipelineChoices &choices);
@@ -133,6 +143,25 @@ PairAlignmentInfo pairInfoFromBackend(int pairIndex,
 
 // Valeur mesurée avec `decimals` décimales (virgule) suivie de `suffix`, ou « non disponible ».
 QString formatMeasure(const std::optional<double> &value, int decimals, const QString &suffix = QString());
+// Zoom affiché avec au plus une décimale (virgule), sans le signe %.
+QString formatZoomPercent(double zoomPercent);
+
+struct PyramidalViewport {
+    QImage image;   // nulle si la lecture a échoué
+    int level = 0;  // niveau de pyramide lu
+};
+
+// Zone visible de la pyramide `path` (IONs::PyramidalTiffReaderClass::readViewport).
+PyramidalViewport readPyramidalViewport(
+    const QString &path,
+    const QPointF &originInFullResolution,
+    const QSize &viewportScreenSize,
+    double zoomPercent
+);
+
+// Palier de zoom suivant, strictement au-dessus ou au-dessous de `currentZoom` (boutons + et −).
+int nextZoomIn(double currentZoom);
+int nextZoomOut(double currentZoom);
 
 }
 
