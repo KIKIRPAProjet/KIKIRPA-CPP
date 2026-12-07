@@ -28,6 +28,7 @@ namespace StitchingNs {
         constexpr double LOW_PERCENTILE_FRACTION = 0.005;
         constexpr double HIGH_PERCENTILE_FRACTION = 0.995;
         constexpr double MAX_8BIT_VALUE = 255.0;
+        constexpr double MAX_16BIT_VALUE = 65535.0;
 
         void validateInput(const cv::Mat& image, const cv::Mat& mask) {
             if (image.dims != 2 || (image.depth() != CV_8U && image.depth() != CV_16U) ||
@@ -102,7 +103,9 @@ namespace StitchingNs {
     cv::Mat computeArtworkMask(const cv::Mat& image) {
         if (image.empty()) return {};
         cv::Mat emptyMask;
-        cv::inRange(image, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);
+        // Borne supérieure maximale sur le 4e canal : un fond noir opaque (0, 0, 0, alpha) reste détecté comme fond.
+        const double maxAlpha = image.depth() == CV_16U ? MAX_16BIT_VALUE : MAX_8BIT_VALUE;
+        cv::inRange(image, cv::Scalar::all(0), cv::Scalar(0, 0, 0, maxAlpha), emptyMask);
         const int height = emptyMask.rows;
         const int width = emptyMask.cols;
         for (int column = 0; column < width; ++column) {

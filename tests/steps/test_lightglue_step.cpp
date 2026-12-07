@@ -301,12 +301,12 @@ TEST(LightGlueStepTest, ModelLoadFailureClearsPreviousResults) {
 }
 
 TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
-    constexpr int TRUE_DX = 42;
-    constexpr int TRUE_DY = 7;
+    constexpr double TRUE_DX = 42.35;   // décalage fractionnaire : impose l'interpolation parabolique sous-pixel
+    constexpr double TRUE_DY = 7.4;
     constexpr double SIMULATED_SCALE = 2.5;
     constexpr float COARSE_ERROR_X = 2.f;
     constexpr float COARSE_ERROR_Y = -2.f;
-    constexpr float HALF_PIXEL_TOLERANCE = 0.5f;
+    constexpr float SUBPIXEL_TOLERANCE = 0.25f;
     constexpr int ROW_START = 60;
     constexpr int ROW_END = 220;
     constexpr int ROW_STEP = 40;
@@ -317,7 +317,10 @@ TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
 
     Fixtures fixtures;
     const cv::Mat stripA = fixtures.source(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).clone();
-    const cv::Mat stripB = fixtures.source(cv::Rect(TRUE_DX, TRUE_DY, TILE_WIDTH, TILE_HEIGHT)).clone();
+    const cv::Mat shiftMatrix = (cv::Mat_<double>(2, 3) << 1.0, 0.0, TRUE_DX, 0.0, 1.0, TRUE_DY);
+    cv::Mat stripB;
+    cv::warpAffine(fixtures.source, stripB, shiftMatrix, cv::Size(TILE_WIDTH, TILE_HEIGHT),
+                   cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);
 
     DataNs::Matches matches;
     for (int row = ROW_START; row <= ROW_END; row += ROW_STEP) {
@@ -330,6 +333,6 @@ TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
     }
 
     StitchingNs::refineMatchesAtFullResolution(stripA, stripB, matches, SIMULATED_SCALE);
-    EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), HALF_PIXEL_TOLERANCE);
-    EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), HALF_PIXEL_TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), SUBPIXEL_TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), SUBPIXEL_TOLERANCE);
 }

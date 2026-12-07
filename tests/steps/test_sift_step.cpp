@@ -332,9 +332,41 @@ TEST(SiftStepTest, RobustNormalizationIgnoresHotPixelAndBlackBorder) {
 
     const cv::Mat normalized = StitchingNs::robustTo8Bit(image, mask);
     ASSERT_EQ(normalized.type(), CV_8UC1);
+    // Exclut les deux valeurs extrêmes (ombre 0 et pixel chaud) pour vérifier la dynamique des pixels de l'œuvre.
+    cv::Mat artworkWithoutOutliers = mask.clone();
+    artworkWithoutOutliers.at<uchar>(INTERIOR_SHADOW_POS, INTERIOR_SHADOW_POS) = 0;
+    artworkWithoutOutliers.at<uchar>(BORDER_WIDTH + 4, BORDER_WIDTH + 4) = 0;
     double minVal = 0.0;
     double maxVal = 0.0;
-    cv::minMaxLoc(normalized, &minVal, &maxVal, nullptr, nullptr, mask);
+    cv::minMaxLoc(normalized, &minVal, &maxVal, nullptr, nullptr, artworkWithoutOutliers);
+    EXPECT_GE(maxVal - minVal, MIN_DYNAMIC_RANGE);
+}
+
+TEST(SiftStepTest, RobustNormalizationMasksOpaqueBlackBorderInRgba) {
+    constexpr int IMAGE_SIDE = 256;
+    constexpr int BORDER_WIDTH = 64;
+    constexpr int ARTWORK_LOW = 2000;
+    constexpr int ARTWORK_HIGH = 6000;
+    constexpr int OPAQUE_ALPHA_16BIT = 65535;
+    constexpr int MIN_DYNAMIC_RANGE = 200;
+
+    cv::Mat rgba(IMAGE_SIDE, IMAGE_SIDE, CV_16UC4, cv::Scalar(0, 0, 0, OPAQUE_ALPHA_16BIT));
+    cv::Mat interior = rgba(cv::Rect(BORDER_WIDTH, BORDER_WIDTH,
+                                     IMAGE_SIDE - 2 * BORDER_WIDTH, IMAGE_SIDE - 2 * BORDER_WIDTH));
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(interior, cv::RNG::UNIFORM, cv::Scalar(ARTWORK_LOW, ARTWORK_LOW, ARTWORK_LOW, OPAQUE_ALPHA_16BIT),
+                cv::Scalar(ARTWORK_HIGH, ARTWORK_HIGH, ARTWORK_HIGH, OPAQUE_ALPHA_16BIT));
+
+    const cv::Mat mask = StitchingNs::computeArtworkMask(rgba);
+    EXPECT_EQ(mask.at<uchar>(0, 0), 0);
+
+    const cv::Mat normalized = StitchingNs::robustTo8Bit(rgba, mask);
+    ASSERT_EQ(normalized.type(), CV_8UC4);
+    cv::Mat grey;
+    cv::cvtColor(normalized, grey, cv::COLOR_RGBA2GRAY);
+    double minVal = 0.0;
+    double maxVal = 0.0;
+    cv::minMaxLoc(grey, &minVal, &maxVal, nullptr, nullptr, mask);
     EXPECT_GE(maxVal - minVal, MIN_DYNAMIC_RANGE);
 }
 
@@ -378,6 +410,11 @@ TEST(SiftStepTest, RepeatedPatternHasNoManyToOneMatches) {
 
     cv::Mat repeatedA;
     cv::repeat(motif, REPEAT_COUNT, REPEAT_COUNT, repeatedA);
+    // Bande unique ajoutée sur le bord pour garantir des correspondances valides tout en conservant le motif répété.
+    cv::Mat uniqueBand = repeatedA(cv::Rect(0, 0, MOTIF_SIZE, PATTERN_SIDE));
+    random.fill(uniqueBand, cv::RNG::UNIFORM, TEXTURE_MINIMUM, TEXTURE_MAXIMUM);
+    cv::GaussianBlur(uniqueBand, uniqueBand, cv::Size(3, 3), TEXTURE_SIGMA);
+
     cv::Mat noise(PATTERN_SIDE, PATTERN_SIDE, CV_8SC1);
     random.fill(noise, cv::RNG::UNIFORM, -PERTURB_AMPLITUDE, PERTURB_AMPLITUDE);
     cv::Mat repeatedB;
@@ -385,7 +422,8 @@ TEST(SiftStepTest, RepeatedPatternHasNoManyToOneMatches) {
 
     SiftNs::SiftMatcherClass matcher(Json{{"max_features", MAXIMUM_FEATURES}, {"clahe_clip_limit", 0.0}});
     DataNs::Matches matches;
-    matcher.match(repeatedA, repeatedB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, matches);
+    ASSERT_TRUE(matcher.match(repeatedA, repeatedB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}, matches));
+    ASSERT_GE(matches.pointsInA.size(), 4U);
 
     auto quantize = [QUANTIZE_SCALE](const cv::Point2f& point) {
         return std::pair<int, int>{static_cast<int>(std::lround(point.x * QUANTIZE_SCALE)),

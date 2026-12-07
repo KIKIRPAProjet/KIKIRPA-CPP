@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstddef>
 #include <numeric>
+#include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace SiftNs {
@@ -39,6 +41,7 @@ namespace SiftNs {
         constexpr int GRID_COLS = 4;
         constexpr int GRID_CELL_COUNT = GRID_ROWS * GRID_COLS;
         constexpr double HALF_PIXEL = 0.5;
+        constexpr float POSITION_QUANTIZE_SCALE = 100.f;
 
         struct SiftSettings {
             int maxFeatures = DEFAULT_MAX_FEATURES;
@@ -210,6 +213,36 @@ namespace SiftNs {
                 && candidates[0].distance < loweRatio * candidates[1].distance;
         }
 
+        struct CandidateMatch {
+            cv::Point2f pointA;
+            cv::Point2f pointB;
+            float confidence = 0.f;
+        };
+
+        std::pair<int, int> quantizePosition(cv::Point2f point) {
+            return {static_cast<int>(std::lround(point.x * POSITION_QUANTIZE_SCALE)),
+                    static_cast<int>(std::lround(point.y * POSITION_QUANTIZE_SCALE))};
+        }
+
+        // Élimine les doublons spatiaux (ex. keypoints SIFT multi-orientations au même pixel) en gardant le meilleur score.
+        void appendUniqueMatches(std::vector<CandidateMatch>& candidates, DataNs::Matches& matches) {
+            std::sort(candidates.begin(), candidates.end(), [](const CandidateMatch& left, const CandidateMatch& right) {
+                return left.confidence > right.confidence;
+            });
+            std::set<std::pair<int, int>> usedInA;
+            std::set<std::pair<int, int>> usedInB;
+            for (const auto& candidate : candidates) {
+                const auto keyA = quantizePosition(candidate.pointA);
+                const auto keyB = quantizePosition(candidate.pointB);
+                if (usedInA.count(keyA) > 0 || usedInB.count(keyB) > 0) continue;
+                usedInA.insert(keyA);
+                usedInB.insert(keyB);
+                matches.pointsInA.push_back(candidate.pointA);
+                matches.pointsInB.push_back(candidate.pointB);
+                matches.confidenceScores.push_back(candidate.confidence);
+            }
+        }
+
         // Appariement bidirectionnel : une paire (a, b) est gardée seulement si elle passe le test de Lowe dans les
         // deux sens ET si a et b sont mutuellement meilleurs voisins (garantit des correspondances 1-vers-1).
         void matchBidirectional(const DetectedFeatures& featuresA, const DetectedFeatures& featuresB,
@@ -220,6 +253,7 @@ namespace SiftNs {
             bruteForceMatcher.knnMatch(featuresB.descriptors, featuresA.descriptors, matchesBToA, 2);
             bruteForceMatcher.knnMatch(featuresA.descriptors, featuresB.descriptors, matchesAToB, 2);
 
+            std::vector<CandidateMatch> candidates;
             for (std::size_t indexB = 0; indexB < matchesBToA.size(); ++indexB) {
                 const auto& forward = matchesBToA[indexB];
                 if (!passesLoweRatio(forward, loweRatio)) continue;
@@ -230,10 +264,11 @@ namespace SiftNs {
 
                 const float ratioForward = forward[0].distance / forward[1].distance;
                 const float ratioBackward = backward[0].distance / backward[1].distance;
-                matches.pointsInA.push_back(featuresA.keypoints[static_cast<std::size_t>(indexA)].pt);
-                matches.pointsInB.push_back(featuresB.keypoints[indexB].pt);
-                matches.confidenceScores.push_back(std::clamp(1.f - std::max(ratioForward, ratioBackward), 0.f, 1.f));
+                candidates.push_back({featuresA.keypoints[static_cast<std::size_t>(indexA)].pt,
+                                      featuresB.keypoints[indexB].pt,
+                                      std::clamp(1.f - std::max(ratioForward, ratioBackward), 0.f, 1.f)});
             }
+            appendUniqueMatches(candidates, matches);
         }
 
         float computeMedian(std::vector<float>& values) {

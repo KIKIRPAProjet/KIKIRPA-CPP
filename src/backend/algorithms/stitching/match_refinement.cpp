@@ -24,6 +24,9 @@ namespace StitchingNs {
         constexpr double SEARCH_RADIUS_PER_SCALE = 2.0;
         constexpr double MIN_PATCH_STDDEV = 1e-3;
         constexpr double MIN_REFINEMENT_NCC = 0.5;
+        constexpr int PEAK_EXCLUSION_RADIUS = 2;
+        constexpr double MIN_PEAK_SEPARATION = 0.02;
+        constexpr uchar MASK_ACTIVE = 255;
         constexpr double MIN_PARABOLA_CURVATURE = 1e-9;
         constexpr double HALF_PIXEL = 0.5;
 
@@ -70,6 +73,20 @@ namespace StitchingNs {
             return std::clamp(HALF_PIXEL * (left - right) / denominator, -HALF_PIXEL, HALF_PIXEL);
         }
 
+        // Rejette un pic ambigu lorsqu'un autre sommet hors du voisinage immédiat atteint presque la même corrélation.
+        bool hasDistinctPeak(const cv::Mat& correlation, cv::Point peakLocation, double peakValue) {
+            cv::Mat mask(correlation.size(), CV_8UC1, cv::Scalar(MASK_ACTIVE));
+            const int exclusionSide = 2 * PEAK_EXCLUSION_RADIUS + 1;
+            const cv::Rect exclusion(peakLocation.x - PEAK_EXCLUSION_RADIUS,
+                                     peakLocation.y - PEAK_EXCLUSION_RADIUS, exclusionSide, exclusionSide);
+            const cv::Rect clamped = exclusion & cv::Rect(0, 0, correlation.cols, correlation.rows);
+            if (!clamped.empty()) mask(clamped).setTo(0);
+            if (cv::countNonZero(mask) == 0) return true;
+            double secondPeak = -1.0;
+            cv::minMaxLoc(correlation, nullptr, &secondPeak, nullptr, nullptr, mask);
+            return !std::isfinite(secondPeak) || (peakValue - secondPeak) >= MIN_PEAK_SEPARATION;
+        }
+
         bool measureLocalShift(const cv::Mat& templatePatch, const cv::Mat& searchPatch,
                                int searchRadius, cv::Point2d& shift) {
             if (!hasPatchContrast(templatePatch) || !hasPatchContrast(searchPatch)) return false;
@@ -81,6 +98,7 @@ namespace StitchingNs {
             if (!std::isfinite(maxCorrelation) || maxCorrelation < MIN_REFINEMENT_NCC) return false;
             if (maxLocation.x <= 0 || maxLocation.x >= correlation.cols - 1 ||
                 maxLocation.y <= 0 || maxLocation.y >= correlation.rows - 1) return false;
+            if (!hasDistinctPeak(correlation, maxLocation, maxCorrelation)) return false;
 
             const double subX = parabolicPeakOffset(correlation.at<float>(maxLocation.y, maxLocation.x - 1),
                                                     correlation.at<float>(maxLocation.y, maxLocation.x),
