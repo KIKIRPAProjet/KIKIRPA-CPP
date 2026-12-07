@@ -110,12 +110,14 @@ void accumulateNeighborhoodVotes(const std::pair<int, int>& centerCell,
     }
 }
 
-// Recherche le second pic de vote en dehors du rayon d'exclusion autour du mode principal.
+// Recherche le second pic de vote (>= minInliers) en dehors du rayon d'exclusion autour du mode principal.
 VoteCell findSecondPeakVotes(const std::map<std::pair<int, int>, VoteCell>& votes,
                              const std::pair<int, int>& bestCell,
-                             int exclusionRadius) {
+                             int exclusionRadius,
+                             const VoteParameters& voteParams) {
     VoteCell secondBest;
     for (const auto& entry : votes) {
+        if (entry.second.count < voteParams.minInliers) continue;
         if (std::abs(entry.first.first - bestCell.first) <= exclusionRadius &&
             std::abs(entry.first.second - bestCell.second) <= exclusionRadius) {
             continue;
@@ -127,19 +129,33 @@ VoteCell findSecondPeakVotes(const std::map<std::pair<int, int>, VoteCell>& vote
     return secondBest;
 }
 
+// Choisit la cellule de plus fort poids parmi celles atteignant minInliers (sinon repli sur toutes les cellules).
+std::map<std::pair<int, int>, VoteCell>::const_iterator findPrimaryPeakCell(
+    const std::map<std::pair<int, int>, VoteCell>& votes, int minInliers) {
+    auto bestCell = votes.begin();
+    bool hasQualified = bestCell->second.count >= minInliers;
+    for (auto it = votes.begin(); it != votes.end(); ++it) {
+        const bool qualified = it->second.count >= minInliers;
+        if ((qualified != hasQualified) ? qualified : (it->second.weightedVotes > bestCell->second.weightedVotes)) {
+            bestCell = it;
+            hasQualified = qualified;
+        }
+    }
+    return bestCell;
+}
+
 // Extrait le barycentre du plateau autour du mode et mesure le second pic hors rayon d'exclusion.
 VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, const VoteParameters& voteParams) {
-    auto bestCell = votes.begin();
-    for (auto it = votes.begin(); it != votes.end(); ++it) {
-        if (it->second.weightedVotes > bestCell->second.weightedVotes) bestCell = it;
-    }
+    const auto bestCell = findPrimaryPeakCell(votes, voteParams.minInliers);
     const double maxVotes = bestCell->second.weightedVotes;
+    const bool requireMinInliers = bestCell->second.count >= voteParams.minInliers;
     const int plateauSpan = 2 * NEIGHBORHOOD_WINDOW_RADIUS;
     double sumX = 0.0;
     double sumY = 0.0;
     int tieCount = 0;
     for (const auto& entry : votes) {
-        if (entry.second.weightedVotes < maxVotes - VOTE_TIE_TOLERANCE ||
+        if (std::abs(entry.second.weightedVotes - maxVotes) > VOTE_TIE_TOLERANCE ||
+            (requireMinInliers && entry.second.count < voteParams.minInliers) ||
             std::abs(entry.first.first - bestCell->first.first) > plateauSpan ||
             std::abs(entry.first.second - bestCell->first.second) > plateauSpan) continue;
         sumY += static_cast<double>(entry.first.first);
@@ -151,8 +167,8 @@ VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, c
     const std::pair<int, int> centerCell{static_cast<int>(std::llround(meanY)), static_cast<int>(std::llround(meanX))};
     const double rawRadius = std::ceil(PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx / voteParams.cellSizePx);
     const int exclusionRadius = static_cast<int>(std::min(MAX_GRID_COORDINATE, rawRadius)) + plateauSpan;
-    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius);
-    const double ratio = (maxVotes > 0.0 && secondPeak.count >= voteParams.minInliers) ? (secondPeak.weightedVotes / maxVotes) : 0.0;
+    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius, voteParams);
+    const double ratio = (maxVotes > 0.0) ? (secondPeak.weightedVotes / maxVotes) : 0.0;
     return {(meanX + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx,
             (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx, ratio};
 }
@@ -296,17 +312,16 @@ bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     out.transformBToA.release();
     out.inlierMask.clear();
     out.confidence = 0.0;
+    failureReason = "insufficient valid correspondences or inliers";
     if (matches.pointsInA.size() != matches.pointsInB.size()) return false;
-
     const VoteParameters voteParams = readVoteParameters(parameters, matches.downscaleFactor);
     ValidDeltas deltas = extractFiniteDeltas(matches);
     if (deltas.validIndices.size() < static_cast<std::size_t>(voteParams.minMatches)) return false;
-
     const VotePeak peak = computeVoteMode(deltas, voteParams);
     if (voteParams.maxSecondPeakRatio < 1.0 && peak.secondPeakRatio > voteParams.maxSecondPeakRatio) {
+        failureReason = "ambiguous second peak (repetitive pattern)";
         return false;
     }
-
     std::pair<double, double> translation = refineTranslation(deltas, {peak.modeX, peak.modeY}, voteParams.thresholdPx);
     out.inlierMask.assign(matches.pointsInA.size(), 0);
     int inlierCount = markInliers(deltas, translation, voteParams.thresholdPx, out.inlierMask);
@@ -318,6 +333,7 @@ bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     out.transformBToA.at<double>(0, 2) = translation.first;
     out.transformBToA.at<double>(1, 2) = translation.second;
     out.confidence = computePairConfidence(inlierCount, deltas.validIndices.size(), peak.secondPeakRatio);
+    failureReason.clear();
     return true;
 }
 

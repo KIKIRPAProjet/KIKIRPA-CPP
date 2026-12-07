@@ -56,9 +56,10 @@ namespace StepsNs {
 
                 //Si les correspondances sont suffisantes et que le filtrage est réussi, on garde la paire, sinon on l'ajoute aux échecs.
                 if (!hasValidScores || !context.rejector.filterPairMatches(filteredPair, alignment)) {
-                    failures.push_back({{"idA", pair.tileIdA},
-                                        {"idB", pair.tileIdB},
-                                        {"reason", "insufficient valid correspondences or inliers"}});
+                    const std::string reason = hasValidScores && !context.rejector.getFailureReason().empty()
+                                                   ? context.rejector.getFailureReason()
+                                                   : "insufficient valid correspondences or inliers";
+                    failures.push_back({{"idA", pair.tileIdA}, {"idB", pair.tileIdB}, {"reason", reason}});
                     continue;
                 }
                 if (!matchesOverlapEstimate(filteredPair, context)) {

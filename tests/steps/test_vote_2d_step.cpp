@@ -52,6 +52,11 @@ namespace {
     constexpr float EXPECTED_NO_PENALTY_CONFIDENCE = 0.1125f;
     constexpr int SPLIT_CLUSTER_COUNT = 7;
     constexpr float DIAGONAL_NOISE_PX = 1.6f;
+    constexpr float MODERATE_SCORE = 0.40f;
+    constexpr float PERIODIC_SCORE = 0.35f;
+    constexpr float STRONG_OUTLIER_SCORE = 0.70f;
+    constexpr float WEAK_INLIER_SCORE = 0.30f;
+    constexpr float DOMINANT_OUTLIER_SCORE = 0.95f;
 
     struct OverlapSpec {
         int tileIdA = 0;
@@ -269,6 +274,8 @@ namespace {
         StepsNs::Vote2DStepClass strictStep;
         strictStep.setDataStore(store);
         EXPECT_FALSE(strictStep.execute());
+        EXPECT_EQ(strictStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
 
         StepsNs::Vote2DInput relaxedInput;
         relaxedInput.maxSecondPeakRatio = 1.0f;
@@ -439,6 +446,47 @@ namespace {
         StepsNs::Vote2DStepClass zeroStep;
         zeroStep.setDataStore(zeroStore);
         EXPECT_FALSE(zeroStep.execute());
+    }
+
+    // Test 15 : Vérifie que 2 outliers forts (< minInliers) ne masquent pas un vrai second pic périodique (>= minInliers).
+    TEST(Vote2DStep, RejectsSecondPeakMaskedByHighScoreOutliers) {
+        DataNs::PairMatches pair = makePairWithOutliers({0, 1, 4, 0});
+        pair.featureMatches.confidenceScores.assign(4, MODERATE_SCORE);
+        const auto addGroup = [&](int count, cv::Point2f shift, float score) {
+            for (int index = 0; index < count; ++index) {
+                const cv::Point2f pointB(BASE_COORDINATE_X + (static_cast<float>(index) * COORDINATE_STEP), BASE_COORDINATE_Y);
+                pair.featureMatches.pointsInB.push_back(pointB);
+                pair.featureMatches.pointsInA.push_back(pointB + shift);
+                pair.featureMatches.confidenceScores.push_back(score);
+            }
+        };
+        addGroup(3, {PERIODIC_SHIFT_X, TRUE_SHIFT_Y}, PERIODIC_SCORE);
+        addGroup(2, {OUTLIER_SHIFT_X, OUTLIER_SHIFT_Y}, STRONG_OUTLIER_SCORE);
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{pair});
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        EXPECT_FALSE(step.execute());
+        EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
+    }
+
+    // Test 16 : Vérifie qu'un outlier isolé très confiant ne vole pas le pic principal d'un cluster valide (>= minInliers).
+    TEST(Vote2DStep, KeepsValidClusterWhenSingleOutlierHasHigherWeight) {
+        DataNs::PairMatches pair = makePairWithOutliers({0, 1, 3, 1});
+        for (int index = 0; index < 3; ++index) {
+            pair.featureMatches.confidenceScores[static_cast<std::size_t>(index)] = WEAK_INLIER_SCORE;
+        }
+        pair.featureMatches.confidenceScores.back() = DOMINANT_OUTLIER_SCORE;
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{pair});
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto& kept = store.get<std::vector<DataNs::PairMatches>>("matches").at(0);
+        EXPECT_EQ(kept.featureMatches.pointsInA.size(), 3U);
+        EXPECT_NEAR(kept.featureMatches.translationX, TRUE_SHIFT_X, TOLERANCE);
+        EXPECT_NEAR(kept.featureMatches.translationY, TRUE_SHIFT_Y, TOLERANCE);
     }
 
 }

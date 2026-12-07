@@ -8,6 +8,7 @@
 #include "algorithms/rejection/outlier_rejector.h"
 
 #include <nlohmann/json.hpp>
+#include <string>
 
 namespace Vote2DNs {
 
@@ -25,10 +26,12 @@ public:
     bool estimate(const Matches& matches, Alignment& out) override;
     bool filterMatches(Matches& matches, Alignment& out);
     bool filterPairMatches(PairMatches& pairMatches, Alignment& out);
+    const std::string& getFailureReason() const { return failureReason; }
     static Json toEqualizationJson(int tileIdA, int tileIdB, const Alignment& alignment);
 
 private:
     Json parameters = Json::object();
+    std::string failureReason;
 };
 
 using VoteRejector = VoteRejectorClass;
