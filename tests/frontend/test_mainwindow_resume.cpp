@@ -67,7 +67,10 @@ public:
         state.gridRows = 1;
         state.gridColumns = 1;
         state.gridTiles = {{tilePath, false}};
+        const bool wasSwitchingProject = window.switchingProject;
+        window.switchingProject = true;
         grid->setState(state);
+        window.switchingProject = wasSwitchingProject;
         return true;
     }
 
@@ -299,6 +302,7 @@ TEST(MainWindowResumeTest, SuccessfulSavedResultsSetActiveConfigurationKey)
     MainWindow window;
     ASSERT_TRUE(MainWindowPipelineViewCacheTestFixture::configureSingleTileGrid(
         window, directory.path(), tilePath));
+    EXPECT_FALSE(MainWindowPipelineViewCacheTestFixture::resultsAreStale(window));
     auto *runner = window.findChild<PipelineRunnerClass *>();
     ASSERT_NE(runner, nullptr);
     const QString script = MainWindowPipelineViewCacheTestFixture::currentScript(window);
