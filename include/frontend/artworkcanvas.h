@@ -43,6 +43,7 @@ class ArtworkCanvas final : public QWidget
 {
     Q_OBJECT
     friend class UndoRedoTestFixture;
+    friend class ArtworkCanvasCacheTest;
 
 public:
     struct PointPickingState
