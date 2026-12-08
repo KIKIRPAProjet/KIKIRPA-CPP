@@ -1403,6 +1403,10 @@ void MainWindow::setMode(int mode)
             QStringLiteral("tileProvenanceButton"))) {
         provenanceBtn->setVisible(isSeamMode);
     }
+    if (auto *seamLineBtn = workspaceUI->workspace()->findChild<QWidget *>(
+            QStringLiteral("seamLineToggleButton"))) {
+        seamLineBtn->setVisible(isSeamMode);
+    }
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
     // Boutons d'export et de recadrage uniquement en mode Image finale (kModeExport)

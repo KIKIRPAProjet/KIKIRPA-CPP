@@ -799,7 +799,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
     // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
     if (modeValue == kModeSeam) {
-        if (!drawInView([&] { return drawMosaicPreview(p, true); }))
+        if (!drawInView([&] { return drawMosaicPreview(p, seamModeLineVisible); }))
             drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
     }
@@ -826,10 +826,32 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     });
 }
 
+void ArtworkCanvas::setSeamLines(const SeamLines &seams)
+{
+    m_seamLines = seams;
+    m_seamCache.clear();
+    m_seamCache.reserve(seams.lines.size());
+    for (const QPolygonF &line : seams.lines) {
+        if (line.isEmpty()) continue;
+        QPainterPath path;
+        path.addPolygon(line);
+        m_seamCache.append({line.boundingRect(), std::move(path)});
+    }
+    update();
+}
+
 void ArtworkCanvas::setSeamVisible(bool visible)
 {
     if (seamVisible != visible) {
         seamVisible = visible;
+        update();
+    }
+}
+
+void ArtworkCanvas::setSeamModeLineVisible(bool visible)
+{
+    if (seamModeLineVisible != visible) {
+        seamModeLineVisible = visible;
         update();
     }
 }

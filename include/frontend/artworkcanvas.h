@@ -167,7 +167,7 @@ public:
     const QImage &originalMosaicPreview() const { return m_originalMosaicPreview; }
     QRect mosaicDisplayedRect() const;
     // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Ligne de couture et Image finale.
-    void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
+    void setSeamLines(const SeamLines &seams);
     const SeamLines &seamLines() const { return m_seamLines; }
     const QVector<ResultTile> &resultTiles() const { return m_resultTiles; }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
@@ -187,6 +187,8 @@ public:
             update();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
+    void setSeamModeLineVisible(bool visible); // afficher ou masquer la ligne de couture en mode Ligne de couture
+    bool isSeamModeLineVisible() const { return seamModeLineVisible; }
     void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
     bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
@@ -277,6 +279,7 @@ private:
     bool drawAssemblyLayers(QPainter &p);
     // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
+    void drawSeamLines(QPainter &p, const QRectF &imageRect) const;
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
@@ -365,10 +368,17 @@ private:
     QImage m_mosaicPreview;
     QString m_mosaicFilePath;
     QSize m_mosaicFullDimensions;
+    struct CachedSeamPath {
+        QRectF bounds;
+        QPainterPath path;
+    };
+
     SeamLines m_seamLines;
+    QVector<CachedSeamPath> m_seamCache;
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
     bool seamVisible = false;
+    bool seamModeLineVisible = true;
     bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;

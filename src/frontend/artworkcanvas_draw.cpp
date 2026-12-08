@@ -111,17 +111,6 @@ int previewBucket(const QRect &r, qreal screenScale)
     return bucket;
 }
 
-// Coutures en vecteur, mises à l'échelle de l'image affichée.
-void drawSeamLines(QPainter &p, const QRectF &imageRect, const SeamLines &seams)
-{
-    if (seams.isEmpty() || seams.frame.isEmpty()) return;
-    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
-    toScreen.scale(imageRect.width() / seams.frame.width(), imageRect.height() / seams.frame.height());
-    QPainterPath path;
-    for (const QPolygonF &line : seams.lines) path.addPolygon(toScreen.map(line));
-    strokePath(p, path, BOUNDARY_COLOR, BOUNDARY_WIDTH);
-}
-
 // Placement d'une tuile dans la vue : rectangle dessiné et facteur pleine résolution -> écran.
 struct TilePlacement {
     QRectF rect;
@@ -420,7 +409,7 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
     toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
     drawMosaicTiles(p, imageRect, toScreen);
-    if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
+    if (withSeams) drawSeamLines(p, imageRect);
     return true;
 }
 
@@ -478,7 +467,26 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
 
 void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
 {
-    drawSeamLines(p, imageRect, m_seamLines);
+    drawSeamLines(p, imageRect);
+}
+
+// Coutures en vecteur, mises à l'échelle de l'image affichée (chemins et bornes précalculés dans setSeamLines).
+void ArtworkCanvas::drawSeamLines(QPainter &p, const QRectF &imageRect) const
+{
+    if (m_seamCache.isEmpty() || m_seamLines.frame.isEmpty()) return;
+    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
+    toScreen.scale(imageRect.width() / m_seamLines.frame.width(), imageRect.height() / m_seamLines.frame.height());
+    p.save();
+    p.setTransform(toScreen, true);
+    const QRectF visible = p.worldTransform().inverted().mapRect(QRectF(p.viewport()));
+    for (const CachedSeamPath &entry : m_seamCache) {
+        // Test direct sur les bornes : QRectF::intersects() renvoie false si largeur ou hauteur vaut 0 (lignes droites).
+        if (entry.bounds.right() >= visible.left() && entry.bounds.left() <= visible.right() &&
+            entry.bounds.bottom() >= visible.top() && entry.bounds.top() <= visible.bottom()) {
+            strokePath(p, entry.path, BOUNDARY_COLOR, BOUNDARY_WIDTH);
+        }
+    }
+    p.restore();
 }
 
 bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
@@ -508,7 +516,7 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
         p.drawImage(target, layer.image);
     }
     p.restore();
-    if (seamVisible) drawSeamLines(p, frame, m_seamLines);
+    if (seamVisible) drawSeamLines(p, frame);
     return true;
 }
 
