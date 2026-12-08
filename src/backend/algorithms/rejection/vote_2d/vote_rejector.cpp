@@ -113,9 +113,10 @@ void accumulateNeighborhoodVotes(const std::pair<int, int>& centerCell,
 // Recherche le second pic de vote (>= minInliers si le pic principal l'atteint) en dehors du rayon d'exclusion.
 VoteCell findSecondPeakVotes(const std::map<std::pair<int, int>, VoteCell>& votes,
                              const std::pair<int, int>& bestCell,
-                             int exclusionRadius,
                              const VoteParameters& voteParams,
                              bool requireMinInliers) {
+    const double rawRadius = std::ceil(PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx / voteParams.cellSizePx);
+    const int exclusionRadius = static_cast<int>(std::min(MAX_GRID_COORDINATE, rawRadius)) + (2 * NEIGHBORHOOD_WINDOW_RADIUS);
     VoteCell secondBest;
     for (const auto& entry : votes) {
         if (requireMinInliers && entry.second.count < voteParams.minInliers) continue;
@@ -166,9 +167,7 @@ VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, c
     const double meanY = sumY / static_cast<double>(tieCount);
     const double meanX = sumX / static_cast<double>(tieCount);
     const std::pair<int, int> centerCell{static_cast<int>(std::llround(meanY)), static_cast<int>(std::llround(meanX))};
-    const double rawRadius = std::ceil(PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx / voteParams.cellSizePx);
-    const int exclusionRadius = static_cast<int>(std::min(MAX_GRID_COORDINATE, rawRadius)) + plateauSpan;
-    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius, voteParams, requireMinInliers);
+    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, voteParams, requireMinInliers);
     const double ratio = (maxVotes > 0.0) ? (secondPeak.weightedVotes / maxVotes) : 0.0;
     return {(meanX + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx,
             (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx, ratio};
