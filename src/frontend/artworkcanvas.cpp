@@ -104,8 +104,12 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
+    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
+    // l'aperçu tout juste lu.
     if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
-        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
+        || m_imageCache.contains(cacheKey) || !m_pendingPreviewKey.isEmpty()
+        || !m_pendingViewportKey.isEmpty() || m_previewWatcher->isRunning()
         || m_viewportWatcher->isRunning()) {
         return;
     }
@@ -120,7 +124,8 @@ void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, 
                                    qreal zoom, const QString &cacheKey)
 {
     if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
-        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
+        || m_imageCache.contains(cacheKey) || !m_pendingViewportKey.isEmpty()
+        || !m_pendingPreviewKey.isEmpty() || m_viewportWatcher->isRunning()
         || m_previewWatcher->isRunning()) {
         return;
     }

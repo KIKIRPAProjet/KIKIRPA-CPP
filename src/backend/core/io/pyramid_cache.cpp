@@ -323,6 +323,30 @@ namespace IONs {
             return removedCount;
         }
 
+        // Préparation sous verrou : réutilise un cache valide ou crée la pyramide.
+        bool preparePyramidCacheLocked(const fs::path& sourcePath, const fs::path& cacheDirectory,
+                                       PyramidCacheEntry& entry, std::string& errorMessage) {
+            try {
+                std::error_code errorCode;
+                fs::create_directories(cacheDirectory, errorCode);
+                if (errorCode) {
+                    errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
+                    return false;
+                }
+                if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
+                    readPyramidShape(sourcePath, entry, errorMessage)) {
+                    touchProvenance(entry.pyramidPath);
+                    entry.reused = true;
+                    return true;
+                }
+                errorMessage.clear();   // cache illisible : on le refait
+                return createPyramid(sourcePath, entry, errorMessage);
+            } catch (const std::exception& exception) {
+                errorMessage = exception.what();
+                return false;
+            }
+        }
+
     }
 
     fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
@@ -355,33 +379,25 @@ namespace IONs {
         }
     }
 
-    bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
+    bool preparePyramidCache(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
                              std::string& errorMessage) {
         entry = {};
-        entry.pyramidPath = pyramidCachePath(cacheDirectory, sourcePath);
+        entry.pyramidPath = pyramidCachePath(request.cacheDirectory, request.sourcePath);
         errorMessage.clear();
         // Verrou pris avant le contrôle de validité : si un autre thread termine justement la pyramide de la
-        // même image, cet appel attend sa publication puis la réutilise sans relire la source.
+        // même image, cet appel attend sa publication puis la réutilise sans relire la source. L'annulation est
+        // revérifiée après la prise du verrou pour qu'une tâche annulée en attente ne lance aucun décodage.
         const std::lock_guard<std::mutex> lock(pyramidPreparationMutex());
-        try {
-            std::error_code errorCode;
-            fs::create_directories(cacheDirectory, errorCode);
-            if (errorCode) {
-                errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
-                return false;
-            }
-            if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
-                readPyramidShape(sourcePath, entry, errorMessage)) {
-                touchProvenance(entry.pyramidPath);
-                entry.reused = true;
-                return true;
-            }
-            errorMessage.clear();   // cache illisible : on le refait
-            return createPyramid(sourcePath, entry, errorMessage);
-        } catch (const std::exception& exception) {
-            errorMessage = exception.what();
+        if (request.isCanceled && request.isCanceled()) {
+            errorMessage = "pyramid preparation canceled";
             return false;
         }
+        return preparePyramidCacheLocked(request.sourcePath, request.cacheDirectory, entry, errorMessage);
+    }
+
+    bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
+                             std::string& errorMessage) {
+        return preparePyramidCache(PyramidPreparationRequest{sourcePath, cacheDirectory, {}}, entry, errorMessage);
     }
 
     std::size_t removeOrphanPyramids(const fs::path& cacheDirectory) {

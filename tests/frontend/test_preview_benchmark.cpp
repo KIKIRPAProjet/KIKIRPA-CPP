@@ -17,6 +17,7 @@
 #include <QMouseEvent>
 #include <QPointingDevice>
 #include <QScrollBar>
+#include <QThread>
 
 #include <chrono>
 #include <filesystem>
@@ -343,6 +344,7 @@ protected:
         while (cachedImageCount(canvas) < expected && timer.elapsed() < 10000) {
             canvas.grab();
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            QThread::msleep(1);
         }
         return cachedImageCount(canvas) >= expected;
     }
