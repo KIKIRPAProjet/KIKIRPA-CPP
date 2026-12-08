@@ -152,7 +152,7 @@ using VoteRejector = VoteRejectorClass;
 | Fichier | Rôle général |
 |---|---|
 | [`include/backend/algorithms/rejection/outlier_rejector.h`](../../../../include/backend/algorithms/rejection/outlier_rejector.h) | Définit l'interface abstraite `RejectionNs::OutlierRejectorClass` (`estimate(matches, out)`) commune aux méthodes de rejet des aberrants. |
-| [`include/backend/algorithms/rejection/vote_2d/vote_rejector.h`](../../../../include/backend/algorithms/rejection/vote_2d/vote_rejector.h) | Déclare la classe `VoteRejectorClass` (dans `stitching::rejection` et exposée sous `RejectionNs::VoteRejectorClass`), ses constructeurs et ses méthodes publiques (`estimate`, `filterMatches`, `filterPairMatches`, `toEqualizationJson`). |
+| [`include/backend/algorithms/rejection/vote_2d/vote_rejector.h`](../../../../include/backend/algorithms/rejection/vote_2d/vote_rejector.h) | Déclare la classe `VoteRejectorClass` (dans `Vote2DNs` et exposée sous `RejectionNs::VoteRejectorClass`), ses constructeurs et ses méthodes publiques (`estimate`, `filterMatches`, `filterPairMatches`, `toEqualizationJson`). |
 | [`src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp`](../../../../src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp) | Contient toute l'implémentation du calcul de Vote 2D et du filtrage des correspondances. |
 
 #### Détail des fonctions dans `src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp` :

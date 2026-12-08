@@ -16,13 +16,11 @@ namespace StepsNs {
         static constexpr int DEFAULT_MIN_MATCHES = 3;
         static constexpr int DEFAULT_MIN_INLIERS = 3;
         static constexpr float DEFAULT_MAX_SECOND_PEAK_RATIO = 0.5f;
-        static constexpr float DEFAULT_OVERLAP_MARGIN = 0.0f;
         float seuil = DEFAULT_SEUIL;            // seuil de tolérance de distance euclidienne (px) pour qualifier un point d'inlier
         float cellSize = DEFAULT_CASE;          // taille des cellules de la grille de vote (px), paramètre JSON "case" (discrétisation des valeurs de translation)
         int minMatches = DEFAULT_MIN_MATCHES;   // nombre minimal de correspondances fournis en amont pour tenter l'estimation
         int minInliers = DEFAULT_MIN_INLIERS;   // nombre minimal d'inliers requis pour valider une paire de tuile
         float maxSecondPeakRatio = DEFAULT_MAX_SECOND_PEAK_RATIO; // rejet si votes2 / votes1 dépasse ce ratio (1.0 = désactivé)
-        float overlapMargin = DEFAULT_OVERLAP_MARGIN;             // écart maximal toléré par rapport à overlap-estimation en px (0 = désactivé)
     };
 
     // Sortie du step : la clé, les PairMatches filtrés et leur types.

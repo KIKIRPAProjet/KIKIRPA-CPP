@@ -110,14 +110,15 @@ void accumulateNeighborhoodVotes(const std::pair<int, int>& centerCell,
     }
 }
 
-// Recherche le second pic de vote (>= minInliers) en dehors du rayon d'exclusion autour du mode principal.
+// Recherche le second pic de vote (>= minInliers si le pic principal l'atteint) en dehors du rayon d'exclusion.
 VoteCell findSecondPeakVotes(const std::map<std::pair<int, int>, VoteCell>& votes,
                              const std::pair<int, int>& bestCell,
                              int exclusionRadius,
-                             const VoteParameters& voteParams) {
+                             const VoteParameters& voteParams,
+                             bool requireMinInliers) {
     VoteCell secondBest;
     for (const auto& entry : votes) {
-        if (entry.second.count < voteParams.minInliers) continue;
+        if (requireMinInliers && entry.second.count < voteParams.minInliers) continue;
         if (std::abs(entry.first.first - bestCell.first) <= exclusionRadius &&
             std::abs(entry.first.second - bestCell.second) <= exclusionRadius) {
             continue;
@@ -167,7 +168,7 @@ VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, c
     const std::pair<int, int> centerCell{static_cast<int>(std::llround(meanY)), static_cast<int>(std::llround(meanX))};
     const double rawRadius = std::ceil(PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx / voteParams.cellSizePx);
     const int exclusionRadius = static_cast<int>(std::min(MAX_GRID_COORDINATE, rawRadius)) + plateauSpan;
-    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius, voteParams);
+    const VoteCell secondPeak = findSecondPeakVotes(votes, centerCell, exclusionRadius, voteParams, requireMinInliers);
     const double ratio = (maxVotes > 0.0) ? (secondPeak.weightedVotes / maxVotes) : 0.0;
     return {(meanX + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx,
             (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx, ratio};
@@ -204,13 +205,13 @@ VoteParameters readVoteParameters(const Json& params, float downscaleFactor) {
     return voteParams;
 }
 
-double computePairConfidence(int inlierCount, std::size_t validCount, double secondPeakRatio) {
-    if (validCount == 0 || inlierCount <= 0) {
+double computePairConfidence(int inlierCount, const ValidDeltas& deltas, const VotePeak& peak) {
+    if (deltas.validIndices.empty() || inlierCount <= 0) {
         return 0.0;
     }
     double countFactor = std::min(1.0, static_cast<double>(inlierCount) / CONFIDENCE_INLIER_SATURATION);
-    double inlierRatio = static_cast<double>(inlierCount) / static_cast<double>(validCount);
-    double peakMargin = std::clamp(1.0 - secondPeakRatio, 0.0, 1.0);
+    double inlierRatio = static_cast<double>(inlierCount) / static_cast<double>(deltas.validIndices.size());
+    double peakMargin = std::clamp(1.0 - peak.secondPeakRatio, 0.0, 1.0);
     return countFactor * inlierRatio * peakMargin;
 }
 
@@ -332,7 +333,7 @@ bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     out.transformBToA = cv::Mat::eye(HOMOGRAPHY_MATRIX_SIZE, HOMOGRAPHY_MATRIX_SIZE, CV_64F);
     out.transformBToA.at<double>(0, 2) = translation.first;
     out.transformBToA.at<double>(1, 2) = translation.second;
-    out.confidence = computePairConfidence(inlierCount, deltas.validIndices.size(), peak.secondPeakRatio);
+    out.confidence = computePairConfidence(inlierCount, deltas, peak);
     failureReason.clear();
     return true;
 }

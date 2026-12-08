@@ -209,7 +209,7 @@ resources/           ressources embarquées dans stitching : logo PNG (Qt), ICO 
 | `algorithms/stitching/lightglue/` | `LightGlueNs` 🆕 |
 | `algorithms/stitching/positioning/` | `PositioningNs` 🆕 |
 | `algorithms/rejection/` (interface `outlier_rejector.h`) | `RejectionNs` 🆕 |
-| `algorithms/rejection/vote_2d/` | `stitching::rejection` (ancien nom gardé, `NOLINT`), avec des alias dans `RejectionNs` |
+| `algorithms/rejection/vote_2d/` | `Vote2DNs`, avec des alias dans `RejectionNs` |
 | `algorithms/brightness_equalization/` | `BrightnessEqualizationNs` 🆕 |
 | `algorithms/seamline/dynamic_programming_dijkstra/` | `DynamicProgrammingDijkstraNs` 🆕 (ancien `seamlib`) |
 | `algorithms/seamline/graph_cut/` | `GraphCutNs` 🆕 (ancien `Seamline`) |
@@ -322,7 +322,7 @@ Chaque step a deux modes :
 | Fichier | Rôle |
 |---|---|
 | [outlier_rejector.h](../include/backend/algorithms/rejection/outlier_rejector.h) | **Interface** `RejectionNs::OutlierRejectorClass` : `estimate(matches, alignment)`. |
-| [vote_rejector](../src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp) | `VoteRejectorClass` (namespace `stitching::rejection`, alias `RejectionNs::VoteRejectorClass`) : vote de Hough 2D + médiane itérative, translation pure. `filterMatches` / `filterPairMatches` retirent les aberrants. Appelé par le step `vote-2d`. Doc : [Vote2D.md](algorithms/rejection/vote_2d/Vote2D.md). |
+| [vote_rejector](../src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp) | `VoteRejectorClass` (namespace `Vote2DNs`, alias `RejectionNs::VoteRejectorClass`) : vote de Hough 2D + médiane itérative, translation pure. `filterMatches` / `filterPairMatches` retirent les aberrants. Appelé par le step `vote-2d`. Doc : [Vote2D.md](algorithms/rejection/vote_2d/Vote2D.md). |
 
 RANSAC (`algorithms/rejection/ransac/`) a été **supprimé** par #63 : le vote 2D est la seule méthode de rejet.
 

@@ -43,8 +43,6 @@ namespace {
     constexpr int PERIODIC_MODE_COUNT = 8;
     constexpr float PERIODIC_SHIFT_X = 150.0f;
     constexpr float LIGHTGLUE_DOWNSCALE = 2.5f;
-    constexpr float OVERLAP_TEST_MARGIN = 20.0f;
-    constexpr float LARGE_DIVERGENCE_PX = 100.0f;
     constexpr float HALF_CONFIDENCE = 0.5f;
     constexpr float INVALID_HIGH_RATIO = 1.5f;
     constexpr float CLUSTER_LEFT_DX = 0.9f;
@@ -57,12 +55,6 @@ namespace {
     constexpr float STRONG_OUTLIER_SCORE = 0.70f;
     constexpr float WEAK_INLIER_SCORE = 0.30f;
     constexpr float DOMINANT_OUTLIER_SCORE = 0.95f;
-
-    struct OverlapSpec {
-        int tileIdA = 0;
-        int tileIdB = 1;
-        double estimateX = 0.0;
-    };
 
     struct TestDirectory {
         std::filesystem::path path;
@@ -313,38 +305,7 @@ namespace {
         EXPECT_EQ(kept[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(INLIER_COUNT));
     }
 
-    // Test 10 : Vérifie le rejet des paires trop éloignées de overlap-estimation lorsque overlapMargin est activé.
-    TEST(Vote2DStep, RejectsPairsDivergingFromOverlapEstimationWhenMarginEnabled) {
-        const auto makeEstimate = [](const OverlapSpec& spec) {
-            DataNs::PairOverlapEstimate entry;
-            entry.tileIdA = spec.tileIdA;
-            entry.tileIdB = spec.tileIdB;
-            entry.estimate.translationBInA = {spec.estimateX, TRUE_SHIFT_Y};
-            return entry;
-        };
-        DataNs::OverlapEstimates estimates{
-            makeEstimate({0, 1, TRUE_SHIFT_X}),
-            makeEstimate({1, 2, TRUE_SHIFT_X + LARGE_DIVERGENCE_PX})};
-
-        StepNs::DataStoreClass store;
-        store.replace("overlapEstimates", estimates);
-        store.replace("matches", std::vector<DataNs::PairMatches>{
-                                     makePairWithOutliers({0, 1, INLIER_COUNT, 0}),
-                                     makePairWithOutliers({1, 2, INLIER_COUNT, 0})});
-        StepsNs::Vote2DInput input;
-        input.overlapMargin = OVERLAP_TEST_MARGIN;
-        StepsNs::Vote2DStepClass step(input);
-        step.setDataStore(store);
-
-        ASSERT_TRUE(step.execute()) << step.getResult().dump();
-        const auto& kept = store.get<std::vector<DataNs::PairMatches>>("matches");
-        ASSERT_EQ(kept.size(), 1U);
-        EXPECT_EQ(kept[0].tileIdA, 0);
-        EXPECT_EQ(kept[0].tileIdB, 1);
-        EXPECT_EQ(step.getResult().at("failures").size(), 1U);
-    }
-
-    // Test 11 : Vérifie la persistance checkpoint de confidence et downscaleFactor.
+    // Test 10 : Vérifie la persistance checkpoint de confidence et downscaleFactor.
     TEST(Vote2DStep, RestoresConfidenceAndDownscaleFactorFromCheckpoint) {
         TestDirectory directory;
         DataNs::PairMatches pair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
@@ -401,8 +362,8 @@ namespace {
         EXPECT_NEAR(singleKept.confidence, EXPECTED_NO_PENALTY_CONFIDENCE, TOLERANCE);
     }
 
-    // Test 13 : Vérifie le rejet des paramètres maxSecondPeakRatio et overlapMargin hors bornes.
-    TEST(Vote2DStep, RejectsInvalidSecondPeakRatioAndOverlapMargin) {
+    // Test 12 : Vérifie le rejet du paramètre maxSecondPeakRatio hors bornes.
+    TEST(Vote2DStep, RejectsInvalidSecondPeakRatio) {
         StepNs::DataStoreClass store;
         store.replace("matches", twoPairs());
 
@@ -417,12 +378,6 @@ namespace {
         StepsNs::Vote2DStepClass highRatioStep(highRatio);
         highRatioStep.setDataStore(store);
         EXPECT_FALSE(highRatioStep.execute());
-
-        StepsNs::Vote2DInput negativeMargin;
-        negativeMargin.overlapMargin = INVALID_NEGATIVE;
-        StepsNs::Vote2DStepClass negativeMarginStep(negativeMargin);
-        negativeMarginStep.setDataStore(store);
-        EXPECT_FALSE(negativeMarginStep.execute());
     }
 
     // Test 14 : Vérifie qu'un cluster étalé à cheval sur deux cellules n'est pas rejeté et qu'une paire 100% score nul échoue.
