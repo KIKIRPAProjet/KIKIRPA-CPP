@@ -26,6 +26,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <mutex>
 #include <string>
 #include <system_error>
 
@@ -34,6 +35,14 @@ namespace IONs {
     namespace fs = std::filesystem;
 
     namespace {
+
+        // Une seule préparation de pyramide à la fois dans le processus : évite deux décodages pleine résolution
+        // simultanés en mémoire (ex. tâche de fond de l'interface en train de finir son image quand l'import du
+        // pipeline démarre, ou deux tâches de fond qui se chevauchent).
+        std::mutex& pyramidPreparationMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
 
         // Version du format du fichier produit, écrite dans la provenance et comparée à la relecture. À incrémenter
         // dès qu'un cache écrit par une version antérieure ne peut plus être relu tel quel.
@@ -351,6 +360,9 @@ namespace IONs {
         entry = {};
         entry.pyramidPath = pyramidCachePath(cacheDirectory, sourcePath);
         errorMessage.clear();
+        // Verrou pris avant le contrôle de validité : si un autre thread termine justement la pyramide de la
+        // même image, cet appel attend sa publication puis la réutilise sans relire la source.
+        const std::lock_guard<std::mutex> lock(pyramidPreparationMutex());
         try {
             std::error_code errorCode;
             fs::create_directories(cacheDirectory, errorCode);

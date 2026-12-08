@@ -174,6 +174,59 @@ TEST(ProjectCacheTest, ACanceledPyramidTaskIsWatchedUntilItReallyEnds) {
     pool->setMaxThreadCount(previousMaximum);
 }
 
+// Annuler une tâche encore en file dans le pool l'empêche de décoder la moindre image et reste idempotent.
+TEST(ProjectCacheTest, CancelBackgroundPyramidGenerationStopsQueuedTaskBeforeDecoding) {
+    QThreadPool* pool = QThreadPool::globalInstance();
+    const int previousMaximum = pool->maxThreadCount();
+    pool->setMaxThreadCount(1);
+    QSemaphore release;
+    QFuture<void> blocker = QtConcurrent::run([&release] { release.acquire(); });
+
+    const TestDirectory work("cancel_queued");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tile = writeTile(photos, "tuile_1_1.tif");
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    ProjectGrid grid;
+    int generationChanges = 0;
+    QStringList warningLogs;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::logRequested, &grid,
+                     [&warningLogs](const QString& message, const QString& level) {
+                         if (level == QStringLiteral("warning")) warningLogs.append(message);
+                     });
+
+    grid.createNewProject(toQString(photos), {toQString(tile)});
+    ASSERT_EQ(generationChanges, 1);
+    ASSERT_TRUE(grid.isGeneratingPyramids());
+
+    grid.cancelBackgroundPyramidGeneration();
+    grid.cancelBackgroundPyramidGeneration();   // idempotent (ex. runScheduled puis runStarted)
+
+    release.release();
+    blocker.waitForFinished();
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+    pool->setMaxThreadCount(previousMaximum);
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(IONs::pyramidCacheDirectory(cache), tile)));
+    ASSERT_EQ(warningLogs.size(), 1);
+    EXPECT_TRUE(warningLogs.first().startsWith(QStringLiteral("Préparation des vignettes interrompue (0/1)")));
+}
+
 // À l'ouverture d'un projet avec une grille sauvegardée, lancer startBackgroundPyramidGeneration() après setState()
 // prépare les pyramides manquantes et émet les progrès de 0 % à 100 %.
 TEST(ProjectCacheTest, SavedGridStateTriggersVisiblePyramidProgress) {

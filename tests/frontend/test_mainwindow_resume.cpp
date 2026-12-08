@@ -1,14 +1,31 @@
+#include "frontendutils.h"
 #include "mainwindow.h"
 #include "pipeline_runner.h"
+#include "projectgrid.h"
+
+#include "core/io/pyramid_cache.h"
+#include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include <QApplication>
+#include <QDeadlineTimer>
 #include <QEventLoop>
+#include <QFuture>
 #include <QMetaObject>
 #include <QProgressBar>
+#include <QSemaphore>
+#include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <QWidget>
+#include <QtConcurrent/QtConcurrentRun>
+
+#include <chrono>
+#include <filesystem>
+#include <system_error>
 
 TEST(MainWindowResumeTest, SavedResumeWaitsForGridValidation)
 {
@@ -72,6 +89,64 @@ TEST(MainWindowResumeTest, SavedResultsProgressDoesNotOverwritePyramidProgress)
     emit runner->progressAdvanced(0);
 
     EXPECT_EQ(progressBar->value(), PYRAMIDS_READY);
+}
+
+// L'ordonnancement d'un calcul (runScheduled, synchrone avant le démarrage du thread worker) annule aussitôt la
+// préparation de pyramides en tâche de fond, sans attendre le signal en file runStarted.
+TEST(MainWindowResumeTest, RunScheduledCancelsQueuedBackgroundPyramidGeneration)
+{
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    const fs::path work = fs::temp_directory_path() / ("mainwindow-pyramid-cancel-" + std::to_string(stamp));
+    const fs::path photos = work / "photos";
+    const fs::path cache = work / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tile = photos / "tuile.tif";
+    ASSERT_TRUE(IONs::writeImage(tile, cv::Mat(32, 32, CV_8UC3, cv::Scalar::all(128.0))));
+
+    const fs::path previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(cache);
+
+    QThreadPool *pool = QThreadPool::globalInstance();
+    const int previousMaximum = pool->maxThreadCount();
+    pool->setMaxThreadCount(1);
+    QSemaphore release;
+    QFuture<void> blocker = QtConcurrent::run([&release] { release.acquire(); });
+
+    MainWindow window;
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+
+    int generationChanges = 0;
+    QObject::connect(grid, &ProjectGrid::pyramidGenerationChanged, &window,
+                     [&generationChanges] { ++generationChanges; });
+
+    grid->createNewProject(QString::fromStdString(IONs::pathToUtf8(photos)),
+                           {QString::fromStdString(IONs::pathToUtf8(tile))});
+    ASSERT_EQ(generationChanges, 1);
+    ASSERT_TRUE(grid->isGeneratingPyramids());
+
+    emit runner->runScheduled();
+
+    release.release();
+    blocker.waitForFinished();
+    QDeadlineTimer deadline(10000);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+    pool->setMaxThreadCount(previousMaximum);
+
+    EXPECT_FALSE(grid->isGeneratingPyramids());
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(IONs::pyramidCacheDirectory(cache), tile)));
+
+    std::error_code removeError;
+    fs::remove_all(work, removeError);
 }
 
 int main(int argc, char **argv)

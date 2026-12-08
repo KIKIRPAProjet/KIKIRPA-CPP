@@ -57,7 +57,9 @@ namespace IONs {
     // Réutilise la pyramide de `sourcePath` si elle est valide (sans lire la source), sinon lit la source et la
     // (re)crée, puis écrit sa provenance. Le TIFF est publié d'un coup (fichier temporaire puis renommage) et la
     // provenance est retirée avant, puis écrite après : un lecteur ne voit jamais une pyramide neuve avec une
-    // ancienne provenance. Crée `cacheDirectory` si besoin. Renvoie false avec la cause dans errorMessage.
+    // ancienne provenance. Les appels concurrents sont sérialisés dans le processus : une seule image pleine
+    // résolution est décodée à la fois, et un second appel sur la même source réutilise le cache tout juste publié.
+    // Crée `cacheDirectory` si besoin. Renvoie false avec la cause dans errorMessage.
     bool preparePyramidCache(const std::filesystem::path& sourcePath, const std::filesystem::path& cacheDirectory,
                              PyramidCacheEntry& entry, std::string& errorMessage);
 

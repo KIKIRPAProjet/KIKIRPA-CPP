@@ -657,7 +657,8 @@ bool ProjectGrid::isGeneratingPyramids() const
 
 void ProjectGrid::cancelBackgroundPyramidGeneration()
 {
-    if (!pyramidWatcher.isRunning())
+    // isFinished plutôt que isRunning : annule aussi une tâche encore en file dans le pool avant qu'elle ne décode.
+    if (!pyramidTaskStarted || pyramidWatcher.future().isFinished() || pyramidWatcher.isCanceled())
         return;
     pyramidCancelRequested = true;
     pyramidWatcher.cancel();
