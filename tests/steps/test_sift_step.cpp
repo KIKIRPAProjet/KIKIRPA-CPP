@@ -1,5 +1,6 @@
 #include "core/data/algorithm_types.h"
 #include "core/step/data_store.h"
+#include "steps/overlap_estimation_step.h"
 #include "steps/sift_step.h"
 #include "core/pipeline/pipeline_builder.h"
 #include <cstddef>
@@ -298,4 +299,50 @@ TEST(SiftStepTest, JsonRegistryAndRoundTrip) {
     EXPECT_NE(dynamic_cast<StepsNs::SiftStepClass*>(pipeline.getSteps()[1].get()), nullptr);
     EXPECT_EQ(pipeline.getSteps()[1]->getConfigJson()["parameters"].size(), PARAMETER_COUNT);
     EXPECT_EQ(PipelineNs::buildPipeline(pipeline.exportConfig()).exportConfig(), pipeline.exportConfig());
+}
+
+namespace {
+
+void expectIdenticalPairs(const std::vector<DataNs::PairMatches>& expected,
+                          const std::vector<DataNs::PairMatches>& actual) {
+    ASSERT_EQ(expected.size(), 4U);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        EXPECT_EQ(actual[index].tileIdA, expected[index].tileIdA);
+        EXPECT_EQ(actual[index].tileIdB, expected[index].tileIdB);
+        EXPECT_FLOAT_EQ(actual[index].featureMatches.translationX, expected[index].featureMatches.translationX);
+        EXPECT_FLOAT_EQ(actual[index].featureMatches.translationY, expected[index].featureMatches.translationY);
+        EXPECT_EQ(actual[index].featureMatches.pointsInA, expected[index].featureMatches.pointsInA);
+        EXPECT_EQ(actual[index].featureMatches.pointsInB, expected[index].featureMatches.pointsInB);
+    }
+}
+
+}   // namespace
+
+TEST(SiftStepTest, RegionReadingWithOverlapEstimatesGivesIdenticalTranslations) {
+    Directory dir;
+    const auto source = texture(CV_16U, true);
+    for (int row = 0; row < 2; ++row)
+        for (int col = 0; col < 2; ++col) saveTile(dir, source, {col, row}, row * 2 + col);
+
+    StepsNs::ImportInput importInput;
+    importInput.path = dir.path.string();
+    importInput.cacheDirectory = (dir.path / "cache").string();
+
+    PipelineNs::PipelineClass withoutEstimate;
+    withoutEstimate.addStep(std::make_unique<StepsNs::ImportStepClass>(importInput));
+    withoutEstimate.addStep(std::make_unique<StepsNs::SiftStepClass>(parameters()));
+    ASSERT_TRUE(withoutEstimate.run());
+
+    StepsNs::OverlapEstimationInput overlapInput;
+    overlapInput.overlap = TEST_OVERLAP;
+    PipelineNs::PipelineClass withEstimate;
+    withEstimate.addStep(std::make_unique<StepsNs::ImportStepClass>(importInput));
+    withEstimate.addStep(std::make_unique<StepsNs::OverlapEstimationStepClass>(overlapInput));
+    withEstimate.addStep(std::make_unique<StepsNs::SiftStepClass>(parameters()));
+    ASSERT_TRUE(withEstimate.run());
+
+    expectIdenticalPairs(withoutEstimate.getDataStore().get<std::vector<DataNs::PairMatches>>("matches"),
+                         withEstimate.getDataStore().get<std::vector<DataNs::PairMatches>>("matches"));
+    EXPECT_EQ(withEstimate.getSteps()[2]->getResult().at("removedMatches"), 0U);
 }
