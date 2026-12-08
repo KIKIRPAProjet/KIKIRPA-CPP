@@ -835,7 +835,7 @@ void ArtworkCanvas::setSeamLines(const SeamLines &seams)
         if (line.isEmpty()) continue;
         QPainterPath path;
         path.addPolygon(line);
-        m_seamCache.append({line.boundingRect(), std::move(path)});
+        m_seamCache.append({line.boundingRect(), path});
     }
     update();
 }
