@@ -158,6 +158,7 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
         bool configurationChanged = false;
         QStringList differences;
         summary.backendScript = latestScript(projectData, configurationChanged, differences);
+        summary.configurationChanged = configurationChanged;
         const auto pipeline = PipelineNs::buildPipeline(summary.backendScript);
         inspectSteps(pipeline, summary);
         if (configurationChanged)

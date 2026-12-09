@@ -63,10 +63,10 @@ namespace GraphCutNs {
     // Résultat de la vérification du pavage
     struct SeamCheck {
         bool isExactTiling = false;      // les polygones redessinés couvrent exactement les tuiles sans chevauchement
-        long differentPixelCount = 0;
-        long overlapPixelCount = 0;    // pixels dessinés par deux territoires (doit valoir 0)
-        long gapPixelCount = 0;        // pixels couverts par une tuile mais attribués à aucune (doit valoir 0)
-        long fallbackPixelCount = 0;   // pixels réattribués à une tuile voisine (arrondis de la grille réduite)
+        std::int64_t differentPixelCount = 0;
+        std::int64_t overlapPixelCount = 0;    // pixels dessinés par deux territoires (doit valoir 0)
+        std::int64_t gapPixelCount = 0;        // pixels couverts par une tuile mais attribués à aucune (doit valoir 0)
+        std::int64_t fallbackPixelCount = 0;   // pixels réattribués à une tuile voisine (arrondis de la grille réduite)
         int polygonCount = 0;
         int holeCount = 0;
         long vertexCount = 0;
@@ -120,7 +120,7 @@ namespace GraphCutNs {
 
         private:
             TileSourceOptions sourceOptions;
-            long fallbackPixelCount = 0;   // renseigné par computeSeamline
+            std::int64_t fallbackPixelCount = 0;   // renseigné par computeSeamline
             std::string errorMessage;
 
     };

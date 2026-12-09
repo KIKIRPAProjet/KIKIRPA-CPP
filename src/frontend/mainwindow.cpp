@@ -269,6 +269,9 @@ void MainWindow::setupProjectGridConnections()
             pipelineChoicesChangedDuringRun = true;
             resultsNeedRecalculation = true;
             pendingResumeScriptJson.clear();
+            // Un calcul en pause sur un point de contrôle validé ne doit pas reprendre avec son ancien script :
+            // la continuation repart alors de la configuration actuelle (requestRun).
+            continuingFromValidatedCheckpoint = false;
             savedLoad.resume = false;
             refreshManualCorrectionState();
             return;
@@ -433,6 +436,12 @@ void MainWindow::setupPipelineConnections()
         if (mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile())
             return;
         hasFinalMosaic = true;
+        // Le premier gestionnaire de runSucceeded a tourné avant que la mosaïque soit connue : on termine ici sa
+        // comptabilité, sans effacer une modification faite pendant le calcul.
+        if (!pipelineChoicesChangedDuringRun) {
+            resultsNeedRecalculation = false;
+            refreshManualCorrectionState();
+        }
         if (auto *top = workspaceUI->topToolbars())
             top->setExportVisible(true);
         refreshResultNavigation();
@@ -1270,9 +1279,13 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
-    appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
+    // Résultats produits avec une autre configuration : on les affiche (historique), mais ils sont à recalculer et
+    // les corrections manuelles actuelles ne sont pas réputées appliquées, même si toutes ont été retirées.
+    appliedManualCorrections = summary.configurationChanged
+        ? std::vector<FrontendNs::ManualCorrection>{}
+        : projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
-    resultsNeedRecalculation = false;
+    resultsNeedRecalculation = summary.configurationChanged;
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
@@ -2247,6 +2260,7 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.mosaicFilePath = mosaicFilePath;
     snapshot.pipelineResultsStale = pipelineResultsStale;
     snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
+    snapshot.hasFinalMosaic = hasFinalMosaic;
     snapshot.appliedManualCorrections = appliedManualCorrections;
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         snapshot.seams = canvasView->seamLines();
@@ -2273,7 +2287,7 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     appliedManualCorrections = results.appliedManualCorrections;
     hasResultTiles = !results.resultTiles.isEmpty();
     hasSeamResults = !results.seams.isEmpty();
-    hasFinalMosaic = !results.originalMosaicPreview.isNull();
+    hasFinalMosaic = results.hasFinalMosaic;
     pendingResumeScriptJson.clear();
     savedLoad.resume = false;
     continuingFromValidatedCheckpoint = false;

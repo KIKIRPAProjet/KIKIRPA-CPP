@@ -39,6 +39,7 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -315,12 +316,6 @@ namespace GraphCutNs {
                 fillUnclaimedInTileRoi(smallLabelMap, reducedRects[tileIndex], tileIndex, reducedRects, cv::Point(0, 0));
         }
 
-        double computeGridScale(const cv::UMat& firstMask, const cv::Size& firstTileSize) {
-            const cv::Size maskSize = firstMask.size();
-            return static_cast<double>(std::max(maskSize.width, maskSize.height)) /
-                   static_cast<double>(std::max(firstTileSize.width, firstTileSize.height));
-        }
-
         // Convertit une carte CV_8U éventuelle (255 = NO_TILE) en CV_16U sans toucher au reste.
         cv::Mat ensureLabelMap16U(const cv::Mat& labelMap) {
             if (labelMap.empty() || labelMap.type() == CV_16U)
@@ -372,7 +367,7 @@ namespace GraphCutNs {
                                          const cv::Rect& blockRect,
                                          double scale,
                                          cv::Mat& blockOwners,
-                                         long& fallbackCount) {
+                                         std::int64_t& fallbackCount) {
             blockOwners.create(blockRect.size(), CV_16U);
             for (int y = 0; y < blockRect.height; ++y) {
                 const int fullY = blockRect.y + y;
@@ -826,10 +821,58 @@ namespace GraphCutNs {
             }
         }
 
+        // Index spatial en grille uniforme : chaque rectangle est inscrit dans les cases qu'il touche, de sorte
+        // qu'un voisin possible se trouve en lisant ces seules cases au lieu de tester toutes les tuiles.
+        class RectGridIndex {
+            public:
+                explicit RectGridIndex(const std::vector<cv::Rect>& rects) : rects(rects) {
+                    int maxSide = 1;
+                    for (const cv::Rect& r : rects) maxSide = std::max({maxSide, r.width, r.height});
+                    cellSize = maxSide;
+                    for (std::size_t i = 0; i < rects.size(); ++i) {
+                        if (rects[i].empty()) continue;
+                        forEachCell(rects[i], [&](long long key) { cells[key].push_back(i); });
+                    }
+                }
+
+                // Appelle `visit(j)` pour chaque rectangle non vide qui coupe `rects[index]`.
+                template <typename Visitor>
+                void forEachIntersecting(std::size_t index, Visitor visit) const {
+                    if (rects[index].empty()) return;
+                    forEachCell(rects[index], [&](long long key) {
+                        const auto found = cells.find(key);
+                        if (found == cells.end()) return;
+                        for (std::size_t other : found->second)
+                            if (other != index && !(rects[index] & rects[other]).empty()) visit(other);
+                    });
+                }
+
+            private:
+                template <typename Action>
+                void forEachCell(const cv::Rect& r, Action action) const {
+                    const int x0 = floorDiv(r.x), x1 = floorDiv(r.x + r.width - 1);
+                    const int y0 = floorDiv(r.y), y1 = floorDiv(r.y + r.height - 1);
+                    for (int cy = y0; cy <= y1; ++cy)
+                        for (int cx = x0; cx <= x1; ++cx)
+                            action((static_cast<long long>(cy) << 32) ^ static_cast<unsigned int>(cx));
+                }
+                int floorDiv(int value) const {
+                    return value >= 0 ? value / cellSize : -((-value + cellSize - 1) / cellSize);
+                }
+
+                const std::vector<cv::Rect>& rects;
+                int cellSize = 1;
+                std::unordered_map<long long, std::vector<std::size_t>> cells;
+        };
+
         // Groupe les tuiles en composantes connexes d'après leurs rectangles pleine résolution et réduits.
+        // Deux tuiles sont voisines si l'un des deux jeux de rectangles se coupe ; les composantes sortent dans
+        // l'ordre de leur plus petit indice, chacune triée.
         std::vector<std::vector<std::size_t>> findConnectedComponents(const std::vector<cv::Rect>& fullRects,
                                                                       const std::vector<cv::Rect>& smallRects) {
             const std::size_t count = fullRects.size();
+            const RectGridIndex fullIndex(fullRects);
+            const RectGridIndex smallIndex(smallRects);
             std::vector<bool> visited(count, false);
             std::vector<std::vector<std::size_t>> components;
             for (std::size_t start = 0; start < count; ++start) {
@@ -838,17 +881,17 @@ namespace GraphCutNs {
                 std::queue<std::size_t> q;
                 visited[start] = true;
                 q.push(start);
+                const auto enqueue = [&](std::size_t next) {
+                    if (visited[next]) return;
+                    visited[next] = true;
+                    q.push(next);
+                };
                 while (!q.empty()) {
                     const std::size_t cur = q.front();
                     q.pop();
                     component.push_back(cur);
-                    for (std::size_t next = 0; next < count; ++next) {
-                        if (visited[next]) continue;
-                        if (!(fullRects[cur] & fullRects[next]).empty() || !(smallRects[cur] & smallRects[next]).empty()) {
-                            visited[next] = true;
-                            q.push(next);
-                        }
-                    }
+                    fullIndex.forEachIntersecting(cur, enqueue);
+                    smallIndex.forEachIntersecting(cur, enqueue);
                 }
                 std::sort(component.begin(), component.end());
                 components.push_back(std::move(component));
@@ -1041,7 +1084,7 @@ namespace GraphCutNs {
                 }
                 for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx)
                     stagedMasks[comp[localIdx]] = compMasks[localIdx];
-                const double gridScale = computeGridScale(compMasks[0], compSizes[0]);
+                const double gridScale = reducedGrid.scale;
                 const std::vector<RefinedPairCut> cuts =
                     subFinder.refineSeams({compPaths, compFull, compSmallMap, gridScale});
                 const std::vector<cv::Rect> localRects = buildTileRects(compFullCorners, compSizes);
@@ -1061,7 +1104,7 @@ namespace GraphCutNs {
                     return false;
                 for (std::size_t localIdx = 0; localIdx < comp.size(); ++localIdx)
                     stagedMasks[comp[localIdx]] = compMasks[localIdx];
-                const double gridScale = computeGridScale(compMasks[0], compSizes[0]);
+                const double gridScale = reducedGrid.scale;
                 const std::vector<cv::Rect> localRects = buildTileRects(compFullCorners, compSizes);
                 const TileGeometry geometry = buildTileGeometry(localRects);
 
@@ -1186,7 +1229,7 @@ namespace GraphCutNs {
         for (std::size_t cutIndex = 0; cutIndex < refinedCuts.size(); ++cutIndex)
             indexRectIntoBlocks(refinedCuts[cutIndex].region, cutIndex, blockCuts);
 
-        long totalFallback = 0;
+        std::int64_t totalFallback = 0;
         cv::Mat blockOwners;
         for (const auto& [key, activeTiles] : blockTiles) {
             const cv::Rect blockRect = computeBlockBounds(key, activeTiles, tileRects);
@@ -1237,6 +1280,11 @@ namespace GraphCutNs {
         for (std::size_t i = 0; i < tileRects.size(); ++i)
             indexRectIntoBlocks(tileRects[i], i, blockTiles);
 
+        // Chaque polygone doit avoir sa liste de trous (éventuellement vide) : une liste manquante ou en trop
+        // rendrait le dessin ambigu, donc le pavage n'est pas vérifiable.
+        for (const DataNs::TileTerritory& territory : territories)
+            if (territory.holes.size() != territory.polygons.size()) return check;
+
         for (std::size_t i = 0; i < territories.size(); ++i) {
             check.polygonCount += static_cast<int>(territories[i].polygons.size());
             for (std::size_t p = 0; p < territories[i].polygons.size(); ++p) {
@@ -1284,9 +1332,7 @@ namespace GraphCutNs {
                     DataNs::TileTerritory single;
                     single.tileIndex = territory.tileIndex;
                     single.polygons.push_back(territory.polygons[entry.polygonIndex]);
-                    single.holes.push_back(entry.polygonIndex < territory.holes.size()
-                                               ? territory.holes[entry.polygonIndex]
-                                               : std::vector<std::vector<cv::Point>>{});
+                    single.holes.push_back(territory.holes[entry.polygonIndex]);
                     const cv::Mat polyMask = drawTerritoryMask(single, blockRect, check);
                     const cv::Rect allowed = (tileRects[entry.tileId] & blockRect) - blockRect.tl();
                     cv::Mat allowedMask = cv::Mat::zeros(blockRect.size(), CV_8U);

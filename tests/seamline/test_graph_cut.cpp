@@ -67,6 +67,7 @@ namespace {
         std::string id;        // "rLL_cCC", sert d'ID interne
         cv::Point position;    // coin supérieur gauche dans la mosaïque
         double exposureGain;   // simule une exposition différente d'une tuile à l'autre
+        cv::Size size = TILE_SIZE;   // dimensions de la tuile (par défaut la tuile type)
     };
 
     // Valeur d'un canal de la scène au point (x, y), en coordonnées de la mosaïque.
@@ -77,7 +78,7 @@ namespace {
 
     // Image 16 bits de la scène vue par une tuile : deux tuiles qui se chevauchent montrent les mêmes pixels de la scène.
     cv::Mat makeTileImage(const TileSpec& spec) {
-        cv::Mat image(TILE_SIZE, CV_16UC3);
+        cv::Mat image(spec.size, CV_16UC3);
         for (int y = 0; y < image.rows; ++y)
             for (int x = 0; x < image.cols; ++x)
                 for (int channel = 0; channel < 3; ++channel)
@@ -773,6 +774,35 @@ TEST_F(GraphCutStepTest, BoundedMemoryOn100kCanvas) {
         extractMem["extract100k"]["peakMib"].get<double>() - extractMem["extract100k"]["beforeMib"].get<double>();
     EXPECT_LT(extractDeltaMib, 100.0) << extractMem.dump();
     EXPECT_TRUE(verifier.verifyTiling(hugeTerritories, hugeRects).isExactTiling);
+}
+
+// Une composante connexe dont la carte réduite dépasse le seuil de 16 millions de pixels alors que les tuiles n'en
+// portent que 80 000 : deux bandes en L (5000 x 8 et 8 x 5000) qui partagent un coin de 8 x 8. À l'échelle 1.0, la
+// boîte englobante fait 5000 x 5000 = 25 millions de pixels, ce qui force la coupe paire par paire et la
+// vectorisation par blocs, sans carte réduite globale. La paire de tuiles éloignées du test ci-dessus ne couvre que
+// des composantes disjointes, pas cette branche.
+TEST_F(GraphCutStepTest, LargeConnectedComponentUsesBlockwisePath) {
+    constexpr int BAND_LENGTH = 5000;
+    constexpr int BAND_WIDTH = 8;
+    const std::vector<TileSpec> specs{
+        {"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL, cv::Size(BAND_LENGTH, BAND_WIDTH)},
+        {"r01_c00", cv::Point(0, 0), GAIN_MEDIUM, cv::Size(BAND_WIDTH, BAND_LENGTH)}};
+    const StepsNs::GraphCutInput input = writeTiles(specs, 1.0);
+    StepsNs::GraphCutStepClass step(input);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().territories.size(), 2u);
+    for (const DataNs::TileTerritory& territory : step.getOutput().territories)
+        EXPECT_FALSE(territory.polygons.empty());
+
+    const std::vector<cv::Rect> tileRects{cv::Rect(cv::Point(0, 0), specs[0].size),
+                                          cv::Rect(cv::Point(0, 0), specs[1].size)};
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(step.getOutput().territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
 }
 
 TEST_F(GraphCutStepTest, Handles300SyntheticTiles) {

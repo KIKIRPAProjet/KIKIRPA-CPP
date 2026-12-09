@@ -181,8 +181,13 @@ namespace IONs {
         // Pas de cache, ou cache illisible : l'image de l'œuvre, réduite ici exactement comme le writer l'aurait
         // fait, puis ses canaux remis dans l'ordre RGB — cv::imread rend du BGR.
         cv::Mat pixels = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
-        for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction)
-            cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
+        for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction) {
+            // cv::resize lève une exception quand l'arrondi donne une dimension nulle : on s'arrête avant, et
+            // l'appelant (resizeSmallArea) ramène l'image restante à la taille réduite attendue.
+            const cv::Size reduced(cvRound(pixels.cols * LEVEL_REDUCTION), cvRound(pixels.rows * LEVEL_REDUCTION));
+            if (reduced.width < 1 || reduced.height < 1) break;
+            cv::resize(pixels, pixels, reduced, 0.0, 0.0, cv::INTER_AREA);
+        }
         if (pixels.channels() == 3) cv::cvtColor(pixels, pixels, cv::COLOR_BGR2RGB);
         if (pixels.channels() == 4) cv::cvtColor(pixels, pixels, cv::COLOR_BGRA2RGBA);
         return pixels;

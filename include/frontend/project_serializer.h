@@ -33,6 +33,7 @@ struct ProjectResumeSummary
     int totalStepCount = 0;
     bool isComplete = false;
     bool canResume = false;
+    bool configurationChanged = false; // la configuration actuelle diffère de celle qui a produit les résultats sauvegardés
     QString text() const;
 };
 

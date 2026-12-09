@@ -492,7 +492,16 @@ constexpr int PREVIEW_BLOCK_SIDE = 2048;
 // Image vide si le fichier n'est pas un TIFF lisible, ou n'est pas trop grand pour justifier cette lecture.
 QImage readLargeTiffPreview(const QString &path, const QSize &maximumSize)
 {
-    const IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(path.toStdString()));
+    const std::filesystem::path sourcePath = IONs::pathFromUtf8(path.toStdString());
+    // La sonde ne lit que les tags et écarte ce que la lecture par blocs rendrait faux ou trop cher :
+    //   - orientation autre que TOPLEFT : readRegion rend les lignes telles que stockées, sans appliquer le tag ;
+    //   - modèle colorimétrique autre que MINISBLACK / RGB (palette, YCbCr, CMJN...) : les canaux ne seraient pas
+    //     de l'intensité ou du RVB ;
+    //   - bandes compressées trop hautes (ou tout-en-un) : chaque bloc redécoderait des bandes entières.
+    // Dans ces cas, on laisse QImageReader (orientation, palette) puis imread décoder le fichier.
+    if (!IONs::probeSource(sourcePath).servesRegionsCheaply)
+        return {};
+    const IONs::PyramidalTiffReaderClass reader(sourcePath);
     int width = 0;
     int height = 0;
     std::string error;

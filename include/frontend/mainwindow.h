@@ -121,6 +121,7 @@ private:
         QString mosaicFilePath;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
+        bool hasFinalMosaic = false;   // indépendant de l'aperçu : un TIFF final peut exister sans aperçu
         bool resultsNeedRecalculation = false;
         std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     };
