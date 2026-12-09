@@ -51,8 +51,6 @@
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
-#include <QSettings>
-#include <QTemporaryDir>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
@@ -1845,10 +1843,6 @@ TEST(PipelineWorkerTest, ArtworkCanvasSeamRenderingDrawsStraightLinesAndRespects
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)
-    // L'ouverture d'un projet de test ne doit pas modifier les projets récents de l'utilisateur.
-    QTemporaryDir settingsDirectory;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
