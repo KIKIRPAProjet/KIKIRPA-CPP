@@ -77,7 +77,6 @@
 #include <QHBoxLayout>
 #include <QStyle>
 #include <QVBoxLayout>
-#include <QPointer>
 
 #include <algorithm>
 #include <filesystem>
@@ -537,7 +536,7 @@ void MainWindow::setupMenuConnections()
                 return;
             }
 
-            QPointer<QProgressDialog> progressDialog = new QProgressDialog(
+            auto *progressDialog = new QProgressDialog(
                 tr("Mise en pause du pipeline après l'étape en cours...\nVeuillez patienter."),
                 QString(), 0, 0, this);
             progressDialog->setWindowTitle(tr("Retour à l'accueil"));
@@ -546,14 +545,19 @@ void MainWindow::setupMenuConnections()
             progressDialog->setAttribute(Qt::WA_DeleteOnClose);
             progressDialog->show();
 
+            auto dialogAlive = std::make_shared<bool>(true);
+            connect(progressDialog, &QObject::destroyed, this, [dialogAlive]() {
+                *dialogAlive = false;
+            });
+
             auto c1 = std::make_shared<QMetaObject::Connection>();
             auto c2 = std::make_shared<QMetaObject::Connection>();
             auto c3 = std::make_shared<QMetaObject::Connection>();
-            auto finalizeHome = [progressDialog, goHome, c1, c2, c3]() {
+            auto finalizeHome = [progressDialog, dialogAlive,goHome, c1, c2, c3]() {
                 QObject::disconnect(*c1);
                 QObject::disconnect(*c2);
                 QObject::disconnect(*c3);
-                if(progressDialog) 
+                if(*dialogAlive) 
                     progressDialog->close();
                 goHome();
             };
