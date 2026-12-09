@@ -621,19 +621,17 @@ namespace StepsNs {
         return true;
     }
 
-    bool writeEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
-                                const cv::Rect& blockInExport, IONs::TiledTiffWriterClass& writer,
-                                std::string& errorMessage) {
+    bool readEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& sourceRegion,
+                               cv::Mat& outputBlock, std::string& errorMessage) {
         cv::Mat sourceBlock;
-        if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage)) return false;
+        if (!reader.readRegion(0, sourceRegion, sourceBlock, errorMessage)) return false;
         if (sourceBlock.type() != CV_16UC3) {
             errorMessage = "source image must contain 16-bit RGB pixels";
             return false;
         }
 
-        cv::Mat outputBlock;
         sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
-        return writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage);
+        return true;
     }
 
     bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
@@ -643,7 +641,10 @@ namespace StepsNs {
                 const cv::Rect blockInExport(offsetX, offsetY,
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
-                if (!writeEightBitTiffBlock(reader, exportRegion, blockInExport, writer, errorMessage)) return false;
+                cv::Mat outputBlock;
+                if (!readEightBitTiffBlock(reader, blockInExport + exportRegion.tl(), outputBlock, errorMessage) ||
+                    !writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage))
+                    return false;
             }
         }
         return true;
