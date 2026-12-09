@@ -95,6 +95,9 @@ public:
     qreal zoom() const { return modeValue == GRID_MODE ? getGridZoomPercent() : zoomPercent; }
     // Recentre la vue et choisit le zoom qui fait tenir le contenu du mode dans le widget.
     void fitToWindow();
+    // Centre la vue sur un point pleine résolution de la mosaïque avec un zoom donné.
+    void centerOnMosaicPoint(const QPointF &fullResPos, const QSize &mosaicFullSize,
+                             qreal targetZoomPercent = 200.0);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {})
     {
         imageLayers = layers;

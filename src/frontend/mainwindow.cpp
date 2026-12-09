@@ -1019,6 +1019,9 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->updateVerificationReport(results);
+    }
     refreshPairViews();
     refreshResultNavigation();
 }
@@ -1349,7 +1352,7 @@ void MainWindow::setMode(int mode)
             if (currentMode == kModePair)
                 return index == 2;
             if (currentMode == kModeExport)
-                return index == 3;
+                return index == 3 || index == 4;
             return false;
         };
         for (int index = 0; index < tabs->count(); ++index) {
@@ -1778,6 +1781,12 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     model.setSetup(buildCurrentProjectSetup());
 
     nlohmann::json script = model.createBackendScript();
+    if (script.contains("pipeline") && script["pipeline"].contains("steps") &&
+        script["pipeline"]["steps"].is_array()) {
+        if (auto verifStep = PipelineNs::createStep("final-verification")) {
+            script["pipeline"]["steps"].push_back(verifStep->getConfigJson());
+        }
+    }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     if (firstStep > 1 && firstStep <= static_cast<int>(steps.size())) {

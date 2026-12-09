@@ -4,6 +4,7 @@
 #include "frontendutils.h"
 #include "project_setup_model.h"
 
+#include "algorithms/verification/quality_metrics.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/pair_residual.h"
 #include "core/data/tile.h"
@@ -47,6 +48,9 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
+    bool hasVerification = false;
+    QSize mosaicCanvasSize;
+    VerificationNs::QualityReport verificationQuality;
 };
 Q_DECLARE_METATYPE(PipelineResults)
 

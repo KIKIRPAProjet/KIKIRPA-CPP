@@ -76,6 +76,7 @@ QString stepDisplayName(const std::string &technicalName)
     if (technicalName == "dynamic-programming-dijkstra") return QObject::tr("Ligne de couture (programmation dynamique)");
     if (technicalName == "fusion") return QObject::tr("Fusion des tuiles");
     if (technicalName == "export") return QObject::tr("Export de la mosaïque");
+    if (technicalName == "final-verification") return QObject::tr("Vérification finale");
     return QString::fromStdString(technicalName);
 }
 
