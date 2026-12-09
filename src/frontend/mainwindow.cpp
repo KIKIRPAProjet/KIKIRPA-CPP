@@ -1861,18 +1861,12 @@ void MainWindow::requestRun(int firstStep)
         return;
     }
     // Validation automatique de la grille au lancement ; en cas d'erreur, l'utilisateur est redirigé vers l'onglet Grille.
+    nlohmann::json validatedScript;
     if (!projectGrid->state().gridValidated) {
         const ProjectGrid::ValidationResult validation = projectGrid->checkAndMarkGridValidated();
-        nlohmann::json validatedScript;
         if (!finalizeGridValidation(validation.valid, validation.activeTileCount,
                                     validation.errors, false, &validatedScript)) {
             return;
-        }
-        if (firstStep == 1) {
-            if (tryResumePendingProject(validatedScript))
-                return;
-        } else {
-            pendingResumeScriptJson.clear();
         }
     }
 
@@ -1907,6 +1901,27 @@ void MainWindow::requestRun(int firstStep)
         return;
     }
 
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+
+    if (firstStep == 1 && !pendingResumeScriptJson.isEmpty()) {
+        if (validatedScript.is_null()) {
+            try {
+                FrontendNs::ProjectSetupModelClass model;
+                model.setSetup(buildCurrentProjectSetup());
+                validatedScript = model.createBackendScript();
+            } catch (const std::exception& exception) {
+                QMessageBox::critical(this, tr("Erreur de configuration"),
+                    tr("Pipeline invalide : %1").arg(exception.what()));
+                return;
+            }
+        }
+        if (tryResumePendingProject(validatedScript))
+            return;
+    }
+
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(firstStep);
@@ -1922,6 +1937,7 @@ void MainWindow::requestRun(int firstStep)
         : QString();
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
+    pendingResumeScriptJson.clear();
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
     continuingFromValidatedCheckpoint = false;
