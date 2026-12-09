@@ -141,6 +141,52 @@ namespace StepsNs {
             return {fullA.size(), fullB.size(), rectA, rectB, fullA(rectA), fullB(rectB), {}, false};
         }
 
+        CommonRegions completeWithFullB(const NeighborPair& pair, cv::Point2d translation, cv::Mat& regionA,
+                                        FullTileCache& cache) {
+            const cv::Size sizeA = levelZeroSize(*pair.tileA);
+            const cv::Mat fullB = readImage(*pair.tileB);
+            const auto [rectA, rectB] =
+                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(sizeA, fullB.size(), translation);
+            if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
+
+            const auto [expectedRectA, expectedRectB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+                sizeA, levelZeroSize(*pair.tileB), translation);
+            (void)expectedRectB;
+            if (rectA == expectedRectA) {
+                validateImageFormat(regionA);
+                return {sizeA, fullB.size(), rectA, rectB, std::move(regionA), fullB(rectB), {}, false};
+            }
+            regionA.release();
+            if (tryReadRegionDirect(*pair.tileA, rectA, regionA)) {
+                validateImageFormat(regionA);
+                return {sizeA, fullB.size(), rectA, rectB, std::move(regionA), fullB(rectB), {}, false};
+            }
+            return loadFromFullTiles(pair, translation, cache);
+        }
+
+        CommonRegions completeWithFullA(const NeighborPair& pair, cv::Point2d translation, cv::Mat& regionB,
+                                        FullTileCache& cache) {
+            const cv::Size sizeB = levelZeroSize(*pair.tileB);
+            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache);
+            const auto [rectA, rectB] =
+                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(fullA.size(), sizeB, translation);
+            if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
+
+            const auto [expectedRectA, expectedRectB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+                levelZeroSize(*pair.tileA), sizeB, translation);
+            (void)expectedRectA;
+            if (rectB == expectedRectB) {
+                validateImageFormat(regionB);
+                return {fullA.size(), sizeB, rectA, rectB, fullA(rectA), std::move(regionB), {}, false};
+            }
+            regionB.release();
+            if (tryReadRegionDirect(*pair.tileB, rectB, regionB)) {
+                validateImageFormat(regionB);
+                return {fullA.size(), sizeB, rectA, rectB, fullA(rectA), std::move(regionB), {}, false};
+            }
+            return loadFromFullTiles(pair, translation, cache);
+        }
+
         CommonRegions loadFromEstimatedTranslation(const NeighborPair& pair, cv::Point2d translation,
                                                    FullTileCache& cache) {
             const cv::Size sizeA = levelZeroSize(*pair.tileA);
@@ -151,13 +197,15 @@ namespace StepsNs {
 
             cv::Mat regionA;
             cv::Mat regionB;
-            if (tryReadRegionDirect(*pair.tileA, rectA, regionA) && tryReadRegionDirect(*pair.tileB, rectB, regionB)) {
+            const bool directA = tryReadRegionDirect(*pair.tileA, rectA, regionA);
+            const bool directB = tryReadRegionDirect(*pair.tileB, rectB, regionB);
+            if (directA && directB) {
                 validateImageFormat(regionA);
                 validateImageFormat(regionB);
                 return {sizeA, sizeB, rectA, rectB, std::move(regionA), std::move(regionB), {}, true};
             }
-            regionA.release();
-            regionB.release();
+            if (directA) return completeWithFullB(pair, translation, regionA, cache);
+            if (directB) return completeWithFullA(pair, translation, regionB, cache);
             return loadFromFullTiles(pair, translation, cache);
         }
 
@@ -326,6 +374,11 @@ namespace StepsNs {
         FullTileCache fullTileCache;
         std::size_t totalRemoved = 0;
         for (const auto& pair : pairs) {
+            // Libère le cache dès qu'on change de tuile A pour ne jamais garder une tuile pleine résolue inutilement.
+            if (fullTileCache.tileId != pair.tileA->getId()) {
+                fullTileCache.pixels.release();
+                fullTileCache.tileId = NO_CACHED_TILE;
+            }
             PairMeasurement measurement = tryMeasurePair(pair, context, fullTileCache);
             totalRemoved += measurement.removedMatches;
             if (measurement.value) {
