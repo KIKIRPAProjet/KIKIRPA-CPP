@@ -2088,9 +2088,8 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const QString startStep = (firstStep >= 1 && firstStep <= static_cast<int>(steps.size()))
-        ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
-        : QString();
+    // firstStep est déjà borné à [1, steps.size()] plus haut : l'étape de départ existe toujours.
+    const QString startStep = QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName);
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pendingResumeScriptJson.clear();
