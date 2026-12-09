@@ -34,6 +34,7 @@
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "alignment_tab.h"
+#include "grid_tab.h"
 #include "masks_tab.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
@@ -203,8 +204,35 @@ void MainWindow::applyStyleSheet()
         "QMenu::item { padding:5px 32px 5px 24px; }"
         "QMenuBar::item:selected,QMenu::item:selected { background:#3d6e9d; }"
         "QToolBar { background:#2c2c2c; border:0; spacing:4px; }"
-        "QPushButton,QComboBox,QSpinBox,QLineEdit { background:#3b3b3b;"
+        "QPushButton,QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit { background:#3b3b3b;"
         " color:#dedede; border:1px solid #4a4a4a; border-radius:3px; padding:5px 8px; }"
+        // Flèches des listes et champs numériques unifiées macOS/Windows/Linux (chevrons PNG via resources.qrc).
+        "QComboBox,QSpinBox,QDoubleSpinBox { padding-right:24px; }"
+        // Désactive le popup natif macOS (QComboBoxPrivateContainer) qui affiche des bandes blanches en thème sombre.
+        "QComboBox { combobox-popup:0; }"
+        "QComboBox QAbstractItemView { background:#2b2b2b; color:#dedede; border:1px solid #4a4a4a;"
+        " selection-background-color:#3d6e9d; selection-color:#ffffff; outline:0; }"
+        "QComboBox QAbstractItemView::item { padding:5px 8px; }"
+        "QComboBox::drop-down { subcontrol-origin:border; subcontrol-position:top right; width:20px;"
+        " margin:1px 1px 1px 0; border-left:1px solid #4a4a4a; border-top-right-radius:2px;"
+        " border-bottom-right-radius:2px; background:#343434; }"
+        "QComboBox::drop-down:hover { background:#4a4a4a; }"
+        "QComboBox::drop-down:disabled { background:#2a2a2a; border-color:#3a3a3a; }"
+        "QComboBox::down-arrow { image:url(:/icons/chevron_down.png); width:10px; height:10px; }"
+        "QSpinBox::up-button,QDoubleSpinBox::up-button { subcontrol-origin:border; subcontrol-position:top right;"
+        " width:20px; margin:1px 1px 0 0; border-left:1px solid #4a4a4a; border-bottom:1px solid #424242;"
+        " border-top-right-radius:2px; background:#343434; }"
+        "QSpinBox::down-button,QDoubleSpinBox::down-button { subcontrol-origin:border; subcontrol-position:bottom right;"
+        " width:20px; margin:0 1px 1px 0; border-left:1px solid #4a4a4a;"
+        " border-bottom-right-radius:2px; background:#343434; }"
+        "QSpinBox::up-button:hover,QDoubleSpinBox::up-button:hover,"
+        "QSpinBox::down-button:hover,QDoubleSpinBox::down-button:hover { background:#4a4a4a; }"
+        "QSpinBox::up-button:pressed,QDoubleSpinBox::up-button:pressed,"
+        "QSpinBox::down-button:pressed,QDoubleSpinBox::down-button:pressed { background:#397fb8; }"
+        "QSpinBox::up-button:disabled,QDoubleSpinBox::up-button:disabled,"
+        "QSpinBox::down-button:disabled,QDoubleSpinBox::down-button:disabled { background:#2a2a2a; border-color:#3a3a3a; }"
+        "QSpinBox::up-arrow,QDoubleSpinBox::up-arrow { image:url(:/icons/chevron_up.png); width:10px; height:10px; }"
+        "QSpinBox::down-arrow,QDoubleSpinBox::down-arrow { image:url(:/icons/chevron_down.png); width:10px; height:10px; }"
         "QToolButton { background:#3b3b3b; color:#dedede; border:1px solid #4a4a4a; border-radius:3px; padding:5px 5px; }"
         "TopToolbars QPushButton { padding:5px 12px; }"
         "QPushButton:hover,QToolButton:hover { background:#4a4a4a; }"
@@ -228,12 +256,58 @@ void MainWindow::applyStyleSheet()
         "QSplitter::handle { background:#202020; }"
         "QSplitter::handle:hover { background:#438bca; }"
         "QLabel[muted=\"true\"] { color:#999; }"
+        // Transparence : évite que les labels, cases et curseurs peignent un fond #303030 par-dessus les QGroupBox.
+        "QLabel,QCheckBox,QSlider,QWidget[transparent=\"true\"] { background:transparent; }"
+        // QTipLabel, la bulle d'aide de Qt, dérive de QLabel : sans cette règle, la transparence ci-dessus
+        // efface le fond que QStyle peignait (PE_PanelTipLabel) et laisse le texte sur du vide.
+        "QToolTip { background:#242424; color:#dedede; border:1px solid #4a4a4a; padding:4px; }"
+        // Cartes de section creusées (#272727) avec marge haute explicite pour éviter que le titre soit rogné sous macOS.
+        "QGroupBox { background:#272727; border:1px solid #3f3f3f; border-radius:6px;"
+        " margin-top:16px; padding:14px 10px 10px 10px; }"
+        "QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left;"
+        " left:10px; padding:0 6px; background:#303030; color:#c8c8c8; font-weight:600; }"
+        // Coche PNG embarquée via resources.qrc (Qt est compilé sans le module SVG).
         "QCheckBox { spacing:7px; }"
-        // Un élément désactivé doit se voir : texte et bordure atténués, entrées de menu grisées.
-        "QWidget:disabled { color:#6f6f6f; }"
-        "QPushButton:disabled,QToolButton:disabled,QComboBox:disabled,QSpinBox:disabled,QLineEdit:disabled {"
-        " background:#333; border-color:#3d3d3d; }"
-        "QComboBox QAbstractItemView::item:disabled { color:#6f6f6f; }"));
+        "QCheckBox::indicator { width:14px; height:14px; border:1px solid #5c5c5c;"
+        " border-radius:3px; background:#2b2b2b; }"
+        "QCheckBox::indicator:hover { border-color:#7ea8ce; }"
+        "QCheckBox::indicator:checked { background:#397fb8; border:1px solid #438bca;"
+        " image:url(:/icons/check.png); }"
+        "QCheckBox::indicator:disabled { background:#2b2b2b; border:1px solid #4c4c4c; }"
+        "QCheckBox::indicator:checked:disabled { background:#3c5368; border:1px solid #4c647a;"
+        " image:url(:/icons/check.png); }"
+        // Barres de défilement style VS Code : masquées hors survol quand autoHide="true", fines (4 px) au survol,
+        // épaissies (8 px) et éclaircies au survol/clic de la poignée, sans saut de mise en page.
+        "QWidget#qt_scrollarea_vcontainer,QWidget#qt_scrollarea_hcontainer,"
+        "QAbstractScrollArea::corner { background:transparent; }"
+        "QScrollBar:vertical { background:transparent; width:12px; margin:0; border:none; }"
+        "QScrollBar:horizontal { background:transparent; height:12px; margin:0; border:none; }"
+        "QScrollBar::add-line,QScrollBar::sub-line { width:0; height:0; border:none; background:none; }"
+        "QScrollBar::add-page,QScrollBar::sub-page { background:none; }"
+        "QScrollBar::handle:vertical { background:#585858; min-height:28px; margin:2px 4px; border-radius:2px; }"
+        "QScrollBar::handle:horizontal { background:#585858; min-width:28px; margin:4px 2px; border-radius:2px; }"
+        "QScrollBar[autoHide=\"true\"]::handle:vertical,"
+        "QScrollBar[autoHide=\"true\"]::handle:horizontal { background:transparent; }"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal { background:#585858; }"
+        "QScrollBar::handle:vertical:hover,QScrollBar[autoHide=\"true\"]::handle:vertical:hover,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical:hover {"
+        " background:#787878; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:horizontal:hover,QScrollBar[autoHide=\"true\"]::handle:horizontal:hover,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal:hover {"
+        " background:#787878; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:vertical:pressed,QScrollBar[autoHide=\"true\"]::handle:vertical:pressed,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical:pressed {"
+        " background:#909090; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:horizontal:pressed,QScrollBar[autoHide=\"true\"]::handle:horizontal:pressed,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal:pressed {"
+        " background:#909090; margin:2px 2px; border-radius:4px; }"
+        // Un élément désactivé doit rester lisible sur #272727 et #303030 tout en restant distinct de l'état actif.
+        "QWidget:disabled { color:#868686; }"
+        "QGroupBox::title:disabled { color:#7a7a7a; }"
+        "QPushButton:disabled,QToolButton:disabled,QComboBox:disabled,QSpinBox:disabled,"
+        "QDoubleSpinBox:disabled,QLineEdit:disabled { background:#2c2c2c; border-color:#3a3a3a; color:#7a7a7a; }"
+        "QComboBox QAbstractItemView::item:disabled { color:#868686; }"));
 }
 
 void MainWindow::setupProjectGridConnections()
@@ -259,7 +333,7 @@ void MainWindow::setupProjectGridConnections()
                 pendingResumeScriptJson.clear();
                 savedLoad.resume = false;
                 updateStatus(tr("La grille a changé : la reprise sauvegardée est annulée. "
-                                "Validez la grille avant de lancer un nouveau calcul."));
+                                "Vous pouvez lancer un nouveau calcul."));
             }
         }
     });
@@ -371,8 +445,6 @@ void MainWindow::setupPipelineConnections()
     });
     connect(pipelineRunner, &PipelineRunnerClass::statusChanged,
             this, &MainWindow::updateStatus);
-    connect(pipelineRunner, &PipelineRunnerClass::cancellationAvailable,
-            this, &MainWindow::showCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
         if (pipelineResultsStale)
             return;
@@ -391,14 +463,11 @@ void MainWindow::setupPipelineConnections()
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
-            this, &MainWindow::removeCancelRunButton);
-    connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::updateActiveUndoStack);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
                 pendingResumeScriptJson.clear();
                 continuingFromValidatedCheckpoint = false;
-                removeCancelRunButton();
                 updateActiveUndoStack();
             });
     connect(pipelineRunner, &PipelineRunnerClass::runFailed,
@@ -469,9 +538,14 @@ void MainWindow::setupSavedResultsConnections()
             setMode(top && top->isModeEnabled(load.mode) ? load.mode : 0);
             switchingProject = false;
         }
-        updateStatus(success ? (complete ? tr("Projet terminé : résultats chargés sans recalcul.")
-                                        : tr("Résultats disponibles chargés. Le calcul peut être repris."))
-                             : tr("Chargement des résultats impossible : %1").arg(error));
+        if (!success)
+            updateStatus(tr("Chargement des résultats impossible : %1").arg(error));
+        else if (complete)
+            updateStatus(tr("Projet terminé : résultats chargés sans recalcul."));
+        else if (restoredSteps == 0)
+            updateStatus(tr("Aucun résultat enregistré : validez la grille puis lancez le calcul."));
+        else
+            updateStatus(tr("Résultats disponibles chargés. Le calcul peut être repris."));
         if (!success || complete)
             return;
         // Une sortie illisible arrête la lecture avant ce qu'annonçaient les manifestes : les steps suivants seront
@@ -481,7 +555,7 @@ void MainWindow::setupSavedResultsConnections()
             resumeLoadedProject(load.scriptJson, load.resumeValidated && !damaged);
         } else if (damaged) {
             pendingResumeScriptJson = load.scriptJson;
-            updateStatus(tr("Des résultats enregistrés sont illisibles : validez la grille pour reprendre le calcul."));
+            updateStatus(tr("Des résultats enregistrés sont illisibles : lancez le calcul ou validez la grille pour reprendre."));
         }
     });
 }
@@ -521,13 +595,54 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
-        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
-            if (!confirmDiscardUnsavedChanges())
-                return;
+        if (workspaceUI->pages()->currentWidget() == workspaceUI->homePage())
+            return;
+
+        if (!confirmDiscardUnsavedChanges())
+            return;
+
+        auto goHome = [this]() {
             // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
             unsavedChangesDiscarded = projectModified;
+            workspaceUI->pages()->setCurrentIndex(0);
+        };
+
+        // Un moteur occupé laissé derrière soi bloque la création et l'ouverture d'un projet, et leur refus
+        // passe par la barre d'état, masquée sur l'accueil : le clic restait sans effet visible (#387).
+        // Deux états l'occupent : un calcul, qu'on met en pause, et une lecture des résultats enregistrés,
+        // qu'on laisse finir puisqu'elle ne s'interrompt pas.
+        if (!pipelineRunner || !pipelineRunner->isBusy()) {
+            goHome();
+            return;
         }
-        workspaceUI->pages()->setCurrentIndex(0);
+
+        if (pipelineRunner->isRunning()) {
+            const QMessageBox::StandardButton reply = QMessageBox::question(
+                this,
+                tr("Calcul en cours"),
+                tr("Un calcul du pipeline est en cours d'exécution.\n"
+                   "Voulez-vous le mettre en pause après l'étape en cours et revenir à l'accueil ?"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+
+            if (reply != QMessageBox::Yes)
+                return;
+
+            // La question a sa propre boucle d'événements : le calcul a pu s'y terminer.
+            if (!pipelineRunner->isBusy()) {
+                goHome();
+                return;
+            }
+
+            pipelineRunner->pauseRun();
+            runWhenPipelineIdle(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                   "Veuillez patienter."),
+                                goHome);
+            return;
+        }
+
+        // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
+        runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
@@ -1091,7 +1206,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
         return;
     }
     if (pipelineRunner->isPaused())
@@ -1149,7 +1267,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
         return;
     }
     ProjectData projectData;
@@ -1328,7 +1449,7 @@ void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidate
 {
     if (!projectGrid->state().gridValidated && !hasValidatedCheckpoint) {
         pendingResumeScriptJson = scriptJson;
-        updateStatus(tr("Projet ouvert. Validez la grille pour reprendre le calcul sauvegardé."));
+        updateStatus(tr("Projet ouvert. Lancez le calcul ou validez la grille pour reprendre le calcul sauvegardé."));
         return;
     }
 
@@ -1573,14 +1694,33 @@ void MainWindow::showGridMessage(const QString &title, const QString &message, b
         QMessageBox::information(this, title, message);
 }
 
-void MainWindow::handleGridValidation(bool valid, int activeTileCount,
-                                      const QStringList &errors)
+void MainWindow::focusGridValidation()
+{
+    workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
+    if (workspaceUI->topToolbars() && workspaceUI->topToolbars()->isModeEnabled(kModeGrid)) {
+        setMode(kModeGrid);
+    }
+    sideBarVisible = true;
+    refreshRightPanelVisibility();
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->showGridTab();
+        if (GridTab *gridTab = right->gridTab()) {
+            gridTab->focusValidationControls();
+        }
+    }
+}
+
+bool MainWindow::finalizeGridValidation(bool valid, int activeTileCount,
+                                        const QStringList &errors, bool interactive,
+                                        nlohmann::json *validatedScript)
 {
     const ProjectGrid::State &gridState = projectGrid->state();
     if (!valid) {
+        if (!interactive)
+            focusGridValidation();
         QMessageBox::warning(this, tr("Grille à corriger"), errors.join(QLatin1Char('\n')));
         updateStatus(tr("La grille n'est pas valide : %1 problème(s).").arg(errors.size()));
-        return;
+        return false;
     }
 
     FrontendNs::ProjectSetupModelClass model;
@@ -1590,11 +1730,13 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         currentScript = model.createBackendScript();
     } catch (const std::exception &exception) {
         projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
         QMessageBox::warning(this, tr("Configuration invalide"),
             tr("La configuration du pipeline est invalide : %1")
                 .arg(QString::fromUtf8(exception.what())));
         updateStatus(tr("La validation de la configuration du pipeline a échoué."));
-        return;
+        return false;
     }
 
     QString validationMessage = tr("La grille et ses paramètres sont valides.");
@@ -1607,25 +1749,36 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
             .arg(QString::fromUtf8(exception.what()));
         workspaceUI->appendLog(message);
         projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
         updateStatus(message);
         QMessageBox::warning(this, tr("Validation de la grille impossible"), message);
-        return;
+        return false;
     }
 
     updateStatus(tr("Grille validée : %1 tuile(s), %2 × %3.")
         .arg(activeTileCount)
         .arg(gridState.gridRows)
         .arg(gridState.gridColumns));
-    QMessageBox::information(this, tr("Grille validée"), validationMessage);
+    if (interactive) {
+        QMessageBox::information(this, tr("Grille validée"), validationMessage);
+    }
+    if (validatedScript) {
+        *validatedScript = std::move(currentScript);
+    }
+    return true;
+}
 
+bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
+{
     const QString savedScript = std::exchange(pendingResumeScriptJson, QString{});
     if (savedScript.isEmpty())
-        return;
+        return false;
 
     try {
         if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
             resumeLoadedProject(savedScript, false);
-            return;
+            return true;
         }
     } catch (const std::exception &exception) {
         workspaceUI->appendLog(tr("Vérification du calcul sauvegardé impossible : %1")
@@ -1635,6 +1788,17 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
                                "à la grille validée. Vous pouvez lancer un nouveau calcul.");
     workspaceUI->appendLog(message);
     updateStatus(message);
+    return false;
+}
+
+void MainWindow::handleGridValidation(bool valid, int activeTileCount,
+                                      const QStringList &errors)
+{
+    nlohmann::json currentScript;
+    if (!finalizeGridValidation(valid, activeTileCount, errors, true, &currentScript))
+        return;
+
+    tryResumePendingProject(currentScript);
 }
 
 void MainWindow::handleTilesImported(const QString &directory, int importedCount)
@@ -1816,14 +1980,39 @@ QString MainWindow::generatePipelineScript(int firstStep) const
 
 void MainWindow::requestPausedRunContinuation()
 {
-    if (!pipelineRunner->isPaused())
+    if (pipelineRunner->isBusy() || !pipelineRunner->isPaused())
         return;
 
     if (continuingFromValidatedCheckpoint) {
         pipelineRunner->resumeRun();
         return;
     }
-    requestRun(pipelineRunner->pausedStep() + 1);
+    if (projectGrid->state().tilePaths.isEmpty()) {
+        QMessageBox::warning(this, tr("Aucune tuile importée"),
+            tr("Veuillez importer des tuiles avant de reprendre le pipeline de calcul."));
+        return;
+    }
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de reprendre le calcul."));
+        return;
+    }
+    if (!pipelineRunner->getStartFromStepName().isEmpty()) {
+        pipelineRunner->resumeRun();
+        return;
+    }
+    QString scriptJson;
+    try {
+        scriptJson = generatePipelineScript(1);
+    } catch (const std::exception &exception) {
+        QMessageBox::critical(this, tr("Erreur de configuration"),
+            tr("Impossible de reprendre : pipeline invalide : %1").arg(exception.what()));
+        return;
+    }
+    if (scriptJson.isEmpty())
+        return;
+    pipelineRunner->setScriptJson(scriptJson);
+    pipelineRunner->resumeRun();
 }
 
 void MainWindow::requestRun(int firstStep)
@@ -1832,17 +2021,24 @@ void MainWindow::requestRun(int firstStep)
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
     }
+    if (pipelineRunner->isPaused()) {
+        updateStatus(tr("Un pipeline est en pause. Reprenez-le ou arrêtez-le avant d'en lancer un autre."));
+        return;
+    }
     // Vérification préalable : au moins une tuile doit être chargée dans la grille.
     if (projectGrid->state().tilePaths.isEmpty()) {
         QMessageBox::warning(this, tr("Aucune tuile importée"),
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
         return;
     }
-    // Toute modification de la grille invalide sa configuration vérifiée.
+    // Validation automatique de la grille au lancement ; en cas d'erreur, l'utilisateur est redirigé vers l'onglet Grille.
+    nlohmann::json validatedScript;
     if (!projectGrid->state().gridValidated) {
-        QMessageBox::warning(this, tr("Grille non validée"),
-            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de lancer le calcul."));
-        return;
+        const ProjectGrid::ValidationResult validation = projectGrid->checkAndMarkGridValidated();
+        if (!finalizeGridValidation(validation.valid, validation.activeTileCount,
+                                    validation.errors, false, &validatedScript)) {
+            return;
+        }
     }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
@@ -1876,6 +2072,27 @@ void MainWindow::requestRun(int firstStep)
         return;
     }
 
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+
+    if (firstStep == 1 && !pendingResumeScriptJson.isEmpty()) {
+        if (validatedScript.is_null()) {
+            try {
+                FrontendNs::ProjectSetupModelClass model;
+                model.setSetup(buildCurrentProjectSetup());
+                validatedScript = model.createBackendScript();
+            } catch (const std::exception& exception) {
+                QMessageBox::critical(this, tr("Erreur de configuration"),
+                    tr("Pipeline invalide : %1").arg(exception.what()));
+                return;
+            }
+        }
+        if (tryResumePendingProject(validatedScript))
+            return;
+    }
+
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(firstStep);
@@ -1886,11 +2103,11 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
-        ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
-        : QString();
+    // firstStep est déjà borné à [1, steps.size()] plus haut : l'étape de départ existe toujours.
+    const QString startStep = QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName);
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
+    pendingResumeScriptJson.clear();
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
     continuingFromValidatedCheckpoint = false;
@@ -1900,28 +2117,6 @@ void MainWindow::requestRun(int firstStep)
 void MainWindow::showComparisonDialog()
 {
     DialogHelpers::showComparisonDialog(this, pipelineRunner);
-}
-
-void MainWindow::showCancelRunButton()
-{
-    if (workspaceUI->cancelRunButton())
-        return;
-    auto *cancelRunButton = FrontendUtils::makeButton(tr("Annuler"), this);
-    workspaceUI->setCancelRunButton(cancelRunButton);
-    cancelRunButton->setObjectName(QStringLiteral("cancelRunButton"));
-    statusBar()->addPermanentWidget(cancelRunButton);
-    connect(cancelRunButton, &QPushButton::clicked,
-            pipelineRunner, &PipelineRunnerClass::cancelRun);
-}
-
-void MainWindow::removeCancelRunButton()
-{
-    QPushButton *cancelRunButton = workspaceUI->cancelRunButton();
-    if (!cancelRunButton)
-        return;
-    statusBar()->removeWidget(cancelRunButton);
-    cancelRunButton->deleteLater();
-    workspaceUI->setCancelRunButton(nullptr);
 }
 
 void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
@@ -1949,6 +2144,49 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
         setMode(kModePair);
     }
+}
+
+void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
+{
+    auto *waitDialog = new QProgressDialog(waitMessage, tr("Rester dans l'espace de travail"), 0, 0, this);
+    waitDialog->setWindowTitle(tr("Retour à l'accueil"));
+    waitDialog->setWindowModality(Qt::WindowModal);
+    waitDialog->setMinimumDuration(0);
+    waitDialog->setAttribute(Qt::WA_DeleteOnClose);
+
+    // La boîte est le contexte des connexions. Sa fermeture annule la navigation et sa destruction
+    // déconnecte les signaux du moteur.
+    connect(waitDialog, &QProgressDialog::canceled, waitDialog, &QWidget::close);
+
+    const auto finish = [this, waitDialog, action]() {
+        if (!waitDialog->isVisible() || pipelineRunner->isBusy())
+            return;
+        waitDialog->hide();
+        waitDialog->deleteLater();
+        action();
+    };
+
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, waitDialog,
+            [finish](bool isPaused) {
+                if (isPaused)
+                    finish();
+            });
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, waitDialog,
+            [this, waitDialog, finish]() {
+                if (!waitDialog->isVisible())
+                    return;
+                // Le gestionnaire de restauration peut avoir déclenché une reprise automatique.
+                if (pipelineRunner->isRunning()) {
+                    waitDialog->setLabelText(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                                "Veuillez patienter."));
+                    pipelineRunner->pauseRun();
+                    return;
+                }
+                finish();
+            });
+    waitDialog->show();
 }
 
 void MainWindow::setLogVisible(bool visible)

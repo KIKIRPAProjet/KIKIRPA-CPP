@@ -165,6 +165,11 @@ namespace PipelineNs {
         size_t startIndex = 0;
         if (runState.skipCompletedSteps) startIndex = resolveStart(steps, runState, checkpoint, log);
         else if (!runState.startFromStep.empty()) report(log, "run.startFromStep ignored: skipCompletedSteps=false restarts from the first step", false);
+        if (startIndex < stepCount && pauseRequested->exchange(false)) {
+            runState.status = RunStatus::Paused;
+            report(log, "Step " + std::to_string(startIndex + 1) + "/" + std::to_string(stepCount) + " paused", false);
+            return false;
+        }
         if (startIndex > 0 && startIndex < stepCount) report(log, "resuming at step " + std::to_string(startIndex + 1) + "/" + std::to_string(stepCount), false);
 
         // 2. État propre : les checkpoints des steps à refaire sont périmés, les consignes sont consommées.

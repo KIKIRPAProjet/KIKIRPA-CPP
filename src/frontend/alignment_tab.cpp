@@ -235,6 +235,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
 
     auto *headerRow = new QHBoxLayout;
     m_pairTitleLabel = new QLabel(m_details);
+    m_pairTitleLabel->setWordWrap(true);
     m_pairTitleLabel->setStyleSheet(QStringLiteral("font-weight:600; color:#ececec;"));
     m_stateLabel = new QLabel(m_details);
     headerRow->addWidget(m_pairTitleLabel, 1);
@@ -460,7 +461,7 @@ void AlignmentTab::setManualCorrectionState(int correctionCount, bool hasUnappli
     m_relaunchLabel->setText(correctionCount == 0
         ? tr("Les résultats sont périmés. Relancez le calcul.")
         : hasUnappliedChanges
-        ? tr("%1 paire(s) corrigée(s) — relancez pour recalculer.").arg(correctionCount)
+        ? tr("%1 paire(s) corrigée(s) : relancez pour recalculer.").arg(correctionCount)
         : tr("%1 correction(s) manuelle(s) active(s).").arg(correctionCount));
     m_relaunchButton->setText(hasUnappliedChanges && correctionCount > 0
                                 ? tr("Appliquer et recalculer") : tr("Recalculer"));
@@ -564,10 +565,10 @@ void AlignmentTab::refreshPickingUi()
 
     if (pending) {
         m_pickingHintLabel->setText(
-            tr("%1 point(s) enregistré(s) — cliquez le même détail dans B (clic droit : retirer).").arg(count));
+            tr("%1 point(s) enregistré(s) : cliquez le même détail dans B (clic droit : retirer).").arg(count));
     } else if (count > 0) {
         m_pickingHintLabel->setText(
-            tr("%1 point(s) enregistré(s) — continuez, passez à une autre paire ou cliquez Terminer.").arg(count));
+            tr("%1 point(s) enregistré(s) : continuez, passez à une autre paire ou cliquez Terminer.").arg(count));
     } else {
         m_pickingHintLabel->setText(
             tr("Cliquez un détail dans A, puis le même dans B (enregistrement automatique)."));
@@ -633,6 +634,7 @@ void AlignmentTab::showManualAdjustmentDialog()
     for (QDoubleSpinBox *spin : {dx, dy}) {
         spin->setRange(-MAXIMUM_OFFSET_PX, MAXIMUM_OFFSET_PX);
         spin->setDecimals(1);
+        FrontendUtils::applySpinBoxTextMargins(spin);
     }
     dx->setValue(pair.dx);
     dy->setValue(pair.dy);
