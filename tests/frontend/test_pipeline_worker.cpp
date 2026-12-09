@@ -15,7 +15,9 @@
 #include "pipeline_runner.h"
 #include "project_serializer.h"
 #include "alignment_tab.h"
+#include "grid_tab.h"
 #include "logpanel.h"
+#include "right_panel.h"
 #include "top_toolbars.h"
 #include "projectgrid.h"
 #include "project_setup_model.h"
@@ -51,8 +53,6 @@
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
-#include <QSettings>
-#include <QTemporaryDir>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
@@ -99,8 +99,20 @@ namespace {
     constexpr std::size_t RESUMED_COMPLETED_STEPS_COUNT = 5;
     constexpr int FULL_PROGRESS_PERCENT = 100;
     constexpr int ASYNC_WAIT_TIMEOUT_MS = 15000;
+    constexpr int MODAL_POLL_INTERVAL_MS = 10;
+    constexpr int UNEXPECTED_MODAL_POLL_MS = 50;
     constexpr int LAST_STEP_INDEX = 6;
     constexpr int FINAL_IMAGE_MODE = 4;
+
+    void recordAndCloseUnexpectedModal(QStringList& unexpectedModals) {
+        if (QWidget* modal = QApplication::activeModalWidget()) {
+            const QString title = modal->windowTitle().isEmpty()
+                ? QString::fromLatin1(modal->metaObject()->className())
+                : modal->windowTitle();
+            unexpectedModals.append(title);
+            modal->close();
+        }
+    }
 
     // Deux tuiles <prefix>C00_R00.tif et <prefix>C01_R00.tif avec gradient/texture identique à tests/cli/test_command_line.cpp.
     void writeTiles(const fs::path& directory, const std::string& prefix = "img_") {
@@ -116,6 +128,27 @@ namespace {
                          texture16(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)));
         IONs::writeImage(directory / IONs::pathFromUtf8(prefix + "C01_R00.tif"),
                          texture16(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_HEIGHT)));
+    }
+
+    // Deux tuiles 16 bits 800x400 (recouvrement de 160 px > 2 × borderMargin de intensity-correction)
+    // pour exécuter de bout en bout la chaîne complète construite par MainWindow.
+    constexpr int FULL_PIPELINE_TILE_WIDTH = 800;
+    constexpr int FULL_PIPELINE_TILE_HEIGHT = 400;
+    constexpr int FULL_PIPELINE_TILE_SHIFT = 640;
+
+    void writeFullPipelineTiles(const fs::path& directory, const std::string& prefix = "img_") {
+        fs::create_directories(directory);
+        cv::Mat texture(FULL_PIPELINE_TILE_HEIGHT, FULL_PIPELINE_TILE_SHIFT + FULL_PIPELINE_TILE_WIDTH, CV_32F);
+        cv::RNG randomGenerator(TEXTURE_SEED);
+        randomGenerator.fill(texture, cv::RNG::UNIFORM, 0.0, 1.0);
+        cv::GaussianBlur(texture, texture, cv::Size(), TEXTURE_SIGMA);
+        cv::normalize(texture, texture, PIXEL_MINIMUM, PIXEL_MAXIMUM, cv::NORM_MINMAX);
+        cv::Mat texture16;
+        texture.convertTo(texture16, CV_16U);
+        IONs::writeImage(directory / IONs::pathFromUtf8(prefix + "C00_R00.tif"),
+                         texture16(cv::Rect(0, 0, FULL_PIPELINE_TILE_WIDTH, FULL_PIPELINE_TILE_HEIGHT)));
+        IONs::writeImage(directory / IONs::pathFromUtf8(prefix + "C01_R00.tif"),
+                         texture16(cv::Rect(FULL_PIPELINE_TILE_SHIFT, 0, FULL_PIPELINE_TILE_WIDTH, FULL_PIPELINE_TILE_HEIGHT)));
     }
 
     // 4 tuiles 16 bits en grille 2x2 (20 % de recouvrement horizontal et vertical).
@@ -239,9 +272,32 @@ namespace {
             fs::path checkpointDirectory;
             QByteArray previousWorkDirectory;
 
+            Json makeFrontendScript() const {
+                FrontendNs::ProjectSetup setup;
+                setup.projectName = "Saved";
+                setup.inputDirectory = tilesDirectory;
+                setup.cacheDirectory = cacheFor(tilesDirectory);
+                setup.gridRows = 1;
+                setup.gridColumns = 2;
+                setup.overlap = FrontendNs::DEFAULT_OVERLAP;
+                setup.verticalOverlap = FrontendNs::DEFAULT_OVERLAP;
+                setup.railMargin = 0.0;
+                setup.pipelineChoices = ProjectGrid::State{}.pipelineChoices;
+                setup.lightGlueModelPath = FrontendUtils::lightGlueModelPath();
+                setup.tiles = {
+                    {tilesDirectory / "img_C00_R00.tif", 0, 0},
+                    {tilesDirectory / "img_C01_R00.tif", 0, 1},
+                };
+                FrontendNs::ProjectSetupModelClass model;
+                model.setSetup(setup);
+                return model.createBackendScript();
+            }
+
             ProjectData saveAndReopen(const Json& script) {
                 const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj"));
                 ProjectGrid::State grid;
+                grid.gridRows = 1;
+                grid.gridColumns = 2;
                 grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
                 grid.tilePaths = {QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C00_R00.tif")),
                                   QString::fromStdString(IONs::pathToUtf8(tilesDirectory / "img_C01_R00.tif"))};
@@ -474,6 +530,7 @@ TEST_F(PipelineWorkerTestClass, AsyncReopenPublishesPartialResultsBeforeStarting
 }
 
 TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesResume) {
+    writeFullPipelineTiles(tilesDirectory);
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
     PipelineWorkerClass initial;
     initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
@@ -524,52 +581,57 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
 
-    const auto recalculateRequestsValidation = [&]() {
-        bool validationRequested = false;
-        QTimer::singleShot(0, &window, [&validationRequested]() {
-            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-                validationRequested = dialog->windowTitle() == QStringLiteral("Grille non validée");
-                dialog->reject();
-            }
-        });
-        recalculate->click();
-        QApplication::processEvents();
-        return validationRequested;
-    };
-    EXPECT_TRUE(recalculateRequestsValidation());
-
     auto *runner = window.findChild<PipelineRunnerClass *>();
     ASSERT_NE(runner, nullptr);
-    // Un échec émet runFinished sans runSucceeded ; un arrêt émet runCancelled.
+    // Un échec émet runFinished sans runSucceeded ; un arrêt émet runCancelled : Recalculer reste disponible.
     emit runner->runScheduled();
     emit runner->runStarted();
     emit runner->runFinished();
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
-    EXPECT_TRUE(recalculateRequestsValidation());
 
     emit runner->runScheduled();
     emit runner->runStarted();
     emit runner->runCancelled();
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
-    EXPECT_TRUE(recalculateRequestsValidation());
 
-    emit runner->runScheduled();
-    emit runner->runStarted();
-    QImage newPreview(8, 8, QImage::Format_RGB32);
-    newPreview.fill(Qt::black);
-    emit runner->mosaicReady(newPreview);
-    emit runner->runSucceeded();
-    emit runner->runFinished();
+    // Cliquer sur Recalculer valide automatiquement la grille et lance le calcul sans popup de validation.
+    ASSERT_FALSE(grid->state().gridValidated);
+    bool scheduled = false;
+    bool succeeded = false;
+    QString failureMessage;
+    QEventLoop recalculateLoop;
+    QObject::connect(runner, &PipelineRunnerClass::runScheduled, &window, [&scheduled]() { scheduled = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &window, [&succeeded]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                     [&failureMessage](int, const QString &step, const QString &reason) {
+                         failureMessage = step + QStringLiteral(": ") + reason;
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &recalculateLoop, &QEventLoop::quit);
+    QStringList unexpectedModals;
+    QTimer dismissUnexpectedModal;
+    QObject::connect(&dismissUnexpectedModal, &QTimer::timeout,
+                     [&unexpectedModals]() { recordAndCloseUnexpectedModal(unexpectedModals); });
+    dismissUnexpectedModal.start(UNEXPECTED_MODAL_POLL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &recalculateLoop, &QEventLoop::quit);
+    recalculate->click();
+    EXPECT_TRUE(grid->state().gridValidated);
+    EXPECT_TRUE(scheduled);
+    recalculateLoop.exec();
+    dismissUnexpectedModal.stop();
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
+    EXPECT_TRUE(succeeded);
     EXPECT_TRUE(recalculate->parentWidget()->isHidden());
 }
 
 // Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.
-// La reprise est alors proposée et attend la validation de la grille (#287).
+// La reprise est alors proposée et peut être déclenchée directement par « Tout lancer » (validation auto, #287 / #354).
 TEST_F(PipelineWorkerTestClass, DamagedCheckpointFoundAtLoadOffersResumeAfterGridValidation) {
-    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    writeFullPipelineTiles(tilesDirectory);
+    const Json script = makeFrontendScript();
     PipelineWorkerClass initial;
     initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
-    ASSERT_TRUE(fs::remove(checkpointDirectory / "01_phase-correlation" / "matches.json"));
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "02_phase-correlation" / "matches.json"));
     saveAndReopen(script);
     MainWindow window;
     bool complete = true;
@@ -577,8 +639,352 @@ TEST_F(PipelineWorkerTestClass, DamagedCheckpointFoundAtLoadOffersResumeAfterGri
     ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
     EXPECT_FALSE(resumeButtonVisible);
     EXPECT_FALSE(complete);
-    EXPECT_FALSE(window.findChild<PipelineRunnerClass*>()->isBusy());
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *runButton = window.findChild<QPushButton *>(QStringLiteral("runPipelineButton"));
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(runButton, nullptr);
+    EXPECT_FALSE(runner->isBusy());
     EXPECT_TRUE(window.statusBar()->currentMessage().contains(QStringLiteral("validez la grille")));
+
+    bool succeeded = false;
+    QString failureMessage;
+    std::vector<int> completedSteps;
+    QEventLoop resumeLoop;
+    QObject::connect(runner, &PipelineRunnerClass::stepChanged, &window,
+                     [&completedSteps](int step, const QString &stepName) {
+                         if (step > 0 && stepName.endsWith(QStringLiteral(" OK")))
+                             completedSteps.push_back(step);
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &window, [&succeeded]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                     [&failureMessage](int, const QString &step, const QString &reason) {
+                         failureMessage = step + QStringLiteral(": ") + reason;
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &resumeLoop, &QEventLoop::quit);
+    QStringList unexpectedModals;
+    QTimer dismissUnexpectedModal;
+    QObject::connect(&dismissUnexpectedModal, &QTimer::timeout,
+                     [&unexpectedModals]() { recordAndCloseUnexpectedModal(unexpectedModals); });
+    dismissUnexpectedModal.start(UNEXPECTED_MODAL_POLL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &resumeLoop, &QEventLoop::quit);
+    runButton->click();
+    EXPECT_TRUE(grid->state().gridValidated);
+    resumeLoop.exec();
+    dismissUnexpectedModal.stop();
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(completedSteps, (std::vector<int>{3, 4, 5, 6, 7, 8}));
+    EXPECT_TRUE(fs::exists(cacheFor(tilesDirectory) / "mosaic.tif"));
+}
+
+// Annuler le sélecteur « Relancer à partir de… » ou sa confirmation ne doit pas perdre la reprise sauvegardée :
+// un clic ultérieur sur « Tout lancer » (même si la grille est désormais validée) reprend toujours les checkpoints.
+TEST_F(PipelineWorkerTestClass, CancellingRelaunchDialogsPreservesPendingResume) {
+    writeFullPipelineTiles(tilesDirectory);
+    const Json script = makeFrontendScript();
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "02_phase-correlation" / "matches.json"));
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = true;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_FALSE(complete);
+
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *runButton = window.findChild<QPushButton *>(QStringLiteral("runPipelineButton"));
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(runButton, nullptr);
+    QAction *relaunchFromAction = nullptr;
+    for (QAction *action : window.findChildren<QAction *>()) {
+        if (action->text() == QStringLiteral("Relancer à partir de…")) {
+            relaunchFromAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(relaunchFromAction, nullptr);
+    ASSERT_FALSE(grid->state().gridValidated);
+
+    // 1. Ouvrir « Relancer à partir de… » (grille non validée) puis annuler le sélecteur.
+    bool selectorCancelled = false;
+    QTimer::singleShot(0, &window, [&selectorCancelled]() {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            selectorCancelled = dialog->windowTitle() == QStringLiteral("Relancer à partir de…");
+            dialog->reject();
+        }
+    });
+    relaunchFromAction->trigger();
+    QApplication::processEvents();
+    EXPECT_TRUE(selectorCancelled);
+    EXPECT_TRUE(grid->state().gridValidated);
+    EXPECT_FALSE(runner->isBusy());
+
+    // 2. Choisir une étape ultérieure puis annuler la confirmation de relance.
+    bool stepTwoSelected = false;
+    bool restartConfirmCancelled = false;
+    QTimer handleDialogs;
+    QObject::connect(&handleDialogs, &QTimer::timeout, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        if (!stepTwoSelected && dialog->windowTitle() == QStringLiteral("Relancer à partir de…")) {
+            if (auto *combo = dialog->findChild<QComboBox *>()) {
+                combo->setCurrentIndex(1);
+                stepTwoSelected = true;
+            }
+            dialog->accept();
+        } else if (stepTwoSelected && dialog->windowTitle().startsWith(QStringLiteral("Relancer à partir de «"))) {
+            restartConfirmCancelled = true;
+            handleDialogs.stop();
+            dialog->reject();
+        }
+    });
+    handleDialogs.start(MODAL_POLL_INTERVAL_MS);
+    relaunchFromAction->trigger();
+    handleDialogs.stop();
+    QApplication::processEvents();
+    EXPECT_TRUE(stepTwoSelected);
+    EXPECT_TRUE(restartConfirmCancelled);
+    EXPECT_FALSE(runner->isBusy());
+
+    // 3. Cliquer ensuite sur « Tout lancer » alors que gridValidated vaut déjà true : la reprise sauvegardée s'exécute.
+    bool succeeded = false;
+    QString failureMessage;
+    std::vector<int> completedSteps;
+    QEventLoop resumeLoop;
+    QObject::connect(runner, &PipelineRunnerClass::stepChanged, &window,
+                     [&completedSteps](int step, const QString &stepName) {
+                         if (step > 0 && stepName.endsWith(QStringLiteral(" OK")))
+                             completedSteps.push_back(step);
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &window, [&succeeded]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                     [&failureMessage](int, const QString &step, const QString &reason) {
+                         failureMessage = step + QStringLiteral(": ") + reason;
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &resumeLoop, &QEventLoop::quit);
+    QStringList unexpectedModals;
+    QTimer dismissUnexpectedModal;
+    QObject::connect(&dismissUnexpectedModal, &QTimer::timeout,
+                     [&unexpectedModals]() { recordAndCloseUnexpectedModal(unexpectedModals); });
+    dismissUnexpectedModal.start(UNEXPECTED_MODAL_POLL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &resumeLoop, &QEventLoop::quit);
+    runButton->click();
+    resumeLoop.exec();
+    dismissUnexpectedModal.stop();
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(completedSteps, (std::vector<int>{3, 4, 5, 6, 7, 8}));
+    EXPECT_TRUE(fs::exists(cacheFor(tilesDirectory) / "mosaic.tif"));
+}
+
+// Choisir l'étape 1 dans « Relancer à partir de… » déclenche également la reprise sauvegardée des checkpoints.
+TEST_F(PipelineWorkerTestClass, SelectingFirstStepInRelaunchDialogResumesPendingProject) {
+    writeFullPipelineTiles(tilesDirectory);
+    const Json script = makeFrontendScript();
+    PipelineWorkerClass initial;
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(fs::remove(checkpointDirectory / "02_phase-correlation" / "matches.json"));
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = true;
+    bool resumeButtonVisible = true;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+    EXPECT_FALSE(complete);
+
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *grid = window.findChild<ProjectGrid *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+    QAction *relaunchFromAction = nullptr;
+    for (QAction *action : window.findChildren<QAction *>()) {
+        if (action->text() == QStringLiteral("Relancer à partir de…")) {
+            relaunchFromAction = action;
+            break;
+        }
+    }
+    ASSERT_NE(relaunchFromAction, nullptr);
+    ASSERT_FALSE(grid->state().gridValidated);
+
+    bool succeeded = false;
+    QString failureMessage;
+    std::vector<int> completedSteps;
+    QEventLoop resumeLoop;
+    QObject::connect(runner, &PipelineRunnerClass::stepChanged, &window,
+                     [&completedSteps](int step, const QString &stepName) {
+                         if (step > 0 && stepName.endsWith(QStringLiteral(" OK")))
+                             completedSteps.push_back(step);
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &window, [&succeeded]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                     [&failureMessage](int, const QString &step, const QString &reason) {
+                         failureMessage = step + QStringLiteral(": ") + reason;
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &resumeLoop, &QEventLoop::quit);
+
+    bool selectorAccepted = false;
+    QStringList unexpectedModals;
+    QTimer handleModals;
+    QObject::connect(&handleModals, &QTimer::timeout, [&]() {
+        QWidget *modal = QApplication::activeModalWidget();
+        if (!modal)
+            return;
+        if (!selectorAccepted && modal->windowTitle() == QStringLiteral("Relancer à partir de…")) {
+            if (auto *dialog = qobject_cast<QDialog *>(modal)) {
+                selectorAccepted = true;
+                dialog->accept();
+                return;
+            }
+        }
+        recordAndCloseUnexpectedModal(unexpectedModals);
+    });
+    handleModals.start(MODAL_POLL_INTERVAL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &resumeLoop, &QEventLoop::quit);
+    relaunchFromAction->trigger();
+    EXPECT_TRUE(selectorAccepted);
+    EXPECT_TRUE(grid->state().gridValidated);
+    resumeLoop.exec();
+    handleModals.stop();
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(completedSteps, (std::vector<int>{3, 4, 5, 6, 7, 8}));
+    EXPECT_TRUE(fs::exists(cacheFor(tilesDirectory) / "mosaic.tif"));
+}
+
+// « Tout lancer » valide automatiquement une grille valide (et écrit le JSON backend) sans demander de clic préalable.
+TEST_F(PipelineWorkerTestClass, RunButtonAutoValidatesGridAndStartsPipelineWithoutDialog) {
+    writeFullPipelineTiles(tilesDirectory);
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = false;
+    bool resumeButtonVisible = false;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *runButton = window.findChild<QPushButton *>(QStringLiteral("runPipelineButton"));
+    auto *projectMode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(runButton, nullptr);
+    ASSERT_NE(projectMode, nullptr);
+
+    projectMode->click();
+    ASSERT_FALSE(grid->state().gridValidated);
+
+    bool scheduled = false;
+    bool succeeded = false;
+    QString failureMessage;
+    QEventLoop loop;
+    QObject::connect(runner, &PipelineRunnerClass::runScheduled, &window, [&scheduled]() { scheduled = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &window, [&succeeded]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                     [&failureMessage](int, const QString &step, const QString &reason) {
+                         failureMessage = step + QStringLiteral(": ") + reason;
+                     });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    QStringList unexpectedModals;
+    QTimer dismissUnexpectedModal;
+    QObject::connect(&dismissUnexpectedModal, &QTimer::timeout,
+                     [&unexpectedModals]() { recordAndCloseUnexpectedModal(unexpectedModals); });
+    dismissUnexpectedModal.start(UNEXPECTED_MODAL_POLL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+
+    runButton->click();
+    EXPECT_TRUE(grid->state().gridValidated);
+    EXPECT_TRUE(scheduled);
+    EXPECT_TRUE(fs::exists(cacheFor(tilesDirectory) / "Saved.json"));
+
+    loop.exec();
+    dismissUnexpectedModal.stop();
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
+    EXPECT_TRUE(succeeded);
+    EXPECT_TRUE(fs::exists(cacheFor(tilesDirectory) / "mosaic.tif"));
+}
+
+// En cas d'erreur de grille, « Tout lancer » bloque le calcul, redirige vers l'onglet Grille
+// et laisse le bouton « Valider la grille » accessible pour re-valider après correction.
+TEST_F(PipelineWorkerTestClass, RunButtonWithInvalidGridRedirectsToGridTabAndKeepsValidateButton) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    saveAndReopen(script);
+    MainWindow window;
+    bool complete = false;
+    bool resumeButtonVisible = false;
+    ASSERT_TRUE(openSavedProject(window, complete, resumeButtonVisible));
+
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *runner = window.findChild<PipelineRunnerClass *>();
+    auto *runButton = window.findChild<QPushButton *>(QStringLiteral("runPipelineButton"));
+    auto *parametersButton = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    auto *projectMode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    auto *gridMode = window.findChild<QPushButton *>(QStringLiteral("mode1"));
+    auto *rightPanel = window.findChild<RightPanel *>();
+    auto *validateButton = window.findChild<QPushButton *>(QStringLiteral("validateGridButton"));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(runButton, nullptr);
+    ASSERT_NE(parametersButton, nullptr);
+    ASSERT_NE(projectMode, nullptr);
+    ASSERT_NE(gridMode, nullptr);
+    ASSERT_NE(rightPanel, nullptr);
+    ASSERT_NE(validateButton, nullptr);
+
+    // Masque le panneau latéral, bascule sur l'onglet Chaîne puis en mode Projet pour vérifier la redirection complète.
+    gridMode->click();
+    rightPanel->setCurrentIndex(1);
+    parametersButton->click();
+    ASSERT_TRUE(rightPanel->isHidden());
+    projectMode->click();
+    ASSERT_TRUE(projectMode->isChecked());
+
+    // Rend une tuile introuvable pour provoquer une erreur de validation tout en gardant toutes les cases remplies.
+    const fs::path missingTile = tilesDirectory / "img_C01_R00.tif";
+    const fs::path backupTile = rootDirectory / "img_C01_R00_backup.tif";
+    fs::rename(missingTile, backupTile);
+
+    bool warningShown = false;
+    QTimer::singleShot(0, &window, [&warningShown]() {
+        if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            warningShown = dialog->windowTitle() == QStringLiteral("Grille à corriger");
+            dialog->accept();
+        }
+    });
+
+    runButton->click();
+    QApplication::processEvents();
+
+    EXPECT_TRUE(warningShown);
+    EXPECT_FALSE(grid->state().gridValidated);
+    EXPECT_FALSE(runner->isBusy());
+    EXPECT_TRUE(gridMode->isChecked());
+    EXPECT_FALSE(rightPanel->isHidden());
+    EXPECT_EQ(rightPanel->currentWidget(), rightPanel->gridTab());
+    EXPECT_TRUE(validateButton->isEnabled());
+
+    // Après correction (fichier restauré), l'utilisateur peut toujours cliquer sur « Valider la grille ».
+    fs::rename(backupTile, missingTile);
+    bool infoShown = false;
+    QTimer::singleShot(0, &window, [&infoShown]() {
+        if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            infoShown = dialog->windowTitle() == QStringLiteral("Grille validée");
+            dialog->accept();
+        }
+    });
+    validateButton->click();
+    QApplication::processEvents();
+
+    EXPECT_TRUE(infoShown);
+    EXPECT_TRUE(grid->state().gridValidated);
 }
 
 // 1. Exécution complète : started, stepStarted, stepCompleted, progressChanged (100%), pipelineFinished (succès + mosaïque)
@@ -1804,13 +2210,47 @@ TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
     EXPECT_EQ(table->item(1, 2)->text(), firstError);
 }
 
+// Vérifie que drawSeamLines trace les coutures purement verticales et horizontales (rectangle englobant d'épaisseur 0)
+// et respecte le bouton bascule de visibilité du mode Ligne de couture.
+TEST(PipelineWorkerTest, ArtworkCanvasSeamRenderingDrawsStraightLinesAndRespectsToggle) {
+    ArtworkCanvas canvas;
+    canvas.resize(400, 300);
+    QImage mosaic(200, 200, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    canvas.setImagePaths({QStringLiteral("dummy.tif")});
+    canvas.setMosaicPreview(mosaic);
+    canvas.setMode(FrontendUtils::kModeSeam);
+    canvas.setZoom(100);
+
+    SeamLines seams;
+    seams.frame = QSize(200, 200);
+    seams.lines.append(QPolygonF({QPointF(100.0, 0.0), QPointF(100.0, 200.0)}));
+    seams.lines.append(QPolygonF({QPointF(0.0, 100.0), QPointF(200.0, 100.0)}));
+    seams.lines.append(QPolygonF({QPointF(5000.0, 0.0), QPointF(5000.0, 200.0)}));
+    canvas.setSeamLines(seams);
+
+    const QRect r = canvas.mosaicDisplayedRect();
+    ASSERT_FALSE(r.isEmpty());
+    const QPoint verticalSample(r.center().x(), r.top() + r.height() / 4);
+    const QPoint horizontalSample(r.left() + r.width() / 4, r.center().y());
+    const QPoint backgroundSample(r.left() + r.width() / 4, r.top() + r.height() / 4);
+
+    QImage withSeams(canvas.size(), QImage::Format_ARGB32);
+    canvas.render(&withSeams);
+    EXPECT_GT(withSeams.pixelColor(verticalSample).red(), 150);
+    EXPECT_GT(withSeams.pixelColor(horizontalSample).red(), 150);
+    EXPECT_LT(withSeams.pixelColor(backgroundSample).red(), 20);
+
+    canvas.setSeamModeLineVisible(false);
+    QImage withoutSeams(canvas.size(), QImage::Format_ARGB32);
+    canvas.render(&withoutSeams);
+    EXPECT_LT(withoutSeams.pixelColor(verticalSample).red(), 20);
+    EXPECT_LT(withoutSeams.pixelColor(horizontalSample).red(), 20);
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)
-    // L'ouverture d'un projet de test ne doit pas modifier les projets récents de l'utilisateur.
-    QTemporaryDir settingsDirectory;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

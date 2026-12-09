@@ -20,6 +20,8 @@ public:
     explicit GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas *canvas, QWidget *parent = nullptr);
 
     void updateState(const ProjectGrid::State &gridState);
+    // Fait défiler l'onglet vers la zone de validation et donne le focus au bouton si actif.
+    void focusValidationControls();
 
 
 private:

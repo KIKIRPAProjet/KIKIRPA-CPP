@@ -123,11 +123,13 @@ void GridTab::createReferenceActions(QVBoxLayout *layout)
     m_compareReferenceButton->setEnabled(false);
     m_compareReferenceButton->setToolTip(tr("Importez d'abord une image de référence."));
     m_validateGridButton = FrontendUtils::makeButton(tr("Valider la grille"), m_gridTabPage, true);
+    m_validateGridButton->setObjectName(QStringLiteral("validateGridButton"));
     m_importReferenceButton->setToolTip(tr("Charge une image assemblée pour vérifier le placement des tuiles."));
     m_compareReferenceButton->setToolTip(
         tr("Affiche côte à côte l'image de référence et la tuile sélectionnée."));
     m_validateGridButton->setToolTip(
-        tr("Vérifie les tuiles et les paramètres, puis prépare la configuration du calcul."));
+        tr("Vérifie les tuiles et les paramètres, puis prépare la configuration du calcul "
+           "(effectué automatiquement au lancement)."));
 
     layout->addWidget(m_importReferenceButton);
     layout->addWidget(m_compareReferenceButton);
@@ -568,4 +570,15 @@ void GridTab::updateState(const ProjectGrid::State &gridState)
 
     updateParameters(gridState);
     updateSummary(gridState);
+}
+
+void GridTab::focusValidationControls()
+{
+    if (m_emptyCellsLabel && m_emptyCellsLabel->isVisible())
+        ensureWidgetVisible(m_emptyCellsLabel);
+    if (m_validateGridButton) {
+        ensureWidgetVisible(m_validateGridButton);
+        if (m_validateGridButton->isEnabled())
+            m_validateGridButton->setFocus();
+    }
 }
