@@ -42,6 +42,7 @@ namespace {
     constexpr double TOLERANCE = 1e-4;
     constexpr int PERIODIC_MODE_COUNT = 8;
     constexpr float PERIODIC_SHIFT_X = 150.0f;
+    constexpr float CLOSE_PERIODIC_SHIFT_X = 54.0f;
     constexpr float LIGHTGLUE_DOWNSCALE = 2.5f;
     constexpr float HALF_CONFIDENCE = 0.5f;
     constexpr float INVALID_HIGH_RATIO = 1.5f;
@@ -442,6 +443,26 @@ namespace {
         EXPECT_EQ(kept.featureMatches.pointsInA.size(), 3U);
         EXPECT_NEAR(kept.featureMatches.translationX, TRUE_SHIFT_X, TOLERANCE);
         EXPECT_NEAR(kept.featureMatches.translationY, TRUE_SHIFT_Y, TOLERANCE);
+    }
+
+    // Test 17 : Vérifie que deux modes disjoints séparés de 4 px (50 vs 54, disques de rayon 1.5) sont rejetés comme ambigus.
+    TEST(Vote2DStep, RejectsDistinctSecondPeakSeparatedByFourPixels) {
+        DataNs::PairMatches closePeriodicPair = makePairWithOutliers({0, 1, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            closePeriodicPair.featureMatches.pointsInB.push_back(pointB);
+            closePeriodicPair.featureMatches.pointsInA.emplace_back(pointB.x + CLOSE_PERIODIC_SHIFT_X, pointB.y + TRUE_SHIFT_Y);
+            closePeriodicPair.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{closePeriodicPair});
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        EXPECT_FALSE(step.execute());
+        EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
     }
 
 }
