@@ -89,7 +89,9 @@ namespace DynamicProgrammingDijkstraNs {
         double usefulMaximum(const cv::Mat& image) {
             if (image.depth() == CV_8U) return BYTE_PIXEL_MAX;
             if (image.depth() == CV_16U) return UINT16_PIXEL_MAX;
-            return cv::norm(image, cv::NORM_INF) <= 1.0 ? 1.0 : BYTE_PIXEL_MAX;
+            const double maximum = cv::norm(image, cv::NORM_INF);
+            if (maximum <= 1.0) return 1.0;
+            return maximum > BYTE_PIXEL_MAX ? UINT16_PIXEL_MAX : BYTE_PIXEL_MAX;
         }
 
         cv::Mat computeImageGradientMagnitude(const cv::Mat& image) {

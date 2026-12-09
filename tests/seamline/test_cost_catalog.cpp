@@ -78,6 +78,20 @@ TEST(CostCatalog, ExampleNoiseEuclidianSigmoidRecall) {
     EXPECT_EQ(maxAbsDiff(m.treated, computeCostMaps(a, b, p).treated), 0.0);
 }
 
+TEST(CostCatalog, GrainRobustPreserves16BitNoiseScale) {
+    const cv::Mat a(11, 11, CV_16UC1, cv::Scalar::all(30000));
+    const cv::Mat b(11, 11, CV_16UC1, cv::Scalar::all(30257));
+    CostMapParameters parameters;
+    parameters.colorWeight = 1.0;
+    parameters.treatment = "linear";
+
+    const cv::Mat cost = computeCost(a, b, CostFunction::GrainRobust, parameters).treated;
+
+    double maximum = 0.0;
+    cv::minMaxLoc(cost, nullptr, &maximum);
+    EXPECT_NEAR(maximum, 1.0, 1e-5);
+}
+
 TEST(CostCatalog, ColorOnlyAndGradientOnlyFixTheWeight) {
     cv::Mat a, b;
     randomPair(a, b);
