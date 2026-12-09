@@ -361,11 +361,18 @@ TEST(ThumbnailCacheTest, CacheNotificationRetriesAnEarlierFailureOnlyOnce) {
     probe.paint();
     probe.watcher->future().waitForFinished();
     EXPECT_EQ(probe.readCount, 0);
-    probe.canvas.setPyramidLoading(false);
+    probe.canvas.refreshPyramidCache();
     QApplication::processEvents(QEventLoop::AllEvents, 10);
     ASSERT_TRUE(probe.settle(2));
     EXPECT_EQ(probe.readCount, 2);
     EXPECT_TRUE(probe.decoded.isNull());
+    ASSERT_TRUE(probe.settle());
+    EXPECT_EQ(probe.readCount, 2);
+
+    // La grille et l'indicateur de chargement ne modifient pas le cache disque.
+    probe.canvas.setImagePaths({path});
+    probe.canvas.setPyramidLoading(true);
+    probe.canvas.setPyramidLoading(false);
     ASSERT_TRUE(probe.settle());
     EXPECT_EQ(probe.readCount, 2);
 }
@@ -383,7 +390,7 @@ TEST(ThumbnailCacheTest, PublishedPyramidKeepsTheSuccessfulThumbnail) {
     std::string error;
     EXPECT_TRUE(IONs::preparePyramidCache(IONs::pathFromUtf8(path.toStdString()),
         IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory()), entry, error)) << error;
-    probe.canvas.setPyramidLoading(false);
+    probe.canvas.refreshPyramidCache();
     EXPECT_TRUE(probe.refresh(path));
     EXPECT_EQ(probe.readCount, 1);
     EXPECT_EQ(probe.decoded, original);

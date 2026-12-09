@@ -82,9 +82,8 @@ void ArtworkCanvas::setImagePaths(const QStringList &paths)
         imagePaths = paths;
         m_previewCacheDirectory = cacheDirectory;
         m_imageCache.clear();
+        refreshPyramidCache();
     }
-    // Cette mise à jour est aussi la notification qu'une nouvelle pyramide est disponible dans le projet.
-    refreshPyramidCache();
     updateGridNavigation();
 }
 

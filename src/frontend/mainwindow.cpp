@@ -247,8 +247,11 @@ void MainWindow::setupProjectGridConnections()
             markProjectModified();
         refreshProjectInfo();
     });
-    connect(projectGrid, &ProjectGrid::pyramidCacheUpdated,
-            this, &MainWindow::refreshProjectInfo);
+    connect(projectGrid, &ProjectGrid::pyramidCacheUpdated, this, [this]() {
+        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+            canvas->refreshPyramidCache();
+        refreshProjectInfo();
+    });
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
         if (!switchingProject && !m_restoringUndoState) {
             invalidatePipelineResults();

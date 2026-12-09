@@ -154,8 +154,10 @@ public:
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
-        refreshPyramidCache();
+        update();
     }
+    // Actualise les lectures lorsque le cache a change.
+    void refreshPyramidCache();
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
     // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
@@ -303,8 +305,6 @@ private:
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
     void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
-    // Relit les métadonnées pyramidales et réessaie les lectures en échec, en conservant les images réussies.
-    void refreshPyramidCache();
     void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                          qreal zoom, const QString &cacheKey);
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
