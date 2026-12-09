@@ -77,6 +77,7 @@
 #include <QHBoxLayout>
 #include <QStyle>
 #include <QVBoxLayout>
+#include <QPointer>
 
 #include <algorithm>
 #include <filesystem>
@@ -530,8 +531,13 @@ void MainWindow::setupMenuConnections()
 
             if (reply != QMessageBox::Yes)
                 return;
+            
+            if(!pipelineRunner->isRunning()){
+                goHome();
+                return;
+            }
 
-            auto *progressDialog = new QProgressDialog(
+            QPointer<QProgressDialog> progressDialog = new QProgressDialog(
                 tr("Mise en pause du pipeline après l'étape en cours...\nVeuillez patienter."),
                 QString(), 0, 0, this);
             progressDialog->setWindowTitle(tr("Retour à l'accueil"));
@@ -547,7 +553,8 @@ void MainWindow::setupMenuConnections()
                 QObject::disconnect(*c1);
                 QObject::disconnect(*c2);
                 QObject::disconnect(*c3);
-                progressDialog->close();
+                if(progressDialog) 
+                    progressDialog->close();
                 goHome();
             };
 
