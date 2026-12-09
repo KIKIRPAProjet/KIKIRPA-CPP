@@ -43,7 +43,9 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QStackedLayout>
+#include <QStyle>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <memory>
@@ -202,22 +204,33 @@ void HomePage::refreshRecentProjects()
             "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
             "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
             "QLabel { border:none; background:transparent; padding:0px; }"));
-        auto *cardLayout = new QVBoxLayout(card);
+        auto *cardLayout = new QGridLayout(card);
         cardLayout->setContentsMargins(14, 12, 14, 12);
         cardLayout->setSpacing(6);
         auto *name = new QLabel(recentName, card);
         name->setStyleSheet(QStringLiteral("font-size:14px;font-weight:600;"));
         name->setWordWrap(true);
         name->setAttribute(Qt::WA_TransparentForMouseEvents);
+        cardLayout->addWidget(name, 0, 0);
+        auto *deleteButton = new QToolButton(card);
+        deleteButton->setObjectName(QStringLiteral("deleteRecentProjectButton"));
+        deleteButton->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+        deleteButton->setToolTip(tr("Supprimer ce projet"));
+        deleteButton->setAccessibleName(tr("Supprimer le projet %1").arg(recentName));
+        deleteButton->setAutoRaise(true);
+        deleteButton->setFixedSize(32, 32);
+        cardLayout->addWidget(deleteButton, 0, 1, Qt::AlignTop | Qt::AlignRight);
         auto *details = new QLabel(tr("%1 tuile(s)\nModifié le %2")
                                        .arg(recentTileCount)
                                        .arg(formatModifiedDate(QFileInfo(path).lastModified())), card);
         details->setProperty("muted", true);
         details->setWordWrap(true);
         details->setAttribute(Qt::WA_TransparentForMouseEvents);
-        cardLayout->addWidget(name);
-        cardLayout->addWidget(details);
+        cardLayout->addWidget(details, 1, 0, 1, 2);
         recentCardsLayout->addWidget(card, cardCount, 0);
+        connect(deleteButton, &QToolButton::clicked, this, [this, path, recentName]() {
+            deleteRecentProject(path, recentName);
+        });
         connect(card, &QPushButton::clicked, this, [this, path]() {
             loadProjectFromPath(path);
         });
@@ -278,6 +291,31 @@ void HomePage::openProject()
 void HomePage::loadProjectFromPath(const QString &path)
 {
     emit projectLoaded(path);
+}
+
+void HomePage::deleteRecentProject(const QString &path, const QString &projectName)
+{
+    const auto answer = QMessageBox::question(
+        this, tr("Supprimer le projet"),
+        tr("Supprimer le fichier de projet « %1 » de l’ordinateur ?\n\n"
+           "Les images et les dossiers de sortie référencés ne seront pas supprimés.")
+            .arg(projectName),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+        return;
+
+    if (!QFile::remove(path)) {
+        QMessageBox::warning(this, tr("Suppression impossible"),
+                             tr("Le fichier du projet n’a pas pu être supprimé."));
+        return;
+    }
+
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
+    recentPaths.removeAll(path);
+    settings.setValue(QStringLiteral("recentProjects"), recentPaths);
+    refreshRecentProjects();
 }
 
 QWidget* HomePage::createRecentProjectsArea()

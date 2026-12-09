@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QDir>
 #include <QFile>
@@ -17,12 +18,15 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLayoutItem>
+#include <QMessageBox>
 #include <QObject>
 #include <QPushButton>
 #include <QSettings>
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
+#include <QTimer>
+#include <QToolButton>
 #include <QWidget>
 
 #include <filesystem>
@@ -157,6 +161,56 @@ namespace {
                          [&clickedPaths](const QString& path) { clickedPaths.append(path); });
         for (auto* card : cards) card->click();
         EXPECT_EQ(clickedPaths, (QStringList{second, first}));
+    }
+
+    TEST_F(HomePageRecentProjectsTestClass, DeleteConfirmationRemovesOnlyTheProjectFile) {
+        const QString tilePath = directory.filePath(QStringLiteral("tiles/source.tif"));
+        ASSERT_TRUE(QDir().mkpath(QFileInfo(tilePath).absolutePath()));
+        QFile tileFile(tilePath);
+        ASSERT_TRUE(tileFile.open(QIODevice::WriteOnly));
+        ASSERT_EQ(tileFile.write("tile"), 4);
+        tileFile.close();
+        const QString projectPath = createProject(QStringLiteral("project.kikproj"));
+        const QString outputDirectory = directory.filePath(QStringLiteral("output"));
+        ASSERT_TRUE(QDir().mkpath(outputDirectory));
+        writeJson(projectPath, {{QStringLiteral("tiles"), QJsonArray{tilePath}},
+                                {QStringLiteral("outputDirectory"), outputDirectory}});
+
+        HomePage page;
+        page.rememberRecentProject(projectPath);
+        auto cards = recentCards(page);
+        ASSERT_EQ(cards.size(), 1U);
+        auto* deleteButton = cards.front()->findChild<QToolButton*>(
+            QStringLiteral("deleteRecentProjectButton"));
+        ASSERT_NE(deleteButton, nullptr);
+        QStringList openedProjects;
+        QObject::connect(&page, &HomePage::projectLoaded, &page,
+                         [&openedProjects](const QString& path) { openedProjects.append(path); });
+
+        QTimer::singleShot(0, []() {
+            auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            ASSERT_NE(dialog->button(QMessageBox::No), nullptr);
+            dialog->button(QMessageBox::No)->click();
+        });
+        deleteButton->click();
+        EXPECT_TRUE(QFileInfo::exists(projectPath));
+        EXPECT_EQ(rememberedPaths(), QStringList{projectPath});
+        EXPECT_TRUE(openedProjects.isEmpty());
+
+        QTimer::singleShot(0, []() {
+            auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            ASSERT_NE(dialog->button(QMessageBox::Yes), nullptr);
+            dialog->button(QMessageBox::Yes)->click();
+        });
+        deleteButton->click();
+        EXPECT_FALSE(QFileInfo::exists(projectPath));
+        EXPECT_TRUE(QFileInfo::exists(tilePath));
+        EXPECT_TRUE(QFileInfo::exists(outputDirectory));
+        EXPECT_TRUE(rememberedPaths().isEmpty());
+        EXPECT_TRUE(recentCards(page).empty());
+        EXPECT_TRUE(openedProjects.isEmpty());
     }
 
     TEST_F(HomePageRecentProjectsTestClass, UnicodeNameAndPathSurvivePageRecreation) {

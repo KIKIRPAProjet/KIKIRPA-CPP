@@ -39,6 +39,7 @@ protected:
 private:
     void refreshRecentProjects();
     void loadProjectFromPath(const QString &path);
+    void deleteRecentProject(const QString &path, const QString &projectName);
 
     QGridLayout* recentCardsLayout = nullptr;
     QScrollArea* recentCardsScroll = nullptr;
