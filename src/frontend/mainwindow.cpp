@@ -432,8 +432,6 @@ void MainWindow::setupPipelineConnections()
     });
     connect(pipelineRunner, &PipelineRunnerClass::statusChanged,
             this, &MainWindow::updateStatus);
-    connect(pipelineRunner, &PipelineRunnerClass::cancellationAvailable,
-            this, &MainWindow::showCancelRunButton);
     connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
         if (pipelineResultsStale)
             return;
@@ -450,14 +448,11 @@ void MainWindow::setupPipelineConnections()
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
-            this, &MainWindow::removeCancelRunButton);
-    connect(pipelineRunner, &PipelineRunnerClass::runFinished,
             this, &MainWindow::updateActiveUndoStack);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
                 pendingResumeScriptJson.clear();
                 continuingFromValidatedCheckpoint = false;
-                removeCancelRunButton();
                 updateActiveUndoStack();
             });
     connect(pipelineRunner, &PipelineRunnerClass::runFailed,
@@ -1923,20 +1918,45 @@ QString MainWindow::generatePipelineScript(int firstStep) const
 
 void MainWindow::requestPausedRunContinuation()
 {
-    if (!pipelineRunner->isPaused())
+    if (pipelineRunner->isBusy() || !pipelineRunner->isPaused())
         return;
 
     if (continuingFromValidatedCheckpoint) {
         pipelineRunner->resumeRun();
         return;
     }
-    requestRun(pipelineRunner->pausedStep() + 1);
+    if (projectGrid->state().tilePaths.isEmpty()) {
+        QMessageBox::warning(this, tr("Aucune tuile importée"),
+            tr("Veuillez importer des tuiles avant de reprendre le pipeline de calcul."));
+        return;
+    }
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de reprendre le calcul."));
+        return;
+    }
+    QString scriptJson;
+    try {
+        scriptJson = generatePipelineScript(1);
+    } catch (const std::exception &exception) {
+        QMessageBox::critical(this, tr("Erreur de configuration"),
+            tr("Impossible de reprendre : pipeline invalide : %1").arg(exception.what()));
+        return;
+    }
+    if (scriptJson.isEmpty())
+        return;
+    pipelineRunner->setScriptJson(scriptJson);
+    pipelineRunner->resumeRun();
 }
 
 void MainWindow::requestRun(int firstStep)
 {
     if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+    if (pipelineRunner->isPaused()) {
+        updateStatus(tr("Un pipeline est en pause. Reprenez-le ou arrêtez-le avant d'en lancer un autre."));
         return;
     }
     // Vérification préalable : au moins une tuile doit être chargée dans la grille.
@@ -2032,28 +2052,6 @@ void MainWindow::requestRun(int firstStep)
 void MainWindow::showComparisonDialog()
 {
     DialogHelpers::showComparisonDialog(this, pipelineRunner);
-}
-
-void MainWindow::showCancelRunButton()
-{
-    if (workspaceUI->cancelRunButton())
-        return;
-    auto *cancelRunButton = FrontendUtils::makeButton(tr("Annuler"), this);
-    workspaceUI->setCancelRunButton(cancelRunButton);
-    cancelRunButton->setObjectName(QStringLiteral("cancelRunButton"));
-    statusBar()->addPermanentWidget(cancelRunButton);
-    connect(cancelRunButton, &QPushButton::clicked,
-            pipelineRunner, &PipelineRunnerClass::cancelRun);
-}
-
-void MainWindow::removeCancelRunButton()
-{
-    QPushButton *cancelRunButton = workspaceUI->cancelRunButton();
-    if (!cancelRunButton)
-        return;
-    statusBar()->removeWidget(cancelRunButton);
-    cancelRunButton->deleteLater();
-    workspaceUI->setCancelRunButton(nullptr);
 }
 
 void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
