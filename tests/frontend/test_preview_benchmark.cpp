@@ -377,6 +377,41 @@ TEST(ThumbnailCacheTest, CacheNotificationRetriesAnEarlierFailureOnlyOnce) {
     EXPECT_EQ(probe.readCount, 2);
 }
 
+// Les clés en échec sont retenues dans un ensemble : avec une seule clé, la seconde image illisible chassait la
+// première, qui repartait en lecture à chaque dessin.
+TEST(ThumbnailCacheTest, TwoUnreadableSourcesAreBothRemembered) {
+    const QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QVector<GridTile> tiles;
+    QStringList paths;
+    for (int index = 0; index < 2; ++index) {
+        const QString path = directory.filePath(QStringLiteral("invalid_%1.tif").arg(index));
+        std::ofstream(IONs::pathFromUtf8(path.toStdString())) << "invalid TIFF";
+        paths.append(path);
+        tiles.append(GridTile{path, false});
+    }
+    ThumbnailProbeClass probe;
+    ASSERT_NE(probe.watcher, nullptr);
+    probe.canvas.setImagePaths(paths);
+    probe.canvas.setGridState(1, 2, tiles, 0);
+
+    // Le canevas ne lit qu'un aperçu à la fois : il faut redessiner pour que la seconde case soit demandée.
+    QElapsedTimer timeout;
+    timeout.start();
+    while (probe.readCount < 2 && timeout.elapsed() < 5000) {
+        probe.paint();
+        QApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(1);
+    }
+    ASSERT_EQ(probe.readCount, 2);   // une lecture par case, toutes deux en échec
+
+    for (int repeat = 0; repeat < 5; ++repeat) {
+        probe.paint();
+        QApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    EXPECT_EQ(probe.readCount, 2);
+}
+
 TEST(ThumbnailCacheTest, PublishedPyramidKeepsTheSuccessfulThumbnail) {
     const QTemporaryDir directory;
     const QString path = directory.filePath(QStringLiteral("source.tif"));

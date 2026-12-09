@@ -50,9 +50,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
-            m_failedPreviewKey.clear();
+            m_failedPreviewKeys.clear();
         } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
-            m_failedPreviewKey = key;
+            m_failedPreviewKeys.insert(key);
         }
         update();
     });
@@ -65,9 +65,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!viewport.image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
-            m_failedViewportKey.clear();
+            m_failedViewportKeys.clear();
         } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
-            m_failedViewportKey = key;
+            m_failedViewportKeys.insert(key);
         }
         update();
     });
@@ -77,10 +77,13 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
 {
     const QString cacheDirectory = QString::fromStdString(IONs::pathToUtf8(FrontendUtils::projectCacheDirectory()));
+    // Une actualisation de la grille est le moment où une source a pu être remplacée : on relit les dates sans
+    // attendre, au lieu de les interroger à chaque dessin.
+    forgetFileRevisions();
     // Sélectionner une case ou terminer une autre pyramide ne change pas les images déjà décodées.
-    if (paths != imagePaths || cacheDirectory != m_previewCacheDirectory) {
+    if (paths != imagePaths || cacheDirectory != m_projectCacheDirectory) {
         imagePaths = paths;
-        m_previewCacheDirectory = cacheDirectory;
+        m_projectCacheDirectory = cacheDirectory;
         m_imageCache.clear();
         refreshPyramidCache();
     }
@@ -92,9 +95,15 @@ void ArtworkCanvas::refreshPyramidCache()
     // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
     ++m_pyramidCacheGeneration;
     m_pyramidLevels.clear();
-    m_failedPreviewKey.clear();
-    m_failedViewportKey.clear();
+    forgetFileRevisions();
+    m_failedPreviewKeys.clear();
+    m_failedViewportKeys.clear();
     update();
+}
+
+void ArtworkCanvas::forgetFileRevisions()
+{
+    m_fileRevisions.clear();
 }
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
@@ -112,7 +121,7 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
         || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
         || m_viewportWatcher->isRunning()) {
@@ -129,7 +138,7 @@ void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const
 void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                                    qreal zoom, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedViewportKeys.contains(cacheKey)
         || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
         || m_previewWatcher->isRunning()) {
@@ -964,8 +973,8 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
         m_pyramidLevels.clear();
-        m_failedPreviewKey.clear();
-        m_failedViewportKey.clear();
+        m_failedPreviewKeys.clear();
+        m_failedViewportKeys.clear();
     }
     m_mosaicFilePath = path;
     m_mosaicFullDimensions = m_originalMosaicPreview.size();
