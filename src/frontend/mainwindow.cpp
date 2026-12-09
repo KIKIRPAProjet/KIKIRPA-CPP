@@ -62,6 +62,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QInputDialog>
@@ -525,7 +526,16 @@ void MainWindow::setupMenuConnections()
             workspaceUI->pages()->setCurrentIndex(0);
         };
 
-        if (pipelineRunner && pipelineRunner->isRunning()) {
+        // Un moteur occupé laissé derrière soi bloque la création et l'ouverture d'un projet, et leur refus
+        // passe par la barre d'état, masquée sur l'accueil : le clic restait sans effet visible (#387).
+        // Deux états l'occupent : un calcul, qu'on met en pause, et une lecture des résultats enregistrés,
+        // qu'on laisse finir puisqu'elle ne s'interrompt pas.
+        if (!pipelineRunner || !pipelineRunner->isBusy()) {
+            goHome();
+            return;
+        }
+
+        if (pipelineRunner->isRunning()) {
             const QMessageBox::StandardButton reply = QMessageBox::question(
                 this,
                 tr("Calcul en cours"),
@@ -536,51 +546,22 @@ void MainWindow::setupMenuConnections()
 
             if (reply != QMessageBox::Yes)
                 return;
-            
-            if(!pipelineRunner->isRunning()){
+
+            // La question a sa propre boucle d'événements : le calcul a pu s'y terminer.
+            if (!pipelineRunner->isBusy()) {
                 goHome();
                 return;
             }
 
-            auto *progressDialog = new QProgressDialog(
-                tr("Mise en pause du pipeline après l'étape en cours...\nVeuillez patienter."),
-                QString(), 0, 0, this);
-            progressDialog->setWindowTitle(tr("Retour à l'accueil"));
-            progressDialog->setWindowModality(Qt::WindowModal);
-            progressDialog->setCancelButton(nullptr);
-            progressDialog->setAttribute(Qt::WA_DeleteOnClose);
-            progressDialog->show();
-
-            auto dialogAlive = std::make_shared<bool>(true);
-            connect(progressDialog, &QObject::destroyed, this, [dialogAlive]() {
-                *dialogAlive = false;
-            });
-
-            auto c1 = std::make_shared<QMetaObject::Connection>();
-            auto c2 = std::make_shared<QMetaObject::Connection>();
-            auto c3 = std::make_shared<QMetaObject::Connection>();
-            auto finalizeHome = [progressDialog, dialogAlive,goHome, c1, c2, c3]() {
-                QObject::disconnect(*c1);
-                QObject::disconnect(*c2);
-                QObject::disconnect(*c3);
-                if(*dialogAlive) 
-                    progressDialog->close();
-                goHome();
-            };
-
-            *c1 = connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
-                          [finalizeHome](bool isPaused) {
-                              if (isPaused)
-                                  finalizeHome();
-                          });
-            *c2 = connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, finalizeHome);
-            *c3 = connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, finalizeHome);
-
             pipelineRunner->pauseRun();
+            runWhenPipelineIdle(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                   "Veuillez patienter."),
+                                goHome);
             return;
         }
 
-        goHome();
+        // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
+        runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
@@ -1144,7 +1125,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
         return;
     }
     if (pipelineRunner->isPaused())
@@ -1202,7 +1186,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
         return;
     }
     ProjectData projectData;
@@ -2070,6 +2057,56 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
         setMode(kModePair);
     }
+}
+
+void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
+{
+    auto *waitDialog = new QProgressDialog(waitMessage, tr("Rester dans l'espace de travail"), 0, 0, this);
+    waitDialog->setWindowTitle(tr("Retour à l'accueil"));
+    waitDialog->setWindowModality(Qt::WindowModal);
+    waitDialog->setMinimumDuration(0);
+    waitDialog->setAttribute(Qt::WA_DeleteOnClose);
+    waitDialog->show();
+
+    // Le moteur annonce sa libération de plusieurs façons selon ce qui l'occupait : la première qui arrive
+    // doit agir seule, elle coupe donc les autres.
+    auto connections = std::make_shared<QList<QMetaObject::Connection>>();
+    const auto release = [connections]() {
+        for (const QMetaObject::Connection &connection : *connections)
+            QObject::disconnect(connection);
+        connections->clear();
+    };
+
+    // WA_DeleteOnClose supprime la boîte dès sa fermeture, alors que les connexions ci-dessous vivent avec
+    // la fenêtre : sans QPointer, la fermer puis attendre la pause déréférencerait un pointeur mort.
+    const QPointer<QProgressDialog> dialog(waitDialog);
+    const auto finish = [release, dialog, action]() {
+        release();
+        if (dialog)
+            dialog->close();
+        if (action)
+            action();
+    };
+
+    // Boîte fermée par l'opérateur : il renonce au retour à l'accueil, mais la mise en pause déjà demandée
+    // va jusqu'au bout et le bouton de lancement proposera de reprendre. « canceled » couvre le bouton et la
+    // croix, « destroyed » le rejet par Échap, qui supprime la boîte sans passer par l'un ni l'autre.
+    connect(waitDialog, &QProgressDialog::canceled, this, [release, dialog]() {
+        release();
+        if (dialog)
+            dialog->close();
+    });
+    connect(waitDialog, &QObject::destroyed, this, release);
+
+    connections->append(connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
+                                [finish](bool isPaused) {
+                                    // L'annulation émet aussi ce signal, avec false : runCancelled la traite.
+                                    if (isPaused)
+                                        finish();
+                                }));
+    connections->append(connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, finish));
+    connections->append(connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, finish));
+    connections->append(connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, this, finish));
 }
 
 void MainWindow::setLogVisible(bool visible)

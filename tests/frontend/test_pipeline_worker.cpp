@@ -60,6 +60,7 @@
 #include <QtWidgets/QListWidget>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QTableWidget>
+#include <QtWidgets/QProgressDialog>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
 #include <QtWidgets/QStackedWidget>
@@ -1492,6 +1493,55 @@ protected:
         });
     }
 
+    PipelineRunnerClass *runner() const { return window.findChild<PipelineRunnerClass *>(); }
+
+    // Occupe le moteur sans dérouler un vrai calcul : seul l'état « occupé » qu'il installe est en jeu ici.
+    // Le script est illisible, la lecture comme le calcul échoueront, ce que les tests attendent.
+    bool startSavedResultsLoad() {
+        runner()->loadSavedResults(QStringLiteral("{}"));
+        return runner()->isBusy() && !runner()->isRunning();
+    }
+
+    bool startRun() {
+        runner()->setScriptJson(QStringLiteral("{}"));
+        runner()->setStartFromStepName(QString());
+        // L'échec du script illisible ouvrirait la boîte « Échec du pipeline » par-dessus la question posée
+        // ici : c'est la navigation qu'on teste, pas le rapport d'erreur.
+        QObject::disconnect(runner(), &PipelineRunnerClass::runFailed, &window, nullptr);
+        runner()->startRun(1);
+        return runner()->isRunning();
+    }
+
+    // Rend la main quand le moteur s'est libéré. La boîte d'attente est modale : un poll ferme les boîtes
+    // d'erreur que le script illisible provoque, sans toucher à celle que le test observe.
+    bool waitUntilIdle() {
+        // Les boîtes modales traversées par ces tests font tourner la boucle d'événements : le moteur peut
+        // s'être déjà libéré, et attendre un signal déjà passé coûterait tout le délai d'attente.
+        if (!runner()->isBusy())
+            return true;
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, []() {
+            QWidget *modal = QApplication::activeModalWidget();
+            if (modal != nullptr && qobject_cast<QProgressDialog *>(modal) == nullptr)
+                modal->close();
+        });
+        poll.start(MODAL_POLL_INTERVAL_MS);
+        QObject::connect(runner(), &PipelineRunnerClass::savedResultsLoaded, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::runFinished, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::runCancelled, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::pausedStateChanged, &loop, [&loop](bool isPaused) {
+            if (isPaused)
+                loop.quit();
+        });
+        QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+        loop.exec();
+        QApplication::processEvents();
+        return !runner()->isBusy();
+    }
+
+    QProgressDialog *waitDialog() const { return window.findChild<QProgressDialog *>(); }
+
     void goHome(QMessageBox::ButtonRole answer) {
         answerNextQuestion(answer);
         homeAction->trigger();
@@ -1580,6 +1630,63 @@ TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
     EXPECT_FALSE(window.close());
     QApplication::processEvents();
     EXPECT_TRUE(questionShown);
+}
+
+// Une lecture des résultats enregistrés occupe le moteur sans qu'un calcul tourne : partir à l'accueil sans
+// l'attendre y laissait la création et l'ouverture d'un projet refusées en silence (#387).
+TEST_F(HomeNavigationTestClass, ReturningHomeWaitsForASavedResultsLoad) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    answerNextQuestion(QMessageBox::YesRole);   // aucune question ne doit s'ouvrir : rien à mettre en pause
+    homeAction->trigger();
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+    ASSERT_NE(waitDialog(), nullptr);
+
+    EXPECT_TRUE(waitUntilIdle());
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+// Refuser la mise en pause laisse le calcul et l'espace de travail intacts.
+TEST_F(HomeNavigationTestClass, RefusingThePauseKeepsTheWorkspace) {
+    ASSERT_TRUE(startRun());
+
+    answerNextQuestion(QMessageBox::NoRole);
+    homeAction->trigger();
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(waitDialog(), nullptr);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+
+    waitUntilIdle();
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Fermer la boîte d'attente renonce au retour à l'accueil : l'opérateur ne doit pas y être emporté plus tard,
+// à la fin d'une étape qui peut durer plusieurs minutes.
+TEST_F(HomeNavigationTestClass, ClosingTheWaitDialogGivesUpOnGoingHome) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    homeAction->trigger();
+    ASSERT_NE(waitDialog(), nullptr);
+    waitDialog()->close();
+
+    EXPECT_TRUE(waitUntilIdle());
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Le refus d'un moteur occupé passait par la barre d'état, masquée sur l'accueil : le bouton paraissait mort.
+TEST_F(HomeNavigationTestClass, ABusyEngineRefusesANewProjectVisibly) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    answerNextQuestion(QMessageBox::AcceptRole);
+    ASSERT_TRUE(QMetaObject::invokeMethod(&window, "initializeNewProject", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("Essai")), Q_ARG(QString, QString()),
+                                          Q_ARG(QStringList, QStringList())));
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_TRUE(waitUntilIdle());
 }
 
 // La confirmation « Relancer à partir de… » nomme les vraies étapes de la chaîne, sans numéro ni mention de maquette
