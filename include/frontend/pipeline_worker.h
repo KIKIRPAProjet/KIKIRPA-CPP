@@ -39,7 +39,7 @@ class PipelineWorkerClass : public QObject {
         // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
         void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
-        // Demande l'arrêt d'urgence du pipeline en cours.
+        // Demande l'arrêt du pipeline à la fin de l'étape courante.
         void requestCancel();
 
     signals:
@@ -50,7 +50,7 @@ class PipelineWorkerClass : public QObject {
         void stepProgressChanged(int stepIndex, const QString& label, int percentage);
         void progressChanged(int percentage);
         void logMessageReceived(const QString& message, const QString& severity);
-        void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
+        void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName, bool restartPending);
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
         // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
         void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);

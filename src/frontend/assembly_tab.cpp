@@ -113,8 +113,7 @@ QComboBox *AssemblyTab::addStage(const QString &title)
 void AssemblyTab::setupMethodControls(QVBoxLayout *layout)
 {
     layout->addWidget(sectionTitle(tr("Méthodes"), layout->parentWidget()));
-    m_methodsForm = new QFormLayout;
-    m_methodsForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_methodsForm = FrontendUtils::makePanelFormLayout();
     layout->addLayout(m_methodsForm);
 
     m_overlapCombo = addStage(tr("Recouvrement"));

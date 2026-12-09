@@ -198,6 +198,9 @@ private:
     void refreshRightPanelVisibility();
     // Masque ou affiche le journal et garde son action de menu cohérente.
     void setLogVisible(bool visible);
+    // Attend derrière une boîte modale que le moteur de calcul se libère, puis exécute l'action.
+    // Fermer la boîte renonce à l'action ; le calcul, lui, finit sa mise en pause ou sa lecture.
+    void runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
@@ -209,8 +212,6 @@ private slots:
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
     void showComparisonDialog();
-    void showCancelRunButton();
-    void removeCancelRunButton();
     // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
     void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
 

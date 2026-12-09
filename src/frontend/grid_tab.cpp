@@ -38,6 +38,10 @@ constexpr int kMaxGridSize = 20;
 constexpr int kMaxOverlapPercent = 90;
 constexpr double kMaxUncertainty = 1000000.0;
 constexpr int kUncertaintyDecimals = 3;
+constexpr int ADVANCED_TOP_MARGIN_PX = 4;
+constexpr int ADVANCED_SPACING_PX = 6;
+// Au-delà, le nom de la référence est raccourci en son milieu : il ne doit pas fixer la largeur du panneau.
+constexpr int kMaxReferenceNameCharacters = 28;
 
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
@@ -74,6 +78,8 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
 {
     setWidgetResizable(true);
     setFrameShape(QFrame::NoFrame);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    FrontendUtils::installAutoHideScrollBars(this);
 
     m_gridTabPage = new QWidget(this);
     auto *gridLayout = new QVBoxLayout(m_gridTabPage);
@@ -100,10 +106,12 @@ GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas
     setObjectName(QStringLiteral("gridTabScrollArea"));
 
     setupConnections();
+    // Infobulle et état du bouton de comparaison : posés depuis l'état réel plutôt qu'en double à la construction.
+    updateReferenceLabel(m_projectGrid->state());
 }
 
 /**
- * Construit les boutons d'action sur la tuile sélectionnée (ajout, retrait, case vide).
+ * Construit les boutons d'action sur la tuile sélectionnée (ajout, retrait).
  */
 void GridTab::createTileActions(QVBoxLayout *layout)
 {
@@ -116,10 +124,6 @@ void GridTab::createTileActions(QVBoxLayout *layout)
     tileEditLayout->addWidget(m_addTileButton);
     tileEditLayout->addWidget(m_removeTileButton);
     layout->addLayout(tileEditLayout);
-    m_emptyCellButton = FrontendUtils::makeButton(tr("Cases vides non prises en charge"), m_gridTabPage);
-    m_emptyCellButton->setEnabled(false);
-    m_emptyCellButton->setToolTip(tr("Le calcul exige une tuile dans chaque case."));
-    layout->addWidget(m_emptyCellButton);
 }
 
 /**
@@ -128,16 +132,18 @@ void GridTab::createTileActions(QVBoxLayout *layout)
 void GridTab::createReferenceActions(QVBoxLayout *layout)
 {
     m_referencePathLabel = FrontendUtils::mutedLabel(tr("Aucune image de référence"), m_gridTabPage);
+    m_referencePathLabel->setObjectName(QStringLiteral("referencePathLabel"));
     m_referencePathLabel->setWordWrap(true);
     layout->addWidget(m_referencePathLabel);
 
     m_importReferenceButton = FrontendUtils::makeButton(tr("Importer une image de référence…"), m_gridTabPage);
     m_compareReferenceButton = FrontendUtils::makeButton(tr("Comparer à l'image de référence"), m_gridTabPage);
+    m_compareReferenceButton->setObjectName(QStringLiteral("compareReferenceButton"));
+    // État et infobulle du bouton : une seule source, updateReferenceLabel, qui dit aussi ce qui manque.
+    m_compareReferenceButton->setEnabled(false);
     m_validateGridButton = FrontendUtils::makeButton(tr("Valider la grille"), m_gridTabPage, true);
     m_validateGridButton->setObjectName(QStringLiteral("validateGridButton"));
     m_importReferenceButton->setToolTip(tr("Charge une image assemblée pour vérifier le placement des tuiles."));
-    m_compareReferenceButton->setToolTip(
-        tr("Affiche côte à côte l'image de référence et la tuile sélectionnée."));
     m_validateGridButton->setToolTip(
         tr("Vérifie les tuiles et les paramètres, puis prépare la configuration du calcul "
            "(effectué automatiquement au lancement)."));
@@ -266,8 +272,7 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
     auto *layout = new QVBoxLayout(container);
     layout->setContentsMargins(0, 0, 0, 0);
 
-    auto *dimensions = new QFormLayout;
-    dimensions->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    auto *dimensions = FrontendUtils::makePanelFormLayout();
     m_gridRowsSpin = new NoWheelSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
@@ -292,8 +297,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
 {
     auto *captureGroup = new QGroupBox(tr("Prise de vue"), parent);
     auto *groupLayout = new QVBoxLayout(captureGroup);
-    auto *captureForm = new QFormLayout;
-    captureForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    auto *captureForm = FrontendUtils::makePanelFormLayout();
 
     m_horizontalOverlapSpin = new NoWheelSpinBox(captureGroup);
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
@@ -308,12 +312,15 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_verticalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles superposées verticalement."));
 
     m_linkedOverlapCheck = new QCheckBox(tr("Lier les deux valeurs"), captureGroup);
+    // Sous macOS, QMacStyle réserve une marge de focus Aqua autour des QCheckBox, qui écrase l'espacement du
+    // formulaire. Même traitement que dans MasksTab.
+    m_linkedOverlapCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     m_linkedOverlapCheck->setChecked(m_projectGrid->state().overlapsLinked);
     m_linkedOverlapCheck->setToolTip(tr("Garde le même pourcentage de recouvrement horizontal et vertical."));
 
     captureForm->addRow(tr("Recouvrement horizontal"), m_horizontalOverlapSpin);
     captureForm->addRow(tr("Recouvrement vertical"), m_verticalOverlapSpin);
-    captureForm->addRow(QString(), m_linkedOverlapCheck);
+    captureForm->addRow(m_linkedOverlapCheck);
     groupLayout->addLayout(captureForm);
 
     auto *advancedToggle = new QPushButton(tr("Afficher les paramètres avancés"), captureGroup);
@@ -324,12 +331,16 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     groupLayout->addWidget(advancedToggle);
 
     auto *advancedWidget = new QWidget(captureGroup);
+    advancedWidget->setProperty("transparent", true);
     advancedWidget->setVisible(false);
-    auto *advancedForm = new QFormLayout(advancedWidget);
-    advancedForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    advancedForm->setContentsMargins(0, 4, 0, 0);
+    // Formulaire comme les autres groupes, mais sans WrapLongRows : c'est le repli des lignes qui faussait le
+    // calcul de hauteur à l'affichage, pas le QFormLayout lui-même.
+    auto *advancedForm = FrontendUtils::makePanelFormLayout(advancedWidget);
+    advancedForm->setContentsMargins(0, ADVANCED_TOP_MARGIN_PX, 0, 0);
+    advancedForm->setVerticalSpacing(ADVANCED_SPACING_PX);
 
     m_automaticUncertaintyCheck = new QCheckBox(tr("Automatique"), advancedWidget);
+    m_automaticUncertaintyCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
     m_automaticUncertaintyCheck->setToolTip(tr("Laisse chaque étape calculer automatiquement sa marge d'incertitude."));
 
@@ -341,7 +352,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_uncertaintySpin->setToolTip(tr("Écart maximal autorisé autour de la position attendue, en pixels."));
 
     advancedForm->addRow(tr("Marge d'incertitude"), m_uncertaintySpin);
-    advancedForm->addRow(QString(), m_automaticUncertaintyCheck);
+    advancedForm->addRow(m_automaticUncertaintyCheck);
     groupLayout->addWidget(advancedWidget);
 
     connect(advancedToggle, &QPushButton::toggled, advancedWidget, [advancedToggle, advancedWidget](bool checked) {
@@ -364,6 +375,7 @@ void GridTab::setupConnections()
           static_cast<QAbstractSpinBox *>(m_verticalOverlapSpin),
           static_cast<QAbstractSpinBox *>(m_uncertaintySpin)}) {
         FrontendNs::installSpinBoxUndoForwarder(spinBox);
+        FrontendUtils::applySpinBoxTextMargins(spinBox);
     }
 
     // Dimensions de la grille
@@ -434,10 +446,6 @@ void GridTab::setupConnections()
                 && keepsCorrections(tr("Supprimer la tuile")))
             m_mainWindow->applyGridChange(tr("Retirer la tuile"),
                                           [this]() { m_projectGrid->removeSelectedTile(); });
-    });
-    connect(m_emptyCellButton, &QPushButton::clicked, this, [this]() {
-        m_mainWindow->applyGridChange(tr("Masquer ou restaurer la case"),
-                                      [this]() { m_projectGrid->toggleSelectedCellEmpty(); });
     });
     connect(m_importReferenceButton, &QPushButton::clicked, this,
             [this]() { m_mainWindow->chooseReferenceImage(); });
@@ -518,7 +526,7 @@ void GridTab::updateSummary(const ProjectGrid::State &gridState)
 }
 
 /**
- * Met à jour l'étiquette de la case sélectionnée et le texte du bouton « case vide ».
+ * Met à jour l'étiquette de la case sélectionnée ».
  */
 void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
 {
@@ -534,18 +542,17 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
         m_selectedGridTileLabel->setText(
             tile.empty ? tr("Case sélectionnée : %1 (vide)").arg(label)
                        : tr("Case sélectionnée : %1").arg(label));
+        m_selectedGridTileLabel->setToolTip(QString());
     } else {
-        const QString fileName = QFileInfo(tile.path).fileName();
+        // Raccourci comme le nom de la référence : sans cela, un nom de tuile long fixe la largeur du panneau.
+        const QString fileName =
+            FrontendUtils::elideMiddle(QFileInfo(tile.path).fileName(), kMaxReferenceNameCharacters);
         m_selectedGridTileLabel->setText(
             tile.empty ? tr("Sélection : %1 · %2 (vide)").arg(label,fileName)
             :tr("Sélection : %1 · %2").arg(label, fileName));
+        m_selectedGridTileLabel->setToolTip(tile.path);
     }
 
-    const bool canRestore = hasSelection && tile.empty && !tile.path.isEmpty();
-    m_emptyCellButton->setEnabled(canRestore);
-    m_emptyCellButton->setText(canRestore ? tr("Restaurer la tuile") : tr("Cases vides non prises en charge"));
-    m_emptyCellButton->setToolTip(canRestore ? tr("Restaurer cette tuile dans la grille.")
-                                             : tr("Le calcul exige une tuile dans chaque case."));
     m_addTileButton->setEnabled(selected >= 0 && selected < gridState.gridRows * gridState.gridColumns);
     m_removeTileButton->setEnabled(hasSelection && (!tile.path.isEmpty() || tile.empty));
 }
@@ -555,9 +562,27 @@ void GridTab::updateSelectionLabel(const ProjectGrid::State &gridState)
  */
 void GridTab::updateReferenceLabel(const ProjectGrid::State &gridState)
 {
-    m_referencePathLabel->setText(gridState.referenceImagePath.isEmpty()
-            ? tr("Aucune image de référence")
-            : tr("Référence : %1").arg(QFileInfo(gridState.referenceImagePath).fileName()));
+    const bool hasReference = !gridState.referenceImagePath.isEmpty();
+    // Nom raccourci : un nom de fichier n'a pas d'espaces, donc ce label en retour à la ligne réservait toute
+    // sa largeur et élargissait le panneau avec lui (issue #339). Le chemin complet passe dans l'infobulle.
+    const QString referenceName = QFileInfo(gridState.referenceImagePath).fileName();
+    m_referencePathLabel->setText(hasReference
+            ? tr("Référence : %1").arg(FrontendUtils::elideMiddle(referenceName, kMaxReferenceNameCharacters))
+            : tr("Aucune image de référence"));
+    m_referencePathLabel->setToolTip(hasReference ? gridState.referenceImagePath : QString());
+
+    const int selected = gridState.selectedGridCell;
+    const bool hasActiveSelectedTile = selected >= 0 && selected < gridState.gridTiles.size()
+            && !gridState.gridTiles.at(selected).path.isEmpty()
+            && !gridState.gridTiles.at(selected).empty;
+    m_compareReferenceButton->setEnabled(hasReference && hasActiveSelectedTile);
+    if (!hasReference) {
+        m_compareReferenceButton->setToolTip(tr("Importez d'abord une image de référence."));
+    } else if (!hasActiveSelectedTile) {
+        m_compareReferenceButton->setToolTip(tr("Sélectionnez une tuile non vide dans la grille."));
+    } else {
+        m_compareReferenceButton->setToolTip(tr("Compare la tuile sélectionnée à l'image de référence."));
+    }
 }
 
 void GridTab::updateState(const ProjectGrid::State &gridState)
