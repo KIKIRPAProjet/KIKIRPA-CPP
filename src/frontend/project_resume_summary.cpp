@@ -91,7 +91,7 @@ ProjectResumeSummary ProjectSerializer::summarize(const ProjectData &projectData
 QString ProjectResumeSummary::text() const
 {
     return QStringLiteral("État : %1\nRésultats disponibles : %2/%3\nÀ jour : %4\nÀ recalculer : %5\nNon terminées : %6\n%7")
-        .arg(isComplete ? QStringLiteral("Terminé — ouverture sans recalcul") : runStatus)
+        .arg(isComplete ? QStringLiteral("Terminé : ouverture sans recalcul") : runStatus)
         .arg(restoredStepCount).arg(totalStepCount)
         .arg(upToDateSteps.join(QStringLiteral(", ")),
              stepsToVerify.join(QStringLiteral(", ")), neverRunSteps.join(QStringLiteral(", ")),
