@@ -63,6 +63,7 @@
 #include <QtWidgets/QListWidget>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QTableWidget>
+#include <QtWidgets/QProgressDialog>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QSlider>
 #include <QtWidgets/QStackedWidget>
@@ -1110,6 +1111,62 @@ TEST_F(PipelineWorkerTestClass, ReportsPyramidProgressDuringImportStep) {
     EXPECT_EQ(updates[2].percentage, FULL_PROGRESS_PERCENT / static_cast<int>(TOTAL_PIPELINE_STEPS));
 }
 
+TEST_F(PipelineWorkerTestClass, PauseRequestedBeforeStartupIsHonored)
+{
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass worker;
+    int pausedAtStep = -1;
+    QObject::connect(&worker, &PipelineWorkerClass::pipelinePaused,
+                     [&](int atStep, const QString &) { pausedAtStep = atStep; });
+
+    worker.requestPause();
+    worker.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+
+    EXPECT_EQ(pausedAtStep, 0);
+}
+
+TEST_F(PipelineWorkerTestClass, StartupPausePreservesTheConfirmedRestart)
+{
+    Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    bool initialSuccess = false;
+    QObject::connect(&initial, &PipelineWorkerClass::pipelineFinished,
+                     [&](bool success, const QString &, const QImage &) { initialSuccess = success; });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(initialSuccess);
+
+    const QString restartStep = QStringLiteral("phase-correlation");
+    script["run"]["completedSteps"] = Json::array({"import"});
+    PipelineRunnerClass runner;
+    runner.setScriptJson(QString::fromStdString(script.dump()));
+    runner.setStartFromStepName(restartStep);
+
+    QEventLoop pauseLoop;
+    QObject::connect(&runner, &PipelineRunnerClass::pausedStateChanged, &pauseLoop, &QEventLoop::quit);
+    const auto pauseAtStartup = QObject::connect(&runner, &PipelineRunnerClass::runScheduled,
+                                                 &runner, &PipelineRunnerClass::pauseRun);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &pauseLoop, &QEventLoop::quit);
+    runner.startRun(2);
+    pauseLoop.exec();
+    QObject::disconnect(pauseAtStartup);
+    ASSERT_TRUE(runner.isPaused());
+    EXPECT_EQ(runner.getStartFromStepName(), restartStep);
+
+    QStringList logs;
+    bool resumedSuccess = false;
+    QEventLoop resumeLoop;
+    QObject::connect(&runner, &PipelineRunnerClass::logMessage, &resumeLoop,
+                     [&](const QString &message) { logs.append(message); });
+    QObject::connect(&runner, &PipelineRunnerClass::runSucceeded, &resumeLoop, [&]() { resumedSuccess = true; });
+    QObject::connect(&runner, &PipelineRunnerClass::runFinished, &resumeLoop, &QEventLoop::quit);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &resumeLoop, &QEventLoop::quit);
+    runner.resumeRun();
+    resumeLoop.exec();
+
+    EXPECT_TRUE(resumedSuccess);
+    EXPECT_TRUE(logs.join(QLatin1Char('\n')).contains(QStringLiteral("Step 2/%1 OK").arg(TOTAL_PIPELINE_STEPS)));
+}
+
 // 2. Pause après la 1ère étape, puis reprise jusqu'à l'achèvement complet
 TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
@@ -1515,6 +1572,55 @@ protected:
         });
     }
 
+    PipelineRunnerClass *runner() const { return window.findChild<PipelineRunnerClass *>(); }
+
+    // Occupe le moteur sans dérouler un vrai calcul : seul l'état « occupé » qu'il installe est en jeu ici.
+    // Le script est illisible, la lecture comme le calcul échoueront, ce que les tests attendent.
+    bool startSavedResultsLoad() {
+        runner()->loadSavedResults(QStringLiteral("{}"));
+        return runner()->isBusy() && !runner()->isRunning();
+    }
+
+    bool startRun() {
+        runner()->setScriptJson(QStringLiteral("{}"));
+        runner()->setStartFromStepName(QString());
+        // L'échec du script illisible ouvrirait la boîte « Échec du pipeline » par-dessus la question posée
+        // ici : c'est la navigation qu'on teste, pas le rapport d'erreur.
+        QObject::disconnect(runner(), &PipelineRunnerClass::runFailed, &window, nullptr);
+        runner()->startRun(1);
+        return runner()->isRunning();
+    }
+
+    // Rend la main quand le moteur s'est libéré. La boîte d'attente est modale : un poll ferme les boîtes
+    // d'erreur que le script illisible provoque, sans toucher à celle que le test observe.
+    bool waitUntilIdle() {
+        // Les boîtes modales traversées par ces tests font tourner la boucle d'événements : le moteur peut
+        // s'être déjà libéré, et attendre un signal déjà passé coûterait tout le délai d'attente.
+        if (!runner()->isBusy())
+            return true;
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, []() {
+            QWidget *modal = QApplication::activeModalWidget();
+            if (modal != nullptr && qobject_cast<QProgressDialog *>(modal) == nullptr)
+                modal->close();
+        });
+        poll.start(MODAL_POLL_INTERVAL_MS);
+        QObject::connect(runner(), &PipelineRunnerClass::savedResultsLoaded, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::runFinished, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::runCancelled, &loop, [&loop]() { loop.quit(); });
+        QObject::connect(runner(), &PipelineRunnerClass::pausedStateChanged, &loop, [&loop](bool isPaused) {
+            if (isPaused)
+                loop.quit();
+        });
+        QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+        loop.exec();
+        QApplication::processEvents();
+        return !runner()->isBusy();
+    }
+
+    QProgressDialog *waitDialog() const { return window.findChild<QProgressDialog *>(); }
+
     void goHome(QMessageBox::ButtonRole answer) {
         answerNextQuestion(answer);
         homeAction->trigger();
@@ -1603,6 +1709,63 @@ TEST_F(HomeNavigationTestClass, WorkspaceShownAgainWithoutModeChangeAsksAgain) {
     EXPECT_FALSE(window.close());
     QApplication::processEvents();
     EXPECT_TRUE(questionShown);
+}
+
+// Une lecture des résultats enregistrés occupe le moteur sans qu'un calcul tourne : partir à l'accueil sans
+// l'attendre y laissait la création et l'ouverture d'un projet refusées en silence (#387).
+TEST_F(HomeNavigationTestClass, ReturningHomeWaitsForASavedResultsLoad) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    answerNextQuestion(QMessageBox::YesRole);   // aucune question ne doit s'ouvrir : rien à mettre en pause
+    homeAction->trigger();
+
+    EXPECT_FALSE(questionShown);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+    ASSERT_NE(waitDialog(), nullptr);
+
+    EXPECT_TRUE(waitUntilIdle());
+    EXPECT_EQ(pages->currentWidget(), home);
+}
+
+// Refuser la mise en pause laisse le calcul et l'espace de travail intacts.
+TEST_F(HomeNavigationTestClass, RefusingThePauseKeepsTheWorkspace) {
+    ASSERT_TRUE(startRun());
+
+    answerNextQuestion(QMessageBox::NoRole);
+    homeAction->trigger();
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_EQ(waitDialog(), nullptr);
+    EXPECT_EQ(pages->currentWidget(), workspace);
+
+    waitUntilIdle();
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Fermer la boîte d'attente renonce au retour à l'accueil : l'opérateur ne doit pas y être emporté plus tard,
+// à la fin d'une étape qui peut durer plusieurs minutes.
+TEST_F(HomeNavigationTestClass, ClosingTheWaitDialogGivesUpOnGoingHome) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    homeAction->trigger();
+    ASSERT_NE(waitDialog(), nullptr);
+    waitDialog()->close();
+
+    EXPECT_TRUE(waitUntilIdle());
+    EXPECT_EQ(pages->currentWidget(), workspace);
+}
+
+// Le refus d'un moteur occupé passait par la barre d'état, masquée sur l'accueil : le bouton paraissait mort.
+TEST_F(HomeNavigationTestClass, ABusyEngineRefusesANewProjectVisibly) {
+    ASSERT_TRUE(startSavedResultsLoad());
+
+    answerNextQuestion(QMessageBox::AcceptRole);
+    ASSERT_TRUE(QMetaObject::invokeMethod(&window, "initializeNewProject", Qt::DirectConnection,
+                                          Q_ARG(QString, QStringLiteral("Essai")), Q_ARG(QString, QString()),
+                                          Q_ARG(QStringList, QStringList())));
+
+    EXPECT_TRUE(questionShown);
+    EXPECT_TRUE(waitUntilIdle());
 }
 
 // La confirmation « Relancer à partir de… » nomme les vraies étapes de la chaîne, sans numéro ni mention de maquette

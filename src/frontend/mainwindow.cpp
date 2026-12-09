@@ -580,13 +580,54 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
-        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
-            if (!confirmDiscardUnsavedChanges())
-                return;
+        if (workspaceUI->pages()->currentWidget() == workspaceUI->homePage())
+            return;
+
+        if (!confirmDiscardUnsavedChanges())
+            return;
+
+        auto goHome = [this]() {
             // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
             unsavedChangesDiscarded = projectModified;
+            workspaceUI->pages()->setCurrentIndex(0);
+        };
+
+        // Un moteur occupé laissé derrière soi bloque la création et l'ouverture d'un projet, et leur refus
+        // passe par la barre d'état, masquée sur l'accueil : le clic restait sans effet visible (#387).
+        // Deux états l'occupent : un calcul, qu'on met en pause, et une lecture des résultats enregistrés,
+        // qu'on laisse finir puisqu'elle ne s'interrompt pas.
+        if (!pipelineRunner || !pipelineRunner->isBusy()) {
+            goHome();
+            return;
         }
-        workspaceUI->pages()->setCurrentIndex(0);
+
+        if (pipelineRunner->isRunning()) {
+            const QMessageBox::StandardButton reply = QMessageBox::question(
+                this,
+                tr("Calcul en cours"),
+                tr("Un calcul du pipeline est en cours d'exécution.\n"
+                   "Voulez-vous le mettre en pause après l'étape en cours et revenir à l'accueil ?"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+
+            if (reply != QMessageBox::Yes)
+                return;
+
+            // La question a sa propre boucle d'événements : le calcul a pu s'y terminer.
+            if (!pipelineRunner->isBusy()) {
+                goHome();
+                return;
+            }
+
+            pipelineRunner->pauseRun();
+            runWhenPipelineIdle(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                   "Veuillez patienter."),
+                                goHome);
+            return;
+        }
+
+        // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
+        runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
@@ -1150,7 +1191,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
         return;
     }
     if (pipelineRunner->isPaused())
@@ -1208,7 +1252,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (!confirmDiscardUnsavedChanges())
         return;
     if (pipelineRunner->isBusy()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
         return;
     }
     ProjectData projectData;
@@ -1935,6 +1982,10 @@ void MainWindow::requestPausedRunContinuation()
             tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de reprendre le calcul."));
         return;
     }
+    if (!pipelineRunner->getStartFromStepName().isEmpty()) {
+        pipelineRunner->resumeRun();
+        return;
+    }
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(1);
@@ -2037,9 +2088,8 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
-        ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
-        : QString();
+    // firstStep est déjà borné à [1, steps.size()] plus haut : l'étape de départ existe toujours.
+    const QString startStep = QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName);
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pendingResumeScriptJson.clear();
@@ -2079,6 +2129,49 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
         setMode(kModePair);
     }
+}
+
+void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
+{
+    auto *waitDialog = new QProgressDialog(waitMessage, tr("Rester dans l'espace de travail"), 0, 0, this);
+    waitDialog->setWindowTitle(tr("Retour à l'accueil"));
+    waitDialog->setWindowModality(Qt::WindowModal);
+    waitDialog->setMinimumDuration(0);
+    waitDialog->setAttribute(Qt::WA_DeleteOnClose);
+
+    // La boîte est le contexte des connexions. Sa fermeture annule la navigation et sa destruction
+    // déconnecte les signaux du moteur.
+    connect(waitDialog, &QProgressDialog::canceled, waitDialog, &QWidget::close);
+
+    const auto finish = [this, waitDialog, action]() {
+        if (!waitDialog->isVisible() || pipelineRunner->isBusy())
+            return;
+        waitDialog->hide();
+        waitDialog->deleteLater();
+        action();
+    };
+
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, waitDialog,
+            [finish](bool isPaused) {
+                if (isPaused)
+                    finish();
+            });
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, waitDialog,
+            [this, waitDialog, finish]() {
+                if (!waitDialog->isVisible())
+                    return;
+                // Le gestionnaire de restauration peut avoir déclenché une reprise automatique.
+                if (pipelineRunner->isRunning()) {
+                    waitDialog->setLabelText(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                                "Veuillez patienter."));
+                    pipelineRunner->pauseRun();
+                    return;
+                }
+                finish();
+            });
+    waitDialog->show();
 }
 
 void MainWindow::setLogVisible(bool visible)

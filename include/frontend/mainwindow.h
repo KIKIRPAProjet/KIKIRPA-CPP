@@ -188,6 +188,9 @@ private:
     void refreshRightPanelVisibility();
     // Masque ou affiche le journal et garde son action de menu cohérente.
     void setLogVisible(bool visible);
+    // Attend derrière une boîte modale que le moteur de calcul se libère, puis exécute l'action.
+    // Fermer la boîte renonce à l'action ; le calcul, lui, finit sa mise en pause ou sa lecture.
+    void runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
