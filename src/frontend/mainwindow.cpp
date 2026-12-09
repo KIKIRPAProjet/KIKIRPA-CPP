@@ -1650,11 +1650,18 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
-            tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".json")),
+            tr("Projet JSON (*.json);;Projet KIK-IRPA (*.kikproj)"));
     }
     if (path.isEmpty())
         return false;
+    const QFileInfo fileInfo(path);
+    const QString suffix = fileInfo.suffix().toLower();
+    if (suffix.isEmpty()) {
+        path += QStringLiteral(".json");
+    } else if (suffix != QStringLiteral("json") && suffix != QStringLiteral("kikproj")) {
+        path = fileInfo.absoluteDir().filePath(fileInfo.completeBaseName() + QStringLiteral(".json"));
+    }
     QString errorMessage;
     nlohmann::json backendScript;
     try {

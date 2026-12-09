@@ -19,7 +19,7 @@ protected:
     QTemporaryDir directory;
     ProjectGrid::State state;
 
-    QString projectPath() const { return directory.filePath(QStringLiteral("étude.kikproj")); }
+    QString projectPath() const { return directory.filePath(QStringLiteral("étude.json")); }
 
     nlohmann::json script() const {
         return {{"pipeline", {{"steps", {{{"name", "import"}}}}}},
@@ -203,6 +203,15 @@ TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWithMalformedRunMetadata) 
         EXPECT_EQ(data.cacheKey, QStringLiteral("Etude_0a1b2c3d"));
         EXPECT_TRUE(data.backendScript.is_null()) << run.dump();
     }
+}
+
+TEST_F(ProjectSerializerTestClass, LoadsLegacyKikprojProject) {
+    const QString legacyPath = directory.filePath(QStringLiteral("ancien.kikproj"));
+    writeJson(legacyPath, {{"projectName", "Ancien projet"}, {"grid_rows", 3}});
+
+    ProjectData loaded;
+    EXPECT_TRUE(ProjectSerializer::loadFromFile(legacyPath, &loaded));
+    EXPECT_EQ(loaded.projectName, QStringLiteral("Ancien projet"));
 }
 
 }

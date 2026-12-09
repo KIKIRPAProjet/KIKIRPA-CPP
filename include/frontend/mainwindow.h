@@ -208,7 +208,7 @@ private:
     QAction *m_undoAction = nullptr;
     QAction *m_redoAction = nullptr;
     bool m_redoPickingCancellation = false;
-    QString projectName = QStringLiteral("Polyptik");
+    QString projectName = QStringLiteral("KIKIRPA");
     QString projectPath;
     // Nom du cache du projet sous <travail>/.cache (IONs::newProjectCacheKey), tiré à la création puis enregistré.
     QString cacheKey;

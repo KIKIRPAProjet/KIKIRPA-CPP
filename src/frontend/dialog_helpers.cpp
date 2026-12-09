@@ -175,9 +175,7 @@ private:
         const int margin = logicalWidth / 8;
         const int textWidth = logicalWidth - 2 * margin;
 
-        const QString episodeTitle = translate("POLYPTIK");
-        //Je désaprouve ce nom 
-        //Dikri Adam
+        const QString episodeTitle = translate("KIKIRPA");
         const QString subtitle = translate("CRÉDITS DU PROJET");
         const QString body = translate(
             "Projet d'assemblage d'images haute résolution\n"

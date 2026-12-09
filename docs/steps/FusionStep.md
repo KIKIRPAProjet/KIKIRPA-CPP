@@ -68,9 +68,9 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 `Mosaic` est sérialisé dans `pipelineTypes()` ; les pixels restent dans les TIFF.
 
 ```json
-{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
-  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
-  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/KIKIRPA_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/KIKIRPA_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/KIKIRPA_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 

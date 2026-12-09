@@ -38,7 +38,7 @@ Le nom des fichiers n'est **jamais exigé** : il sert seulement s'il donne la ca
 
 ```json
 { "name": "import", "parameters": [
-    { "valueType": "string", "name": "path",  "value": "D:/oeuvres/Polyptik" },
+    { "valueType": "string", "name": "path",  "value": "D:/oeuvres/KIKIRPA" },
     { "valueType": "json",   "name": "tiles", "value": [
         { "file": "2_no filter f8 v30 20cm.tif", "row": 0, "column": 0 },
         { "file": "3_no filter f8 v30 20cm.tif", "row": 0, "column": 1 },
@@ -57,7 +57,7 @@ Le nom des fichiers n'est **jamais exigé** : il sert seulement s'il donne la ca
 
 ```json
 { "name": "import", "parameters": [
-    { "valueType": "string", "name": "path",    "value": "D:/oeuvres/Polyptik" },
+    { "valueType": "string", "name": "path",    "value": "D:/oeuvres/KIKIRPA" },
     { "valueType": "int",    "name": "columns", "value": 2 } ] }
 ```
 
@@ -91,10 +91,10 @@ Le TIFF pyramidal est **réécrit à chaque exécution** du step, même s'il exi
 ```json
 [
   { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
-    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/KIKIRPA_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2 },
   { "id": 1, "source": "D:/oeuvre/tuiles/3_no filter.tif", "row": 0, "column": 1,
-    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/KIKIRPA_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": 0, "right": -1, "top": -1, "bottom": 3 }
 ]
 ```
