@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -210,14 +211,67 @@ TEST(TiledTiffWriterTest, RejectsUnsupportedTypesAndEmptyImages) {
 // Seuls l'en-tête et le choix du format sont vérifiés : écrire 9,6 Gio de pixels ne tient pas dans un test.
 TEST(TiledTiffWriterTest, ChoosesBigTiffForLargeImages) {
     const TemporaryDirectoryClass temporaryDirectory;
-    std::string errorMessage;
     {
         IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
         ASSERT_TRUE(writer.open(temporaryDirectory.path / "image.tif", cv::Size(BIG_TIFF_CANVAS_SIDE, BIG_TIFF_CANVAS_SIDE), CV_16UC3, errorMessage))
             << errorMessage;
         EXPECT_TRUE(writer.isBigTiff());
     }
     EXPECT_TRUE(fileNames(temporaryDirectory.path).empty());
+}
+
+TEST(TiledTiffWriterTest, EstimatesPaddedTilesAcrossEveryPyramidLevel) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    std::string errorMessage;
+    IONs::TiledTiffOptions options;
+    options.compression = IONs::TiffCompression::None;
+
+    IONs::TiledTiffWriterClass baseWriter;
+    baseWriter.setOptions(options);
+    ASSERT_TRUE(baseWriter.open(temporaryDirectory.path / "base.tif", {1, 700000}, CV_16UC4, errorMessage))
+        << errorMessage;
+    EXPECT_FALSE(baseWriter.isBigTiff());
+
+    options.pyramidLevelCount = 2;
+    IONs::TiledTiffWriterClass pyramidWriter;
+    pyramidWriter.setOptions(options);
+    ASSERT_TRUE(pyramidWriter.open(temporaryDirectory.path / "pyramid.tif", {1, 700000}, CV_16UC4, errorMessage))
+        << errorMessage;
+    EXPECT_TRUE(pyramidWriter.isBigTiff());
+}
+
+TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    const fs::path outputPath = temporaryDirectory.path / "pyramid.tif";
+    std::string errorMessage;
+    IONs::TiledTiffOptions options;
+    options.pyramidLevelCount = 2;
+    IONs::TiledTiffWriterClass writer;
+    writer.setOptions(options);
+    ASSERT_TRUE(writer.open(outputPath, {16, 16}, CV_16UC3, errorMessage)) << errorMessage;
+    ASSERT_TRUE(writer.writeBlock({0, 0}, cv::Mat(16, 16, CV_16UC3, cv::Scalar(1, 2, 3)), errorMessage))
+        << errorMessage;
+    ASSERT_TRUE(writer.nextDirectory({8, 8}, CV_16UC3, errorMessage)) << errorMessage;
+    ASSERT_TRUE(writer.writeBlock({0, 0}, cv::Mat(8, 8, CV_16UC3, cv::Scalar(4, 5, 6)), errorMessage))
+        << errorMessage;
+    ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+
+    TIFF* tiff = TIFFOpen(outputPath.string().c_str(), "r");
+    ASSERT_NE(tiff, nullptr);
+    std::uint32_t subfileType = std::numeric_limits<std::uint32_t>::max();
+    ASSERT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SUBFILETYPE, &subfileType));
+    EXPECT_EQ(subfileType, 0U);
+
+    std::uint16_t subIfdCount = 0;
+    toff_t* subIfdOffsets = nullptr;
+    ASSERT_TRUE(TIFFGetField(tiff, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets));
+    ASSERT_EQ(subIfdCount, 1);
+    ASSERT_TRUE(TIFFSetSubDirectory(tiff, subIfdOffsets[0]));
+    subfileType = 0;
+    ASSERT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SUBFILETYPE, &subfileType));
+    EXPECT_EQ(subfileType, FILETYPE_REDUCEDIMAGE);
+    TIFFClose(tiff);
 }
 
 // Recopie d'une région, bloc par bloc (IONs::copyRegionToTiledTiff) : l'export recadré de l'interface passe par là.

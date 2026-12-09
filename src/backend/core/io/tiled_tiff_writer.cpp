@@ -55,13 +55,22 @@ namespace IONs {
         int blockCountAlong(int length) { return 1 + (length - 1) / DataNs::BLOCK_SIZE; }
 
         // Un TIFF classique est limité à 4 Gio (offsets sur 32 bits).
-        bool shouldUseBigTiff(cv::Size imageSize, std::size_t bytesPerPixel) {
-            const long double pixelCount = static_cast<long double>(imageSize.width) * imageSize.height;
-            const long double blockCount =
-                static_cast<long double>(blockCountAlong(imageSize.width)) * blockCountAlong(imageSize.height);
-            const long double estimatedFileSize = pixelCount * static_cast<long double>(bytesPerPixel) *
-                                                  WORST_CASE_COMPRESSION_RATIO +
-                                                  blockCount * BYTES_PER_BLOCK_ENTRY + HEADER_MARGIN_BYTES;
+        bool shouldUseBigTiff(cv::Size imageSize, std::size_t bytesPerPixel, int levelCount,
+                              TiffCompression compression) {
+            const long double compressionRatio = compression == TiffCompression::None
+                                                     ? 1.0L
+                                                     : WORST_CASE_COMPRESSION_RATIO;
+            long double estimatedFileSize = 0.0L;
+            for (int level = 0; level < levelCount; ++level) {
+                const long double blockCount =
+                    static_cast<long double>(blockCountAlong(imageSize.width)) * blockCountAlong(imageSize.height);
+                const long double paddedTileBytes = blockCount * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE *
+                                                     static_cast<long double>(bytesPerPixel);
+                estimatedFileSize += paddedTileBytes * compressionRatio +
+                                      blockCount * BYTES_PER_BLOCK_ENTRY + HEADER_MARGIN_BYTES;
+                imageSize = {imageSize.width / 2 + imageSize.width % 2,
+                             imageSize.height / 2 + imageSize.height % 2};
+            }
             return estimatedFileSize >= std::numeric_limits<std::uint32_t>::max();
         }
 
@@ -188,8 +197,8 @@ namespace IONs {
             return false;
         }
 
-        const std::size_t pyramidSizeFactor = options.pyramidLevelCount > 1 ? 2 : 1;
-        bigTiff = shouldUseBigTiff(imageSize, CV_ELEM_SIZE(imageType) * pyramidSizeFactor);
+        bigTiff = shouldUseBigTiff(imageSize, CV_ELEM_SIZE(imageType), options.pyramidLevelCount,
+                                   options.compression);
         temporaryPath = makeTemporaryPath(outputPath);
         tiffFile.reset(IONs::openTiff(temporaryPath, bigTiff ? "w8" : "w"));
         if (!tiffFile) {
@@ -241,6 +250,10 @@ namespace IONs {
         if (!validateImageFormat(imageSize, imageType, errorMessage) ||
             !configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
             !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
+            return false;
+        }
+        if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBFILETYPE, FILETYPE_REDUCEDIMAGE)) {
+            errorMessage = "cannot mark TIFF overview as a reduced-resolution image";
             return false;
         }
         canvasSize = imageSize;
@@ -418,14 +431,20 @@ namespace IONs {
         double scaleX = 1.0;
         double scaleY = 1.0;
         if (!sourceReader.readMetadata(options.iccProfile, scaleX, scaleY, errorMessage)) return false;
-        if (options.xResolution <= 1.0 && options.yResolution <= 1.0) {
+        const bool inheritResolution = options.xResolution <= 1.0 && options.yResolution <= 1.0;
+        if (inheritResolution) {
             options.xResolution = scaleX;
             options.yResolution = scaleY;
+            // TIFF 6.0 defines inches as the effective default when ResolutionUnit is absent.
+            options.resolutionUnit = RESUNIT_INCH;
         }
         TIFF* sourceTiff = openTiff(sourcePath, "r");
         if (sourceTiff) {
-            std::uint16_t resolutionUnit = RESUNIT_NONE;
-            if (TIFFGetField(sourceTiff, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit)) options.resolutionUnit = resolutionUnit;
+            if (inheritResolution) {
+                std::uint16_t resolutionUnit = RESUNIT_INCH;
+                TIFFGetField(sourceTiff, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit);
+                options.resolutionUnit = resolutionUnit;
+            }
             const auto readTextTag = [sourceTiff](ttag_t tag, std::string& value) {
                 char* text = nullptr;
                 if (TIFFGetField(sourceTiff, tag, &text) && text) value = text;
@@ -467,34 +486,46 @@ namespace IONs {
             }
         } temporaryFiles;
 
-        const fs::path basePath = makeTemporaryPath(destinationPath);
-        temporaryFiles.paths.push_back(basePath);
         TiledTiffOptions stageOptions = options;
         stageOptions.pyramidLevelCount = 1;
         const int baseType = includeAlpha ? CV_16UC4 : CV_16UC3;
+        const auto writeBaseLevel = [&](TiledTiffWriterClass& writer) {
+            for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
+                for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
+                    const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
+                                             std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
+                    cv::Mat pixels;
+                    if (!sourceReader.readRegion(0, blockRect + region.tl(), pixels, errorMessage)) return false;
+                    if (includeAlpha) {
+                        cv::Mat mask;
+                        if (!maskReader.readRegion(0, blockRect + region.tl(), mask, errorMessage)) return false;
+                        cv::Mat alpha;
+                        mask.convertTo(alpha, CV_16U, MASK_8_TO_16_BIT_MULTIPLIER);
+                        std::vector<cv::Mat> channels;
+                        cv::split(pixels, channels);
+                        channels.push_back(std::move(alpha));
+                        cv::merge(channels, pixels);
+                    }
+                    if (!writer.writeBlock(blockRect.tl(), pixels, errorMessage)) return false;
+                }
+            }
+            return true;
+        };
+
+        if (dimensions.size() == 1) {
+            TiledTiffWriterClass outputWriter;
+            outputWriter.setOptions(options);
+            if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
+            if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
+            return writeBaseLevel(outputWriter) && outputWriter.close(errorMessage);
+        }
+
+        const fs::path basePath = makeTemporaryPath(destinationPath);
+        temporaryFiles.paths.push_back(basePath);
         TiledTiffWriterClass baseWriter;
         baseWriter.setOptions(stageOptions);
-        if (!baseWriter.open(basePath, fullSize, baseType, errorMessage)) return false;
-        for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
-            for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
-                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
-                                         std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
-                cv::Mat pixels;
-                if (!sourceReader.readRegion(0, blockRect + region.tl(), pixels, errorMessage)) return false;
-                if (includeAlpha) {
-                    cv::Mat mask;
-                    if (!maskReader.readRegion(0, blockRect + region.tl(), mask, errorMessage)) return false;
-                    cv::Mat alpha;
-                    mask.convertTo(alpha, CV_16U, MASK_8_TO_16_BIT_MULTIPLIER);
-                    std::vector<cv::Mat> channels;
-                    cv::split(pixels, channels);
-                    channels.push_back(std::move(alpha));
-                    cv::merge(channels, pixels);
-                }
-                if (!baseWriter.writeBlock(blockRect.tl(), pixels, errorMessage)) return false;
-            }
-        }
-        if (!baseWriter.close(errorMessage)) return false;
+        if (!baseWriter.open(basePath, fullSize, baseType, errorMessage) || !writeBaseLevel(baseWriter) ||
+            !baseWriter.close(errorMessage)) return false;
 
         TiledTiffWriterClass outputWriter;
         outputWriter.setOptions(options);
@@ -533,7 +564,39 @@ namespace IONs {
                     cv::Mat sourceBlock;
                     cv::Mat reducedBlock;
                     if (!previousReader.readRegion(0, sourceRect, sourceBlock, errorMessage)) return false;
-                    cv::resize(sourceBlock, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                    if (sourceBlock.channels() == 4) {
+                        cv::Mat normalized;
+                        sourceBlock.convertTo(normalized, CV_32FC4, 1.0 / 65535.0);
+                        std::vector<cv::Mat> channels;
+                        cv::split(normalized, channels);
+                        for (int channel = 0; channel < 3; ++channel)
+                            cv::multiply(channels[channel], channels[3], channels[channel]);
+                        cv::merge(channels, normalized);
+                        cv::resize(normalized, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                        cv::split(reducedBlock, channels);
+                        for (int row = 0; row < reducedBlock.rows; ++row) {
+                            auto* red = channels[0].ptr<float>(row);
+                            auto* green = channels[1].ptr<float>(row);
+                            auto* blue = channels[2].ptr<float>(row);
+                            const auto* alpha = channels[3].ptr<float>(row);
+                            for (int column = 0; column < reducedBlock.cols; ++column) {
+                                const float divisor = alpha[column];
+                                if (divisor > 0.0F) {
+                                    red[column] /= divisor;
+                                    green[column] /= divisor;
+                                    blue[column] /= divisor;
+                                } else {
+                                    red[column] = green[column] = blue[column] = 0.0F;
+                                }
+                            }
+                        }
+                        cv::merge(channels, reducedBlock);
+                        cv::Mat rgba16;
+                        reducedBlock.convertTo(rgba16, CV_16UC4, 65535.0);
+                        reducedBlock = std::move(rgba16);
+                    } else {
+                        cv::resize(sourceBlock, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                    }
                     if (!outputWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage) ||
                         !levelWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage)) return false;
                 }

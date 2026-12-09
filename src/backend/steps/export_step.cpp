@@ -226,11 +226,7 @@ namespace StepsNs {
             std::uint64_t rank = latest ? *latest + 1 : 0;
             while (true) {
                 const fs::path candidate = exportPath(name, rank);
-                const fs::path preview = candidate.parent_path() /
-                    IONs::pathFromUtf8(IONs::pathToUtf8(candidate.stem()) + "_preview.jpg");
-                std::error_code errorCode;
-                if (!fs::exists(candidate, errorCode) &&
-                    (!reservePreview || !fs::exists(preview, errorCode))) return candidate;
+                if (!isExportPathOccupied(candidate, reservePreview)) return candidate;
                 if (rank == std::numeric_limits<std::uint64_t>::max())
                     throw std::runtime_error("no unused export filename is available");
                 ++rank;
@@ -648,6 +644,15 @@ namespace StepsNs {
             return true;
         }
 
+    }
+
+    bool isExportPathOccupied(const std::filesystem::path& imagePath, bool reservePreview) {
+        std::error_code errorCode;
+        if (fs::exists(imagePath, errorCode)) return true;
+        if (!reservePreview) return false;
+        const fs::path previewPath = imagePath.parent_path() /
+            IONs::pathFromUtf8(IONs::pathToUtf8(imagePath.stem()) + "_preview.jpg");
+        return fs::exists(previewPath, errorCode);
     }
 
     bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,  // NOLINT(readability-function-size)

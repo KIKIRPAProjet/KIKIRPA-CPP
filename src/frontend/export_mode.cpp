@@ -52,6 +52,8 @@
 #include <QVBoxLayout>
 #include <QFile>
 
+#include <limits>
+
 void MainWindow::showExportDialog()
 {
     if (mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile()) {
@@ -199,13 +201,26 @@ void MainWindow::showExportDialog()
 
         destination = requestedFile.absoluteFilePath();
 
-        int counter = 1;
-        while (QFileInfo::exists(destination)) {
-            const QString numberedName =
-                requestedFile.completeBaseName() +
-                QStringLiteral(" (%1).").arg(counter) + extension;
-            destination = destinationDirectory.filePath(numberedName);
+        const bool includePreview = !isJpeg && previewCheck->isChecked();
+        const auto previewPathFor = [&destinationDirectory](const QString& imagePath) {
+            const QFileInfo imageFile(imagePath);
+            return destinationDirectory.filePath(imageFile.completeBaseName() + QStringLiteral("_preview.jpg"));
+        };
+        const auto destinationIsOccupied = [&includePreview](const QString& imagePath) {
+            return StepsNs::isExportPathOccupied(IONs::pathFromUtf8(imagePath.toStdString()), includePreview);
+        };
+        int counter = 0;
+        const QString baseDestination = requestedFile.absoluteFilePath();
+        destination = baseDestination;
+        while (destinationIsOccupied(destination)) {
+            if (counter == std::numeric_limits<int>::max()) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Aucun nom de fichier libre n'est disponible."));
+                return;
+            }
             ++counter;
+            destination = destinationDirectory.filePath(
+                requestedFile.completeBaseName() + QStringLiteral(" (%1).").arg(counter) + extension);
         }
 
         auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
@@ -269,26 +284,44 @@ void MainWindow::showExportDialog()
             const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
             const auto maskPath = IONs::pathFromUtf8(
                 QFileInfo(mosaicFilePath).dir().filePath(QStringLiteral("mosaic_mask.tif")).toStdString());
-            std::string writeError;
-            bool outputIsBigTiff = false;
-            if (!IONs::createPyramidalTiledTiffFromTiff(sourcePath, maskPath, destinationPath,
-                    alphaCheck->isChecked(), pyramidCheck->isChecked(), writerOptions, writeError, cropRegion,
-                    &outputIsBigTiff)) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible de créer le TIFF : %1").arg(QString::fromStdString(writeError)));
+            const bool includeAlpha = alphaCheck->isChecked();
+            const bool includePyramid = pyramidCheck->isChecked();
+            const QString previewPath = includePreview ? previewPathFor(destination) : QString();
+            struct TiffExportResult {
+                QString error;
+                bool removeTiff = false;
+            };
+            dialog.setEnabled(false);
+            QFutureWatcher<TiffExportResult> watcher;
+            QEventLoop loop(&dialog);
+            connect(&watcher, &QFutureWatcher<TiffExportResult>::finished, &loop, &QEventLoop::quit);
+            connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+            watcher.setFuture(QtConcurrent::run([sourcePath, maskPath, destinationPath, previewPath, cropRegion,
+                                                  writerOptions, includeAlpha, includePyramid, includePreview]() {
+                std::string writeError;
+                if (!IONs::createPyramidalTiledTiffFromTiff(sourcePath, maskPath, destinationPath,
+                        includeAlpha, includePyramid, writerOptions, writeError, cropRegion)) {
+                    return TiffExportResult{QStringLiteral("Impossible de créer le TIFF : %1")
+                                                .arg(QString::fromStdString(writeError)), false};
+                }
+                if (includePreview && !StepsNs::exportTiffRegionToBaselineJpeg(
+                        destinationPath, cv::Rect(), IONs::pathFromUtf8(previewPath.toStdString()), writeError, 4000)) {
+                    return TiffExportResult{QStringLiteral("Impossible de créer l'aperçu JPEG : %1")
+                                                .arg(QString::fromStdString(writeError)), true};
+                }
+                return TiffExportResult{};
+            }));
+            loop.exec();
+            if (!watcher.isFinished()) {
+                watcher.waitForFinished();
                 return;
             }
-            if (previewCheck->isChecked()) {
-                const QFileInfo exportedFile(destination);
-                const QString previewPath = exportedFile.dir().filePath(
-                    exportedFile.completeBaseName() + QStringLiteral("_preview.jpg"));
-                if (!StepsNs::exportTiffRegionToBaselineJpeg(destinationPath, cv::Rect(),
-                        IONs::pathFromUtf8(previewPath.toStdString()), writeError, 4000)) {
-                    QFile::remove(destination);
-                    QMessageBox::warning(&dialog, tr("Export impossible"),
-                        tr("Impossible de créer l'aperçu JPEG : %1").arg(QString::fromStdString(writeError)));
-                    return;
-                }
+            dialog.setEnabled(true);
+            const TiffExportResult exportResult = watcher.result();
+            if (!exportResult.error.isEmpty()) {
+                if (exportResult.removeTiff) QFile::remove(destination);
+                QMessageBox::warning(&dialog, tr("Export impossible"), exportResult.error);
+                return;
             }
         }
 

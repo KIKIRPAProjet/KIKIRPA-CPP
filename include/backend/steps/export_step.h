@@ -47,6 +47,9 @@ namespace StepsNs {
                                         std::string& errorMessage,
                                         int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE);
 
+    // True when the TIFF path is taken, or when reservePreview is true and its companion JPEG already exists.
+    bool isExportPathOccupied(const std::filesystem::path& imagePath, bool reservePreview = false);
+
     // Publie la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : vérifie son en-tête
     // (dimensions, RGB 16 bits tuilé), puis la réécrit par blocs dans un TIFF tuilé avec pyramide, alpha et compression
     // sélectionnables. Un aperçu JPEG 8 bits est créé à côté si demandé. Les pixels restent bornés à quelques blocs en

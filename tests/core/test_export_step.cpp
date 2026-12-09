@@ -190,6 +190,23 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
+    void writeSparseValidityMask(const fs::path& path, const cv::Size& size, cv::Point validPixel) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, size, CV_8UC1, errorMessage)) << errorMessage;
+        for (int top = 0; top < size.height; top += DataNs::BLOCK_SIZE) {
+            for (int left = 0; left < size.width; left += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, size.width - left),
+                                         std::min(DataNs::BLOCK_SIZE, size.height - top));
+                cv::Mat block(blockRect.size(), CV_8UC1, cv::Scalar(0));
+                if (blockRect.contains(validPixel))
+                    block.at<std::uint8_t>(validPixel.y - top, validPixel.x - left) = 255;
+                ASSERT_TRUE(writer.writeBlock(blockRect.tl(), block, errorMessage)) << errorMessage;
+            }
+        }
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
     struct ExportFixture {
         TemporaryDirectoryClass temporaryDirectory;
         // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
@@ -242,7 +259,7 @@ TEST(ExportStepTest, PublishesMosaicAndPreview) {
 }
 
 TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
-    const cv::Size pyramidCanvasSize(4 * DataNs::BLOCK_SIZE + 88, CANVAS_HEIGHT);
+    const cv::Size pyramidCanvasSize(4096, CANVAS_HEIGHT);
     ExportFixture fixture(CV_16UC3, pyramidCanvasSize);
     const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
     writeValidityMask(mosaic.maskPath, mosaic.canvasSize,
@@ -267,9 +284,104 @@ TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
 
     const cv::Mat preview = IONs::readImage(fixture.outputDirectory / "mosaic_preview.jpg", cv::IMREAD_COLOR);
     ASSERT_FALSE(preview.empty());
-    EXPECT_LE(preview.cols, 4000);
+    EXPECT_EQ(preview.cols, 4000);
+    EXPECT_LT(preview.rows, mosaic.canvasSize.height);
     EXPECT_LE(preview.rows, 4000);
-    EXPECT_EQ(preview.size(), mosaic.canvasSize);
+}
+
+TEST(ExportStepTest, ExistingPreviewForcesANewTiffNameAndIsPreserved) {
+    ExportFixture fixture(CV_16UC3);
+    fs::create_directories(fixture.outputDirectory);
+    const fs::path existingPreview = fixture.outputDirectory / "mosaic_preview.jpg";
+    std::ofstream(existingPreview, std::ios::binary) << "keep this preview";
+    EXPECT_TRUE(StepsNs::isExportPathOccupied(fixture.outputDirectory / "mosaic.tif", true));
+    EXPECT_FALSE(StepsNs::isExportPathOccupied(fixture.outputDirectory / "mosaic.tif", false));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_EQ(fixture.step.getOutput().imagePath, fixture.outputDirectory / "mosaic (1).tif");
+    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic (1)_preview.jpg"));
+    std::ifstream input(existingPreview, std::ios::binary);
+    const std::string existingContents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(existingContents, "keep this preview");
+}
+
+TEST(ExportStepTest, PremultipliesRgbaBeforeFilteringPyramidOverviews) {
+    const cv::Size canvasSize(1025, 16);
+    ExportFixture fixture(CV_16UC3, canvasSize);
+    const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
+    cv::Mat source(canvasSize, CV_16UC3, cv::Scalar(0, 0, 0));
+    source.at<cv::Vec<std::uint16_t, 3>>(0, 0) = {40000, 20000, 10000};
+    writeTiledImage(mosaic.imagePath, source);
+    writeSparseValidityMask(mosaic.maskPath, canvasSize, {0, 0});
+    configurePyramidalAlphaPreview(fixture.step, fixture.outputDirectory, true, true, false, "none");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    cv::Mat overviewPixel;
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(fixture.step.getOutput().imagePath)
+                    .readRegion(1, cv::Rect(0, 0, 1, 1), overviewPixel, errorMessage)) << errorMessage;
+    ASSERT_EQ(overviewPixel.type(), CV_16UC4);
+    const Rgba16 pixel = overviewPixel.at<Rgba16>(0, 0);
+    EXPECT_NEAR(pixel[0], 40000, 1);
+    EXPECT_NEAR(pixel[1], 20000, 1);
+    EXPECT_NEAR(pixel[2], 10000, 1);
+    EXPECT_NEAR(pixel[3], 16384, 1);
+}
+
+TEST(ExportStepTest, SingleLevelAlphaExportHasNoOverview) {
+    ExportFixture fixture(CV_16UC3);
+    const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
+    writeValidityMask(mosaic.maskPath, mosaic.canvasSize,
+                      cv::Rect(0, 0, mosaic.canvasSize.width, mosaic.canvasSize.height));
+    configurePyramidalAlphaPreview(fixture.step, fixture.outputDirectory, false, true, false, "none");
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    std::vector<cv::Size> dimensions;
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(fixture.step.getOutput().imagePath)
+                    .readPyramidDimensions(dimensions, errorMessage)) << errorMessage;
+    EXPECT_EQ(dimensions.size(), 1U);
+    cv::Mat pixels;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(fixture.step.getOutput().imagePath)
+                    .readRegion(0, cv::Rect(0, 0, 1, 1), pixels, errorMessage)) << errorMessage;
+    ASSERT_EQ(pixels.type(), CV_16UC4);
+    EXPECT_EQ(pixels.at<Rgba16>(0, 0)[3], 0);
+    EXPECT_EQ(fileNames(fixture.outputDirectory), std::vector<std::string>{"mosaic.tif"});
+}
+
+TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourcePath = temporaryDirectory.path / "source_without_resolution_unit.tif";
+    const fs::path outputPath = temporaryDirectory.path / "export.tif";
+    TIFF* source = TIFFOpen(sourcePath.string().c_str(), "w");
+    ASSERT_NE(source, nullptr);
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_IMAGEWIDTH, DataNs::BLOCK_SIZE));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_IMAGELENGTH, DataNs::BLOCK_SIZE));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_SAMPLESPERPIXEL, 3));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_BITSPERSAMPLE, 16));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_COMPRESSION, COMPRESSION_NONE));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_TILEWIDTH, DataNs::BLOCK_SIZE));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_TILELENGTH, DataNs::BLOCK_SIZE));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_XRESOLUTION, 300.0F));
+    ASSERT_TRUE(TIFFSetField(source, TIFFTAG_YRESOLUTION, 300.0F));
+    cv::Mat tile(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, CV_16UC3, cv::Scalar(1, 2, 3));
+    const tmsize_t tileBytes = static_cast<tmsize_t>(tile.total() * tile.elemSize());
+    ASSERT_NE(TIFFWriteEncodedTile(source, TIFFComputeTile(source, 0, 0, 0, 0), tile.data, tileBytes), -1);
+    TIFFClose(source);
+
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(sourcePath, {}, outputPath, false, false, {}, errorMessage))
+        << errorMessage;
+    TIFF* output = TIFFOpen(outputPath.string().c_str(), "r");
+    ASSERT_NE(output, nullptr);
+    std::uint16_t resolutionUnit = RESUNIT_NONE;
+    ASSERT_TRUE(TIFFGetField(output, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit));
+    EXPECT_EQ(resolutionUnit, RESUNIT_INCH);
+    TIFFClose(output);
 }
 
 TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
