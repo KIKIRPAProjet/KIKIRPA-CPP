@@ -315,6 +315,10 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
+        // Annule la préparation en tâche de fond dès l'ordonnancement (avant workerThread->start()) pour qu'elle
+        // n'enchaîne pas une autre image pendant que runStarted est en file. Si une image est déjà en cours de
+        // décodage, IONs::preparePyramidCache sérialise l'import jusqu'à sa fin.
+        projectGrid->cancelBackgroundPyramidGeneration();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -333,8 +337,8 @@ void MainWindow::setupPipelineConnections()
             }
         });
 
-    // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
-    // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
+    // Au lancement du calcul, la préparation des vignettes est déjà annulée sur runScheduled (idempotent ici) :
+    // l'import du backend prépare les pyramides restantes, sérialisé avec l'image éventuellement en cours.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         mosaicFilePath.clear();
         hasFinalMosaic = false;

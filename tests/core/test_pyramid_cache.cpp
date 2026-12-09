@@ -11,18 +11,24 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
 
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -39,6 +45,10 @@ namespace {
     // rien.
     constexpr int UNKNOWN_FORMAT_VERSION = 9999;
     constexpr std::chrono::hours ONE_DAY{24};   // recul de la date d'une source « plus ancienne »
+    constexpr std::int64_t SECONDS_PER_DAY = std::int64_t{24} * 60 * 60;
+    constexpr int STALE_DAYS_AGO = 20;
+    constexpr std::size_t CONCURRENT_WORKER_COUNT = 4;
+    constexpr int CONCURRENT_IMAGE_SIZE = 128;
 
     struct TestDirectory {
         fs::path path;
@@ -88,7 +98,7 @@ namespace {
     void setLastReadDaysAgo(const fs::path& pyramidPath, int days) {
         nlohmann::json provenance = readProvenance(pyramidPath);
         ASSERT_TRUE(provenance.is_object());
-        provenance["lastRead"] = nowInSeconds() - static_cast<std::int64_t>(days) * 24 * 60 * 60;
+        provenance["lastRead"] = nowInSeconds() - static_cast<std::int64_t>(days) * SECONDS_PER_DAY;
         std::ofstream stream(provenanceOf(pyramidPath), std::ios::binary);
         stream << provenance.dump();
     }
@@ -98,6 +108,48 @@ namespace {
         std::string errorMessage;
         EXPECT_TRUE(IONs::preparePyramidCache(source, cacheDirectory, entry, errorMessage)) << errorMessage;
         return entry;
+    }
+
+    struct StartBarrier {
+        std::mutex mutex;
+        std::condition_variable readyCondition;
+        std::size_t waitingCount = 0;
+        std::size_t targetCount = 0;
+
+        explicit StartBarrier(std::size_t workerCount) : targetCount(workerCount) {}
+
+        void arriveAndWait() {
+            std::unique_lock<std::mutex> lock(mutex);
+            ++waitingCount;
+            if (waitingCount == targetCount) {
+                readyCondition.notify_all();
+                return;
+            }
+            readyCondition.wait(lock, [this] { return waitingCount == targetCount; });
+        }
+    };
+
+    struct ConcurrentPrepareResult {
+        bool succeeded = false;
+        IONs::PyramidCacheEntry entry;
+        std::string errorMessage;
+    };
+
+    std::vector<ConcurrentPrepareResult> runConcurrentPrepare(const std::vector<fs::path>& sources,
+                                                              const fs::path& cacheDirectory) {
+        std::vector<ConcurrentPrepareResult> results(sources.size());
+        StartBarrier barrier(sources.size());
+        std::vector<std::thread> workers;
+        workers.reserve(sources.size());
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            workers.emplace_back([&, index] {
+                barrier.arriveAndWait();
+                results[index].succeeded = IONs::preparePyramidCache(
+                    sources[index], cacheDirectory, results[index].entry, results[index].errorMessage);
+            });
+        }
+        for (std::thread& worker : workers) worker.join();
+        return results;
     }
 
 }
@@ -345,7 +397,7 @@ TEST(PyramidCacheTest, StalePyramidIsRemovedAndZeroDisablesTheSweep) {
     writeGreyImage(source, IMAGE_SIZE);
     const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
     const IONs::PyramidCacheEntry entry = prepare(source, cache);
-    setLastReadDaysAgo(entry.pyramidPath, 20);
+    setLastReadDaysAgo(entry.pyramidPath, STALE_DAYS_AGO);
 
     EXPECT_EQ(IONs::removeStalePyramids(cache, 0), 0U);    // désactivé
     EXPECT_EQ(IONs::removeStalePyramids(cache, -1), 0U);   // désactivé aussi
@@ -364,7 +416,7 @@ TEST(PyramidCacheTest, ReusingAPyramidRefreshesLastReadWithoutInvalidatingIt) {
     writeGreyImage(source, IMAGE_SIZE);
     const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
     const IONs::PyramidCacheEntry created = prepare(source, cache);
-    setLastReadDaysAgo(created.pyramidPath, 20);
+    setLastReadDaysAgo(created.pyramidPath, STALE_DAYS_AGO);
 
     EXPECT_TRUE(prepare(source, cache).reused);
     EXPECT_TRUE(IONs::isPyramidCacheValid(source, created.pyramidPath));
@@ -421,4 +473,68 @@ TEST(PyramidCacheTest, PyramidWithAnOutdatedKeyIsRemoved) {
     EXPECT_EQ(IONs::removeOrphanPyramids(cache), 2U);
     EXPECT_FALSE(fs::exists(misnamed));
     EXPECT_TRUE(fs::exists(entry.pyramidPath));   // celle qui porte la bonne clé reste
+}
+
+// Deux appels simultanés sur la même source (ex. tâche de fond de l'interface + import du pipeline) sont
+// sérialisés : un seul décode l'image et publie la pyramide, les autres attendent et réutilisent ce cache.
+TEST(PyramidCacheTest, ConcurrentPrepareSerializesSameSourceAndReusesPublishedCache) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "grande.tif";
+    ASSERT_TRUE(IONs::writeImage(source, cv::Mat(CONCURRENT_IMAGE_SIZE, CONCURRENT_IMAGE_SIZE, CV_8UC3,
+                                                 cv::Scalar(BLUE_LEVEL, GREEN_LEVEL, RED_LEVEL))));
+    const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
+
+    const std::vector<fs::path> sources(CONCURRENT_WORKER_COUNT, source);
+    const std::vector<ConcurrentPrepareResult> results = runConcurrentPrepare(sources, cache);
+
+    std::size_t createdCount = 0;
+    std::size_t reusedCount = 0;
+    const fs::path expectedPath = IONs::pyramidCachePath(cache, source);
+    for (const ConcurrentPrepareResult& result : results) {
+        EXPECT_TRUE(result.succeeded) << result.errorMessage;
+        EXPECT_EQ(result.entry.pyramidPath, expectedPath);
+        EXPECT_EQ(result.entry.width, CONCURRENT_IMAGE_SIZE);
+        EXPECT_EQ(result.entry.height, CONCURRENT_IMAGE_SIZE);
+        EXPECT_EQ(result.entry.type, CV_8UC3);
+        if (result.entry.reused) ++reusedCount;
+        else ++createdCount;
+    }
+    EXPECT_EQ(createdCount, 1U);
+    EXPECT_EQ(reusedCount, CONCURRENT_WORKER_COUNT - 1U);
+    EXPECT_TRUE(IONs::isPyramidCacheValid(source, expectedPath));
+}
+
+// Des appels simultanés sur des images distinctes produisent tous un cache valide sans course entre eux.
+TEST(PyramidCacheTest, ConcurrentPrepareOnDifferentSourcesProducesAllValidPyramids) {
+    const TestDirectory directory;
+    const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
+    std::vector<fs::path> sources;
+    sources.reserve(CONCURRENT_WORKER_COUNT);
+    for (std::size_t index = 0; index < CONCURRENT_WORKER_COUNT; ++index) {
+        const fs::path source = directory.path / ("tuile_" + std::to_string(index) + ".tif");
+        writeGreyImage(source, IMAGE_SIZE);
+        sources.push_back(source);
+    }
+
+    const std::vector<ConcurrentPrepareResult> results = runConcurrentPrepare(sources, cache);
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        EXPECT_TRUE(results[index].succeeded) << results[index].errorMessage;
+        EXPECT_FALSE(results[index].entry.reused);
+        EXPECT_TRUE(IONs::isPyramidCacheValid(sources[index], results[index].entry.pyramidPath));
+    }
+}
+
+// Une demande déjà annulée au moment d'obtenir le verrou ne lit ni n'écrit aucune pyramide.
+TEST(PyramidCacheTest, CanceledRequestSkipsDecodingAndWritesNoPyramid) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "annulee.tif";
+    writeGreyImage(source, IMAGE_SIZE);
+    const fs::path cache = IONs::pyramidCacheDirectory(directory.path);
+
+    IONs::PyramidCacheEntry entry;
+    std::string errorMessage;
+    const IONs::PyramidPreparationRequest request{source, cache, [] { return true; }};
+    EXPECT_FALSE(IONs::preparePyramidCache(request, entry, errorMessage));
+    EXPECT_FALSE(errorMessage.empty());
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(cache, source)));
 }

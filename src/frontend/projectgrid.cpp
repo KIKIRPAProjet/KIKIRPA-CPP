@@ -52,8 +52,13 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
         std::string errorMessage;
         PyramidGenerationResult result;
         result.fileName = QString::fromStdString(IONs::pathToUtf8(task.source.filename()));
-        if (!IONs::preparePyramidCache(task.source, task.cacheDirectory, entry, errorMessage))
+        const IONs::PyramidPreparationRequest request{
+            task.source, task.cacheDirectory, [&promise] { return promise.isCanceled(); }};
+        if (!IONs::preparePyramidCache(request, entry, errorMessage)) {
+            if (promise.isCanceled())
+                return;
             result.errorMessage = QString::fromStdString(errorMessage);
+        }
         promise.addResult(result);
     }
 }
@@ -663,7 +668,8 @@ bool ProjectGrid::isGeneratingPyramids() const
 
 void ProjectGrid::cancelBackgroundPyramidGeneration()
 {
-    if (!pyramidWatcher.isRunning())
+    // isFinished plutôt que isRunning : annule aussi une tâche encore en file dans le pool avant qu'elle ne décode.
+    if (!pyramidTaskStarted || pyramidWatcher.future().isFinished() || pyramidWatcher.isCanceled())
         return;
     pyramidCancelRequested = true;
     pyramidWatcher.cancel();

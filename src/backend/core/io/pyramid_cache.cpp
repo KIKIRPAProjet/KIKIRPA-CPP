@@ -26,6 +26,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <mutex>
 #include <string>
 #include <system_error>
 
@@ -34,6 +35,14 @@ namespace IONs {
     namespace fs = std::filesystem;
 
     namespace {
+
+        // Une seule préparation de pyramide à la fois dans le processus : évite deux décodages pleine résolution
+        // simultanés en mémoire (ex. tâche de fond de l'interface en train de finir son image quand l'import du
+        // pipeline démarre, ou deux tâches de fond qui se chevauchent).
+        std::mutex& pyramidPreparationMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
 
         // Version du format du fichier produit, écrite dans la provenance et comparée à la relecture. À incrémenter
         // dès qu'un cache écrit par une version antérieure ne peut plus être relu tel quel.
@@ -314,6 +323,30 @@ namespace IONs {
             return removedCount;
         }
 
+        // Préparation sous verrou : réutilise un cache valide ou crée la pyramide.
+        bool preparePyramidCacheLocked(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
+                                       std::string& errorMessage) {
+            try {
+                std::error_code errorCode;
+                fs::create_directories(request.cacheDirectory, errorCode);
+                if (errorCode) {
+                    errorMessage = "cannot create " + pathToUtf8(request.cacheDirectory) + ": " + errorCode.message();
+                    return false;
+                }
+                if (isPyramidCacheValid(request.sourcePath, entry.pyramidPath) &&
+                    readPyramidShape(request.sourcePath, entry, errorMessage)) {
+                    touchProvenance(entry.pyramidPath);
+                    entry.reused = true;
+                    return true;
+                }
+                errorMessage.clear();   // cache illisible : on le refait
+                return createPyramid(request.sourcePath, entry, errorMessage);
+            } catch (const std::exception& exception) {
+                errorMessage = exception.what();
+                return false;
+            }
+        }
+
     }
 
     fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
@@ -346,30 +379,25 @@ namespace IONs {
         }
     }
 
-    bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
+    bool preparePyramidCache(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
                              std::string& errorMessage) {
         entry = {};
-        entry.pyramidPath = pyramidCachePath(cacheDirectory, sourcePath);
+        entry.pyramidPath = pyramidCachePath(request.cacheDirectory, request.sourcePath);
         errorMessage.clear();
-        try {
-            std::error_code errorCode;
-            fs::create_directories(cacheDirectory, errorCode);
-            if (errorCode) {
-                errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
-                return false;
-            }
-            if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
-                readPyramidShape(sourcePath, entry, errorMessage)) {
-                touchProvenance(entry.pyramidPath);
-                entry.reused = true;
-                return true;
-            }
-            errorMessage.clear();   // cache illisible : on le refait
-            return createPyramid(sourcePath, entry, errorMessage);
-        } catch (const std::exception& exception) {
-            errorMessage = exception.what();
+        // Verrou pris avant le contrôle de validité : si un autre thread termine justement la pyramide de la
+        // même image, cet appel attend sa publication puis la réutilise sans relire la source. L'annulation est
+        // revérifiée après la prise du verrou pour qu'une tâche annulée en attente ne lance aucun décodage.
+        const std::lock_guard<std::mutex> lock(pyramidPreparationMutex());
+        if (request.isCanceled && request.isCanceled()) {
+            errorMessage = "pyramid preparation canceled";
             return false;
         }
+        return preparePyramidCacheLocked(request, entry, errorMessage);
+    }
+
+    bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
+                             std::string& errorMessage) {
+        return preparePyramidCache(PyramidPreparationRequest{sourcePath, cacheDirectory, {}}, entry, errorMessage);
     }
 
     std::size_t removeOrphanPyramids(const fs::path& cacheDirectory) {
