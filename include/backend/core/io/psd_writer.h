@@ -13,25 +13,19 @@ namespace IONs {
         std::string name;
     };
 
-    // Écrit une région RGB 16 bits d'un TIFF dans un PSD avec un calque par tuile attribuée.
-    bool writePsd(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
-                  const std::filesystem::path& provenanceTiffPath, const std::filesystem::path& maskTiffPath,
-                  const std::vector<PhotoshopLayer>& layers, const std::filesystem::path& destinationPath,
-                  std::string& errorMessage);
+    struct PhotoshopExportRequest {
+        std::filesystem::path sourceTiffPath;
+        cv::Rect region;
+        std::filesystem::path provenanceTiffPath;
+        std::filesystem::path maskTiffPath;
+        std::vector<PhotoshopLayer> layers;
+        std::filesystem::path destinationPath;
+        bool isLargeDocument = false;
+        bool splitLayers = true;
+    };
 
-    // Écrit une région RGB 16 bits dans un PSB avec un calque par tuile, sans charger l'image complète en mémoire.
-    // Le format autorise jusqu'à 300 000 pixels par côté et des données au-delà de 4 Gio.
-    bool writePsb(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
-                  const std::filesystem::path& provenanceTiffPath, const std::filesystem::path& maskTiffPath,
-                  const std::vector<PhotoshopLayer>& layers, const std::filesystem::path& destinationPath,
-                  std::string& errorMessage);
-
-    // Écrit uniquement le composite aplati, sans carte de provenance ni calques.
-    bool writeFlattenedPsd(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
-                           const std::filesystem::path& destinationPath, std::string& errorMessage);
-
-    // Écrit uniquement le composite aplati dans un grand document Photoshop.
-    bool writeFlattenedPsb(const std::filesystem::path& sourceTiffPath, const cv::Rect& region,
-                           const std::filesystem::path& destinationPath, std::string& errorMessage);
+    // Écrit le composite RGB 16 bits, avec éventuellement un calque par tuile, sans charger toute l'image en mémoire.
+    // PSB autorise jusqu'à 300 000 pixels par côté et des données au-delà de 4 Gio.
+    bool writePhotoshopDocument(const PhotoshopExportRequest& request, std::string& errorMessage);
 
 }
