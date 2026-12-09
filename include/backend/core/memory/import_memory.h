@@ -7,9 +7,11 @@
 
 namespace MemoryNs {
 
+    inline constexpr int DEFAULT_IMPORT_MEMORY_BUDGET_MIB = 4096;
+
     struct ImportMemoryLimits {
         int maximumWorkers = 0;   // 0 : limite matérielle
-        int memoryBudgetMiB = 4096;
+        int memoryBudgetMiB = DEFAULT_IMPORT_MEMORY_BUDGET_MIB;
     };
 
     std::optional<std::uint64_t> availableMemoryBytes();

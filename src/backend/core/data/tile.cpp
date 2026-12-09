@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 
 #include <utility>
@@ -27,6 +28,7 @@ namespace DataNs {
 
     }
 
+    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Signature publique existante : identité, chemins, dimensions et type.
     // Construit la fiche et calcule la pyramide. Aucun pixel n'est lu : tout se déduit des dimensions de la pleine résolution.
     TileClass::TileClass(int tileId, std::filesystem::path sourcePath, std::filesystem::path tiffPath, int fullWidth, int fullHeight, int tileType)
         : id(tileId), source(std::move(sourcePath)), tiff(std::move(tiffPath)), type(tileType) {
@@ -55,6 +57,7 @@ namespace DataNs {
         }
     }
 
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- API : maximum observé, puis profondeur déclarée.
     void TileClass::setIntensityMetadata(double maximum, int declaredBitDepth) {
         const double storageMaximum = storageMaximumOf(type);
 

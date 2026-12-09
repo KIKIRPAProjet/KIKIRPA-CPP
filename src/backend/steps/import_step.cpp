@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -64,7 +65,13 @@ namespace StepsNs {
             int column = 0;
             CellSource cellSource = CellSource::FileName;
             IONs::TileHeader header;
-            int effectiveBitDepth = 0;
+
+            // Absence : hérite du paramètre global.
+            // Valeur 0 : profondeur explicitement inconnue.
+            std::optional<int> effectiveBitDepth;
+
+            // Présent uniquement lorsqu'un cache a déjà été validé.
+            std::optional<IONs::PyramidCacheEntry> cachedPyramid;
         };
 
         // Paramètres du step, relus dans la configuration.
@@ -130,7 +137,15 @@ namespace StepsNs {
             std::vector<ImageFile> imageFiles;
             for (std::size_t index = 0; index < filePaths.size(); ++index) {
                 const int rank = static_cast<int>(index);
-                imageFiles.push_back({filePaths[index], rank / columns, rank % columns, CellSource::NameOrder});
+                imageFiles.push_back({
+                        filePaths[index],
+                        rank / columns,
+                        rank % columns,
+                        CellSource::NameOrder,
+                        {},
+                        std::nullopt,
+                        std::nullopt
+                    });
             }
             return imageFiles;
         }
@@ -175,8 +190,15 @@ namespace StepsNs {
                     parseCoordinate(nameMatch[2].str(), entry.path(), "row");
                 const int column =
                     parseCoordinate(nameMatch[1].str(), entry.path(), "column");
-                imageFiles.push_back(
-                    { entry.path(), row, column, CellSource::FileName, {}, 0 });
+                imageFiles.push_back({
+                        entry.path(),
+                        row,
+                        column,
+                        CellSource::FileName,
+                        {},
+                        std::nullopt,
+                        std::nullopt
+                                        });
             }
             return imageFiles.empty() ? listFilesByNameOrder(directory, format, columns) : imageFiles;
         }
@@ -187,6 +209,7 @@ namespace StepsNs {
 
         // Mode liste : une entrée { "file", "row", "column" }. Un fichier relatif est cherché dans `directory`.
         // L'identifiant n'est pas dans la liste : import le calcule à partir de la case (voir sortAndCheckGrid).
+        // NOLINTNEXTLINE(readability-function-size) -- Validation d'une entrée de liste avec diagnostics contextualisés.
         ImageFile readListedTile(
             const fs::path& directory,
             const Json& entry,
@@ -218,7 +241,7 @@ namespace StepsNs {
                 throw std::invalid_argument(
                     where + ": missing file " + IONs::pathToUtf8(filePath));
 
-            int effectiveBitDepth = 0;
+            std::optional<int> effectiveBitDepth;
             if (entry.contains("effectiveBitDepth")) {
                 if (!entry.at("effectiveBitDepth").is_number_integer())
                     throw std::invalid_argument(
@@ -231,8 +254,14 @@ namespace StepsNs {
             }
 
             return {
-                filePath, row, column, CellSource::List, {}, effectiveBitDepth
-            };
+                     filePath,
+                     row,
+                     column,
+                     CellSource::List,
+                     {},
+                     effectiveBitDepth,
+                     std::nullopt
+                            };
         }
 
         std::vector<ImageFile> listFilesFromList(const fs::path& directory, const Json& tilesJson) {
@@ -280,21 +309,54 @@ namespace StepsNs {
             return outputDirectory;
         }
 
-        // Un TIFF par image, dans le cache partagé avec l'interface (core/io/pyramid_cache.h) :
-        // <nom de l'image>_<empreinte du chemin complet>_pyramid.tif. L'empreinte rend le nom unique, même pour deux
-        // images de même nom (a.tif et a.tiff, ou deux dossiers de la liste `tiles`), et indépendant de la case : une
-        // grille réorganisée réutilise ses pyramides. Le nom de l'image le garde lisible.
-        // Pyramide valide (même source, même taille, même date) : réutilisée sans lire l'image. Sinon, une seule image
-        // en mémoire à la fois : lue, convertie, puis libérée. Seule la fiche reste.
-        std::shared_ptr<DataNs::TileClass> createTile(const ImageFile& imageFile, int tileId, const fs::path& outputDirectory) {
-            IONs::PyramidCacheEntry pyramid;
-            std::string errorMessage;
-            if (!IONs::preparePyramidCache(imageFile.filePath, outputDirectory, pyramid, errorMessage))
-                throw std::runtime_error("cannot create the pyramid of " + IONs::pathToUtf8(imageFile.filePath) + ": " + errorMessage);
+        std::size_t planPyramidWork(
+            std::vector<ImageFile>& imageFiles,
+            const fs::path& outputDirectory,
+            const MemoryNs::ImportMemoryLimits& limits) {
+            std::uint64_t largestTaskBytes = 0;
+            std::size_t rebuildCount = 0;
 
-            auto tile = std::make_shared<DataNs::TileClass>(tileId, imageFile.filePath, pyramid.pyramidPath, pyramid.width,
-                                                            pyramid.height, pyramid.type);
-            tile->setGridPosition(imageFile.row, imageFile.column);
+            for (ImageFile& imageFile : imageFiles) {
+                IONs::PyramidCacheEntry pyramid;
+                std::string errorMessage;
+                if (IONs::tryReusePyramidCache(
+                    imageFile.filePath, outputDirectory, pyramid, errorMessage)) {
+                    imageFile.cachedPyramid = std::move(pyramid);
+                    continue;
+                }
+
+                imageFile.cachedPyramid.reset();
+                ++rebuildCount;
+                largestTaskBytes = std::max(
+                    largestTaskBytes,
+                    MemoryNs::estimatePyramidMemory(
+                        imageFile.header.width,
+                        imageFile.header.height,
+                        imageFile.header.type));
+            }
+
+            return MemoryNs::chooseImportWorkerCount(
+                largestTaskBytes, rebuildCount, limits);
+        }
+
+        // NOLINTNEXTLINE(readability-function-size) -- Assemble et valide une fiche depuis un cache réutilisé ou une génération autorisée.
+        std::shared_ptr<DataNs::TileClass> createTile(
+            const ImageFile& imageFile,
+            int tileId,
+            const fs::path& outputDirectory) {
+            IONs::PyramidCacheEntry pyramid;
+            if (imageFile.cachedPyramid) {
+                pyramid = *imageFile.cachedPyramid;
+            }
+            else {
+                std::string errorMessage;
+                if (!IONs::preparePyramidCache(
+                    imageFile.filePath, outputDirectory, pyramid, errorMessage))
+                    throw std::runtime_error(
+                        "cannot create the pyramid of " +
+                        IONs::pathToUtf8(imageFile.filePath) + ": " + errorMessage);
+            }
+
             if (pyramid.width != imageFile.header.width ||
                 pyramid.height != imageFile.header.height ||
                 pyramid.type != imageFile.header.type)
@@ -302,9 +364,15 @@ namespace StepsNs {
                     "image properties changed during import: " +
                     IONs::pathToUtf8(imageFile.filePath));
 
+            auto tile = std::make_shared<DataNs::TileClass>(
+                tileId, imageFile.filePath, pyramid.pyramidPath,
+                pyramid.width, pyramid.height, pyramid.type);
+            tile->setGridPosition(imageFile.row, imageFile.column);
+
             try {
                 tile->setIntensityMetadata(
-                    pyramid.observedMaximum, imageFile.effectiveBitDepth);
+                    pyramid.observedMaximum,
+                    imageFile.effectiveBitDepth.value_or(0));
             }
             catch (const std::exception& exception) {
                 throw std::runtime_error(
@@ -315,6 +383,7 @@ namespace StepsNs {
 
         // Construit les fiches de toutes les tuiles et remonte l'avancement après chacune.
         template <typename ProgressReporter>
+        // NOLINTNEXTLINE(readability-function-size) -- Lots bornés, collecte déterministe et progression sur le thread appelant.
         DataNs::TileList createTiles(
             const std::vector<ImageFile>& imageFiles,
             const fs::path& outputDirectory,
@@ -377,6 +446,43 @@ namespace StepsNs {
             }
         }
 
+        void validateImageHeader(ImageFile& imageFile) {
+            const std::string fileName = IONs::pathToUtf8(imageFile.filePath);
+            std::string errorMessage;
+            if (!IONs::PyramidalTiffReaderClass(imageFile.filePath).readHeader(
+                imageFile.header, errorMessage)) {
+                std::string message = "invalid TIFF ";
+                message.append(fileName).append(": ").append(errorMessage);
+                throw std::invalid_argument(message);
+            }
+
+            constexpr int MINIMUM_SIDE = 1 << (DataNs::LEVEL_COUNT - 1);
+            if (imageFile.header.width < MINIMUM_SIDE ||
+                imageFile.header.height < MINIMUM_SIDE)
+                throw std::invalid_argument(
+                    "TIFF too small for the pyramid: " + fileName);
+        }
+
+        void validateDeclaredDepth(ImageFile& imageFile, int defaultBitDepth) {
+            if (!imageFile.effectiveBitDepth.has_value())
+                imageFile.effectiveBitDepth = defaultBitDepth;
+
+            DataNs::TileClass validationTile(
+                0, imageFile.filePath, {},
+                imageFile.header.width, imageFile.header.height,
+                imageFile.header.type);
+
+            try {
+                validationTile.setIntensityMetadata(
+                    -1.0, imageFile.effectiveBitDepth.value());
+            }
+            catch (const std::exception& exception) {
+                throw std::invalid_argument(
+                    IONs::pathToUtf8(imageFile.filePath) + ": " + exception.what());
+            }
+        }
+
+        // NOLINTNEXTLINE(readability-function-size) -- Validation du lot et collecte des différences entre tuiles.
         Json validateImageFiles(
             std::vector<ImageFile>& imageFiles,
             int defaultBitDepth) {
@@ -388,42 +494,14 @@ namespace StepsNs {
 
             Json warnings = Json::array();
             std::set<fs::path> canonicalPaths;
-
             for (ImageFile& imageFile : imageFiles) {
                 const std::string fileName = IONs::pathToUtf8(imageFile.filePath);
                 if (!canonicalPaths.insert(fs::canonical(imageFile.filePath)).second)
                     throw std::invalid_argument(
                         "same source file imported more than once: " + fileName);
 
-                std::string errorMessage;
-                if (!IONs::PyramidalTiffReaderClass(imageFile.filePath).readHeader(
-                    imageFile.header, errorMessage))
-                    throw std::invalid_argument(
-                        "invalid TIFF " + fileName + ": " + errorMessage);
-
-                // Quatre niveaux exigent au moins huit pixels par dimension.
-                constexpr int MINIMUM_SIDE = 1 << (DataNs::LEVEL_COUNT - 1);
-                if (imageFile.header.width < MINIMUM_SIDE ||
-                    imageFile.header.height < MINIMUM_SIDE)
-                    throw std::invalid_argument(
-                        "TIFF too small for the pyramid: " + fileName);
-
-                if (imageFile.effectiveBitDepth == 0)
-                    imageFile.effectiveBitDepth = defaultBitDepth;
-
-                // Vérifie la profondeur déclarée avant les allocations de pixels.
-                DataNs::TileClass validationTile(
-                    0, imageFile.filePath, {},
-                    imageFile.header.width, imageFile.header.height,
-                    imageFile.header.type);
-                try {
-                    validationTile.setIntensityMetadata(
-                        -1.0, imageFile.effectiveBitDepth);
-                }
-                catch (const std::exception& exception) {
-                    throw std::invalid_argument(
-                        fileName + ": " + exception.what());
-                }
+                validateImageHeader(imageFile);
+                validateDeclaredDepth(imageFile, defaultBitDepth);
 
                 const IONs::TileHeader& reference = imageFiles.front().header;
                 if (imageFile.header.type != reference.type)
@@ -438,7 +516,6 @@ namespace StepsNs {
                         {"reason", "dimensions differ from the first tile"}
                         });
             }
-
             return warnings;
         }
 
@@ -497,6 +574,7 @@ namespace StepsNs {
 
     // Étapes : 1. lire les paramètres ; 2. lister et trier les images ; 3. préparer le dossier de sortie ; 4. pour
     // chaque image, créer son TIFF pyramidal et sa fiche ; 5. relier les voisines ; 6. publier les tuiles.
+    // NOLINTNEXTLINE(readability-function-size) -- Orchestration de l'import, publication des résultats et gestion de l'échec.
     bool ImportStepClass::execute() {
         result = Json::object();
         output.tiles.clear();
@@ -509,26 +587,22 @@ namespace StepsNs {
             result["warnings"] =
                 validateImageFiles(imageFiles, parameters.effectiveBitDepth);
 
-            std::uint64_t largestTaskBytes = 0;
-            for (const ImageFile& imageFile : imageFiles) {
-                largestTaskBytes = std::max(
-                    largestTaskBytes,
-                    MemoryNs::estimatePyramidMemory(
-                        imageFile.header.width,
-                        imageFile.header.height,
-                        imageFile.header.type));
-            }
-
+            const fs::path outputDirectory = pyramidDirectory(parameters);
             const std::size_t workerCount =
-                MemoryNs::chooseImportWorkerCount(
-                    largestTaskBytes, imageFiles.size(), parameters.memoryLimits);
+                planPyramidWork(imageFiles, outputDirectory, parameters.memoryLimits);
 
             result["workerCount"] = workerCount;
-            // Comment les cases ont été trouvées : liste, noms des fichiers, ou ordre des noms.
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
-            const fs::path outputDirectory = prepareOutputDirectory(pyramidDirectory(parameters));
+
+            prepareOutputDirectory(outputDirectory);
+
+            // Aucun worker de génération si tout est en cache.
+            // Un lot séquentiel suffit alors pour construire les fiches.
+            const std::size_t batchSize =
+                std::max(std::size_t{ 1 }, workerCount);
+
             DataNs::TileList tiles = createTiles(
-                imageFiles, outputDirectory, workerCount,
+                imageFiles, outputDirectory, batchSize,
                 [this](const StepNs::Progress& progress) {
                     reportProgress(progress);
                 });

@@ -204,7 +204,8 @@ namespace IONs {
             TiffMetadata tiffMetadata;
             if (!TIFFGetField(tiffFile, TIFFTAG_IMAGEWIDTH, &tiffMetadata.width) ||
                 !TIFFGetField(tiffFile, TIFFTAG_IMAGELENGTH, &tiffMetadata.height) ||
-                !TIFFGetField(tiffFile, TIFFTAG_SAMPLESPERPIXEL, &tiffMetadata.samplesPerPixel) ||
+                !TIFFGetFieldDefaulted(
+                    tiffFile, TIFFTAG_SAMPLESPERPIXEL, &tiffMetadata.samplesPerPixel) ||
                 !TIFFGetField(tiffFile, TIFFTAG_BITSPERSAMPLE, &tiffMetadata.bitsPerSample) ||
                 // Defaulted : PlanarConfig a une valeur par défaut normative (entrelacé), que beaucoup
                 // d'écrivains omettent. L'exiger faisait refuser des fichiers que la sonde avait pourtant
@@ -225,6 +226,48 @@ namespace IONs {
             metadata.width = static_cast<int>(tiffMetadata.width);
             metadata.height = static_cast<int>(tiffMetadata.height);
             metadata.type = CV_MAKETYPE(depth, tiffMetadata.samplesPerPixel);
+            return true;
+        }
+
+        bool validateImportPhotometric(
+            TIFF* tiffFile,
+            int imageType,
+            std::string& errorMessage) {
+            std::uint16_t photometric = 0;
+            if (!TIFFGetField(tiffFile, TIFFTAG_PHOTOMETRIC, &photometric)) {
+                errorMessage = "missing TIFF photometric interpretation";
+                return false;
+            }
+
+            const int channels = CV_MAT_CN(imageType);
+            const bool supported =
+                (channels == CHANNEL_COUNT_GRAY &&
+                    photometric == PHOTOMETRIC_MINISBLACK) ||
+                ((channels == CHANNEL_COUNT_RGB ||
+                    channels == CHANNEL_COUNT_RGBA) &&
+                    photometric == PHOTOMETRIC_RGB);
+
+            if (!supported)
+                errorMessage = "unsupported TIFF photometric interpretation";
+            return supported;
+        }
+
+        bool applyImportOrientation(
+            TIFF* tiffFile,
+            TileHeader& header,
+            std::string& errorMessage) {
+            std::uint16_t orientation = ORIENTATION_TOPLEFT;
+            if (!TIFFGetFieldDefaulted(
+                tiffFile, TIFFTAG_ORIENTATION, &orientation) ||
+                orientation < ORIENTATION_TOPLEFT ||
+                orientation > ORIENTATION_LEFTBOT) {
+                errorMessage = "unsupported TIFF orientation";
+                return false;
+            }
+
+            if (orientation >= ORIENTATION_LEFTTOP)
+                std::swap(header.width, header.height);
+
             return true;
         }
 
@@ -789,28 +832,17 @@ namespace IONs {
             return false;
 
         ImageMetadata metadata;
-        if (!getImageMetadata(file.get(), metadata, errorMessage))
+        if (!getImageMetadata(file.get(), metadata, errorMessage) ||
+            !validateImportPhotometric(file.get(), metadata.type, errorMessage))
             return false;
 
-        std::uint16_t photometric = 0;
-        if (!TIFFGetField(file.get(), TIFFTAG_PHOTOMETRIC, &photometric)) {
-            errorMessage = "missing TIFF photometric interpretation";
+        TileHeader decodedHeader{
+            metadata.width, metadata.height, metadata.type
+        };
+        if (!applyImportOrientation(file.get(), decodedHeader, errorMessage))
             return false;
-        }
 
-        const int channels = CV_MAT_CN(metadata.type);
-        const bool supportedPhotometric =
-            (channels == 1 && photometric == PHOTOMETRIC_MINISBLACK) ||
-            ((channels == 3 || channels == 4) &&
-                photometric == PHOTOMETRIC_RGB);
-
-        if (!supportedPhotometric) {
-            errorMessage = "unsupported TIFF photometric interpretation";
-            return false;
-        }
-
-        header = { metadata.width, metadata.height, metadata.type };
+        header = decodedHeader;
         return true;
     }
-
 }

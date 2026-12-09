@@ -20,6 +20,8 @@ namespace IONs {
     };
 
     struct TileHeader {
+        // Dimensions après application de l'orientation TIFF,
+        // telles qu'elles seront produites par le décodage de l'import.
         int width = 0;
         int height = 0;
         int type = 0;

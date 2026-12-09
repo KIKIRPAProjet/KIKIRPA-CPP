@@ -20,7 +20,8 @@
 
 #include <fstream>
 #include <stdexcept>
-
+#include <array>
+#include <tiff.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -647,6 +648,238 @@ TEST(ImportStepTest, RejectsATaskLargerThanTheMemoryBudget) {
     EXPECT_THROW(
         MemoryNs::chooseImportWorkerCount(required, 1, limits),
         std::runtime_error);
+}
+namespace {
+
+    void setImportInteger(
+        StepsNs::ImportStepClass& step,
+        const std::string& name,
+        int value) {
+        step.importConfig({
+            {"parameters", Json::array({
+                {
+                    {"valueType", "int"},
+                    {"name", name},
+                    {"value", value}
+                }
+            })}
+            });
+    }
+
+    // Petit TIFF classique little-endian : gris 8 bits, une bande,
+    // sans tag SamplesPerPixel. Les pixels sont constants.
+    void writeTiffWithoutSamplesPerPixel(
+        const fs::path& path,
+        std::uint16_t orientation) {
+        constexpr std::uint32_t WIDTH = 16;
+        constexpr std::uint32_t HEIGHT = 24;
+        constexpr std::uint16_t FIELD_COUNT = 9;
+        constexpr std::uint32_t PIXEL_OFFSET =
+            8 + 2 + FIELD_COUNT * 12 + 4;
+
+        std::ofstream output(path, std::ios::binary);
+        ASSERT_TRUE(output);
+
+        const auto write16 = [&output](std::uint16_t value) {
+            output.put(static_cast<char>(value & 0xffU));
+            output.put(static_cast<char>((value >> 8U) & 0xffU));
+            };
+        const auto write32 = [&write16](std::uint32_t value) {
+            write16(static_cast<std::uint16_t>(value & 0xffffU));
+            write16(static_cast<std::uint16_t>(value >> 16U));
+            };
+
+        output.put('I');
+        output.put('I');
+        write16(42);
+        write32(8);
+        write16(FIELD_COUNT);
+
+        const std::array<std::array<std::uint32_t, 3>, FIELD_COUNT> fields{ {
+            {{TIFFTAG_IMAGEWIDTH, TIFF_LONG, WIDTH}},
+            {{TIFFTAG_IMAGELENGTH, TIFF_LONG, HEIGHT}},
+            {{TIFFTAG_BITSPERSAMPLE, TIFF_SHORT, 8}},
+            {{TIFFTAG_COMPRESSION, TIFF_SHORT, COMPRESSION_NONE}},
+            {{TIFFTAG_PHOTOMETRIC, TIFF_SHORT, PHOTOMETRIC_MINISBLACK}},
+            {{TIFFTAG_STRIPOFFSETS, TIFF_LONG, PIXEL_OFFSET}},
+            {{TIFFTAG_ORIENTATION, TIFF_SHORT, orientation}},
+            {{TIFFTAG_ROWSPERSTRIP, TIFF_LONG, HEIGHT}},
+            {{TIFFTAG_STRIPBYTECOUNTS, TIFF_LONG, WIDTH * HEIGHT}}
+        } };
+
+        for (const auto& field : fields) {
+            write16(static_cast<std::uint16_t>(field[0]));
+            write16(static_cast<std::uint16_t>(field[1]));
+            write32(1);
+            write32(field[2]);
+        }
+        write32(0);
+
+        const std::string pixels(WIDTH * HEIGHT, static_cast<char>(100));
+        output.write(pixels.data(), static_cast<std::streamsize>(pixels.size()));
+        output.close();
+        ASSERT_TRUE(output);
+    }
+
+} // namespace
+
+TEST(ImportStepTest, AcceptsDefaultGrayscaleSamplesPerPixel) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "tile.tif";
+    ASSERT_NO_FATAL_FAILURE(
+        writeTiffWithoutSamplesPerPixel(source, ORIENTATION_TOPLEFT));
+
+    IONs::TileHeader header;
+    std::string error;
+    ASSERT_TRUE(
+        IONs::PyramidalTiffReaderClass(source).readHeader(header, error))
+        << error;
+    EXPECT_EQ(header.type, CV_8UC1);
+    EXPECT_EQ(header.width, 16);
+    EXPECT_EQ(header.height, 24);
+
+    auto step = makeImportStep(
+        directory.path, Json::array({ listedTile("tile.tif", 0, 0) }));
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+}
+
+TEST(ImportStepTest, ImportsAndReusesTransposedTiffOrientations) {
+    const std::array<std::uint16_t, 4> orientations{
+        ORIENTATION_LEFTTOP,
+        ORIENTATION_RIGHTTOP,
+        ORIENTATION_RIGHTBOT,
+        ORIENTATION_LEFTBOT
+    };
+
+    for (const auto orientation : orientations) {
+        SCOPED_TRACE(orientation);
+        const TestDirectory directory;
+        ASSERT_NO_FATAL_FAILURE(writeTiffWithoutSamplesPerPixel(
+            directory.path / "tile.tif", orientation));
+
+        const Json tiles = Json::array({ listedTile("tile.tif", 0, 0) });
+        auto first = makeImportStep(directory.path, tiles);
+        ASSERT_TRUE(first.execute()) << first.getResult().dump();
+        ASSERT_EQ(first.getOutput().tiles.size(), 1U);
+        EXPECT_EQ(first.getOutput().tiles.front()->getLevel(0).width, 24);
+        EXPECT_EQ(first.getOutput().tiles.front()->getLevel(0).height, 16);
+
+        auto second = makeImportStep(directory.path, tiles);
+        ASSERT_TRUE(second.execute()) << second.getResult().dump();
+        EXPECT_EQ(second.getResult().at("workerCount"), 0);
+        EXPECT_EQ(second.getOutput().tiles.front()->getLevel(0).width, 24);
+        EXPECT_EQ(second.getOutput().tiles.front()->getLevel(0).height, 16);
+    }
+}
+
+TEST(ImportStepTest, ExplicitZeroDepthOverridesGlobalDepth) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "tile.tif",
+        cv::Mat(16, 16, CV_16UC1, cv::Scalar(5000))));
+
+    Json entry = listedTile("tile.tif", 0, 0);
+    entry["effectiveBitDepth"] = 0;
+    auto step = makeImportStep(directory.path, Json::array({ entry }));
+    setImportInteger(step, "effectiveBitDepth", 12);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const auto& tile = *step.getOutput().tiles.front();
+    EXPECT_EQ(tile.getEffectiveBitDepth(), 0);
+    EXPECT_DOUBLE_EQ(tile.getObservedMaximum(), 5000.0);
+    EXPECT_DOUBLE_EQ(DataNs::effectiveMaximumOf(tile), 65535.0);
+}
+
+TEST(ImportStepTest, MissingTileDepthInheritsGlobalDepth) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "tile.tif",
+        cv::Mat(16, 16, CV_16UC1, cv::Scalar(4095))));
+
+    auto step = makeImportStep(
+        directory.path, Json::array({ listedTile("tile.tif", 0, 0) }));
+    setImportInteger(step, "effectiveBitDepth", 12);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().tiles.front()->getEffectiveBitDepth(), 12);
+}
+
+TEST(ImportStepTest, ReusesValidCacheBelowGenerationMemoryBudget) {
+    const TestDirectory directory;
+    writeImage(directory.path / "tile.tif");
+    const Json tiles = Json::array({ listedTile("tile.tif", 0, 0) });
+
+    auto first = makeImportStep(directory.path, tiles);
+    ASSERT_TRUE(first.execute()) << first.getResult().dump();
+
+    const fs::path pyramid = first.getOutput().tiles.front()->getTiff();
+    const auto initialWriteTime = fs::last_write_time(pyramid);
+
+    auto second = makeImportStep(directory.path, tiles);
+    setImportInteger(second, "memoryBudgetMiB", 1);
+
+    ASSERT_TRUE(second.execute()) << second.getResult().dump();
+    EXPECT_EQ(second.getResult().at("workerCount"), 0);
+    EXPECT_EQ(fs::last_write_time(pyramid), initialWriteTime);
+}
+
+TEST(ImportStepTest, MissingCacheStillRequiresGenerationBudget) {
+    const TestDirectory directory;
+    writeImage(directory.path / "tile.tif");
+    const Json tiles = Json::array({ listedTile("tile.tif", 0, 0) });
+
+    auto first = makeImportStep(directory.path, tiles);
+    ASSERT_TRUE(first.execute()) << first.getResult().dump();
+    ASSERT_TRUE(fs::remove(first.getOutput().tiles.front()->getTiff()));
+
+    auto second = makeImportStep(directory.path, tiles);
+    setImportInteger(second, "memoryBudgetMiB", 1);
+
+    EXPECT_FALSE(second.execute());
+    EXPECT_TRUE(second.getOutput().tiles.empty());
+    EXPECT_NE(
+        second.getResult().at("error").get<std::string>().find(
+            "memory exceeds"),
+        std::string::npos);
+}
+
+TEST(ImportStepTest, InvalidCacheStillRequiresGenerationBudget) {
+    const TestDirectory directory;
+    writeImage(directory.path / "tile.tif");
+    const Json tiles = Json::array({ listedTile("tile.tif", 0, 0) });
+
+    auto first = makeImportStep(directory.path, tiles);
+    ASSERT_TRUE(first.execute()) << first.getResult().dump();
+    const fs::path pyramid = first.getOutput().tiles.front()->getTiff();
+    {
+        std::ofstream invalid(pyramid, std::ios::binary | std::ios::trunc);
+        invalid << "invalid TIFF";
+    }
+
+    auto second = makeImportStep(directory.path, tiles);
+    setImportInteger(second, "memoryBudgetMiB", 1);
+
+    EXPECT_FALSE(second.execute());
+    EXPECT_TRUE(second.getOutput().tiles.empty());
+}
+
+TEST(ImportStepTest, CachedTileDoesNotHideAnUncachedTileMemoryRequirement) {
+    const TestDirectory directory;
+    writeImage(directory.path / "first.tif");
+
+    auto first = makeImportStep(
+        directory.path, Json::array({ listedTile("first.tif", 0, 0) }));
+    ASSERT_TRUE(first.execute()) << first.getResult().dump();
+
+    writeImage(directory.path / "second.tif");
+    auto second = makeImportStep(directory.path, Json::array({
+        listedTile("first.tif", 0, 0),
+        listedTile("second.tif", 0, 1)
+        }));
+    setImportInteger(second, "memoryBudgetMiB", 1);
+
+    EXPECT_FALSE(second.execute());
+    EXPECT_TRUE(second.getOutput().tiles.empty());
 }
 
 // NOLINTEND(readability-magic-numbers, readability-function-size)

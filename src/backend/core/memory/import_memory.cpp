@@ -1,7 +1,6 @@
 // src/backend/core/memory/import_memory.cpp
 #include "core/memory/import_memory.h"
 
-#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/cvdef.h>
 
 #include <algorithm>
@@ -60,9 +59,8 @@ namespace MemoryNs {
 #endif
     }
 
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- dimensions largeur, hauteur.
-    std::uint64_t estimatePyramidMemory(
-        int width, int height, int imageType) {
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- API : largeur, hauteur, type OpenCV.
+    std::uint64_t estimatePyramidMemory(int width, int height, int imageType) {
         if (width <= 0 || height <= 0)
             throw std::invalid_argument("invalid image dimensions");
 
@@ -84,10 +82,8 @@ namespace MemoryNs {
         return pixelCount * pixelBytes * WORKING_COPY_FACTOR + overhead;
     }
 
-    std::size_t chooseImportWorkerCount(
-        std::uint64_t largestTaskBytes,
-        std::size_t taskCount,
-        const ImportMemoryLimits& limits) {
+    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Regroupe les limites CPU/RAM ; ordre contractuel : octets, nombre de tâches, limites.
+    std::size_t chooseImportWorkerCount(std::uint64_t largestTaskBytes, std::size_t taskCount, const ImportMemoryLimits& limits) {
         if (limits.maximumWorkers < 0 || limits.memoryBudgetMiB <= 0)
             throw std::invalid_argument("invalid import memory limits");
         if (taskCount == 0)

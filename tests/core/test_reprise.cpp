@@ -461,6 +461,63 @@ protected:
     void TearDown() override { fs::remove_all(dossier); }
 };
 
+// NOLINTBEGIN(readability-function-size) -- Scénarios complets de conservation et d'invalidation des checkpoints.
+
+TEST_F(Reprise, FailedFirstRecomputedStepPreservesPreviousCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    const auto previousCompleted = banc.p.getRunState().completedSteps;
+    const auto readJson = [](const fs::path& path) {
+        std::ifstream input(path);
+        Json value;
+        input >> value;
+        return value;
+        };
+
+    const fs::path firstManifest = dossier / "00_a" / "manifest.json";
+    const fs::path secondManifest = dossier / "01_b" / "manifest.json";
+    const Json firstBefore = readJson(firstManifest);
+    const Json secondBefore = readJson(secondManifest);
+
+    banc.option(0, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    ASSERT_TRUE(fs::exists(firstManifest));
+    ASSERT_TRUE(fs::exists(secondManifest));
+    EXPECT_EQ(readJson(firstManifest), firstBefore);
+    EXPECT_EQ(readJson(secondManifest), secondBefore);
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "x.txt"));
+    EXPECT_TRUE(fs::exists(dossier / "01_b" / "y.txt"));
+    EXPECT_EQ(banc.p.getRunState().completedSteps, previousCompleted);
+
+    // Revenir aux anciens paramètres permet de reprendre les anciens résultats.
+    banc.option(0, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 0 }));
+    EXPECT_EQ(banc.y(), VALEUR_A + VALEUR_B);
+}
+
+TEST_F(Reprise, SuccessfulRecomputationInvalidatesDownstreamCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    banc.option(0, "valeur", VALEUR_A_MODIFIEE);
+    banc.option(1, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "manifest.json"));
+    EXPECT_FALSE(fs::exists(dossier / "01_b" / "manifest.json"));
+    EXPECT_EQ(
+        banc.p.getRunState().completedSteps,
+        (std::vector<std::string>{"a"}));
+
+    banc.option(1, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 1 }));
+    EXPECT_EQ(banc.y(), VALEUR_A_MODIFIEE + VALEUR_B);
+}
+
+// NOLINTEND(readability-function-size)
+
 TEST_F(Reprise, OldTileCheckpointHasUnknownIntensityMetadata) {
     fs::create_directories(dossier);
     StepNs::DataStoreClass before;
