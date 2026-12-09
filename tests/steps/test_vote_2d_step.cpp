@@ -3,9 +3,12 @@
 
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/step/data_store.h"
+#include "steps/absolute_pos_step.h"
+#include "steps/manual_matches_step.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -17,6 +20,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -129,8 +133,8 @@ namespace {
         EXPECT_EQ(step.getResult().at("failures").size(), 1U);
     }
 
-    // Test 2 : Vérifie l'échec propre (execute() == false avec message d'erreur) et la préservation de l'entrée si aucune paire n'a assez d'inliers.
-    TEST(Vote2DStep, FailsWhenNoPairHasEnoughInliersAndPreservesInput) {
+    // Test 2 : Vérifie que Vote2D publie une liste vide (sans échouer) si aucune paire n'a assez d'inliers, afin que manual-matches puisse prendre le relais.
+    TEST(Vote2DStep, PublishesEmptyMatchesWhenNoPairHasEnoughInliers) {
         StepNs::DataStoreClass store;
         store.replace("matches", twoPairs());
         StepsNs::Vote2DInput input;
@@ -138,10 +142,11 @@ namespace {
         StepsNs::Vote2DStepClass step(input);
         step.setDataStore(store);
 
-        EXPECT_FALSE(step.execute());
-        EXPECT_FALSE(step.getResult().at("error").get<std::string>().empty());
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_EQ(step.getResult().at("kept").get<int>(), 0);
+        EXPECT_EQ(step.getResult().at("failures").size(), 2U);
         EXPECT_TRUE(step.getOutput().value.empty());
-        EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").size(), 2U);
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
     }
 
     // Test 3 : Vérifie la prise en compte des paramètres injectés depuis le script JSON pour remplacer les valeurs par défaut.
@@ -154,8 +159,10 @@ namespace {
         store.replace("matches", std::vector<DataNs::PairMatches>{pair});
         StepsNs::Vote2DStepClass step;
         step.setDataStore(store);
-        EXPECT_FALSE(step.execute());
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
 
+        store.replace("matches", std::vector<DataNs::PairMatches>{pair});
         step.importConfig({{"name", "vote-2d"},
                            {"parameters", {{{"valueType", "float"}, {"name", "seuil"}, {"value", RELAXED_THRESHOLD}},
                                            {{"valueType", "float"}, {"name", "case"}, {"value", RELAXED_THRESHOLD}},
@@ -268,10 +275,12 @@ namespace {
         store.replace("matches", std::vector<DataNs::PairMatches>{periodicPair});
         StepsNs::Vote2DStepClass strictStep;
         strictStep.setDataStore(store);
-        EXPECT_FALSE(strictStep.execute());
+        ASSERT_TRUE(strictStep.execute()) << strictStep.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
         EXPECT_EQ(strictStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
                   "ambiguous second peak (repetitive pattern)");
 
+        store.replace("matches", std::vector<DataNs::PairMatches>{periodicPair});
         StepsNs::Vote2DInput relaxedInput;
         relaxedInput.maxSecondPeakRatio = 1.0f;
         StepsNs::Vote2DStepClass relaxedStep(relaxedInput);
@@ -295,7 +304,8 @@ namespace {
         fullResStore.replace("matches", std::vector<DataNs::PairMatches>{noisyPair});
         StepsNs::Vote2DStepClass fullResStep;
         fullResStep.setDataStore(fullResStore);
-        EXPECT_FALSE(fullResStep.execute());
+        ASSERT_TRUE(fullResStep.execute()) << fullResStep.getResult().dump();
+        EXPECT_TRUE(fullResStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
 
         noisyPair.featureMatches.downscaleFactor = LIGHTGLUE_DOWNSCALE;
         StepNs::DataStoreClass downscaledStore;
@@ -403,7 +413,8 @@ namespace {
         zeroStore.replace("matches", std::vector<DataNs::PairMatches>{allZero});
         StepsNs::Vote2DStepClass zeroStep;
         zeroStep.setDataStore(zeroStore);
-        EXPECT_FALSE(zeroStep.execute());
+        ASSERT_TRUE(zeroStep.execute()) << zeroStep.getResult().dump();
+        EXPECT_TRUE(zeroStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
     }
 
     // Test 15 : Vérifie que 2 outliers forts (< minInliers) ne masquent pas un vrai second pic périodique (>= minInliers).
@@ -424,7 +435,8 @@ namespace {
         store.replace("matches", std::vector<DataNs::PairMatches>{pair});
         StepsNs::Vote2DStepClass step;
         step.setDataStore(store);
-        EXPECT_FALSE(step.execute());
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
         EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
                   "ambiguous second peak (repetitive pattern)");
     }
@@ -462,7 +474,8 @@ namespace {
         store.replace("matches", std::vector<DataNs::PairMatches>{closePeriodicPair});
         StepsNs::Vote2DStepClass step;
         step.setDataStore(store);
-        EXPECT_FALSE(step.execute());
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
         EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
                   "ambiguous second peak (repetitive pattern)");
     }
@@ -483,9 +496,59 @@ namespace {
         store.replace("matches", std::vector<DataNs::PairMatches>{diagonalPeriodicPair});
         StepsNs::Vote2DStepClass step;
         step.setDataStore(store);
-        EXPECT_FALSE(step.execute());
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
         EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
                   "ambiguous second peak (repetitive pattern)");
+    }
+
+    // Test 19 : Bout en bout sur 2 tuiles — une paire ambiguë rejetée par Vote2D peut être sauvée par manual-matches.
+    TEST(Vote2DStep, AmbiguousTwoTilePairIsSavedByManualMatchesInPipeline) {
+        auto tile0 = std::make_shared<DataNs::TileClass>(0, std::filesystem::path("tile0.tif"), std::filesystem::path(), 0, 0, 0);
+        auto tile1 = std::make_shared<DataNs::TileClass>(1, std::filesystem::path("tile1.tif"), std::filesystem::path(), 0, 0, 0);
+        tile0->setNeighbours(nullptr, tile1.get(), nullptr, nullptr);
+        tile1->setNeighbours(tile0.get(), nullptr, nullptr, nullptr);
+
+        DataNs::PairMatches ambiguousPair = makePairWithOutliers({0, 1, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            ambiguousPair.featureMatches.pointsInB.push_back(pointB);
+            ambiguousPair.featureMatches.pointsInA.emplace_back(pointB.x + PERIODIC_SHIFT_X, pointB.y + TRUE_SHIFT_Y);
+            ambiguousPair.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+
+        const nlohmann::json manualCorrections = nlohmann::json::array({{
+            {"tileIdA", 0}, {"tileIdB", 1},
+            {"pointsInA", {{BASE_COORDINATE_X + TRUE_SHIFT_X, BASE_COORDINATE_Y + TRUE_SHIFT_Y}}},
+            {"pointsInB", {{BASE_COORDINATE_X, BASE_COORDINATE_Y}}}}});
+
+        StepNs::DataStoreClass store;
+        store.replace("tiles", DataNs::TileList{tile0, tile1});
+        store.replace("matches", std::vector<DataNs::PairMatches>{ambiguousPair});
+
+        StepsNs::Vote2DStepClass voteStep;
+        voteStep.setDataStore(store);
+        ASSERT_TRUE(voteStep.execute()) << voteStep.getResult().dump();
+        EXPECT_TRUE(store.get<std::vector<DataNs::PairMatches>>("matches").empty());
+        EXPECT_EQ(voteStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
+
+        StepsNs::AbsolutePosStepClass posBeforeManual;
+        posBeforeManual.setDataStore(store);
+        EXPECT_FALSE(posBeforeManual.execute());
+
+        StepsNs::ManualMatchesStepClass manualStep(StepsNs::ManualMatchesInput{manualCorrections});
+        manualStep.setDataStore(store);
+        ASSERT_TRUE(manualStep.execute()) << manualStep.getResult().dump();
+
+        StepsNs::AbsolutePosStepClass posAfterManual;
+        posAfterManual.setDataStore(store);
+        ASSERT_TRUE(posAfterManual.execute()) << posAfterManual.getResult().dump();
+        const auto& positions = store.get<std::vector<DataNs::TilePositionData>>("positions");
+        ASSERT_EQ(positions.size(), 2U);
+        EXPECT_NEAR(positions.at(1).position.x, TRUE_SHIFT_X, TOLERANCE);
+        EXPECT_NEAR(positions.at(1).position.y, TRUE_SHIFT_Y, TOLERANCE);
     }
 
 }

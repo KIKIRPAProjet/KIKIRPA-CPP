@@ -102,9 +102,9 @@ namespace StepsNs {
             result["pairs"] = output.value.size();
             result["kept"] = output.value.size();
             result["removed"] = pairs.size() - output.value.size();
-            if (output.value.empty()) throw std::runtime_error("vote-2d: no pair has enough inliers");
 
             // En dernier : `pairs` désigne l'ancienne donnée, qui n'existe plus après replace.
+            // Même si aucune paire n'est retenue, on publie la liste vide pour que manual-matches puisse prendre le relais.
             dataStore->replace(output.key, output.value);
             return true;
         } catch (const std::exception& exception) {
