@@ -43,6 +43,8 @@ namespace {
     constexpr int PERIODIC_MODE_COUNT = 8;
     constexpr float PERIODIC_SHIFT_X = 150.0f;
     constexpr float CLOSE_PERIODIC_SHIFT_X = 54.0f;
+    constexpr float DIAGONAL_PERIODIC_SHIFT_X = 52.25f;
+    constexpr float DIAGONAL_PERIODIC_SHIFT_Y = -27.75f;
     constexpr float LIGHTGLUE_DOWNSCALE = 2.5f;
     constexpr float HALF_CONFIDENCE = 0.5f;
     constexpr float INVALID_HIGH_RATIO = 1.5f;
@@ -458,6 +460,27 @@ namespace {
 
         StepNs::DataStoreClass store;
         store.replace("matches", std::vector<DataNs::PairMatches>{closePeriodicPair});
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        EXPECT_FALSE(step.execute());
+        EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
+    }
+
+    // Test 18 : Vérifie le rejet de deux modes disjoints en diagonale (50,-30 vs 52.25,-27.75) partageant une cellule 3x3.
+    TEST(Vote2DStep, RejectsDistinctDiagonalSecondPeakSharingSmoothedCell) {
+        DataNs::PairMatches diagonalPeriodicPair = makePairWithOutliers({0, 1, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            diagonalPeriodicPair.featureMatches.pointsInB.push_back(pointB);
+            diagonalPeriodicPair.featureMatches.pointsInA.emplace_back(
+                pointB.x + DIAGONAL_PERIODIC_SHIFT_X, pointB.y + DIAGONAL_PERIODIC_SHIFT_Y);
+            diagonalPeriodicPair.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+
+        StepNs::DataStoreClass store;
+        store.replace("matches", std::vector<DataNs::PairMatches>{diagonalPeriodicPair});
         StepsNs::Vote2DStepClass step;
         step.setDataStore(store);
         EXPECT_FALSE(step.execute());

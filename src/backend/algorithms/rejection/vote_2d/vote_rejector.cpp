@@ -68,7 +68,6 @@ struct VoteCell {
 struct VotePeak {
     double modeX = 0.0;
     double modeY = 0.0;
-    double primaryVotes = 0.0;
 };
 
 // Filtre les coordonnées finies et poids positifs, et calcule les déplacements A - B.
@@ -128,13 +127,13 @@ std::map<std::pair<int, int>, VoteCell>::const_iterator findPrimaryPeakCell(
 // Mesure le rapport du second pic sur les correspondances hors du disque d'exclusion autour de la translation retenue.
 double computeSecondPeakRatio(const ValidDeltas& deltas,
                               const std::pair<double, double>& translation,
-                              const VoteParameters& voteParams,
-                              double primaryVotes) {
-    if (primaryVotes <= 0.0) return 0.0;
+                              const VoteParameters& voteParams) {
     const double exclusionPx = PEAK_EXCLUSION_THRESHOLD_MULTIPLIER * voteParams.thresholdPx;
+    double primaryWeight = 0.0;
     std::map<std::pair<int, int>, VoteCell> votes;
     for (std::size_t i = 0; i < deltas.validIndices.size(); ++i) {
         if (std::hypot(deltas.deltaX[i] - translation.first, deltas.deltaY[i] - translation.second) <= exclusionPx) {
+            primaryWeight += deltas.weights[i];
             continue;
         }
         const double rawX = std::floor(deltas.deltaX[i] / voteParams.cellSizePx);
@@ -142,13 +141,13 @@ double computeSecondPeakRatio(const ValidDeltas& deltas,
         if (std::abs(rawX) > MAX_GRID_COORDINATE || std::abs(rawY) > MAX_GRID_COORDINATE) continue;
         accumulateNeighborhoodVotes({static_cast<int>(rawY), static_cast<int>(rawX)}, deltas.weights[i], votes);
     }
-    if (votes.empty()) return 0.0;
+    if (primaryWeight <= 0.0 || votes.empty()) return 0.0;
     const auto secondBest = findPrimaryPeakCell(votes, voteParams.minInliers);
     if (secondBest->second.count < voteParams.minInliers) return 0.0;
-    return secondBest->second.weightedVotes / primaryVotes;
+    return secondBest->second.weightedVotes / primaryWeight;
 }
 
-// Extrait le barycentre du plateau autour du mode principal et son poids cumulé.
+// Extrait le barycentre du plateau autour du mode principal.
 VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, const VoteParameters& voteParams) {
     const auto bestCell = findPrimaryPeakCell(votes, voteParams.minInliers);
     const double maxVotes = bestCell->second.weightedVotes;
@@ -169,7 +168,7 @@ VotePeak extractVotePeak(const std::map<std::pair<int, int>, VoteCell>& votes, c
     const double meanY = sumY / static_cast<double>(tieCount);
     const double meanX = sumX / static_cast<double>(tieCount);
     return {(meanX + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx,
-            (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx, maxVotes};
+            (meanY + GRID_CELL_CENTER_OFFSET) * voteParams.cellSizePx};
 }
 
 // Détermine le mode de translation via accumulation 2D lissée sur grille et mesure le second pic.
@@ -318,7 +317,7 @@ bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     if (deltas.validIndices.size() < static_cast<std::size_t>(voteParams.minMatches)) return false;
     const VotePeak peak = computeVoteMode(deltas, voteParams);
     std::pair<double, double> translation = refineTranslation(deltas, {peak.modeX, peak.modeY}, voteParams.thresholdPx);
-    const double secondPeakRatio = computeSecondPeakRatio(deltas, translation, voteParams, peak.primaryVotes);
+    const double secondPeakRatio = computeSecondPeakRatio(deltas, translation, voteParams);
     if (voteParams.maxSecondPeakRatio < 1.0 && secondPeakRatio > voteParams.maxSecondPeakRatio) {
         failureReason = "ambiguous second peak (repetitive pattern)";
         return false;
