@@ -322,6 +322,7 @@ TEST_F(GraphCutStepTest, ExecuteFailsWhenATileFileCannotBeRead) {
 
     EXPECT_FALSE(isSuccessful);
     EXPECT_TRUE(contains(step.getResult()["error"], "Image pretreatment error")) << step.getResult()["error"];
+    EXPECT_TRUE(step.getOutput().territories.empty());
 }
 
 // Dans le pipeline, chaque position est associée à sa tuile par TileClass::getId() : une tuile sans position fait échouer le step.
@@ -829,7 +830,7 @@ TEST_F(GraphCutSeamFinderTest, RefinesCoarseSeamToSmoothFullResPath) {
     constexpr int OVERLAP_W = W - STEP_X;
     cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(10000, 10000, 10000));
     cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(50000, 50000, 50000));
-    auto valleyX = [](int y) { return 20 + (y * 20) / H; };
+    auto valleyX = [=](int y) { return 20 + (y * 20) / H; };
     for (int y = 0; y < H; ++y) {
         const int vx = valleyX(y);
         for (int ox = std::max(0, vx - 5); ox <= std::min(OVERLAP_W - 1, vx + 5); ++ox) {
@@ -874,7 +875,7 @@ TEST_F(GraphCutSeamFinderTest, RefinesVerticalNeighboursHorizontalSeam) {
     constexpr int OVERLAP_H = H - STEP_Y;
     cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(10000, 10000, 10000));
     cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(50000, 50000, 50000));
-    auto valleyY = [](int x) { return 20 + (x * 20) / W; };
+    auto valleyY = [=](int x) { return 20 + (x * 20) / W; };
     for (int x = 0; x < W; ++x) {
         const int vy = valleyY(x);
         for (int oy = std::max(0, vy - 5); oy <= std::min(OVERLAP_H - 1, vy + 5); ++oy) {
@@ -982,6 +983,9 @@ TEST_F(GraphCutStepTest, ReadsPyramidLevelAndAppliesAreaResize) {
     IONs::PyramidCacheEntry entry;
     std::string cacheError;
     ASSERT_TRUE(IONs::preparePyramidCache(srcPath, tileDirectory / "cache", entry, cacheError)) << cacheError;
+    // La source disparaît : une lecture qui contournerait le cache (repli sur l'image de l'œuvre) échouerait.
+    ASSERT_TRUE(std::filesystem::remove(srcPath));
+    ASSERT_FALSE(std::filesystem::exists(srcPath));
 
     const GraphCutNs::SmallTileRequest req{
         srcPath.string(), entry.pyramidPath.string(), cv::Size(32, 24), 0.25, 1.0, 0.0};
@@ -997,4 +1001,103 @@ TEST_F(GraphCutStepTest, ReadsPyramidLevelAndAppliesAreaResize) {
     cv::resize(expected, expected, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
     expected.convertTo(expected, CV_32FC3, 255.0 / 65535.0);
     EXPECT_LE(cv::norm(smallFloat, expected, cv::NORM_INF), 1e-3);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Revue : identité des tuiles, polygones hors tuiles, correction directe et DataStore
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    // Territoire d'un seul rectangle plein, publié sous l'identifiant `tileId`.
+    DataNs::TileTerritory makeRectTerritory(int tileId, const cv::Rect& rect) {
+        DataNs::TileTerritory territory;
+        territory.tileIndex = tileId;
+        territory.polygons.push_back({rect.tl(), cv::Point(rect.br().x - 1, rect.y),
+                                      cv::Point(rect.br().x - 1, rect.br().y - 1), cv::Point(rect.x, rect.br().y - 1)});
+        territory.holes.emplace_back();
+        return territory;
+    }
+
+    const std::vector<cv::Rect> SIDE_BY_SIDE_RECTS{cv::Rect(0, 0, 10, 10), cv::Rect(10, 0, 10, 10)};
+
+    std::vector<DataNs::TileTerritory> makeSideBySideTerritories() {
+        return {makeRectTerritory(0, SIDE_BY_SIDE_RECTS[0]), makeRectTerritory(1, SIDE_BY_SIDE_RECTS[1])};
+    }
+
+}
+
+TEST(GraphCutVerifyTilingTest, AcceptsTerritoriesPublishedUnderTheirOwnIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    EXPECT_TRUE(graphCut.verifyTiling(makeSideBySideTerritories(), SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsSwappedTileIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    territories[0].tileIndex = 1;
+    territories[1].tileIndex = 0;
+
+    EXPECT_FALSE(graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsDuplicateAndOutOfRangeTileIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> duplicated = makeSideBySideTerritories();
+    duplicated[1].tileIndex = 0;
+    EXPECT_FALSE(graphCut.verifyTiling(duplicated, SIDE_BY_SIDE_RECTS).isExactTiling);
+
+    std::vector<DataNs::TileTerritory> outOfRange = makeSideBySideTerritories();
+    outOfRange[1].tileIndex = 7;
+    EXPECT_FALSE(graphCut.verifyTiling(outOfRange, SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsAPolygonInABlockWithoutAnyTile) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    const int farAway = 3 * DataNs::BLOCK_SIZE;
+    const DataNs::TileTerritory stray = makeRectTerritory(1, cv::Rect(farAway, farAway, 6, 6));
+    territories[1].polygons.push_back(stray.polygons[0]);
+    territories[1].holes.emplace_back();
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS);
+
+    EXPECT_FALSE(check.isExactTiling);
+    EXPECT_GT(check.differentPixelCount, 0);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsAPolygonOverhangingItsTileInsideTheSameBlock) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    territories[0] = makeRectTerritory(0, cv::Rect(0, 0, 10, 14));   // dépasse la tuile 0 vers le bas
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS);
+
+    EXPECT_FALSE(check.isExactTiling);
+    EXPECT_GT(check.differentPixelCount, 0);
+}
+
+// Les tuiles du DataStore remplacent celles de l'entrée directe : la correction d'intensité de l'entrée directe
+// (ici un nombre de gains qui ne correspond pas) ne doit pas leur être appliquée.
+TEST_F(GraphCutStepTest, ExecuteIgnoresDirectIntensityCorrectionWhenStoredTilesReplaceTheDirectOnes) {
+    const StepsNs::GraphCutInput written = writeTiles(makePairSpecs(), DEFAULT_SCALE);
+    DataNs::TileList tiles;
+    for (std::size_t tileIndex = 0; tileIndex < written.tilePaths.size(); ++tileIndex)
+        tiles.push_back(std::make_shared<DataNs::TileClass>(static_cast<int>(tileIndex), written.tilePaths[tileIndex], "",
+                                                            TILE_SIZE.width, TILE_SIZE.height, CV_16UC3));
+    StepNs::DataStoreClass dataStore;
+    dataStore.add("tiles", tiles);
+    dataStore.add("positions", written.positions);
+
+    StepsNs::GraphCutInput direct;
+    DataNs::IntensityCorrection mismatching;
+    mismatching.tileGains = {1.0, 1.0, 1.0, 1.0, 1.0};
+    direct.intensityCorrection = mismatching;
+    StepsNs::GraphCutStepClass step{direct};
+    step.setDataStore(dataStore);
+
+    const bool isSuccessful = step.execute();
+
+    ASSERT_TRUE(isSuccessful) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().territories.size(), 2u);
 }

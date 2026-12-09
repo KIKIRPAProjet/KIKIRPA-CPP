@@ -153,6 +153,9 @@ private:
     bool unsavedChangesDiscarded = false;
     bool switchingProject = false;
     bool pipelineResultsStale = false;
+    // Vrai si les points ou les réglages ont été modifiés pendant un calcul : ses résultats restent affichés (ils sont
+    // ceux de ce calcul), mais ne comptent pas comme intégrant la modification, qui reste à recalculer.
+    bool pipelineChoicesChangedDuringRun = false;
     // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
     bool resultsNeedRecalculation = false;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;

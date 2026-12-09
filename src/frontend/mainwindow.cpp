@@ -51,6 +51,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QDebug>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QFrame>
@@ -261,6 +262,17 @@ void MainWindow::setupProjectGridConnections()
         }
     });
     connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
+        if (pipelineRunner->isBusy()) {
+            // Modification pendant un calcul : ses résultats ne doivent pas être jetés à l'arrivée (le TIFF final est
+            // bien produit). On les gardera, en notant que la modification n'y est pas prise en compte. Rien à
+            // effacer : le lancement du calcul a déjà vidé l'affichage.
+            pipelineChoicesChangedDuringRun = true;
+            resultsNeedRecalculation = true;
+            pendingResumeScriptJson.clear();
+            savedLoad.resume = false;
+            refreshManualCorrectionState();
+            return;
+        }
         markPipelineResultsStale();
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
@@ -311,6 +323,7 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
+        pipelineChoicesChangedDuringRun = false;
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -365,10 +378,12 @@ void MainWindow::setupPipelineConnections()
         const auto correctionStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
             return step.technicalName == (choices.manualCorrections.empty() ? "absolute-pos" : "manual-matches");
         });
-        if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
+        // Modifié pendant le calcul : celui-ci n'a pas utilisé les corrections actuelles, il reste à recalculer.
+        if (!pipelineChoicesChangedDuringRun && correctionStep != steps.cend() &&
+            pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
             appliedManualCorrections = choices.manualCorrections;
         }
-        if (hasFinalMosaic)
+        if (hasFinalMosaic && !pipelineChoicesChangedDuringRun)
             resultsNeedRecalculation = false;
         refreshManualCorrectionState();
     });
@@ -410,6 +425,20 @@ void MainWindow::setupPipelineConnections()
     });
     connect(pipelineRunner, &PipelineRunnerClass::resultsReady,
             this, &MainWindow::applyPipelineResults);
+    // mosaicReady n'est émis que si un aperçu a pu être produit. Sur une image trop lourde il peut manquer alors que
+    // le TIFF final existe : on active quand même l'Image finale, le canevas lit directement le fichier.
+    connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
+        if (pipelineResultsStale || hasFinalMosaic)
+            return;
+        if (mosaicFilePath.isEmpty() || !QFileInfo(mosaicFilePath).isFile())
+            return;
+        hasFinalMosaic = true;
+        if (auto *top = workspaceUI->topToolbars())
+            top->setExportVisible(true);
+        refreshResultNavigation();
+        setMode(kModeExport);
+        updateStatus(tr("Mosaïque finale générée (aperçu indisponible, lecture directe du fichier)."));
+    });
     connect(pipelineRunner, &PipelineRunnerClass::mosaicReady,
             this, [this](const QImage &image) {
                 if (pipelineResultsStale || image.isNull())
@@ -439,8 +468,8 @@ void MainWindow::setupSavedResultsConnections()
         savedLoad = {};
         if (pipelineResultsStale)
             return;
-        const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
-        hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        // Le fichier de la mosaïque suffit : sur une image très lourde l'aperçu peut manquer, le canevas lit le TIFF.
+        hasFinalMosaic = success && !mosaicFilePath.isEmpty() && QFileInfo(mosaicFilePath).isFile();
         auto *top = workspaceUI->topToolbars();
         if (top)
             top->setExportVisible(hasFinalMosaic);
@@ -851,9 +880,12 @@ void MainWindow::submitManualCorrection(const QString &pairLabel, const Frontend
     FrontendNs::PipelineChoices choices = projectGrid->state().pipelineChoices;
     choices.manualCorrections = FrontendNs::withCorrection(choices.manualCorrections, correction);
     projectGrid->setPipelineChoices(choices);
-    updateStatus(tr("Correction de %1 enregistrée (%2 paire(s) corrigée(s)).")
-                     .arg(pairLabel)
-                     .arg(choices.manualCorrections.size()));
+    const QString message = tr("Correction de %1 enregistrée (%2 paire(s) corrigée(s)).")
+                                .arg(pairLabel)
+                                .arg(choices.manualCorrections.size());
+    updateStatus(message);
+    // Confirmation visible dans le Journal : la barre d'état s'efface au bout de 5 s.
+    workspaceUI->appendLog(message, QStringLiteral("success"));
 }
 
 void MainWindow::removeManualCorrection(const QString &pairLabel, int tileIdA, int tileIdB)
@@ -864,15 +896,28 @@ void MainWindow::removeManualCorrection(const QString &pairLabel, int tileIdA, i
     if (choices.manualCorrections.size() == before)
         return;
     projectGrid->setPipelineChoices(choices);
-    updateStatus(tr("Correction de %1 retirée.").arg(pairLabel));
+    const QString removedMessage = tr("Correction de %1 retirée.").arg(pairLabel);
+    updateStatus(removedMessage);
+    workspaceUI->appendLog(removedMessage, QStringLiteral("info"));
 }
 
 void MainWindow::relaunchFromManualCorrections()
 {
+    // requestRun peut renoncer (exécution déjà en cours, grille non validée, confirmation refusée) : le message n'est
+    // donné que si le calcul a réellement démarré. Il va dans le Journal et dans le terminal.
+    const auto relaunch = [this](int firstStep, const QString &message) {
+        const bool wasBusy = pipelineRunner->isBusy();
+        requestRun(firstStep);
+        if (wasBusy || !pipelineRunner->isBusy())
+            return;
+        workspaceUI->appendLog(message, QStringLiteral("info"));
+        qInfo().noquote() << message;
+    };
+
     const FrontendNs::PipelineChoices &choices = projectGrid->state().pipelineChoices;
     if (choices.manualCorrections.empty()) {
         if (resultsNeedRecalculation || !appliedManualCorrections.empty())
-            requestRun(1);
+            relaunch(1, tr("Pipeline relancé : les corrections manuelles ont été retirées."));
         return;
     }
     const auto steps = FrontendUtils::pipelineSteps(choices);
@@ -880,7 +925,10 @@ void MainWindow::relaunchFromManualCorrections()
         return step.technicalName == "manual-matches";
     });
     if (manualStep != steps.end())
-        requestRun(static_cast<int>(manualStep - steps.begin()) + 1);
+        relaunch(static_cast<int>(manualStep - steps.begin()) + 1,
+                 tr("Step « %1 » relancé avec les nouveaux points (%2 paire(s) corrigée(s)).")
+                     .arg(manualStep->displayName)
+                     .arg(choices.manualCorrections.size()));
 }
 
 void MainWindow::refreshCurrentPairSelection()

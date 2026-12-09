@@ -133,6 +133,9 @@ namespace StepsNs {
             if (hasStoredTiles) {
                 resolvedInput.tilePaths.clear();
                 resolvedInput.pyramidPaths.clear();
+                // La correction d'intensité de l'entrée directe est calée sur les tuiles de l'entrée directe : elle ne
+                // vaut pas pour les tuiles du DataStore qui les remplacent. Seule celle du DataStore peut s'appliquer.
+                resolvedInput.intensityCorrection.reset();
                 for (const auto& tile : dataStore->get<DataNs::TileList>("tiles")) {
                     resolvedInput.tilePaths.push_back(IONs::pathToUtf8(tile->getSource()));
                     resolvedInput.pyramidPaths.push_back(IONs::pathToUtf8(tile->getTiff()));
@@ -171,10 +174,13 @@ namespace StepsNs {
         graphCut.setTileSourceOptions(buildSourceOptions(resolvedInput));
         const GraphCutNs::FullResolutionGeometry fullResolution{tiles.tileSizes, tiles.originalCorners};
         GraphCutNs::ReducedGrid reducedGrid{resolvedInput.scale, tiles.cornersSmall, tiles.masksUmatSmall};
-        if (!graphCut.computeTerritories(resolvedInput.tilePaths, fullResolution, reducedGrid, output.territories)) {
+        // Calcul dans un vecteur local : la sortie du step n'est publiée qu'une fois toutes les composantes réussies.
+        std::vector<DataNs::TileTerritory> territories;
+        if (!graphCut.computeTerritories(resolvedInput.tilePaths, fullResolution, reducedGrid, territories)) {
             result["error"] = "Graph cut computation error: " + graphCut.getErrorMessage();
             return false;
         }
+        output.territories = std::move(territories);
 
         if (dataStore)
             dataStore->replace("territories", output.territories);

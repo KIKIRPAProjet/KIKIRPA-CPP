@@ -92,7 +92,9 @@ namespace GraphCutNs {
 
             // Calcule directement les territoires sans matérialiser de carte globale (ni pleine résolution, ni
             // carte réduite géante sur les canevas épars). Gère les composantes connexes et les grands canevas
-            // bloc par bloc.
+            // bloc par bloc. Atomique pour l'état de l'appelant : en cas d'échec, `territories` est vide et les
+            // masques de `reducedGrid` ne sont pas modifiés, ce qui permet de réessayer avec la même grille ; ils ne
+            // changent qu'une fois toutes les composantes réussies.
             bool computeTerritories(const std::vector<std::string>& tilePaths,
                                     const FullResolutionGeometry& fullResolution,
                                     ReducedGrid& reducedGrid,
