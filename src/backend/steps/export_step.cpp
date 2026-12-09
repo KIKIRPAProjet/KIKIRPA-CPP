@@ -621,6 +621,21 @@ namespace StepsNs {
         return true;
     }
 
+    bool writeEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
+                                const cv::Rect& blockInExport, IONs::TiledTiffWriterClass& writer,
+                                std::string& errorMessage) {
+        cv::Mat sourceBlock;
+        if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage)) return false;
+        if (sourceBlock.type() != CV_16UC3) {
+            errorMessage = "source image must contain 16-bit RGB pixels";
+            return false;
+        }
+
+        cv::Mat outputBlock;
+        sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+        return writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage);
+    }
+
     bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
                                  IONs::TiledTiffWriterClass& writer, std::string& errorMessage) {
         for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
@@ -628,17 +643,7 @@ namespace StepsNs {
                 const cv::Rect blockInExport(offsetX, offsetY,
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
-                cv::Mat sourceBlock;
-                if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage))
-                    return false;
-                if (sourceBlock.type() != CV_16UC3) {
-                    errorMessage = "source image must contain 16-bit RGB pixels";
-                    return false;
-                }
-
-                cv::Mat outputBlock;
-                sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
-                if (!writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage)) return false;
+                if (!writeEightBitTiffBlock(reader, exportRegion, blockInExport, writer, errorMessage)) return false;
             }
         }
         return true;
