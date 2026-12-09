@@ -10,7 +10,6 @@
 class QComboBox;
 class QLabel;
 class QProgressBar;
-class QPushButton;
 class QStackedWidget;
 class QTabWidget;
 class QWidget;
@@ -59,8 +58,6 @@ public:
     QLabel *currentStepLabel() const;
     QProgressBar *progressBar() const;
 
-    QPushButton *cancelRunButton() const { return m_cancelRunButton; }
-    void setCancelRunButton(QPushButton *button) { m_cancelRunButton = button; }
     // Transmet un message horodaté et son niveau de gravité ("info", "success", "warning", "error") au journal.
     void appendLog(const QString &message, const QString &level = QStringLiteral("info"));
     void setActiveStep(int stepNumber);
@@ -82,5 +79,4 @@ private:
     LeftToolbar *m_leftToolbar = nullptr;
     RightPanel *m_rightPanel = nullptr;
     TopToolbars *m_topToolbars = nullptr;
-    QPushButton *m_cancelRunButton = nullptr;
 };
