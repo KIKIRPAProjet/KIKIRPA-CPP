@@ -84,6 +84,7 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include <memory>
 
 #ifdef Q_OS_WIN
 #include <wincodec.h>
@@ -506,13 +507,63 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
-        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
-            if (!confirmDiscardUnsavedChanges())
-                return;
+        if (workspaceUI->pages()->currentWidget() == workspaceUI->homePage())
+            return;
+
+        if (!confirmDiscardUnsavedChanges())
+            return;
+
+        auto goHome = [this]() {
             // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
             unsavedChangesDiscarded = projectModified;
+            workspaceUI->pages()->setCurrentIndex(0);
+        };
+
+        if (pipelineRunner && pipelineRunner->isRunning()) {
+            const QMessageBox::StandardButton reply = QMessageBox::question(
+                this,
+                tr("Calcul en cours"),
+                tr("Un calcul du pipeline est en cours d'exécution.\n"
+                   "Voulez-vous le mettre en pause après l'étape en cours et revenir à l'accueil ?"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+
+            if (reply != QMessageBox::Yes)
+                return;
+
+            auto *progressDialog = new QProgressDialog(
+                tr("Mise en pause du pipeline après l'étape en cours...\nVeuillez patienter."),
+                QString(), 0, 0, this);
+            progressDialog->setWindowTitle(tr("Retour à l'accueil"));
+            progressDialog->setWindowModality(Qt::WindowModal);
+            progressDialog->setCancelButton(nullptr);
+            progressDialog->setAttribute(Qt::WA_DeleteOnClose);
+            progressDialog->show();
+
+            auto c1 = std::make_shared<QMetaObject::Connection>();
+            auto c2 = std::make_shared<QMetaObject::Connection>();
+            auto c3 = std::make_shared<QMetaObject::Connection>();
+            auto finalizeHome = [progressDialog, goHome, c1, c2, c3]() {
+                QObject::disconnect(*c1);
+                QObject::disconnect(*c2);
+                QObject::disconnect(*c3);
+                progressDialog->close();
+                goHome();
+            };
+
+            *c1 = connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
+                          [finalizeHome](bool isPaused) {
+                              if (isPaused)
+                                  finalizeHome();
+                          });
+            *c2 = connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, finalizeHome);
+            *c3 = connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, finalizeHome);
+
+            pipelineRunner->pauseRun();
+            return;
         }
-        workspaceUI->pages()->setCurrentIndex(0);
+
+        goHome();
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
