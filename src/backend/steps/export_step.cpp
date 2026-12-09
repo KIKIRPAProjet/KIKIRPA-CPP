@@ -590,48 +590,74 @@ namespace StepsNs {
         return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
     }
 
+    bool pathsReferToSameFile(const fs::path& firstPath, const fs::path& secondPath) {
+        std::error_code resolvedError;
+        const fs::path resolvedFirst = fs::weakly_canonical(firstPath, resolvedError);
+        if (resolvedError) return false;
+
+        resolvedError.clear();
+        const fs::path resolvedSecond = fs::weakly_canonical(secondPath, resolvedError);
+        if (!resolvedError && resolvedFirst == resolvedSecond) return true;
+
+        resolvedError.clear();
+        const bool equivalent = fs::equivalent(firstPath, secondPath, resolvedError);
+        return !resolvedError && equivalent;
+    }
+
+    bool getEightBitExportRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
+                                 cv::Rect& exportRegion, std::string& errorMessage) {
+        int imageWidth = 0;
+        int imageHeight = 0;
+        if (!reader.getLevelDimensions(0, imageWidth, imageHeight, errorMessage)) return false;
+
+        const cv::Rect fullImage(0, 0, imageWidth, imageHeight);
+        exportRegion = requestedRegion.empty() ? fullImage : requestedRegion;
+        if (exportRegion.width <= 0 || exportRegion.height <= 0 || exportRegion.x < 0 ||
+            exportRegion.y < 0 || exportRegion.x > imageWidth - exportRegion.width ||
+            exportRegion.y > imageHeight - exportRegion.height) {
+            errorMessage = "region to export must be non-empty and inside the image";
+            return false;
+        }
+        return true;
+    }
+
+    bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
+                                 IONs::TiledTiffWriterClass& writer, std::string& errorMessage) {
+        for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
+            for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockInExport(offsetX, offsetY,
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
+                cv::Mat sourceBlock;
+                if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage))
+                    return false;
+                if (sourceBlock.type() != CV_16UC3) {
+                    errorMessage = "source image must contain 16-bit RGB pixels";
+                    return false;
+                }
+
+                cv::Mat outputBlock;
+                sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+                if (!writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage)) return false;
+            }
+        }
+        return true;
+    }
+
     bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage) {
         errorMessage.clear();
         try {
-            std::error_code resolvedError;
-            const fs::path resolvedTiffPath = fs::weakly_canonical(tiffPath, resolvedError);
-            if (!resolvedError) {
-                resolvedError.clear();
-                const fs::path resolvedOutputPath = fs::weakly_canonical(outputPath, resolvedError);
-                if (!resolvedError && resolvedTiffPath == resolvedOutputPath) {
-                    errorMessage = "output TIFF must not be the source TIFF";
-                    return false;
-                }
-            }
-
-            resolvedError.clear();
-            if (fs::exists(tiffPath, resolvedError) && !resolvedError) {
-                resolvedError.clear();
-                if (fs::exists(outputPath, resolvedError) && !resolvedError) {
-                    resolvedError.clear();
-                    if (fs::equivalent(tiffPath, outputPath, resolvedError) && !resolvedError) {
-                        errorMessage = "output TIFF must not be the source TIFF";
-                        return false;
-                    }
-                }
+            if (pathsReferToSameFile(tiffPath, outputPath)) {
+                errorMessage = "output TIFF must not be the source TIFF";
+                return false;
             }
 
             const IONs::PyramidalTiffReaderClass reader(tiffPath);
-            int imageWidth = 0;
-            int imageHeight = 0;
-            if (!reader.getLevelDimensions(0, imageWidth, imageHeight, errorMessage)) return false;
-
-            const cv::Rect fullImage(0, 0, imageWidth, imageHeight);
-            const cv::Rect exportRegion = region.empty() ? fullImage : region;
-            if (exportRegion.width <= 0 || exportRegion.height <= 0 || exportRegion.x < 0 ||
-                exportRegion.y < 0 || exportRegion.x > imageWidth - exportRegion.width ||
-                exportRegion.y > imageHeight - exportRegion.height) {
-                errorMessage = "region to export must be non-empty and inside the image";
-                return false;
-            }
+            cv::Rect exportRegion;
+            if (!getEightBitExportRegion(reader, region, exportRegion, errorMessage)) return false;
 
             std::vector<std::uint8_t> iccProfile;
             double scaleX = 1.0;
@@ -642,25 +668,7 @@ namespace StepsNs {
             writer.setIccProfile(std::move(iccProfile));
             if (!writer.open(outputPath, exportRegion.size(), CV_8UC3, errorMessage)) return false;
 
-            for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
-                for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
-                    const cv::Rect blockInExport(offsetX, offsetY,
-                                                 std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
-                                                 std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
-                    cv::Mat sourceBlock;
-                    if (!reader.readRegion(0, blockInExport + exportRegion.tl(), sourceBlock, errorMessage))
-                        return false;
-                    if (sourceBlock.type() != CV_16UC3) {
-                        errorMessage = "source image must contain 16-bit RGB pixels";
-                        return false;
-                    }
-
-                    cv::Mat outputBlock;
-                    // 65 535 / 255 = 257 : la réduction n'a lieu qu'à la création de l'export 8 bits.
-                    sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
-                    if (!writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage)) return false;
-                }
-            }
+            if (!writeEightBitTiffRegion(reader, exportRegion, writer, errorMessage)) return false;
             return writer.close(errorMessage);
         } catch (const std::exception& exception) {
             errorMessage = exception.what();
