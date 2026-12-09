@@ -261,6 +261,45 @@ void testerPause(const fs::path& dossier) {
              "script terminé sauvegardé après la reprise");
 }
 
+void testerArretAvantSuppressionCheckpoints(const fs::path& dossier) {
+    std::cout << "Arrêt avant suppression des checkpoints\n";
+    fs::remove_all(dossier);
+    const fs::path scriptPath = dossier / "run.json";
+    Banc initial(dossier);
+    initial.p.setScriptPath(scriptPath);
+    verifier(initial.lancerEtCompter({1, 1}), "run initial complet");
+
+    std::ifstream scriptInput(scriptPath, std::ios::binary);
+    const Json scriptInitial = Json::parse(scriptInput, nullptr, false);
+    scriptInput.close();
+    verifier(!scriptInitial.is_discarded() && scriptInitial.at("run").at("status") == "completed" &&
+                 scriptInitial.at("run").at("completedSteps").size() == 2,
+             "run.json initial terminé");
+
+    Banc modifie(dossier);
+    modifie.p.configure(scriptInitial);
+    modifie.p.setScriptPath(scriptPath);
+    modifie.option(0, "valeur", VALEUR_A_MODIFIEE);
+    modifie.p.requestPause();
+    verifier(!modifie.lancer(), "arrêt pris avant suppression des checkpoints");
+    verifier(modifie.p.getRunState().status == PipelineNs::RunStatus::Paused, "statut paused");
+    verifier(modifie.execA == 0 && modifie.execB == 0, "aucun step exécuté");
+
+    std::ifstream apresInput(scriptPath, std::ios::binary);
+    const Json scriptApres = Json::parse(apresInput, nullptr, false);
+    apresInput.close();
+    verifier(!scriptApres.is_discarded() && scriptApres.at("run").at("status") == "completed" &&
+                 scriptApres.at("run").at("completedSteps").size() == 2,
+             "run.json conservé intact");
+    verifier(fs::exists(dossier / "00_a" / "x.txt") && fs::exists(dossier / "01_b" / "y.txt"),
+             "fichiers de checkpoints conservés");
+
+    Banc reprise(dossier);
+    reprise.p.configure(scriptInitial);
+    verifier(reprise.lancerEtCompter({0, 0}), "anciens checkpoints réutilisés");
+    verifier(reprise.y() == VALEUR_A + VALEUR_B, "sortie finale conservée");
+}
+
 void testerScript(const fs::path& dossier) {
     std::cout << "Script réécrit après chaque step\n";
     fs::remove_all(dossier);
@@ -461,6 +500,7 @@ protected:
 TEST_F(Reprise, SansCheckpoint) { testerSansCheckpoint(); }
 TEST_F(Reprise, EchecPuisReprise) { testerEchecPuisReprise(dossier); }
 TEST_F(Reprise, Pause) { testerPause(dossier); }
+TEST_F(Reprise, ArretAvantSuppressionCheckpoints) { testerArretAvantSuppressionCheckpoints(dossier); }
 TEST_F(Reprise, Script) { testerScript(dossier); }
 TEST_F(Reprise, TypesDuPipeline) { testerTypesDuPipeline(dossier); }
 
