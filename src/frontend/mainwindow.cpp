@@ -34,6 +34,7 @@
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "alignment_tab.h"
+#include "grid_tab.h"
 #include "masks_tab.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
@@ -259,7 +260,7 @@ void MainWindow::setupProjectGridConnections()
                 pendingResumeScriptJson.clear();
                 savedLoad.resume = false;
                 updateStatus(tr("La grille a changé : la reprise sauvegardée est annulée. "
-                                "Validez la grille avant de lancer un nouveau calcul."));
+                                "Vous pouvez lancer un nouveau calcul."));
             }
         }
     });
@@ -471,7 +472,7 @@ void MainWindow::setupSavedResultsConnections()
             resumeLoadedProject(load.scriptJson, load.resumeValidated && !damaged);
         } else if (damaged) {
             pendingResumeScriptJson = load.scriptJson;
-            updateStatus(tr("Des résultats enregistrés sont illisibles : validez la grille pour reprendre le calcul."));
+            updateStatus(tr("Des résultats enregistrés sont illisibles : lancez le calcul ou validez la grille pour reprendre."));
         }
     });
 }
@@ -1318,7 +1319,7 @@ void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidate
 {
     if (!projectGrid->state().gridValidated && !hasValidatedCheckpoint) {
         pendingResumeScriptJson = scriptJson;
-        updateStatus(tr("Projet ouvert. Validez la grille pour reprendre le calcul sauvegardé."));
+        updateStatus(tr("Projet ouvert. Lancez le calcul ou validez la grille pour reprendre le calcul sauvegardé."));
         return;
     }
 
@@ -1563,14 +1564,33 @@ void MainWindow::showGridMessage(const QString &title, const QString &message, b
         QMessageBox::information(this, title, message);
 }
 
-void MainWindow::handleGridValidation(bool valid, int activeTileCount,
-                                      const QStringList &errors)
+void MainWindow::focusGridValidation()
+{
+    workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
+    if (workspaceUI->topToolbars() && workspaceUI->topToolbars()->isModeEnabled(kModeGrid)) {
+        setMode(kModeGrid);
+    }
+    sideBarVisible = true;
+    refreshRightPanelVisibility();
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->showGridTab();
+        if (GridTab *gridTab = right->gridTab()) {
+            gridTab->focusValidationControls();
+        }
+    }
+}
+
+bool MainWindow::finalizeGridValidation(bool valid, int activeTileCount,
+                                        const QStringList &errors, bool interactive,
+                                        nlohmann::json *validatedScript)
 {
     const ProjectGrid::State &gridState = projectGrid->state();
     if (!valid) {
+        if (!interactive)
+            focusGridValidation();
         QMessageBox::warning(this, tr("Grille à corriger"), errors.join(QLatin1Char('\n')));
         updateStatus(tr("La grille n'est pas valide : %1 problème(s).").arg(errors.size()));
-        return;
+        return false;
     }
 
     FrontendNs::ProjectSetupModelClass model;
@@ -1580,11 +1600,13 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
         currentScript = model.createBackendScript();
     } catch (const std::exception &exception) {
         projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
         QMessageBox::warning(this, tr("Configuration invalide"),
             tr("La configuration du pipeline est invalide : %1")
                 .arg(QString::fromUtf8(exception.what())));
         updateStatus(tr("La validation de la configuration du pipeline a échoué."));
-        return;
+        return false;
     }
 
     QString validationMessage = tr("La grille et ses paramètres sont valides.");
@@ -1597,25 +1619,36 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
             .arg(QString::fromUtf8(exception.what()));
         workspaceUI->appendLog(message);
         projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
         updateStatus(message);
         QMessageBox::warning(this, tr("Validation de la grille impossible"), message);
-        return;
+        return false;
     }
 
     updateStatus(tr("Grille validée : %1 tuile(s), %2 × %3.")
         .arg(activeTileCount)
         .arg(gridState.gridRows)
         .arg(gridState.gridColumns));
-    QMessageBox::information(this, tr("Grille validée"), validationMessage);
+    if (interactive) {
+        QMessageBox::information(this, tr("Grille validée"), validationMessage);
+    }
+    if (validatedScript) {
+        *validatedScript = std::move(currentScript);
+    }
+    return true;
+}
 
+bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
+{
     const QString savedScript = std::exchange(pendingResumeScriptJson, QString{});
     if (savedScript.isEmpty())
-        return;
+        return false;
 
     try {
         if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
             resumeLoadedProject(savedScript, false);
-            return;
+            return true;
         }
     } catch (const std::exception &exception) {
         workspaceUI->appendLog(tr("Vérification du calcul sauvegardé impossible : %1")
@@ -1625,6 +1658,17 @@ void MainWindow::handleGridValidation(bool valid, int activeTileCount,
                                "à la grille validée. Vous pouvez lancer un nouveau calcul.");
     workspaceUI->appendLog(message);
     updateStatus(message);
+    return false;
+}
+
+void MainWindow::handleGridValidation(bool valid, int activeTileCount,
+                                      const QStringList &errors)
+{
+    nlohmann::json currentScript;
+    if (!finalizeGridValidation(valid, activeTileCount, errors, true, &currentScript))
+        return;
+
+    tryResumePendingProject(currentScript);
 }
 
 void MainWindow::handleTilesImported(const QString &directory, int importedCount)
@@ -1828,11 +1872,14 @@ void MainWindow::requestRun(int firstStep)
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
         return;
     }
-    // Toute modification de la grille invalide sa configuration vérifiée.
+    // Validation automatique de la grille au lancement ; en cas d'erreur, l'utilisateur est redirigé vers l'onglet Grille.
+    nlohmann::json validatedScript;
     if (!projectGrid->state().gridValidated) {
-        QMessageBox::warning(this, tr("Grille non validée"),
-            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de lancer le calcul."));
-        return;
+        const ProjectGrid::ValidationResult validation = projectGrid->checkAndMarkGridValidated();
+        if (!finalizeGridValidation(validation.valid, validation.activeTileCount,
+                                    validation.errors, false, &validatedScript)) {
+            return;
+        }
     }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
@@ -1866,6 +1913,27 @@ void MainWindow::requestRun(int firstStep)
         return;
     }
 
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+
+    if (firstStep == 1 && !pendingResumeScriptJson.isEmpty()) {
+        if (validatedScript.is_null()) {
+            try {
+                FrontendNs::ProjectSetupModelClass model;
+                model.setSetup(buildCurrentProjectSetup());
+                validatedScript = model.createBackendScript();
+            } catch (const std::exception& exception) {
+                QMessageBox::critical(this, tr("Erreur de configuration"),
+                    tr("Pipeline invalide : %1").arg(exception.what()));
+                return;
+            }
+        }
+        if (tryResumePendingProject(validatedScript))
+            return;
+    }
+
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(firstStep);
@@ -1881,6 +1949,7 @@ void MainWindow::requestRun(int firstStep)
         : QString();
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
+    pendingResumeScriptJson.clear();
     pipelineRunner->setScriptJson(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
     continuingFromValidatedCheckpoint = false;
