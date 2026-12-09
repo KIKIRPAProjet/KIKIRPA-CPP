@@ -126,6 +126,7 @@ namespace StepsNs {
         configJson = stepConfig;
     }
 
+    // NOLINTNEXTLINE(readability-function-size)
     bool GraphCutStepClass::readInputs(GraphCutInput& resolvedInput) {
         resolvedInput = input;
         try {

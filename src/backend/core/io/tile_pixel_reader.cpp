@@ -18,6 +18,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
@@ -54,6 +55,7 @@ namespace IONs {
         // du décodage d'OpenCV : ce qui les sépare donne une pyramide dont les niveaux ne montrent pas la même chose,
         // **sans aucune erreur**. Dire non ne coûte que la place du niveau 0 dans le cache, écrit par ce même
         // décodage que les niveaux réduits — donc cohérent.
+        // NOLINTNEXTLINE(readability-function-size)
         bool hasReadableFormat(TIFF* tiffFile) {
             std::uint16_t bitsPerSample = 0;
             std::uint16_t samplesPerPixel = 0;

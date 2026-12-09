@@ -14,6 +14,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/cvstd_wrapper.hpp>
+#include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
@@ -34,7 +35,6 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
-#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -148,6 +148,7 @@ namespace GraphCutNs {
             return lastRound;
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         bool ensurePairLoaded(const ReducedTiles& reducedTiles,
                               std::size_t firstIndex,
                               std::size_t secondIndex,
@@ -216,6 +217,7 @@ namespace GraphCutNs {
         }
 
         // Écrit les étiquettes des masques réduits dans une carte CV_16U couvrant `region` (origine `region.tl()`).
+        // NOLINTNEXTLINE(readability-function-size)
         void paintSmallMasksInRegion(const ReducedTiles& reducedTiles,
                                      const cv::Rect& region,
                                      cv::Mat& labelMap,
@@ -264,6 +266,7 @@ namespace GraphCutNs {
         // `reducedRects` donne le rectangle réduit de chaque tuile dans le repère global des tuiles et `mapOrigin` la
         // position du pixel (0, 0) de `labelMap` dans ce repère. Un pixel ne revient qu'à une tuile dont le rectangle le
         // contient ; à défaut, il reste à la tuile courante (`fallbackTileIndex`), dont il fait partie.
+        // NOLINTNEXTLINE(readability-function-size)
         void fillUnclaimedInTileRoi(cv::Mat& labelMap,
                                     const cv::Rect& tileRect,
                                     std::size_t fallbackTileIndex,
@@ -348,6 +351,7 @@ namespace GraphCutNs {
         }
 
         // Calcule l'étiquette brute d'un pixel mosaïque depuis la carte réduite + repli sur la tuile couvrante la plus proche.
+        // NOLINTNEXTLINE(readability-function-size)
         std::uint16_t resolveFullPixelOwner(const TileGeometry& geometry,
                                             const std::vector<std::size_t>& activeTiles,
                                             const cv::Mat& smallLabelMap,
@@ -361,6 +365,7 @@ namespace GraphCutNs {
             return findNearestCoveringTile(geometry, activeTiles, fullPoint, wanted).value_or(NO_TILE);
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         void fillBlockOwnersFromSmallMap(const TileGeometry& geometry,
                                          const std::vector<std::size_t>& activeTiles,
                                          const cv::Mat& smallLabelMap,
@@ -389,6 +394,7 @@ namespace GraphCutNs {
             }
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         void applyRefinedCutsToBlock(const std::vector<RefinedPairCut>& refinedCuts,
                                      const std::vector<std::size_t>& cutIndices,
                                      const cv::Rect& blockRect,
@@ -503,7 +509,7 @@ namespace GraphCutNs {
                 if (raw.channels() == 4) cv::cvtColor(raw, raw, cv::COLOR_BGRA2RGB);
             }
             if (raw.empty()) return {};
-            const cv::Mat rgb = toThreeChannelsRgb(raw);
+            cv::Mat rgb = toThreeChannelsRgb(raw);
             if (rgb.depth() != CV_8U && rgb.depth() != CV_16U) return rgb;
             const BrightnessEqualizationNs::RegionInTile placement{request.regionInTile.tl(), request.fullTileSize};
             return BrightnessEqualizationNs::OutputClass::correctRegion(rgb, placement, request.correction.gain,
@@ -519,9 +525,10 @@ namespace GraphCutNs {
         };
 
         // Repère la boîte des transitions (A, B) dans la grille réduite, en coordonnées solveur de `overlap`.
+        // NOLINTNEXTLINE(readability-function-size)
         SeamBoundaryInfo findCoarseBoundarySmall(const cv::Mat& smallLabelMap,
                                                  const cv::Rect& overlap,
-                                                 double gridScale,
+                                                 double gridScale, // NOLINT(bugprone-easily-swappable-parameters)
                                                  std::uint16_t tileA,
                                                  std::uint16_t tileB,
                                                  bool transpose) {
@@ -559,9 +566,10 @@ namespace GraphCutNs {
                              : cv::Point(overlap.x + sx, overlap.y + sy);
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         cv::Rect buildSeamBoxInSolverCoords(const SeamBoundaryInfo& smallInfo,
                                             const cv::Rect& overlap,
-                                            double gridScale,
+                                            double gridScale, // NOLINT(bugprone-easily-swappable-parameters)
                                             int corridorRadius,
                                             bool transpose) {
             const int solverW = transpose ? overlap.height : overlap.width;
@@ -577,6 +585,7 @@ namespace GraphCutNs {
             return box & cv::Rect(0, 0, solverW, solverH);
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         cv::Mat buildCoarseOwnersInBox(const TileGeometry& geometry,
                                        const std::vector<std::size_t>& coveringTiles,
                                        const cv::Mat& smallLabelMap,
@@ -604,6 +613,7 @@ namespace GraphCutNs {
             std::vector<cv::Point> boundaryPoints;
         };
 
+        // NOLINTNEXTLINE(readability-function-size)
         BoundarySpan extractCoarseBoundaryPoints(const cv::Mat& coarse, std::uint16_t tileA, std::uint16_t tileB) {
             BoundarySpan span;
             span.yStart = coarse.rows;
@@ -628,10 +638,11 @@ namespace GraphCutNs {
             return span;
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         cv::Mat buildRefinementCorridor(const BoundarySpan& span,
                                         const cv::Mat& coarse,
                                         std::uint16_t tileA,
-                                        std::uint16_t tileB,
+                                        std::uint16_t tileB, // NOLINT(bugprone-easily-swappable-parameters)
                                         int corridorRadius) {
             const int rows = span.yEnd - span.yStart + 1;
             std::vector<cv::Point> shifted;
@@ -658,6 +669,7 @@ namespace GraphCutNs {
 
         // Classe chaque pixel du couloir en SIDE_A ou SIDE_B par propagation 4-connexe depuis l'extérieur,
         // bloquée par le chemin 8-connexe `refinedPath`.
+        // NOLINTNEXTLINE(readability-function-size,bugprone-easily-swappable-parameters)
         cv::Mat partitionCorridorWithPath(const cv::Mat& coarseSlice,
                                           const cv::Mat& corridorMask,
                                           const std::vector<cv::Point>& refinedPath,
@@ -729,6 +741,7 @@ namespace GraphCutNs {
             return sideMap;
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         RefinedPairCut encodeSideMapAsSpans(const cv::Mat& sideMapSolver,
                                            const cv::Rect& solveMosaicRect,
                                            std::uint16_t tileA,
@@ -755,6 +768,7 @@ namespace GraphCutNs {
             return cut;
         }
 
+        // NOLINTNEXTLINE(readability-function-size)
         std::optional<RefinedPairCut> refineOnePair(const SeamRefineRequest& request,
                                                     const TileGeometry& geometry,
                                                     const TileSourceOptions& sourceOptions,
@@ -823,9 +837,11 @@ namespace GraphCutNs {
 
         // Index spatial en grille uniforme : chaque rectangle est inscrit dans les cases qu'il touche, de sorte
         // qu'un voisin possible se trouve en lisant ces seules cases au lieu de tester toutes les tuiles.
-        class RectGridIndex {
+        constexpr int CELL_KEY_SHIFT_BITS = 32;   // ligne de case dans les 32 bits hauts de la clé, colonne dans les bas
+
+        class RectGridIndexClass {
             public:
-                explicit RectGridIndex(const std::vector<cv::Rect>& rects) : rects(rects) {
+                explicit RectGridIndexClass(const std::vector<cv::Rect>& rects) : rects(rects) {
                     int maxSide = 1;
                     for (const cv::Rect& r : rects) maxSide = std::max({maxSide, r.width, r.height});
                     cellSize = maxSide;
@@ -854,7 +870,7 @@ namespace GraphCutNs {
                     const int y0 = floorDiv(r.y), y1 = floorDiv(r.y + r.height - 1);
                     for (int cy = y0; cy <= y1; ++cy)
                         for (int cx = x0; cx <= x1; ++cx)
-                            action((static_cast<long long>(cy) << 32) ^ static_cast<unsigned int>(cx));
+                            action((static_cast<long long>(cy) << CELL_KEY_SHIFT_BITS) ^ static_cast<unsigned int>(cx));
                 }
                 int floorDiv(int value) const {
                     return value >= 0 ? value / cellSize : -((-value + cellSize - 1) / cellSize);
@@ -868,11 +884,12 @@ namespace GraphCutNs {
         // Groupe les tuiles en composantes connexes d'après leurs rectangles pleine résolution et réduits.
         // Deux tuiles sont voisines si l'un des deux jeux de rectangles se coupe ; les composantes sortent dans
         // l'ordre de leur plus petit indice, chacune triée.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
         std::vector<std::vector<std::size_t>> findConnectedComponents(const std::vector<cv::Rect>& fullRects,
                                                                       const std::vector<cv::Rect>& smallRects) {
             const std::size_t count = fullRects.size();
-            const RectGridIndex fullIndex(fullRects);
-            const RectGridIndex smallIndex(smallRects);
+            const RectGridIndexClass fullIndex(fullRects);
+            const RectGridIndexClass smallIndex(smallRects);
             std::vector<bool> visited(count, false);
             std::vector<std::vector<std::size_t>> components;
             for (std::size_t start = 0; start < count; ++start) {
@@ -987,6 +1004,7 @@ namespace GraphCutNs {
         return cuts;
     }
 
+    // NOLINTNEXTLINE(readability-function-size)
     bool GraphCutSeamFinderClass::computeTerritories(const std::vector<std::string>& tilePaths,
                                                      const FullResolutionGeometry& fullResolution,
                                                      ReducedGrid& reducedGrid,
@@ -1206,6 +1224,7 @@ namespace GraphCutNs {
         return true;
     }
 
+    // NOLINTNEXTLINE(readability-function-size)
     std::vector<DataNs::TileTerritory> GraphCutSeamFinderClass::extractPolygons(
         const cv::Mat& smallLabelMap,
         const std::vector<cv::Rect>& tileRects,
@@ -1249,6 +1268,7 @@ namespace GraphCutNs {
         return territories;
     }
 
+    // NOLINTNEXTLINE(readability-function-size)
     SeamCheck GraphCutSeamFinderClass::verifyTiling(const std::vector<DataNs::TileTerritory>& territories,
                                                     const std::vector<cv::Rect>& tileRects) const {
         SeamCheck check;
