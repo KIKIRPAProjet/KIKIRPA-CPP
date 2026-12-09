@@ -39,7 +39,7 @@ class PipelineWorkerClass : public QObject {
         // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
         void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
-        // Demande l'arrêt d'urgence du pipeline en cours.
+        // Demande l'arrêt du pipeline à la fin de l'étape courante.
         void requestCancel();
 
     signals:

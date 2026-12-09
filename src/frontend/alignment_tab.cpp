@@ -235,6 +235,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
 
     auto *headerRow = new QHBoxLayout;
     m_pairTitleLabel = new QLabel(m_details);
+    m_pairTitleLabel->setWordWrap(true);
     m_pairTitleLabel->setStyleSheet(QStringLiteral("font-weight:600; color:#ececec;"));
     m_stateLabel = new QLabel(m_details);
     headerRow->addWidget(m_pairTitleLabel, 1);
@@ -633,6 +634,7 @@ void AlignmentTab::showManualAdjustmentDialog()
     for (QDoubleSpinBox *spin : {dx, dy}) {
         spin->setRange(-MAXIMUM_OFFSET_PX, MAXIMUM_OFFSET_PX);
         spin->setDecimals(1);
+        FrontendUtils::applySpinBoxTextMargins(spin);
     }
     dx->setValue(pair.dx);
     dy->setValue(pair.dy);
