@@ -11,12 +11,14 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QImageReader>
 #include <QDir>
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPointingDevice>
 #include <QScrollBar>
+#include <QThread>
 
 #include <chrono>
 #include <filesystem>
@@ -342,6 +344,10 @@ protected:
         timer.start();
         while (cachedImageCount(canvas) < expected && timer.elapsed() < 10000) {
             canvas.grab();
+            if (canvas.m_previewWatcher && canvas.m_previewWatcher->isRunning())
+                canvas.m_previewWatcher->waitForFinished();
+            else
+                QThread::msleep(10);
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         }
         return cachedImageCount(canvas) >= expected;
