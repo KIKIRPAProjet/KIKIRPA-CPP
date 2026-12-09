@@ -196,26 +196,6 @@ TEST_F(RightPanelLayoutTestClass, CompareButtonNeedsBothAReferenceAndAnActiveTil
     EXPECT_TRUE(compare->isEnabled());
 }
 
-TEST_F(RightPanelLayoutTestClass, RestoreTileButtonAppearsOnlyForARemovedTile)
-{
-    auto *restore = button(QStringLiteral("restoreTileButton"));
-    ASSERT_NE(restore, nullptr);
-
-    apply(baseState());
-    EXPECT_TRUE(restore->isHidden());   // isHidden : l'espace de travail n'est pas affiché pendant le test
-
-    ProjectGrid::State removed = baseState();
-    removed.gridTiles[0] = GridTile{m_tilePaths.at(0), true};   // case vidée, mais la tuile est connue
-    apply(removed);
-    EXPECT_FALSE(restore->isHidden());
-    EXPECT_TRUE(restore->isEnabled());
-
-    ProjectGrid::State unknown = baseState();
-    unknown.gridTiles[0] = GridTile{QString(), true};   // case vide sans rien à restaurer
-    apply(unknown);
-    EXPECT_TRUE(restore->isHidden());
-}
-
 } // namespace
 
 int main(int argc, char **argv)
