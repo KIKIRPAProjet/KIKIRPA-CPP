@@ -37,8 +37,9 @@ namespace StepsNs {
 
     // Lit uniquement la région `region` de la pleine résolution (niveau 0), **en RGB**, par lecture ciblée quand le
     // cache pyramidal ou la source TIFF le permet. Repli sur readImage() + découpe sinon (ex. tuiles de test sans
-    // cache ou source non lisible par région). Contrôle le même format que readImage().
-    cv::Mat readTileRegion(const DataNs::TileClass& tile, const cv::Rect& region);
+    // cache ou source non lisible par région). Contrôle le même format que readImage(). Si `usedDirectRead` est non
+    // nul, reçoit true lorsque la lecture ciblée a abouti sans décoder toute la tuile.
+    cv::Mat readTileRegion(const DataNs::TileClass& tile, const cv::Rect& region, bool* usedDirectRead = nullptr);
 
     // Retire les correspondances dont un point est non fini ou hors de [0, size[ ou dont le score est non fini ou
     // hors de [0, 1], et renvoie le nombre de correspondances retirées. Recalcule translationX/translationY (médiane)
@@ -71,6 +72,7 @@ namespace StepsNs {
         std::optional<DataNs::PairMatches> value;
         std::string error;
         std::size_t removedMatches = 0;
+        bool usedDirectRegionRead = false;
     };
 
     // Mesure une paire voisine sur sa zone commune (lecture par région quand la translation est déjà estimée).

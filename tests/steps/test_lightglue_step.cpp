@@ -1,7 +1,9 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "core/data/algorithm_types.h"
+#include "core/io/pyramidal_tiff_writer.h"
 #include "core/step/data_store.h"
 #include "steps/lightglue_step.h"
 #include "steps/matching_step_utils.h"
@@ -61,6 +63,7 @@ constexpr double FRACTIONAL_COUNT = 2.5;
 constexpr double NOMINAL_OVERLAP = 0.2;
 constexpr double ALTERNATE_OVERLAP = 0.3;
 constexpr double INVALID_OVERLAP_MAGNITUDE = 0.1;
+constexpr std::size_t PARAMETER_COUNT = 5;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -260,7 +263,7 @@ void configurationAndRegistry(Fixtures& fixtures) {
     Json script = {{"pipeline", {{"steps", Json::array({Json{{"name", "import"}}, Json{{"name", "lightglue"},
         {"parameters", {{{"valueType", "string"}, {"name", "modelPath"}, {"value", "fixture.onnx"}}}}}})}}}};
     const auto pipeline = PipelineNs::buildPipeline(script);
-    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == 5,
+    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == PARAMETER_COUNT,
             "JSON builds import -> lightglue and preserves defaults");
     const auto reject = [&](const Json& cfg) {
         bool rejected = false;
@@ -292,30 +295,52 @@ TEST(LightGlueStepTest, ModelLoadFailureClearsPreviousResults) {
     EXPECT_TRUE(data.get<std::vector<DataNs::PairMatches>>("matches").empty());
 }
 
-TEST(LightGlueStepTest, FilterInvalidMatchesDropsOnlyBadPointsAndRecomputesTranslation) {
+namespace {
+
+void appendValidMatch(DataNs::Matches& matches, int validIndex) {
+    const auto offset = static_cast<float>(validIndex);
+    matches.pointsInA.emplace_back(POINT_A + offset, POINT_A_Y);
+    matches.pointsInB.emplace_back(POINT_B + offset, POINT_B_Y);
+    matches.confidenceScores.push_back(LOW_CONFIDENCE * static_cast<float>(validIndex + 1));
+}
+
+void appendInvalidMatch(DataNs::Matches& matches, cv::Point2f pointA, float confidence) {
+    matches.pointsInA.push_back(pointA);
+    matches.pointsInB.emplace_back(POINT_B, POINT_B_Y);
+    matches.confidenceScores.push_back(confidence);
+}
+
+DataNs::Matches buildMixedMatches() {
     DataNs::Matches matches;
-    for (int i = 0; i < 4; ++i) {
-        matches.pointsInA.emplace_back(POINT_A + static_cast<float>(i), POINT_A_Y);
-        matches.pointsInB.emplace_back(POINT_B + static_cast<float>(i), POINT_B_Y);
-        matches.confidenceScores.push_back(LOW_CONFIDENCE);
-    }
-    matches.pointsInA.emplace_back(static_cast<float>(REGION_WIDTH), POINT_A_Y);
-    matches.pointsInB.emplace_back(POINT_B, POINT_B_Y);
-    matches.confidenceScores.push_back(LOW_CONFIDENCE);
-    matches.pointsInA.emplace_back(std::numeric_limits<float>::quiet_NaN(), POINT_A_Y);
-    matches.pointsInB.emplace_back(POINT_B, POINT_B_Y);
-    matches.confidenceScores.push_back(LOW_CONFIDENCE);
-    matches.pointsInA.emplace_back(POINT_A, POINT_A_Y);
-    matches.pointsInB.emplace_back(POINT_B, POINT_B_Y);
-    matches.confidenceScores.push_back(INVALID_CONFIDENCE);
+    appendInvalidMatch(matches, {static_cast<float>(REGION_WIDTH), POINT_A_Y}, LOW_CONFIDENCE);
+    appendValidMatch(matches, 0);
+    appendValidMatch(matches, 1);
+    appendInvalidMatch(matches, {std::numeric_limits<float>::quiet_NaN(), POINT_A_Y}, LOW_CONFIDENCE);
+    appendValidMatch(matches, 2);
+    appendInvalidMatch(matches, {POINT_A, POINT_A_Y}, INVALID_CONFIDENCE);
+    appendValidMatch(matches, 3);
     matches.translationX = std::numeric_limits<float>::quiet_NaN();
     matches.translationY = std::numeric_limits<float>::quiet_NaN();
+    return matches;
+}
 
+}   // namespace
+
+TEST(LightGlueStepTest, FilterInvalidMatchesDropsOnlyBadPointsAndRecomputesTranslation) {
+    DataNs::Matches matches = buildMixedMatches();
     const std::size_t removed = StepsNs::filterInvalidMatches(matches, {REGION_WIDTH, REGION_HEIGHT}, {REGION_WIDTH, REGION_HEIGHT});
     EXPECT_EQ(removed, 3U);
     ASSERT_EQ(matches.pointsInA.size(), 4U);
     EXPECT_EQ(matches.pointsInB.size(), 4U);
     EXPECT_EQ(matches.confidenceScores.size(), 4U);
+    for (int index = 0; index < 4; ++index) {
+        const auto offset = static_cast<float>(index);
+        EXPECT_FLOAT_EQ(matches.pointsInA[index].x, POINT_A + offset);
+        EXPECT_FLOAT_EQ(matches.pointsInA[index].y, POINT_A_Y);
+        EXPECT_FLOAT_EQ(matches.pointsInB[index].x, POINT_B + offset);
+        EXPECT_FLOAT_EQ(matches.pointsInB[index].y, POINT_B_Y);
+        EXPECT_FLOAT_EQ(matches.confidenceScores[index], LOW_CONFIDENCE * static_cast<float>(index + 1));
+    }
     EXPECT_FLOAT_EQ(matches.translationX, LOCAL_TRANSLATION);
     EXPECT_FLOAT_EQ(matches.translationY, LOCAL_TRANSLATION);
 
@@ -366,11 +391,51 @@ void expectSameRegionsAndTranslations(const State& first, const State& second,
     }
 }
 
+std::shared_ptr<DataNs::TileClass> makeCachedTile(Fixtures& fixtures, int id, cv::Point origin) {
+    const auto rawTile = fixtures.tile(id, origin);
+    const cv::Mat pixels = StepsNs::readImage(*rawTile);
+    const auto pyramidPath = fixtures.directory / ("pyr_" + std::to_string(id) + ".tif");
+    std::string error;
+    require(IONs::createPyramidalTiledTiff(pixels, pyramidPath, error), "create pyramid: " + error);
+    return std::make_shared<DataNs::TileClass>(
+        id, rawTile->getSource(), pyramidPath, pixels.cols, pixels.rows, pixels.type());
+}
+
+DataNs::TileList makeCachedGrid(Fixtures& fixtures) {
+    DataNs::TileList cached;
+    cached.reserve(4);
+    cached.push_back(makeCachedTile(fixtures, 0, {0, 0}));
+    cached.push_back(makeCachedTile(fixtures, 1, {HORIZONTAL_SHIFT, 0}));
+    cached.push_back(makeCachedTile(fixtures, 2, {0, VERTICAL_SHIFT}));
+    cached.push_back(makeCachedTile(fixtures, 3, {HORIZONTAL_SHIFT, VERTICAL_SHIFT}));
+    cached[0]->setNeighbours(nullptr, cached[1].get(), nullptr, cached[2].get());
+    cached[1]->setNeighbours(cached[0].get(), nullptr, nullptr, cached[3].get());
+    cached[2]->setNeighbours(nullptr, cached[3].get(), cached[0].get(), nullptr);
+    cached[3]->setNeighbours(cached[2].get(), nullptr, cached[1].get(), nullptr);
+    return cached;
+}
+
+void expectDirectRegionReads(const DataNs::TileList& tiles, const DataNs::OverlapEstimates& estimates) {
+    auto state = std::make_shared<State>();
+    TestMatcherClass matcher(state);
+    OverlapEstimationNs::OverlapEstimatorClass estimator;
+    const StepsNs::PairMatchingConfig config{static_cast<float>(NOMINAL_OVERLAP), 0.f, 4, "match failed"};
+    const StepsNs::PairMatchingContext context{config, matcher, estimator, &estimates};
+    for (const auto& pair : StepsNs::collectPairs(tiles)) {
+        const StepsNs::PairMeasurement measurement = StepsNs::measurePair(pair, context);
+        ASSERT_TRUE(measurement.value.has_value()) << measurement.error;
+        EXPECT_TRUE(measurement.usedDirectRegionRead);
+    }
+}
+
 }   // namespace
 
 TEST(LightGlueStepTest, RegionReadingWithOverlapEstimatesMatchesFullTilePass) {
     Fixtures fixtures;
-    const auto tiles = fixtures.grid();
+    const auto tiles = makeCachedGrid(fixtures);
+    const auto estimates = makeGridEstimates();
+    expectDirectRegionReads(tiles, estimates);
+
     auto stateWithoutEstimates = std::make_shared<State>();
     StepsNs::LightGlueStepClass stepWithoutEstimates({"fixture.onnx"}, factory(stateWithoutEstimates));
     StepNs::DataStoreClass dataWithoutEstimates;
@@ -382,7 +447,7 @@ TEST(LightGlueStepTest, RegionReadingWithOverlapEstimatesMatchesFullTilePass) {
     StepsNs::LightGlueStepClass stepWithEstimates({"fixture.onnx"}, factory(stateWithEstimates));
     StepNs::DataStoreClass dataWithEstimates;
     dataWithEstimates.replace("tiles", tiles);
-    dataWithEstimates.replace("overlapEstimates", makeGridEstimates());
+    dataWithEstimates.replace("overlapEstimates", estimates);
     stepWithEstimates.setDataStore(dataWithEstimates);
     ASSERT_TRUE(stepWithEstimates.execute()) << stepWithEstimates.getResult().dump();
 
