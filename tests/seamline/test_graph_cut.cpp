@@ -27,11 +27,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+// Fichier de tests : valeurs numériques de scénarios synthétiques, corps TEST_F longs et symboles OpenCV/JSON
+// regroupés par l'en-tête parapluie. Ces règles de style ne s'y appliquent pas.
+// NOLINTBEGIN(readability-magic-numbers,readability-function-size,misc-include-cleaner)
 
 namespace {
 
@@ -1131,3 +1134,5 @@ TEST_F(GraphCutStepTest, ExecuteIgnoresDirectIntensityCorrectionWhenStoredTilesR
     ASSERT_TRUE(isSuccessful) << step.getResult().dump();
     EXPECT_EQ(step.getOutput().territories.size(), 2u);
 }
+
+// NOLINTEND(readability-magic-numbers,readability-function-size,misc-include-cleaner)
