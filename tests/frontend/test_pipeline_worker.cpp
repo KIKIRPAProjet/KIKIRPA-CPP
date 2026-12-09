@@ -695,10 +695,14 @@ TEST_F(PipelineWorkerTestClass, CorrectionAddedDuringRunKeepsFinalImageAndStaysT
     auto *grid = window.findChild<ProjectGrid *>();
     auto *recalculate = window.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
     auto *canvas = window.findChild<ArtworkCanvas *>();
+    auto *alignment = window.findChild<AlignmentTab *>();
     ASSERT_NE(grid, nullptr);
     ASSERT_NE(recalculate, nullptr);
     ASSERT_NE(canvas, nullptr);
+    ASSERT_NE(alignment, nullptr);
 
+    // isEnabledTo(alignment) : l'état du bouton lui-même. En mode Image finale, l'onglet Paire entier est désactivé
+    // (MainWindow::setMode), ce qui rend isEnabled() faux quel que soit l'état du bouton.
     bool edited = false;
     bool relaunchEnabledDuringRun = true;
     ASSERT_TRUE(runReopenedProject(window, [&](int step) {
@@ -708,14 +712,14 @@ TEST_F(PipelineWorkerTestClass, CorrectionAddedDuringRunKeepsFinalImageAndStaysT
         FrontendNs::PipelineChoices choices = grid->state().pipelineChoices;
         choices.manualCorrections.push_back(makeManualCorrection());
         grid->setPipelineChoices(choices);
-        relaunchEnabledDuringRun = recalculate->isEnabled();
+        relaunchEnabledDuringRun = recalculate->isEnabledTo(alignment);
     }));
 
     ASSERT_TRUE(edited);
     EXPECT_FALSE(relaunchEnabledDuringRun);
     EXPECT_FALSE(canvas->mosaicPreview().isNull());
     EXPECT_TRUE(window.findChild<QPushButton *>(QStringLiteral("mode4"))->isEnabled());
-    EXPECT_TRUE(recalculate->isEnabled());
+    EXPECT_TRUE(recalculate->isEnabledTo(alignment));
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
     EXPECT_EQ(recalculate->text(), QStringLiteral("Appliquer et recalculer"));
 }
