@@ -340,17 +340,14 @@ void MainWindow::setupProjectGridConnections()
     connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
         if (pipelineRunner->isRunning()) {
             // Modification pendant un calcul (ex. points ajoutés à une paire sans correspondance) : le calcul en
-            // cours va produire son TIFF final, on garde donc ses résultats au lieu de les déclarer périmés. Ils
-            // restent à recalculer, la modification n'y étant pas prise en compte.
-            pipelineChoicesChangedDuringRun = true;
+            // cours va produire son TIFF final, on garde donc ses résultats au lieu de les déclarer périmés. Sa fin
+            // compare ses choix aux choix actuels pour savoir s'il reste à recalculer (runSucceeded).
             resultsNeedRecalculation = true;
-            pendingResumeScriptJson.clear();
+            // Une reprise après pause doit repartir des choix actuels, pas de la reprise validée.
             continuingFromValidatedCheckpoint = false;
-            savedLoad.resume = false;
-            refreshManualCorrectionState();
-            return;
+        } else {
+            markPipelineResultsStale();
         }
-        markPipelineResultsStale();
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
         refreshManualCorrectionState();
@@ -400,7 +397,7 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
-        pipelineChoicesChangedDuringRun = false;
+        refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -448,18 +445,18 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
         if (pipelineResultsStale)
             return;
-        const auto &choices = projectGrid->state().pipelineChoices;
+        // Le calcul a appliqué les choix de son script, que l'opérateur a pu modifier depuis (pendant le calcul ou
+        // pendant une pause dont la reprise a gardé ce script).
+        const FrontendNs::PipelineChoices &choices = runPipelineChoices;
         const auto steps = FrontendUtils::pipelineSteps(choices);
         const auto correctionStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
             return step.technicalName == (choices.manualCorrections.empty() ? "absolute-pos" : "manual-matches");
         });
-        // Modifié pendant le calcul : celui-ci n'a pas utilisé les corrections actuelles, il reste à recalculer.
-        if (!pipelineChoicesChangedDuringRun && correctionStep != steps.cend() &&
-            pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
+        if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1)
             appliedManualCorrections = choices.manualCorrections;
-        }
-        if (hasFinalMosaic && !pipelineChoicesChangedDuringRun)
-            resultsNeedRecalculation = false;
+        // Des choix ajoutés puis retirés pendant le calcul reviennent à ceux du script : rien à recalculer.
+        if (hasFinalMosaic)
+            resultsNeedRecalculation = !(choices == projectGrid->state().pipelineChoices);
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
@@ -472,8 +469,11 @@ void MainWindow::setupPipelineConnections()
             });
     connect(pipelineRunner, &PipelineRunnerClass::runFailed,
             this, &MainWindow::showPipelineError);
-    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged,
-            this, [this](bool) { updateActiveUndoStack(); });
+    // Émis aussi à la fin, à l'arrêt et au chargement des résultats enregistrés : le bouton de relance suit l'état.
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this, [this](bool) {
+        updateActiveUndoStack();
+        refreshManualCorrectionState();
+    });
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
             this, &MainWindow::showComparisonDialog);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
@@ -524,6 +524,7 @@ void MainWindow::setupSavedResultsConnections()
             [this](bool success, bool complete, const QString &error, int restoredSteps) {
         const SavedResultsLoad load = savedLoad;
         savedLoad = {};
+        refreshManualCorrectionState(); // le moteur est libre : la relance redevient possible
         if (pipelineResultsStale)
             return;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
@@ -1083,8 +1084,11 @@ void MainWindow::refreshManualCorrectionState()
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (AlignmentTab *alignTab = right->alignmentTab()) {
             const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
+            // requestRun refuse une relance tant qu'un calcul tourne ou attend en pause : le bouton est grisé.
+            const bool canRelaunch = !pipelineRunner || (!pipelineRunner->isBusy() && !pipelineRunner->isPaused());
             alignTab->setManualCorrectionState(static_cast<int>(corrections.size()),
-                                               resultsNeedRecalculation || corrections != appliedManualCorrections);
+                                               resultsNeedRecalculation || corrections != appliedManualCorrections,
+                                               canRelaunch);
         }
     }
 }
@@ -1455,7 +1459,7 @@ void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidate
 
     pendingResumeScriptJson.clear();
     continuingFromValidatedCheckpoint = hasValidatedCheckpoint;
-    pipelineRunner->setScriptJson(scriptJson);
+    setRunScript(scriptJson);
     pipelineRunner->setStartFromStepName(QString());
     pipelineRunner->startRun(1, true);
 }
@@ -2011,7 +2015,7 @@ void MainWindow::requestPausedRunContinuation()
     }
     if (scriptJson.isEmpty())
         return;
-    pipelineRunner->setScriptJson(scriptJson);
+    setRunScript(scriptJson);
     pipelineRunner->resumeRun();
 }
 
@@ -2108,10 +2112,18 @@ void MainWindow::requestRun(int firstStep)
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pendingResumeScriptJson.clear();
-    pipelineRunner->setScriptJson(scriptJson);
+    setRunScript(scriptJson);
     pipelineRunner->setStartFromStepName(startStep);
     continuingFromValidatedCheckpoint = false;
     pipelineRunner->startRun(firstStep);
+}
+
+void MainWindow::setRunScript(const QString &scriptJson)
+{
+    // Les scripts transmis ici sont tirés des choix actuels : celui d'un projet rouvert a été comparé à la
+    // configuration validée (tryResumePendingProject), et toute modification des choix annule la reprise.
+    runPipelineChoices = projectGrid->state().pipelineChoices;
+    pipelineRunner->setScriptJson(scriptJson);
 }
 
 void MainWindow::showComparisonDialog()

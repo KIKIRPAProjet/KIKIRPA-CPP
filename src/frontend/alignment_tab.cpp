@@ -178,8 +178,6 @@ void AlignmentTab::createSummary(QVBoxLayout *layout)
     m_relaunchLabel->setWordWrap(true);
     m_relaunchButton = FrontendUtils::makeButton(tr("Appliquer et recalculer"), m_relaunchBar, true);
     m_relaunchButton->setObjectName(QStringLiteral("recalculatePairsButton"));
-    m_relaunchButton->setToolTip(
-        tr("Relancer l'assemblage à partir des corrections manuelles pour mettre à jour les positions et l'image finale"));
     relaunchLayout->addWidget(m_relaunchLabel, 1);
     relaunchLayout->addWidget(m_relaunchButton);
     m_relaunchBar->setVisible(false);
@@ -450,10 +448,15 @@ void AlignmentTab::updatePair(const FrontendUtils::PairAlignmentInfo &pair)
         updateDetails(pair);
 }
 
-void AlignmentTab::setManualCorrectionState(int correctionCount, bool hasUnappliedChanges)
+void AlignmentTab::setManualCorrectionState(int correctionCount, bool hasUnappliedChanges, bool canRelaunch)
 {
     if (!m_relaunchBar || !m_relaunchLabel || !m_relaunchButton)
         return;
+    m_relaunchButton->setEnabled(canRelaunch);
+    m_relaunchButton->setToolTip(canRelaunch
+        ? tr("Relancer l'assemblage à partir des corrections manuelles pour mettre à jour les positions et l'image finale")
+        : tr("Un calcul est en cours ou en pause : attendez sa fin ou arrêtez-le avant de recalculer. Les corrections "
+             "ajoutées entre-temps sont gardées."));
     const bool canRecalculate = correctionCount > 0 || hasUnappliedChanges;
     m_relaunchBar->setVisible(canRecalculate && !m_pairs.isEmpty());
     if (!canRecalculate)

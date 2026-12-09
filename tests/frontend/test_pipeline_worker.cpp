@@ -76,6 +76,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <map>
 #include <memory>
@@ -107,6 +108,17 @@ namespace {
     constexpr int UNEXPECTED_MODAL_POLL_MS = 50;
     constexpr int LAST_STEP_INDEX = 6;
     constexpr int FINAL_IMAGE_MODE = 4;
+    constexpr double MANUAL_POINT_PX = 10.0;
+
+    // Correction manuelle arbitraire entre les deux tuiles : seul compte qu'elle change les choix du pipeline.
+    FrontendNs::ManualCorrection makeManualCorrection() {
+        FrontendNs::ManualCorrection correction;
+        correction.tileIdA = 0;
+        correction.tileIdB = 1;
+        correction.pointsInA.push_back({MANUAL_POINT_PX, MANUAL_POINT_PX});
+        correction.pointsInB.push_back({MANUAL_POINT_PX, MANUAL_POINT_PX});
+        return correction;
+    }
 
     void recordAndCloseUnexpectedModal(QStringList& unexpectedModals) {
         if (QWidget* modal = QApplication::activeModalWidget()) {
@@ -370,6 +382,32 @@ namespace {
                 });
                 loop.exec();
                 return loaded;
+            }
+
+            // Rouvre saved.kikproj, clique sur « Tout lancer » et appelle onStep à chaque étape du calcul en cours.
+            bool runReopenedProject(MainWindow& window, const std::function<void(int)>& onStep) const {
+                bool complete = false;
+                bool resumeButtonVisible = false;
+                auto* runner = window.findChild<PipelineRunnerClass*>();
+                auto* runButton = window.findChild<QPushButton*>(QStringLiteral("runPipelineButton"));
+                if (runner == nullptr || runButton == nullptr || !openSavedProject(window, complete, resumeButtonVisible))
+                    return false;
+                bool succeeded = false;
+                QEventLoop loop;
+                const QMetaObject::Connection stepConnection = QObject::connect(
+                    runner, &PipelineRunnerClass::stepChanged, &loop, [&onStep](int step, const QString&) { onStep(step); });
+                QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &loop, [&succeeded]() { succeeded = true; });
+                QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+                QStringList unexpectedModals;
+                QTimer dismissUnexpectedModal;
+                QObject::connect(&dismissUnexpectedModal, &QTimer::timeout,
+                                 [&unexpectedModals]() { recordAndCloseUnexpectedModal(unexpectedModals); });
+                dismissUnexpectedModal.start(UNEXPECTED_MODAL_POLL_MS);
+                QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+                runButton->click();
+                loop.exec();
+                QObject::disconnect(stepConnection);
+                return succeeded && unexpectedModals.isEmpty();
             }
 
             std::map<fs::path, fs::file_time_type> fileTimes() const {
@@ -645,6 +683,71 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
     EXPECT_TRUE(failureMessage.isEmpty()) << failureMessage.toStdString();
     EXPECT_TRUE(succeeded);
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
+}
+
+// Points ajoutés pendant un calcul (#396) : le calcul garde son image finale au lieu de la déclarer périmée, la relance
+// reste grisée tant qu'il tourne, puis les corrections restent à appliquer.
+TEST_F(PipelineWorkerTestClass, CorrectionAddedDuringRunKeepsFinalImageAndStaysToApply) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    MainWindow window;
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *recalculate = window.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    auto *canvas = window.findChild<ArtworkCanvas *>();
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(recalculate, nullptr);
+    ASSERT_NE(canvas, nullptr);
+
+    bool edited = false;
+    bool relaunchEnabledDuringRun = true;
+    ASSERT_TRUE(runReopenedProject(window, [&](int step) {
+        if (edited || step < 2)
+            return;
+        edited = true;
+        FrontendNs::PipelineChoices choices = grid->state().pipelineChoices;
+        choices.manualCorrections.push_back(makeManualCorrection());
+        grid->setPipelineChoices(choices);
+        relaunchEnabledDuringRun = recalculate->isEnabled();
+    }));
+
+    ASSERT_TRUE(edited);
+    EXPECT_FALSE(relaunchEnabledDuringRun);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    EXPECT_TRUE(window.findChild<QPushButton *>(QStringLiteral("mode4"))->isEnabled());
+    EXPECT_TRUE(recalculate->isEnabled());
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_EQ(recalculate->text(), QStringLiteral("Appliquer et recalculer"));
+}
+
+// Une correction ajoutée puis retirée pendant le calcul ramène les choix à ceux de son script : rien à recalculer.
+TEST_F(PipelineWorkerTestClass, CorrectionAddedThenRemovedDuringRunLeavesNothingToRecalculate) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    MainWindow window;
+    auto *grid = window.findChild<ProjectGrid *>();
+    auto *recalculate = window.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(recalculate, nullptr);
+
+    FrontendNs::PipelineChoices original;
+    int editStep = 0;
+    ASSERT_TRUE(runReopenedProject(window, [&](int step) {
+        if (step < 2 || step == editStep)
+            return;
+        if (editStep == 0) {
+            original = grid->state().pipelineChoices;
+            FrontendNs::PipelineChoices choices = original;
+            choices.manualCorrections.push_back(makeManualCorrection());
+            grid->setPipelineChoices(choices);
+            editStep = step;
+        } else if (grid->state().pipelineChoices.manualCorrections.size() == 1) {
+            grid->setPipelineChoices(original);
+        }
+    }));
+
+    ASSERT_NE(editStep, 0);
+    EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
     EXPECT_TRUE(recalculate->parentWidget()->isHidden());
 }
 
@@ -2394,6 +2497,22 @@ TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
     EXPECT_EQ(table->item(0, 2)->text(), secondError);
     EXPECT_EQ(table->item(1, 0)->data(Qt::UserRole).toInt(), 0);
     EXPECT_EQ(table->item(1, 2)->text(), firstError);
+}
+
+// Un calcul en cours ou en pause refuse une relance : le bouton reste visible pour annoncer les corrections, mais grisé.
+TEST(AlignmentTabTest, RelaunchButtonIsGreyedWhileTheEngineIsBusy)
+{
+    AlignmentTab tab(nullptr, nullptr);
+    auto *relaunch = tab.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(relaunch, nullptr);
+    tab.setPairs({FrontendUtils::PairAlignmentInfo()}, 0);
+
+    tab.setManualCorrectionState(1, true, false);
+    EXPECT_FALSE(relaunch->parentWidget()->isHidden());
+    EXPECT_FALSE(relaunch->isEnabled());
+
+    tab.setManualCorrectionState(1, true);
+    EXPECT_TRUE(relaunch->isEnabled());
 }
 
 // Vérifie que drawSeamLines trace les coutures purement verticales et horizontales (rectangle englobant d'épaisseur 0)

@@ -155,8 +155,9 @@ private:
     bool pipelineResultsStale = false;
     // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
     bool resultsNeedRecalculation = false;
-    // Corrections modifiées pendant un calcul : ses résultats sont gardés mais restent à recalculer.
-    bool pipelineChoicesChangedDuringRun = false;
+    // Choix dont est tiré le script transmis au runner, donc ceux qu'applique le calcul, même si l'opérateur les
+    // modifie pendant qu'il tourne ou qu'une reprise réutilise ce script. Comparés aux choix actuels à la fin du calcul.
+    FrontendNs::PipelineChoices runPipelineChoices;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
@@ -174,6 +175,8 @@ private:
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
+    // Transmet au runner un script tiré des choix actuels et mémorise ces choix (runPipelineChoices).
+    void setRunScript(const QString &scriptJson);
     // Ouvre le mode Tuiles, le panneau latéral et l'onglet Grille centré sur la validation.
     void focusGridValidation();
     // Finalise la validation (script backend + écriture JSON) ; en mode non interactif, redirige vers la grille en cas d'erreur.
