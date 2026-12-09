@@ -286,4 +286,129 @@ TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
     EXPECT_TRUE(grid.state().gridValidated);
 }
 
+TEST_F(ProjectGridTest, ShrinkingAndGrowingRestoresTilesForEveryCaptureOrder)
+{
+    constexpr int CAPTURE_ORDER_COUNT = 6;
+
+    for (int captureOrder = 0;
+        captureOrder < CAPTURE_ORDER_COUNT; ++captureOrder) {
+        SCOPED_TRACE(captureOrder);
+
+        for (const bool resizeRows : {true, false}) {
+            SCOPED_TRACE(resizeRows);
+
+            ProjectGrid::State initialState;
+            initialState.gridRows = 2;
+            initialState.gridColumns = 3;
+            initialState.captureOrder = captureOrder;
+            initialState.gridTiles.resize(
+                initialState.gridRows * initialState.gridColumns);
+
+            for (qsizetype index = 0;
+                index < initialState.gridTiles.size(); ++index) {
+                const QString path =
+                    QStringLiteral("tile_%1.tif").arg(index);
+                initialState.gridTiles[index].path = path;
+                initialState.tilePaths.append(path);
+            }
+
+            // Vérifie aussi que les attributs des tuiles sont conservés.
+            initialState.gridTiles[1].empty = true;
+
+            ProjectGrid grid;
+            grid.setState(initialState);
+            const QVector<GridTile> expectedTiles = grid.state().gridTiles;
+
+            if (resizeRows)
+                grid.setGridRows(1);
+            else
+                grid.setGridColumns(1);
+
+            // Aucune image perdue pendant la réduction.
+            EXPECT_EQ(
+                grid.state().gridTiles.size(), expectedTiles.size());
+
+            if (resizeRows)
+                grid.setGridRows(initialState.gridRows);
+            else
+                grid.setGridColumns(initialState.gridColumns);
+
+            ASSERT_EQ(
+                grid.state().gridTiles.size(), expectedTiles.size());
+
+            for (qsizetype index = 0;
+                index < expectedTiles.size(); ++index) {
+                EXPECT_EQ(
+                    grid.state().gridTiles.at(index),
+                    expectedTiles.at(index));
+            }
+        }
+    }
+}
+
+TEST_F(ProjectGridTest, ResizingEmptyGridDoesNotAccumulateOverflow)
+{
+    constexpr int RESIZE_CYCLE_COUNT = 10;
+    constexpr int CAPTURE_ORDER_COUNT = 6;
+
+    for (int captureOrder = 0;
+        captureOrder < CAPTURE_ORDER_COUNT; ++captureOrder) {
+        SCOPED_TRACE(captureOrder);
+
+        ProjectGrid::State initialState;
+        initialState.gridRows = 2;
+        initialState.gridColumns = 3;
+        initialState.captureOrder = captureOrder;
+        initialState.gridTiles.resize(
+            initialState.gridRows * initialState.gridColumns);
+
+        ProjectGrid grid;
+        grid.setState(initialState);
+
+        for (int cycle = 0; cycle < RESIZE_CYCLE_COUNT; ++cycle) {
+            grid.setGridRows(1);
+            EXPECT_EQ(grid.state().gridTiles.size(), 3);
+
+            grid.setGridColumns(1);
+            EXPECT_EQ(grid.state().gridTiles.size(), 1);
+
+            grid.setGridRows(2);
+            EXPECT_EQ(grid.state().gridTiles.size(), 2);
+
+            grid.setGridColumns(3);
+            EXPECT_EQ(
+                grid.state().gridTiles.size(),
+                initialState.gridRows * initialState.gridColumns);
+        }
+    }
+}
+
+TEST_F(ProjectGridTest, GrowingGridRestoresOverflowAndDropsEmptyEntries)
+{
+    ProjectGrid::State initialState;
+    initialState.gridRows = 1;
+    initialState.gridColumns = 2;
+    initialState.captureOrder = 0;
+    initialState.gridTiles.resize(4);
+
+    initialState.gridTiles[0].path = QStringLiteral("A.tif");
+    // Case 1 libre ; une ancienne entrée hors grille est également vide.
+    initialState.gridTiles[2].path = QStringLiteral("B.tif");
+    initialState.gridTiles[2].empty = true;
+    initialState.tilePaths = {
+        QStringLiteral("A.tif"), QStringLiteral("B.tif") };
+
+    ProjectGrid grid;
+    grid.setState(initialState);
+    grid.setGridColumns(3);
+
+    ASSERT_EQ(grid.state().gridTiles.size(), 3);
+    EXPECT_EQ(
+        grid.state().gridTiles.at(0).path, QStringLiteral("A.tif"));
+    EXPECT_EQ(
+        grid.state().gridTiles.at(1).path, QStringLiteral("B.tif"));
+    EXPECT_TRUE(grid.state().gridTiles.at(1).empty);
+    EXPECT_TRUE(grid.state().gridTiles.at(2).path.isEmpty());
+}
+
 }

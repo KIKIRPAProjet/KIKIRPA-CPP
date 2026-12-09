@@ -201,10 +201,11 @@ void ProjectGrid::importTiles(const QString &directoryPath)
             break;
         }
         const int cell = parsedCoordinates->row * 20 + parsedCoordinates->column;
-        if (!occupiedCells.insert(cell).second) {
+        if (occupiedCells.contains(cell)) {
             coordinatesAreValid = false;
             break;
         }
+        occupiedCells.insert(cell);
         coordinates.append(*parsedCoordinates);
         maximumColumn = qMax(maximumColumn, parsedCoordinates->column);
         maximumRow = qMax(maximumRow, parsedCoordinates->row);
@@ -408,31 +409,68 @@ void ProjectGrid::resizeGrid(int rows, int columns)
     const int oldCellCount = gridState.gridRows * gridState.gridColumns;
     const QVector<int> oldOrder = captureOrderCells(
         gridState.gridRows, gridState.gridColumns, gridState.captureOrder);
-    const QVector<int> newOrder = captureOrderCells(rows, columns, gridState.captureOrder);
+    const QVector<int> newOrder = captureOrderCells(
+        rows, columns, gridState.captureOrder);
     const int newCellCount = rows * columns;
 
     QVector<GridTile> resizedTiles(newCellCount);
-    const int activeTileCount = qMin(oldCellCount, static_cast<int>(gridState.gridTiles.size()));
-    for (int orderIndex = 0; orderIndex < activeTileCount; ++orderIndex) {
-        const int oldCell = oldOrder.at(orderIndex);
-        const int newCell = orderIndex < newOrder.size() ? newOrder.at(orderIndex) : -1;
-        if (newCell >= 0)
-            resizedTiles[newCell] = gridState.gridTiles.at(oldCell);
-        else
-            resizedTiles.append(gridState.gridTiles.at(oldCell));
-    }
-    for (int index = activeTileCount; index < gridState.gridTiles.size(); ++index)
-        resizedTiles.append(gridState.gridTiles.at(index));
+    QVector<GridTile> overflowTiles;
 
-    const int selectedOrderIndex = oldOrder.indexOf(gridState.selectedGridCell);
+    // Conserve les positions dans l'ordre de capture.
+    // Les tuiles qui ne rentrent plus sont mises de côté.
+    for (int orderIndex = 0; orderIndex < oldOrder.size(); ++orderIndex) {
+        const int oldCell = oldOrder.at(orderIndex);
+        if (oldCell >= gridState.gridTiles.size())
+            continue;
+
+        const GridTile& tile = gridState.gridTiles.at(oldCell);
+        if (orderIndex < newOrder.size()) {
+            resizedTiles[newOrder.at(orderIndex)] = tile;
+        }
+        else if (!tile.path.isEmpty()) {
+            overflowTiles.append(tile);
+        }
+    }
+
+    // Récupère aussi les tuiles déjà hors grille.
+    // Une case sans image ne doit pas devenir une entrée supplémentaire.
+    for (qsizetype index = oldCellCount;
+        index < gridState.gridTiles.size(); ++index) {
+        const GridTile& tile = gridState.gridTiles.at(index);
+        if (!tile.path.isEmpty())
+            overflowTiles.append(tile);
+    }
+
+    // Replace les tuiles en attente dans les cases disponibles,
+    // en suivant l'ordre de capture de la nouvelle grille.
+    qsizetype overflowIndex = 0;
+    for (const int cell : newOrder) {
+        if (overflowIndex >= overflowTiles.size())
+            break;
+        if (!resizedTiles.at(cell).path.isEmpty())
+            continue;
+
+        resizedTiles[cell] = overflowTiles.at(overflowIndex);
+        ++overflowIndex;
+    }
+
+    // Conserve uniquement les vraies tuiles qui ne rentrent toujours pas.
+    for (; overflowIndex < overflowTiles.size(); ++overflowIndex)
+        resizedTiles.append(overflowTiles.at(overflowIndex));
+
+    const int selectedOrderIndex =
+        oldOrder.indexOf(gridState.selectedGridCell);
+
     gridState.gridRows = rows;
     gridState.gridColumns = columns;
     gridState.gridTiles = std::move(resizedTiles);
-    gridState.selectedGridCell = selectedOrderIndex >= 0 && selectedOrderIndex < newOrder.size()
+    gridState.selectedGridCell =
+        selectedOrderIndex >= 0 && selectedOrderIndex < newOrder.size()
         ? newOrder.at(selectedOrderIndex)
-        : qMin(gridState.selectedGridCell, newCellCount - 1);
+        : qBound(0, gridState.selectedGridCell, newCellCount - 1);
+
     gridState.gridValidated = false;
-    gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
+    gridState.pipelineChoices.manualCorrections.clear();
     emit gridUpdated();
     emit gridChanged();
 }
