@@ -36,7 +36,7 @@ if(BUILD_TESTING)
     # se pose dans le code du test, par exemple qputenv). set_tests_properties, lui, accepte une liste. Un nouveau
     # dossier de tests doit faire de même. Un exécutable de test lancé à la main, hors CTest, n'a pas la variable.
     set(KIKIRPA_TEST_WORK_DIRECTORY "${CMAKE_BINARY_DIR}/test_work_directory")
-    set(KIKIRPA_TEST_ENVIRONMENT "KIKIRPA_WORK_DIRECTORY=${KIKIRPA_TEST_WORK_DIRECTORY}")
+    set(KIKIRPA_TEST_ENVIRONMENT "POLYPTIK_WORK_DIRECTORY=${KIKIRPA_TEST_WORK_DIRECTORY}")
 
     # Ajoute les sous-répertoires contenant les différents ensembles de tests.
     # Chaque sous-répertoire possède son propre CMakeLists.txt et définit

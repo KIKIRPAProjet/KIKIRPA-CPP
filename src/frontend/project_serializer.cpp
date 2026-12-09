@@ -1,142 +1,160 @@
 // src/frontend/project_serializer.cpp
 /*
- * .cpp : le POURQUOI
- * - choix de conception : utiliser JSON rend les projets lisibles et transportables entre environnements ;
- * - cas limite : un fichier absent, invalide ou partiellement écrit doit produire une erreur explicite ;
- * - unité ou repère : les chemins sont stockés comme chaînes compatibles avec le système de fichiers ;
- * - raison non évidente : QSaveFile évite de laisser un projet corrompu si l'écriture est interrompue.
+ * Charge et enregistre les projets au format binaire natif Polyptik.
+ * Les fichiers au format ancien ne sont pas pris en charge.
  */
-/*
- * Header : le QUOI
- * Charge et enregistre les projets au format JSON.
- * - ce que ça fait : lit les données d'un fichier JSON ou écrit les données du projet dans un fichier ;
- * - ce que ça renvoie : true ou false selon la réussite de l'opération, avec un message d'erreur si besoin ;
- * - quand ça lève une exception : si l'accès au fichier ou la conversion des données échoue.
- */
-//  charge et enregistre les projets au format JSON
 #include "project_serializer.h"
 
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 
-#include <QDateTime>
+#include <QDataStream>
 #include <QFile>
 #include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonParseError>
 #include <QSaveFile>
 
-#include <array>
-#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace {
 
-constexpr int LAST_PROJECT_MODE = 4;   // 0 Projet, 1 Tuiles, 2 Alignement, 3 Ligne de couture, 4 Image finale
-// Anciens fichiers : la clé "mode" comptait aussi les pages Masques (2) et Assemblage (5), retirées depuis.
-constexpr std::array<int, 7> LEGACY_MODE_TO_PAGE = {0, 1, 1, 2, 3, 3, 4};
+constexpr char PROJECT_MAGIC[] = "POLYPTIK_PROJECT";
+constexpr quint32 PROJECT_FORMAT_VERSION = 1;
+constexpr int LAST_PROJECT_MODE = 4;
 
-// Les anciens projets n'ont pas de script ; ils restent consultables avec le mode par défaut.
-bool readResumeData(const QJsonObject &project, ProjectData &loaded, QString *errorMessage)
+bool writeProjectData(QDataStream &stream, const QString &projectName,
+                      const QString &cacheKey, const QString &lastExportDirectory,
+                      int mode, const ProjectGrid::State &gridState,
+                      const nlohmann::json &backendScript)
 {
-    const bool legacy = !project.contains(QStringLiteral("page"));
-    const QJsonValue mode = project.value(legacy ? QStringLiteral("mode") : QStringLiteral("page"));
-    const int lastMode = legacy ? static_cast<int>(LEGACY_MODE_TO_PAGE.size()) - 1 : LAST_PROJECT_MODE;
-    if (!mode.isUndefined() && (!mode.isDouble() || mode.toDouble() != mode.toInt(-1) ||
-                               mode.toInt(-1) < 0 || mode.toInt(-1) > lastMode)) {
-        if (errorMessage) *errorMessage = QStringLiteral("La page de travail enregistrée est invalide.");
+    stream << QByteArray(PROJECT_MAGIC) << PROJECT_FORMAT_VERSION;
+    stream << projectName << cacheKey << lastExportDirectory << mode;
+    stream << gridState.tileDirectory << gridState.tilePaths;
+    stream << gridState.gridRows << gridState.gridColumns << gridState.captureOrder;
+    stream << gridState.horizontalOverlap << gridState.verticalOverlap;
+    stream << gridState.overlapsLinked << gridState.uncertaintyMargin;
+    stream << gridState.automaticUncertainty << gridState.referenceImagePath;
+
+    stream << static_cast<quint32>(gridState.gridTiles.size());
+    for (const GridTile &tile : gridState.gridTiles)
+        stream << tile.path << tile.empty;
+
+    const auto &choices = gridState.pipelineChoices;
+    stream << choices.estimateOverlap;
+    stream << QString::fromStdString(choices.matchingStep)
+           << QString::fromStdString(choices.intensityMethod)
+           << QString::fromStdString(choices.seamStep);
+
+    stream << static_cast<quint32>(choices.manualCorrections.size());
+    for (const FrontendNs::ManualCorrection &correction : choices.manualCorrections) {
+        stream << correction.tileIdA << correction.tileIdB;
+        stream << static_cast<quint32>(correction.pointsInA.size());
+        for (const auto &point : correction.pointsInA)
+            stream << point[0] << point[1];
+        stream << static_cast<quint32>(correction.pointsInB.size());
+        for (const auto &point : correction.pointsInB)
+            stream << point[0] << point[1];
+    }
+
+    const bool hasBackendScript = backendScript.is_object();
+    stream << hasBackendScript;
+    if (hasBackendScript)
+        stream << QByteArray::fromStdString(backendScript.dump());
+    return stream.status() == QDataStream::Ok;
+}
+
+bool readProjectData(QDataStream &stream, ProjectData *projectData,
+                     QString *errorMessage)
+{
+    QByteArray magic;
+    quint32 version = 0;
+    stream >> magic >> version;
+    if (stream.status() != QDataStream::Ok || magic != QByteArray(PROJECT_MAGIC) ||
+        version != PROJECT_FORMAT_VERSION) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Ce fichier n'est pas un projet Polyptik valide.");
         return false;
     }
-    loaded.mode = legacy ? LEGACY_MODE_TO_PAGE.at(static_cast<std::size_t>(mode.toInt(0))) : mode.toInt(0);
-    if (!project.contains(QStringLiteral("backendScript"))) return true;
-    const QJsonValue script = project.value(QStringLiteral("backendScript"));
-    if (!script.isObject()) {
-        if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
+
+    ProjectData loaded;
+    int mode = 0;
+    stream >> loaded.projectName >> loaded.cacheKey >> loaded.lastExportDirectory >> mode;
+    stream >> loaded.gridState.tileDirectory >> loaded.gridState.tilePaths;
+    stream >> loaded.gridState.gridRows >> loaded.gridState.gridColumns >> loaded.gridState.captureOrder;
+    stream >> loaded.gridState.horizontalOverlap >> loaded.gridState.verticalOverlap;
+    stream >> loaded.gridState.overlapsLinked >> loaded.gridState.uncertaintyMargin;
+    stream >> loaded.gridState.automaticUncertainty >> loaded.gridState.referenceImagePath;
+
+    quint32 gridTileCount = 0;
+    stream >> gridTileCount;
+    loaded.gridState.gridTiles.reserve(static_cast<int>(gridTileCount));
+    for (quint32 index = 0; index < gridTileCount; ++index) {
+        GridTile tile;
+        stream >> tile.path >> tile.empty;
+        loaded.gridState.gridTiles.append(tile);
+    }
+
+    auto &choices = loaded.gridState.pipelineChoices;
+    QString matchingStep;
+    QString intensityMethod;
+    QString seamStep;
+    stream >> choices.estimateOverlap >> matchingStep >> intensityMethod >> seamStep;
+    choices.matchingStep = matchingStep.toStdString();
+    choices.intensityMethod = intensityMethod.toStdString();
+    choices.seamStep = seamStep.toStdString();
+
+    quint32 correctionCount = 0;
+    stream >> correctionCount;
+    choices.manualCorrections.clear();
+    for (quint32 index = 0; index < correctionCount; ++index) {
+        FrontendNs::ManualCorrection correction;
+        quint32 aCount = 0;
+        quint32 bCount = 0;
+        stream >> correction.tileIdA >> correction.tileIdB >> aCount;
+        for (quint32 pointIndex = 0; pointIndex < aCount; ++pointIndex) {
+            double x = 0.0;
+            double y = 0.0;
+            stream >> x >> y;
+            correction.pointsInA.push_back({x, y});
+        }
+        stream >> bCount;
+        for (quint32 pointIndex = 0; pointIndex < bCount; ++pointIndex) {
+            double x = 0.0;
+            double y = 0.0;
+            stream >> x >> y;
+            correction.pointsInB.push_back({x, y});
+        }
+        choices.manualCorrections.push_back(std::move(correction));
+    }
+
+    bool hasBackendScript = false;
+    stream >> hasBackendScript;
+    if (hasBackendScript) {
+        QByteArray script;
+        stream >> script;
+        try {
+            loaded.backendScript = nlohmann::json::parse(script.toStdString());
+        } catch (...) {
+            loaded.backendScript = nullptr;
+        }
+    }
+
+    if (stream.status() != QDataStream::Ok || mode < 0 || mode > LAST_PROJECT_MODE ||
+        loaded.gridState.gridRows < 1 || loaded.gridState.gridRows > 20 ||
+        loaded.gridState.gridColumns < 1 || loaded.gridState.gridColumns > 20) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
         return false;
     }
-    loaded.backendScript = nlohmann::json::parse(
-        QJsonDocument(script.toObject()).toJson().toStdString());
+
+    loaded.mode = mode;
+    loaded.gridState.selectedGridCell = 0;
+    loaded.gridState.gridValidated = false;
+    loaded.gridState.tilePaths = loaded.gridState.tilePaths;
+    loaded.gridState.pipelineChoices = FrontendNs::validatedChoices(choices);
+    *projectData = std::move(loaded);
     return true;
-}
-
-QJsonArray pointsToJson(const std::vector<std::array<double, 2>> &points)
-{
-    QJsonArray json;
-    for (const auto &point : points) json.append(QJsonArray{point[0], point[1]});
-    return json;
-}
-
-// Points [[x, y], ...] ; un point mal formé est ignoré.
-std::vector<std::array<double, 2>> pointsFromJson(const QJsonArray &json)
-{
-    std::vector<std::array<double, 2>> points;
-    for (const QJsonValue &value : json) {
-        const QJsonArray point = value.toArray();
-        if (point.size() == 2 && point.at(0).isDouble() && point.at(1).isDouble())
-            points.push_back({point.at(0).toDouble(), point.at(1).toDouble()});
-    }
-    return points;
-}
-
-QJsonArray correctionsToJson(const std::vector<FrontendNs::ManualCorrection> &corrections)
-{
-    QJsonArray json;
-    for (const FrontendNs::ManualCorrection &correction : corrections) {
-        json.append(QJsonObject{{QStringLiteral("tileIdA"), correction.tileIdA},
-                                {QStringLiteral("tileIdB"), correction.tileIdB},
-                                {QStringLiteral("pointsInA"), pointsToJson(correction.pointsInA)},
-                                {QStringLiteral("pointsInB"), pointsToJson(correction.pointsInB)}});
-    }
-    return json;
-}
-
-// Une correction sans point, ou aux listes de tailles différentes, est ignorée : manual-matches la refuserait.
-std::vector<FrontendNs::ManualCorrection> correctionsFromJson(const QJsonArray &json)
-{
-    std::vector<FrontendNs::ManualCorrection> corrections;
-    for (const QJsonValue &value : json) {
-        const QJsonObject object = value.toObject();
-        FrontendNs::ManualCorrection correction{object.value(QStringLiteral("tileIdA")).toInt(-1),
-                                                object.value(QStringLiteral("tileIdB")).toInt(-1),
-                                                pointsFromJson(object.value(QStringLiteral("pointsInA")).toArray()),
-                                                pointsFromJson(object.value(QStringLiteral("pointsInB")).toArray())};
-        const bool valid = correction.tileIdA >= 0 && correction.tileIdB >= 0 && !correction.pointsInA.empty() &&
-                           correction.pointsInA.size() == correction.pointsInB.size();
-        if (valid) corrections.push_back(std::move(correction));
-    }
-    return corrections;
-}
-
-// Méthodes de l'onglet Chaîne, enregistrées dans l'objet "pipeline" du projet.
-QJsonObject pipelineChoicesToJson(const FrontendNs::PipelineChoices &choices)
-{
-    QJsonObject json;
-    json.insert(QStringLiteral("estimateOverlap"), choices.estimateOverlap);
-    json.insert(QStringLiteral("matchingStep"), QString::fromStdString(choices.matchingStep));
-    json.insert(QStringLiteral("intensityMethod"), QString::fromStdString(choices.intensityMethod));
-    json.insert(QStringLiteral("seamStep"), QString::fromStdString(choices.seamStep));
-    json.insert(QStringLiteral("manualCorrections"), correctionsToJson(choices.manualCorrections));
-    return json;
-}
-
-// Une clé absente (projet enregistré avant cet ajout) ou une méthode inconnue garde la valeur par défaut.
-FrontendNs::PipelineChoices pipelineChoicesFromJson(const QJsonObject &json)
-{
-    FrontendNs::PipelineChoices choices;
-    const auto text = [&json](const char *key, const std::string &fallback) {
-        return json.value(QLatin1String(key)).toString(QString::fromStdString(fallback)).toStdString();
-    };
-    choices.estimateOverlap = json.value(QStringLiteral("estimateOverlap")).toBool(choices.estimateOverlap);
-    choices.matchingStep = text("matchingStep", choices.matchingStep);
-    choices.intensityMethod = text("intensityMethod", choices.intensityMethod);
-    choices.seamStep = text("seamStep", choices.seamStep);
-    choices.manualCorrections = correctionsFromJson(json.value(QStringLiteral("manualCorrections")).toArray());
-    return FrontendNs::validatedChoices(choices);
 }
 
 }
@@ -157,77 +175,9 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         return false;
     }
 
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        if (errorMessage)
-            *errorMessage = QStringLiteral("Ce fichier n'est pas un projet JSON valide.");
-        return false;
-    }
-
-    const QJsonObject project = document.object();
-    const auto valueFor = [&project](const QString &camelCaseKey,
-                                     const QString &legacyKey) {
-        return project.contains(camelCaseKey) ? project.value(camelCaseKey)
-                                              : project.value(legacyKey);
-    };
-    ProjectData loadedProject;
-    loadedProject.projectName = valueFor(QStringLiteral("projectName"),
-                                         QStringLiteral("project_name"))
-                                    .toString(QFileInfo(path).completeBaseName());
-    loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
-    loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
-    if (!readResumeData(project, loadedProject, errorMessage)) return false;
-
-    ProjectGrid::State &gridState = loadedProject.gridState;
-    gridState.tileDirectory =
-        valueFor(QStringLiteral("tileDirectory"), QStringLiteral("tile_directory")).toString();
-    gridState.gridRows = qBound(
-        1, valueFor(QStringLiteral("gridRows"), QStringLiteral("grid_rows")).toInt(3), 20);
-    gridState.gridColumns = qBound(
-        1, valueFor(QStringLiteral("gridColumns"), QStringLiteral("grid_columns")).toInt(2), 20);
-    gridState.captureOrder = qBound(
-        0, valueFor(QStringLiteral("captureOrder"), QStringLiteral("capture_order")).toInt(0), 5);
-    gridState.horizontalOverlap = qBound(
-        0, valueFor(QStringLiteral("horizontalOverlap"),
-                    QStringLiteral("horizontal_overlap")).toInt(20), 90);
-    gridState.verticalOverlap = qBound(
-        0, valueFor(QStringLiteral("verticalOverlap"),
-                    QStringLiteral("vertical_overlap")).toInt(20), 90);
-    gridState.overlapsLinked =
-        valueFor(QStringLiteral("overlapsLinked"), QStringLiteral("overlaps_linked")).toBool(true);
-    if (gridState.overlapsLinked)
-        gridState.verticalOverlap = gridState.horizontalOverlap;
-    gridState.uncertaintyMargin = qMax(
-        0.0, valueFor(QStringLiteral("uncertaintyMargin"),
-                      QStringLiteral("uncertainty_margin")).toDouble());
-    gridState.automaticUncertainty =
-        valueFor(QStringLiteral("automaticUncertainty"),
-                 QStringLiteral("automatic_uncertainty")).toBool(true);
-    gridState.referenceImagePath =
-        valueFor(QStringLiteral("referenceImage"), QStringLiteral("reference_image")).toString();
-    gridState.pipelineChoices = pipelineChoicesFromJson(project.value(QStringLiteral("pipeline")).toObject());
-    for (const QJsonValue &tile : project.value(QStringLiteral("tiles")).toArray())
-        gridState.tilePaths.append(tile.toString());
-
-    const QJsonArray grid =
-        valueFor(QStringLiteral("gridTiles"), QStringLiteral("grid_tiles")).toArray();
-    if (!grid.isEmpty()) {
-        gridState.gridTiles.reserve(qMax(gridState.gridRows * gridState.gridColumns,
-                                         static_cast<int>(grid.size())));
-        for (const QJsonValue &cellValue : grid) {
-            const QJsonObject cell = cellValue.toObject();
-            GridTile tile;
-            tile.path = cell.value(QStringLiteral("path")).toString();
-            tile.empty = cell.value(QStringLiteral("empty")).toBool();
-            gridState.gridTiles.append(tile);
-        }
-    }
-    gridState.selectedGridCell = 0;
-    gridState.gridValidated = false;
-
-    *projectData = std::move(loadedProject);
-    return true;
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    return readProjectData(stream, projectData, errorMessage);
 }
 
 bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
@@ -241,8 +191,6 @@ bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
     }
     if (!projectData.backendScript.is_object())
         return false;
-    // Types vérifiés avant la lecture : un "run" mal formé (fichier modifié à la main) ferait lever json::value(),
-    // et l'exception sortirait du slot d'ouverture du projet, que Qt ne rattrape pas. Un tel script est retiré.
     const auto run = projectData.backendScript.find("run");
     const bool hasCheckpointDirectory = run != projectData.backendScript.end() && run->is_object() &&
                                         run->contains("checkpointDirectory") &&
@@ -269,41 +217,6 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
         return false;
     }
-    QJsonObject project;
-    project.insert(QStringLiteral("formatVersion"), QStringLiteral("1.0"));
-    project.insert(QStringLiteral("projectName"), projectName);
-    project.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODate));
-    project.insert(QStringLiteral("page"), mode);
-    project.insert(QStringLiteral("tileDirectory"), gridState.tileDirectory);
-    project.insert(QStringLiteral("cacheKey"), cacheKey);
-    project.insert(QStringLiteral("lastExportDirectory"), lastExportDirectory);
-    project.insert(QStringLiteral("gridRows"), gridState.gridRows);
-    project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
-    project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);
-    project.insert(QStringLiteral("horizontalOverlap"), gridState.horizontalOverlap);
-    project.insert(QStringLiteral("verticalOverlap"), gridState.verticalOverlap);
-    project.insert(QStringLiteral("overlapsLinked"), gridState.overlapsLinked);
-    project.insert(QStringLiteral("uncertaintyMargin"), gridState.uncertaintyMargin);
-    project.insert(QStringLiteral("automaticUncertainty"), gridState.automaticUncertainty);
-    project.insert(QStringLiteral("referenceImage"), gridState.referenceImagePath);
-    project.insert(QStringLiteral("pipeline"), pipelineChoicesToJson(gridState.pipelineChoices));
-    if (backendScript.is_object())
-        project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(
-            QByteArray::fromStdString(backendScript.dump())).object());
-
-    QJsonArray tiles;
-    for (const QString &tile : gridState.tilePaths)
-        tiles.append(tile);
-    project.insert(QStringLiteral("tiles"), tiles);
-
-    QJsonArray grid;
-    for (const GridTile &tile : gridState.gridTiles) {
-        QJsonObject cell;
-        cell.insert(QStringLiteral("path"), tile.path);
-        cell.insert(QStringLiteral("empty"), tile.empty);
-        grid.append(cell);
-    }
-    project.insert(QStringLiteral("gridTiles"), grid);
 
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -312,8 +225,10 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
         return false;
     }
 
-    const QByteArray json = QJsonDocument(project).toJson(QJsonDocument::Indented);
-    if (file.write(json) != json.size() || !file.commit()) {
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    if (!writeProjectData(stream, projectName, cacheKey, lastExportDirectory,
+                          mode, gridState, backendScript) || !file.commit()) {
         if (errorMessage)
             *errorMessage = file.errorString();
         return false;

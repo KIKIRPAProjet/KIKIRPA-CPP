@@ -270,7 +270,7 @@ void MainWindow::showExportDialog()
             if (!path.isEmpty()) {
                 QSaveFile file(path);
                 const QString html = QStringLiteral(
-                    "<!doctype html><meta charset=\"utf-8\"><title>Rapport KIK-IRPA</title>"
+                    "<!doctype html><meta charset=\"utf-8\"><title>Rapport Polyptik</title>"
                     "<h1>Rapport d'assemblage : %1</h1><p>Généré le %2.</p><p>Format demandé : %3</p>"
                     "<p>Fichier image : %4</p><p>Tuiles référencées : %5</p><p>Les mesures présentées sont celles de la maquette.</p>")
                     .arg(projectName.toHtmlEscaped(),

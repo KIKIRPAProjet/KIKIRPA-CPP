@@ -439,7 +439,7 @@ TEST(FusionStepTest, WritesInTheMosaicFolderOfTheCacheDirectory) {
 }
 
 // Sans cacheDirectory, fusion n'écrit pas à côté des images (issue #204) : elle prend le cache par défaut du dossier
-// de travail (KIKIRPA_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
+// de travail (POLYPTIK_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
 TEST(FusionStepTest, WithoutCacheDirectoryWritesInTheWorkDirectory) {
     const TemporaryDirectoryClass temporaryDirectory;
     StepNs::DataStoreClass dataStore;
