@@ -1764,6 +1764,38 @@ TEST(LogPanelCountsTest, UpdatesSeverityCountsIncrementallyIncludingFilteredAndC
     EXPECT_FALSE(clearButton->isEnabled());
 }
 
+TEST(LogPanelClearConfirmationTest, KeepsEntriesOnCancelAndClearsThemAfterConfirmation) {
+    LogPanel panel(nullptr);
+    panel.appendLog(QStringLiteral("entrée à conserver ou supprimer"), QStringLiteral("info"));
+    auto *clearButton = panel.findChild<QPushButton *>();
+    auto *infoBox = panel.findChild<QCheckBox *>();
+    ASSERT_NE(clearButton, nullptr);
+    ASSERT_NE(infoBox, nullptr);
+
+    const auto clickClearAndAnswer = [&panel, clearButton](QMessageBox::StandardButton answer) {
+        bool confirmationShown = false;
+        QTimer::singleShot(0, &panel, [&confirmationShown, answer]() {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            ASSERT_NE(dialog, nullptr);
+            confirmationShown = true;
+            EXPECT_TRUE(dialog->text().contains(
+                QStringLiteral("Toutes les entrées du journal seront définitivement effacées.")));
+            ASSERT_NE(dialog->button(answer), nullptr);
+            dialog->button(answer)->click();
+        });
+        clearButton->click();
+        EXPECT_TRUE(confirmationShown);
+    };
+
+    clickClearAndAnswer(QMessageBox::No);
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (1)"));
+    EXPECT_TRUE(clearButton->isEnabled());
+
+    clickClearAndAnswer(QMessageBox::Yes);
+    EXPECT_EQ(infoBox->text(), QStringLiteral("Info (0)"));
+    EXPECT_FALSE(clearButton->isEnabled());
+}
+
 TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
 {
     AlignmentTab tab(nullptr, nullptr);
