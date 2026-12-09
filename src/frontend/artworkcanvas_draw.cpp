@@ -901,11 +901,11 @@ void ArtworkCanvas::drawGridCellLabel(QPainter& painter,
         .arg(cellIndex % columnCount, 2, 10, QLatin1Char('0'));
 
     if (tile.empty)
-        label += tr(" — CASE VIDE");
+        label += tr(" : CASE VIDE");
     else if (tile.path.isEmpty())
-        label += tr(" — Déposer une tuile ici");
+        label += tr(" : Déposer une tuile ici");
     else
-        label += QStringLiteral(" — ") + QFileInfo(tile.path).fileName();
+        label += QStringLiteral(" : ") + QFileInfo(tile.path).fileName();
 
     const QRect labelRect(
         cellRect.left(), cellRect.bottom() - GRID_LABEL_HEIGHT + 1,

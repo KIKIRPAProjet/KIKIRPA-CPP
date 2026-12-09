@@ -172,6 +172,13 @@ private:
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
+    // Ouvre le mode Tuiles, le panneau latéral et l'onglet Grille centré sur la validation.
+    void focusGridValidation();
+    // Finalise la validation (script backend + écriture JSON) ; en mode non interactif, redirige vers la grille en cas d'erreur.
+    bool finalizeGridValidation(bool valid, int activeTileCount, const QStringList &errors,
+                                bool interactive, nlohmann::json *validatedScript = nullptr);
+    // Tente de reprendre un calcul sauvegardé en attente si la configuration validée correspond toujours.
+    bool tryResumePendingProject(const nlohmann::json &currentScript);
     void requestRun(int firstStep);
     void requestPausedRunContinuation();
     void showExportDialog();
