@@ -17,6 +17,7 @@
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <tiffio.h>
 
 #include <algorithm>
 #include <chrono>
