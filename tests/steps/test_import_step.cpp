@@ -212,7 +212,7 @@ TEST(ImportStepTest, PlacesPyramidsInTheConfiguredCacheDirectory) {
 }
 
 // Sans cacheDirectory, le step n'écrit pas non plus à côté des photos : il prend le cache par défaut du dossier de
-// travail (KIKIRPA_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
+// travail (POLYPTIK_WORK_DIRECTORY sous CTest, voir cmake/tests_runner.cmake).
 TEST(ImportStepTest, WithoutCacheDirectoryUsesTheWorkDirectory) {
     const TestDirectory photos;
     writeImage(photos.path / "photo.tif");

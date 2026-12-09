@@ -19,7 +19,7 @@ protected:
     QTemporaryDir directory;
     ProjectGrid::State state;
 
-    QString projectPath() const { return directory.filePath(QStringLiteral("étude.kikproj")); }
+    QString projectPath() const { return directory.filePath(QStringLiteral("étude.projetpolyptik")); }
 
     nlohmann::json script() const {
         return {{"pipeline", {{"steps", {{{"name", "import"}}}}}},
@@ -54,34 +54,30 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
 }
 
-TEST_F(ProjectSerializerTestClass, LoadsLegacyProjectWithoutScriptOrMode) {
+TEST_F(ProjectSerializerTestClass, RejectsLegacyProjectWithoutScriptOrMode) {
     writeJson(projectPath(), {{"project_name", "Ancien projet"}, {"grid_rows", 3}});
     ProjectData loaded;
-    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
-    EXPECT_EQ(loaded.projectName, QStringLiteral("Ancien projet"));
-    EXPECT_EQ(loaded.mode, 0);
-    EXPECT_TRUE(loaded.backendScript.is_null());
-    EXPECT_FALSE(ProjectSerializer::summarize(loaded).canResume);
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+    EXPECT_FALSE(error.isEmpty());
 }
 
-TEST_F(ProjectSerializerTestClass, ConvertsLegacyModeToCurrentPage) {
+TEST_F(ProjectSerializerTestClass, RejectsLegacyModeToCurrentPage) {
     writeJson(projectPath(), {{"mode", 6}});
     ProjectData loaded;
-    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
-    EXPECT_EQ(loaded.mode, 4);   // ancienne page Image finale
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
 
     writeJson(projectPath(), {{"mode", 5}});
-    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
-    EXPECT_EQ(loaded.mode, 3);   // ancienne page Assemblage : Ligne de couture
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
 }
 
-TEST_F(ProjectSerializerTestClass, RejectsInvalidMode) {
+TEST_F(ProjectSerializerTestClass, RejectsInvalidJsonMode) {
     writeJson(projectPath(), {{"mode", 100}});
     ProjectData loaded;
     EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
 }
 
-TEST_F(ProjectSerializerTestClass, RejectsMalformedScript) {
+TEST_F(ProjectSerializerTestClass, RejectsMalformedJsonScript) {
     ProjectData loaded;
     writeJson(projectPath(), {{"backendScript", "invalid"}});
     EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
@@ -127,9 +123,7 @@ TEST_F(ProjectSerializerTestClass, ReportsMissingImage) {
 TEST_F(ProjectSerializerTestClass, LoadsAnEmptyCacheKeyFromAnOlderProject) {
     writeJson(projectPath(), {{"projectName", "Ancien"}, {"outputDirectory", "C:/ancien/output"}});
     ProjectData loaded;
-    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
-    EXPECT_TRUE(loaded.cacheKey.isEmpty());
-    EXPECT_TRUE(loaded.lastExportDirectory.isEmpty());
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
 }
 
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {

@@ -22,7 +22,7 @@ namespace {
     namespace fs = std::filesystem;
     using Json = nlohmann::json;
 
-    constexpr const char* WORK_DIRECTORY_VARIABLE = "KIKIRPA_WORK_DIRECTORY";
+    constexpr const char* WORK_DIRECTORY_VARIABLE = "POLYPTIK_WORK_DIRECTORY";
 
     // Ne lève pas : appelé aussi par un destructeur.
     void setVariable(const char* name, const char* value) noexcept {
@@ -34,7 +34,7 @@ namespace {
 #endif
     }
 
-    // Remplace KIKIRPA_WORK_DIRECTORY le temps d'un test, puis remet la valeur donnée par CTest.
+    // Remplace POLYPTIK_WORK_DIRECTORY le temps d'un test, puis remet la variable donnée par CTest.
     class ScopedWorkDirectoryClass {
         public:
             explicit ScopedWorkDirectoryClass(const std::string& value) {
@@ -129,7 +129,7 @@ TEST(WorkDirectoryTest, FillsOnlyMissingOrEmptyCacheDirectories) {
             << step.at("name");
 }
 
-// Un .kikproj modifié ne doit jamais faire viser autre chose qu'un sous-dossier direct du cache.
+// Un .projetpolyptik modifié ne doit jamais faire viser autre chose qu'un sous-dossier direct du cache.
 TEST(WorkDirectoryTest, OnlySingleSafeFolderNamesAreValidCacheKeys) {
     EXPECT_TRUE(IONs::isValidCacheKey("Philadelphia_3f9a2c1b"));
     EXPECT_TRUE(IONs::isValidCacheKey("Œuvre été_0a1b2c3d"));

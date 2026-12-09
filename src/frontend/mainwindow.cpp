@@ -552,9 +552,9 @@ void MainWindow::setupMenuConnections()
     }
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
-            tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
+            tr("Polyptik, version 1.0.0\n\n"
                "Assemblage de photographies d'œuvres d'art en une image haute résolution.\n\n"
-               "Réalisé pour l'Institut royal du Patrimoine artistique (KIK-IRPA) "
+               "Réalisé pour l'Institut royal du Patrimoine artistique (IRPA) "
                "par des étudiants de l'Université de Mons "
                "(Faculté Polytechnique et Faculté des Sciences)."));
     });
@@ -1699,8 +1699,8 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
-            tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".projetpolyptik")),
+            tr("Projet Polyptik (*.projetpolyptik)"));
     }
     if (path.isEmpty())
         return false;
@@ -1770,7 +1770,7 @@ void MainWindow::markProjectModified()
 
 void MainWindow::refreshWindowTitle()
 {
-    const QString baseTitle = tr("KIK-IRPA Assemblage");
+    const QString baseTitle = tr("Polyptik");
     const QString title = projectCreated
         ? projectName + QStringLiteral("[*] - ") + baseTitle
         : baseTitle + QStringLiteral("[*]");

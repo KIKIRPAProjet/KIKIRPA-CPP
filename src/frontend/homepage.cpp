@@ -101,7 +101,7 @@ HomePage::HomePage(QWidget *parent)
     auto *brandRow = new QHBoxLayout;
     brandRow->setSpacing(10);
     brandRow->addWidget(FrontendUtils::logoLabel(40, side));
-    auto *brand = new QLabel(tr("KIK-IRPA Assemblage"), side);
+    auto *brand = new QLabel(tr("Polyptik"), side);
     brand->setStyleSheet(QStringLiteral("font-size:18px;font-weight:600;color:#d5d5d5;"));
     brand->setWordWrap(true); // la colonne fait 245 px : à côté du logo, le nom passe sur deux lignes
     brandRow->addWidget(brand, 1);
@@ -140,7 +140,7 @@ void HomePage::refreshRecentProjects()
 
     // Le format natif reste celui de l'application ; les tests choisissent un INI isolé.
     QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
-                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+                       QStringLiteral("Polyptik"), QStringLiteral("Polyptik"));
     const QStringList recentPaths = readRecentProjectPaths(settings);
 
     const auto formatModifiedDate = [](const QDateTime &dateTime) {
@@ -233,7 +233,7 @@ void HomePage::rememberRecentProject(const QString &path)
         return;
 
     QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
-                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+                       QStringLiteral("Polyptik"), QStringLiteral("Polyptik"));
     QStringList recentPaths = readRecentProjectPaths(settings);
     recentPaths.removeAll(canonicalPath);
     recentPaths.prepend(canonicalPath);
@@ -268,7 +268,7 @@ void HomePage::createProject()
 void HomePage::openProject()
 {
     const QString path = QFileDialog::getOpenFileName(this, tr("Ouvrir un projet"),
-        QString(), tr("Projet KIK-IRPA (*.kikproj *.json);;Tous les fichiers (*)"));
+        QString(), tr("Projet Polyptik (*.projetpolyptik);;Tous les fichiers (*)"));
     if (!path.isEmpty())
         loadProjectFromPath(path);
 }

@@ -33,7 +33,7 @@ namespace IONs {
 
     namespace {
 
-        constexpr const char* WORK_DIRECTORY_VARIABLE = "KIKIRPA_WORK_DIRECTORY";
+        constexpr const char* WORK_DIRECTORY_VARIABLE = "POLYPTIK_WORK_DIRECTORY";
         constexpr const char* CACHE_DIRECTORY_NAME = ".cache";
         constexpr const char* DEFAULT_CACHE_KEY = "_default";
         constexpr std::size_t KEY_TEXT_SIZE = 9;   // 8 chiffres hexadécimaux et le zéro final

@@ -70,7 +70,7 @@ protected:
         const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
         m_tempDir = fs::temp_directory_path() / ("kikirpa-undo-test-" + std::to_string(stamp));
         fs::create_directories(m_tempDir);
-        qputenv("KIKIRPA_WORK_DIRECTORY", QByteArray::fromStdString(IONs::pathToUtf8(m_tempDir / "work")));
+        qputenv("POLYPTIK_WORK_DIRECTORY", QByteArray::fromStdString(IONs::pathToUtf8(m_tempDir / "work")));
 
         QStringList tilePaths;
         for (int i = 0; i < 4; ++i) {

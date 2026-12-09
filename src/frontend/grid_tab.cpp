@@ -205,7 +205,7 @@ void GridTab::freePyramidCache()
     const std::filesystem::path cacheDirectory = FrontendUtils::projectCacheDirectory();
     const QString shownDirectory = QString::fromStdString(IONs::pathToUtf8(cacheDirectory));
     // Garde de la suppression : seul un sous-dossier direct de <travail>/.cache, nommé par une clé valide et sans
-    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .kikproj, que n'importe qui peut modifier.
+    // lien vers ailleurs, peut être vidé. La clé vient d'un fichier .projetpolyptik, que n'importe qui peut modifier.
     if (!IONs::isProjectCacheDirectory(cacheDirectory)) {
         QMessageBox::warning(this, tr("Libérer l'espace"),
                              tr("%1 n'est pas un dossier de cache de projet : rien n'a été supprimé.")
