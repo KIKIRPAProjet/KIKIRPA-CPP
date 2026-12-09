@@ -82,7 +82,9 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction 
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
     auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
-    parametersAction = pannelMenu->addAction(tr("Panneau latéral"));
+    // « \tTab » affiche le raccourci dans la colonne dédiée du menu sans enregistrer de QShortcut actif
+    // qui intercepterait Tab dans les champs de saisie ou court-circuiterait toggleParametersWithTab().
+    parametersAction = pannelMenu->addAction(tr("Panneau latéral\tTab"));
     parametersAction->setCheckable(true);
     setParametersState(false, false);
     connect(parametersAction, &QAction::toggled,

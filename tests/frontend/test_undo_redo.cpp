@@ -623,11 +623,16 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
     QCheckBox *seamCheck = checks.at(0);
     QCheckBox *alignCheck = checks.at(1);
 
-    seamCheck->setChecked(false);
+    EXPECT_FALSE(canvas()->isSeamVisible());
+    EXPECT_FALSE(seamCheck->isChecked());
+    EXPECT_TRUE(canvas()->isAlignmentErrorVisible());
+    EXPECT_TRUE(alignCheck->isChecked());
+
+    seamCheck->setChecked(true);
     alignCheck->setChecked(false);
     QApplication::processEvents();
 
-    EXPECT_FALSE(canvas()->isSeamVisible());
+    EXPECT_TRUE(canvas()->isSeamVisible());
     EXPECT_FALSE(canvas()->isAlignmentErrorVisible());
 
     triggerUndo();
@@ -635,12 +640,12 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
     EXPECT_TRUE(alignCheck->isChecked());
 
     triggerUndo();
-    EXPECT_TRUE(canvas()->isSeamVisible());
-    EXPECT_TRUE(seamCheck->isChecked());
-
-    triggerRedo();
     EXPECT_FALSE(canvas()->isSeamVisible());
     EXPECT_FALSE(seamCheck->isChecked());
+
+    triggerRedo();
+    EXPECT_TRUE(canvas()->isSeamVisible());
+    EXPECT_TRUE(seamCheck->isChecked());
 }
 
 TEST_F(UndoRedoTestFixture, SchedulingNewCalculationClearsPreviousResultsHistory)

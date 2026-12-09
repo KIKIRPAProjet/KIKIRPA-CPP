@@ -870,6 +870,114 @@ TEST(LogPanelNavigationTest, MinimizeKeepsMessagesAndMenuCanReopenTheJournal) {
     EXPECT_TRUE(text->toPlainText().contains(QStringLiteral("pendant réduction")));
 }
 
+TEST(LogPanelNavigationTest, ReopenButtonInStatusBarMirrorsJournalVisibility) {
+    MainWindow window;
+    auto *mode = window.findChild<QPushButton *>(QStringLiteral("mode0"));
+    ASSERT_NE(mode, nullptr);
+    mode->click();
+
+    auto *journal = window.findChild<LogPanel *>();
+    auto *action = window.findChild<QAction *>(QStringLiteral("toggleLogAction"));
+    auto *minimizeButton = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    auto *openButton = window.findChild<QPushButton *>(QStringLiteral("openLogButton"));
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(action, nullptr);
+    ASSERT_NE(minimizeButton, nullptr);
+    ASSERT_NE(openButton, nullptr);
+
+    // Journal fermé par défaut : le bouton de réouverture est visible.
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(openButton->isHidden());
+
+    // Clic sur le bouton en bas à droite : ouvre le journal, coche le menu, masque le bouton.
+    openButton->click();
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(action->isChecked());
+    EXPECT_TRUE(openButton->isHidden());
+
+    // Réduction via « − » : referme le journal et réaffiche le bouton.
+    minimizeButton->click();
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(action->isChecked());
+    EXPECT_FALSE(openButton->isHidden());
+
+    // Basculement via le menu : garde le bouton synchronisé.
+    action->trigger();
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(openButton->isHidden());
+    action->trigger();
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(openButton->isHidden());
+}
+
+TEST(LogPanelNavigationTest, ReopenButtonDoesNotToggleParametersPanel) {
+    MainWindow window;
+    auto *pages = window.findChild<QStackedWidget *>();
+    auto *toolbars = window.findChild<TopToolbars *>();
+    auto *parameters = window.findChild<QPushButton *>(QStringLiteral("parametersButton"));
+    auto *journal = window.findChild<LogPanel *>();
+    auto *minimizeButton = window.findChild<QToolButton *>(QStringLiteral("minimizeLogButton"));
+    auto *openButton = window.findChild<QPushButton *>(QStringLiteral("openLogButton"));
+    ASSERT_NE(pages, nullptr);
+    ASSERT_NE(toolbars, nullptr);
+    ASSERT_NE(parameters, nullptr);
+    ASSERT_NE(journal, nullptr);
+    ASSERT_NE(minimizeButton, nullptr);
+    ASSERT_NE(openButton, nullptr);
+
+    pages->setCurrentIndex(1);
+    auto *tiles = toolbars->findChild<QPushButton *>(QStringLiteral("mode1"));
+    ASSERT_NE(tiles, nullptr);
+    toolbars->setModeEnabled(1, true);
+    tiles->click();
+    window.show();
+    QApplication::processEvents();
+
+    EXPECT_EQ(openButton->focusPolicy(), Qt::NoFocus);
+    ASSERT_TRUE(parameters->isChecked());
+    ASSERT_TRUE(journal->isHidden());
+    ASSERT_FALSE(openButton->isHidden());
+
+    // Paramètres ouverts + Journal fermé : un seul clic ouvre le Journal sans fermer Paramètres.
+    const QPoint buttonCenter = openButton->rect().center();
+    QMouseEvent press(QEvent::MouseButtonPress, buttonCenter, openButton->mapToGlobal(buttonCenter),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, buttonCenter, openButton->mapToGlobal(buttonCenter),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(openButton, &press);
+    QApplication::sendEvent(openButton, &release);
+    QApplication::processEvents();
+
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(openButton->isHidden());
+    EXPECT_TRUE(parameters->isChecked());
+
+    // Focus dans le Journal puis réduction via « − » : Paramètres reste ouvert.
+    auto *text = journal->findChild<QTextBrowser *>();
+    ASSERT_NE(text, nullptr);
+    text->setFocus();
+    QApplication::processEvents();
+    minimizeButton->click();
+    QApplication::processEvents();
+
+    EXPECT_TRUE(journal->isHidden());
+    EXPECT_FALSE(openButton->isHidden());
+    EXPECT_TRUE(parameters->isChecked());
+
+    // Paramètres fermés + Journal fermé : le clic sur Journal ouvre uniquement le Journal.
+    parameters->click();
+    QApplication::processEvents();
+    ASSERT_FALSE(parameters->isChecked());
+
+    QApplication::sendEvent(openButton, &press);
+    QApplication::sendEvent(openButton, &release);
+    QApplication::processEvents();
+
+    EXPECT_FALSE(journal->isHidden());
+    EXPECT_TRUE(openButton->isHidden());
+    EXPECT_FALSE(parameters->isChecked());
+}
+
 TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     MainWindow window;
     auto *toolbars = window.findChild<TopToolbars *>();
@@ -1398,11 +1506,13 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
 
     auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
+    auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
     auto *global = window.findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
     auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
     auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
     auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
     ASSERT_NE(assembly, nullptr);
+    ASSERT_NE(fused, nullptr);
     ASSERT_NE(global, nullptr);
     ASSERT_NE(individual, nullptr);
     ASSERT_NE(selector, nullptr);
@@ -1410,6 +1520,8 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
 
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
+    ASSERT_TRUE(fused->isChecked());
+    fused->click();   // passe aux calques superposés pour tester leurs contrôles d'opacité/visibilité
     canvas->setFixedSize(768, 400);
     canvas->fitToWindow();
     window.show();
@@ -1491,18 +1603,21 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
         ASSERT_TRUE(button->isEnabled());
         button->click();
     };
-    selectMode("mode4");   // Image finale, calques superposés
-    const QImage withSeams = canvas->grab().toImage();
-    canvas->setSeamVisible(false);
-    const QImage withoutSeams = canvas->grab().toImage();
-    EXPECT_NE(withSeams, withoutSeams);
-
+    selectMode("mode4");   // Image finale, mosaïque fusionnée active par défaut : lignes de couture masquées par défaut
+    EXPECT_FALSE(canvas->isSeamVisible());
     auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
     ASSERT_NE(fused, nullptr);
-    fused->click();
+    EXPECT_TRUE(fused->isChecked());
     const QImage fusedWithoutSeams = canvas->grab().toImage();
     canvas->setSeamVisible(true);   // la case « Lignes de couture » agit aussi sur la mosaïque fusionnée
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
+    canvas->setSeamVisible(false);
+
+    fused->click();   // passe aux calques superposés
+    const QImage withoutSeams = canvas->grab().toImage();
+    canvas->setSeamVisible(true);
+    const QImage withSeams = canvas->grab().toImage();
+    EXPECT_NE(withSeams, withoutSeams);
     canvas->setSeamVisible(false);
     selectMode("mode3");   // Ligne de couture
     const QImage seamViewBeforeCrop = canvas->grab().toImage();

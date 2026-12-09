@@ -24,11 +24,13 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement")};
     for (const QString &name : layerNames) {
         auto *check = new QCheckBox(name);
-        check->setChecked(true);
-        if (name == tr("Lignes de couture"))
+        if (name == tr("Lignes de couture")) {
             m_seamCheck = check;
-        else if (name == tr("Erreur d'alignement"))
+            check->setChecked(m_canvas ? m_canvas->isSeamVisible() : false);
+        } else if (name == tr("Erreur d'alignement")) {
             m_alignmentErrorCheck = check;
+            check->setChecked(m_canvas ? m_canvas->isAlignmentErrorVisible() : true);
+        }
         layersLayout->addWidget(check);
         connect(check, &QCheckBox::toggled, this, [this, name](bool checked) {
             const bool seam = (name == tr("Lignes de couture")) ? checked : m_canvas->isSeamVisible();
@@ -43,6 +45,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     auto *opacityForm = new QFormLayout(imageLayerControls);
     fusedMosaicCheck = new QCheckBox(tr("Afficher la mosaïque fusionnée"), imageLayerControls);
     fusedMosaicCheck->setObjectName(QStringLiteral("fusedMosaicCheck"));
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider = new QSlider(Qt::Horizontal, imageLayerControls);
     globalOpacitySlider->setObjectName(QStringLiteral("globalOpacitySlider"));
     globalOpacitySlider->setRange(0, MAX_OPACITY_PERCENT);
@@ -99,7 +102,7 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
     for (const ImageLayer &layer : layers)
         layerSelector->addItem(layer.name, layer.id);
 
-    fusedMosaicCheck->setChecked(false);
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider->setValue(MAX_OPACITY_PERCENT);
     layerSelector->setCurrentIndex(layers.isEmpty() ? -1 : 0);
     imageLayerControls->setEnabled(!layers.isEmpty());
