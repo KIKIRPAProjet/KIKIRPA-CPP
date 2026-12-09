@@ -264,6 +264,18 @@ void MainWindow::setupProjectGridConnections()
         }
     });
     connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
+        if (pipelineRunner->isRunning()) {
+            // Modification pendant un calcul (ex. points ajoutés à une paire sans correspondance) : le calcul en
+            // cours va produire son TIFF final, on garde donc ses résultats au lieu de les déclarer périmés. Ils
+            // restent à recalculer, la modification n'y étant pas prise en compte.
+            pipelineChoicesChangedDuringRun = true;
+            resultsNeedRecalculation = true;
+            pendingResumeScriptJson.clear();
+            continuingFromValidatedCheckpoint = false;
+            savedLoad.resume = false;
+            refreshManualCorrectionState();
+            return;
+        }
         markPipelineResultsStale();
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
@@ -314,6 +326,7 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
+        pipelineChoicesChangedDuringRun = false;
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -368,10 +381,12 @@ void MainWindow::setupPipelineConnections()
         const auto correctionStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
             return step.technicalName == (choices.manualCorrections.empty() ? "absolute-pos" : "manual-matches");
         });
-        if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
+        // Modifié pendant le calcul : celui-ci n'a pas utilisé les corrections actuelles, il reste à recalculer.
+        if (!pipelineChoicesChangedDuringRun && correctionStep != steps.cend() &&
+            pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1) {
             appliedManualCorrections = choices.manualCorrections;
         }
-        if (hasFinalMosaic)
+        if (hasFinalMosaic && !pipelineChoicesChangedDuringRun)
             resultsNeedRecalculation = false;
         refreshManualCorrectionState();
     });

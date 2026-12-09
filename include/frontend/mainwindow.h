@@ -155,6 +155,8 @@ private:
     bool pipelineResultsStale = false;
     // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
     bool resultsNeedRecalculation = false;
+    // Corrections modifiées pendant un calcul : ses résultats sont gardés mais restent à recalculer.
+    bool pipelineChoicesChangedDuringRun = false;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
