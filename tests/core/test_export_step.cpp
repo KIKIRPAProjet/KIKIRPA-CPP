@@ -17,6 +17,7 @@
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <tiff.h>
 #include <tiffio.h>
 
 #include <algorithm>
@@ -61,6 +62,9 @@ namespace {
     constexpr std::uint8_t ICC_TAG_BYTE_2 = 0x4B;
     constexpr std::uint8_t ICC_TAG_BYTE_3 = 0x31;
     constexpr int MASK_VALID_VALUE = 255;
+    constexpr std::uint16_t RGBA_TEST_RED = 40000;
+    constexpr std::uint16_t RGBA_TEST_GREEN = 20000;
+    constexpr std::uint16_t RGBA_TEST_BLUE = 10000;
     constexpr int INVALID_MASK_X = 10;
     constexpr int INVALID_MASK_Y = 10;
     constexpr int INVALID_MASK_WIDTH = 20;
@@ -191,7 +195,7 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
-    void writeSparseValidityMask(const fs::path& path, const cv::Size& size, cv::Point validPixel) {
+    void writeSparseValidityMask(const cv::Size& size, const fs::path& path, cv::Point validPixel) {
         IONs::TiledTiffWriterClass writer;
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, size, CV_8UC1, errorMessage)) << errorMessage;
@@ -201,7 +205,7 @@ namespace {
                                          std::min(DataNs::BLOCK_SIZE, size.height - top));
                 cv::Mat block(blockRect.size(), CV_8UC1, cv::Scalar(0));
                 if (blockRect.contains(validPixel))
-                    block.at<std::uint8_t>(validPixel.y - top, validPixel.x - left) = 255;
+                    block.at<std::uint8_t>(validPixel.y - top, validPixel.x - left) = MASK_VALID_VALUE;
                 ASSERT_TRUE(writer.writeBlock(blockRect.tl(), block, errorMessage)) << errorMessage;
             }
         }
@@ -311,9 +315,9 @@ TEST(ExportStepTest, PremultipliesRgbaBeforeFilteringPyramidOverviews) {
     ExportFixture fixture(CV_16UC3, canvasSize);
     const DataNs::Mosaic mosaic = fixture.dataStore.get<DataNs::Mosaic>("mosaic");
     cv::Mat source(canvasSize, CV_16UC3, cv::Scalar(0, 0, 0));
-    source.at<cv::Vec<std::uint16_t, 3>>(0, 0) = {40000, 20000, 10000};
+    source.at<cv::Vec<std::uint16_t, 3>>(0, 0) = {RGBA_TEST_RED, RGBA_TEST_GREEN, RGBA_TEST_BLUE};
     writeTiledImage(mosaic.imagePath, source);
-    writeSparseValidityMask(mosaic.maskPath, canvasSize, {0, 0});
+    writeSparseValidityMask(canvasSize, mosaic.maskPath, {0, 0});
     configurePyramidalAlphaPreview(fixture.step, fixture.outputDirectory, true, true, false, "none");
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
@@ -323,9 +327,9 @@ TEST(ExportStepTest, PremultipliesRgbaBeforeFilteringPyramidOverviews) {
                     .readRegion(1, cv::Rect(0, 0, 1, 1), overviewPixel, errorMessage)) << errorMessage;
     ASSERT_EQ(overviewPixel.type(), CV_16UC4);
     const Rgba16 pixel = overviewPixel.at<Rgba16>(0, 0);
-    EXPECT_NEAR(pixel[0], 40000, 1);
-    EXPECT_NEAR(pixel[1], 20000, 1);
-    EXPECT_NEAR(pixel[2], 10000, 1);
+    EXPECT_NEAR(pixel[0], RGBA_TEST_RED, 1);
+    EXPECT_NEAR(pixel[1], RGBA_TEST_GREEN, 1);
+    EXPECT_NEAR(pixel[2], RGBA_TEST_BLUE, 1);
     EXPECT_NEAR(pixel[3], 16384, 1);
 }
 

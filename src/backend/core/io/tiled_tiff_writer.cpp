@@ -35,6 +35,7 @@ namespace IONs {
         constexpr int MAXIMUM_PYRAMID_LEVELS = 32;
         constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
         constexpr double MASK_8_TO_16_BIT_MULTIPLIER = 257.0;
+        constexpr double MAX_16_BIT_CHANNEL_VALUE = 65535.0;
         // Estimation prudente de la taille du fichier, pour choisir BigTIFF avant d'écrire : la compression peut
         // ne rien gagner sur une image bruitée, chaque bloc a ses entrées dans les tables d'offsets, plus une
         // marge pour l'en-tête. Le Deflate avec prédicteur mesure 0,83 sur de vraies tuiles : la marge de 1,5 est
@@ -55,8 +56,8 @@ namespace IONs {
         int blockCountAlong(int length) { return 1 + (length - 1) / DataNs::BLOCK_SIZE; }
 
         // Un TIFF classique est limité à 4 Gio (offsets sur 32 bits).
-        bool shouldUseBigTiff(cv::Size imageSize, std::size_t bytesPerPixel, int levelCount,
-                              TiffCompression compression) {
+        bool shouldUseBigTiff(cv::Size imageSize, int levelCount, TiffCompression compression,
+                              std::size_t bytesPerPixel) {
             const long double compressionRatio = compression == TiffCompression::None
                                                      ? 1.0L
                                                      : WORST_CASE_COMPRESSION_RATIO;
@@ -197,8 +198,8 @@ namespace IONs {
             return false;
         }
 
-        bigTiff = shouldUseBigTiff(imageSize, CV_ELEM_SIZE(imageType), options.pyramidLevelCount,
-                                   options.compression);
+        bigTiff = shouldUseBigTiff(imageSize, options.pyramidLevelCount, options.compression,
+                                   CV_ELEM_SIZE(imageType));
         temporaryPath = makeTemporaryPath(outputPath);
         tiffFile.reset(IONs::openTiff(temporaryPath, bigTiff ? "w8" : "w"));
         if (!tiffFile) {
@@ -566,7 +567,7 @@ namespace IONs {
                     if (!previousReader.readRegion(0, sourceRect, sourceBlock, errorMessage)) return false;
                     if (sourceBlock.channels() == 4) {
                         cv::Mat normalized;
-                        sourceBlock.convertTo(normalized, CV_32FC4, 1.0 / 65535.0);
+                        sourceBlock.convertTo(normalized, CV_32FC4, 1.0 / MAX_16_BIT_CHANNEL_VALUE);
                         std::vector<cv::Mat> channels;
                         cv::split(normalized, channels);
                         for (int channel = 0; channel < 3; ++channel)
@@ -592,7 +593,7 @@ namespace IONs {
                         }
                         cv::merge(channels, reducedBlock);
                         cv::Mat rgba16;
-                        reducedBlock.convertTo(rgba16, CV_16UC4, 65535.0);
+                        reducedBlock.convertTo(rgba16, CV_16UC4, MAX_16_BIT_CHANNEL_VALUE);
                         reducedBlock = std::move(rgba16);
                     } else {
                         cv::resize(sourceBlock, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
