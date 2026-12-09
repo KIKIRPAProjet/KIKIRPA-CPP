@@ -52,6 +52,13 @@ namespace {
     // Identifiants volontairement différents des indices dans `tiles`.
     constexpr int LEFT_TILE_ID = 5;
     constexpr int RIGHT_TILE_ID = 9;
+    constexpr int SEAM_REGRESSION_TILE_SIZE = 200;
+    constexpr int SEAM_REGRESSION_BOUNDARY = SEAM_REGRESSION_TILE_SIZE / 2;
+    constexpr int SEAM_REGRESSION_LUMINANCE_A = 10000;
+    constexpr int SEAM_REGRESSION_LUMINANCE_B = 20000;
+    constexpr int SEAM_REGRESSION_LUMINANCE_C = 30000;
+    constexpr int NORMALIZATION_ROW_WITH_ZERO_WEIGHT = 123;
+    constexpr int NORMALIZATION_ROW_AFTER_ZERO_WEIGHT = 124;
     // Valeurs des pixels d'une tuile : R = 1000 (id + 1), G = 10 y + 2, B = 10 x + 1. Le TIFF pyramidal les garde
     // dans cet ordre, celui qu'il déclare (core/io/pyramid_cache.h), et la mosaïque aussi.
     constexpr int COORDINATE_FACTOR = 10;
@@ -288,55 +295,71 @@ TEST(FusionStepTest, FadesCorrectionAtTheBoundaryOfANarrowOverlap) {
 TEST(FusionStepTest, NormalizesOverlappingSeamsContinuously) {
     const TemporaryDirectoryClass temporaryDirectory;
     StepNs::DataStoreClass dataStore;
-    const cv::Size TILE_SIZE(200, 200);
+    const cv::Size tileSize(SEAM_REGRESSION_TILE_SIZE, SEAM_REGRESSION_TILE_SIZE);
     const fs::path tileDirectory = temporaryDirectory.path / "tiles";
     dataStore.replace("tiles",
                       DataNs::TileList{makeTile(tileDirectory, 0, 0,
-                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(10000))),
+                                                cv::Mat(tileSize, CV_16UC3,
+                                                        cv::Scalar::all(SEAM_REGRESSION_LUMINANCE_A))),
                                        makeTile(tileDirectory, 1, 1,
-                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(20000))),
+                                                cv::Mat(tileSize, CV_16UC3,
+                                                        cv::Scalar::all(SEAM_REGRESSION_LUMINANCE_B))),
                                        makeTile(tileDirectory, 2, 2,
-                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(30000)))});
+                                                cv::Mat(tileSize, CV_16UC3,
+                                                        cv::Scalar::all(SEAM_REGRESSION_LUMINANCE_C)))});
     dataStore.replace("positions", std::vector<DataNs::TilePositionData>{
                                        {0, {0, 0}, 0.0}, {1, {0, 0}, 0.0}, {2, {0, 0}, 0.0}});
     dataStore.replace("territories", std::vector<DataNs::TileTerritory>{
-                                         makeRectangleTerritory(0, {0, 0, 100, 200}),
-                                         makeRectangleTerritory(1, {100, 0, 100, 100}),
-                                         makeRectangleTerritory(2, {100, 100, 100, 100})});
+                                         makeRectangleTerritory(0, {0, 0, SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_TILE_SIZE}),
+                                         makeRectangleTerritory(1, {SEAM_REGRESSION_BOUNDARY, 0,
+                                                                     SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_BOUNDARY}),
+                                         makeRectangleTerritory(2, {SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_BOUNDARY})});
 
     StepsNs::FusionStepClass step = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
     const MosaicImages images = readMosaic(dataStore.get<DataNs::Mosaic>("mosaic"));
 
-    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(123, 99), cv::Vec3w(20000, 20000, 20000));
-    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(124, 99), cv::Vec3w(20000, 20000, 20000));
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(NORMALIZATION_ROW_WITH_ZERO_WEIGHT, SEAM_REGRESSION_BOUNDARY - 1),
+              cv::Vec3w(SEAM_REGRESSION_LUMINANCE_B, SEAM_REGRESSION_LUMINANCE_B,
+                        SEAM_REGRESSION_LUMINANCE_B));
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(NORMALIZATION_ROW_AFTER_ZERO_WEIGHT, SEAM_REGRESSION_BOUNDARY - 1),
+              cv::Vec3w(SEAM_REGRESSION_LUMINANCE_B, SEAM_REGRESSION_LUMINANCE_B,
+                        SEAM_REGRESSION_LUMINANCE_B));
 }
 
 TEST(FusionStepTest, LeavesUncoveredPixelsUnchangedDuringSeamBlending) {
     const TemporaryDirectoryClass temporaryDirectory;
     StepNs::DataStoreClass dataStore;
-    const cv::Size TILE_SIZE(200, 200);
+    const cv::Size tileSize(SEAM_REGRESSION_TILE_SIZE, SEAM_REGRESSION_TILE_SIZE);
     const fs::path tileDirectory = temporaryDirectory.path / "tiles";
     dataStore.replace("tiles",
                       DataNs::TileList{makeTile(tileDirectory, 0, 0,
-                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(10000))),
+                                                cv::Mat(tileSize, CV_16UC3,
+                                                        cv::Scalar::all(SEAM_REGRESSION_LUMINANCE_A))),
                                        makeTile(tileDirectory, 1, 1,
-                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(20000)))});
+                                                cv::Mat(tileSize, CV_16UC3,
+                                                        cv::Scalar::all(SEAM_REGRESSION_LUMINANCE_B)))});
     dataStore.replace("positions",
                       std::vector<DataNs::TilePositionData>{{0, {0, 0}, 0.0}, {1, {0, 0}, 0.0}});
     dataStore.replace("territories", std::vector<DataNs::TileTerritory>{
-                                         makeRectangleTerritory(0, {0, 0, 100, 200}),
-                                         makeRectangleTerritory(1, {100, 0, 100, 100})});
+                                         makeRectangleTerritory(0, {0, 0, SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_TILE_SIZE}),
+                                         makeRectangleTerritory(1, {SEAM_REGRESSION_BOUNDARY, 0,
+                                                                     SEAM_REGRESSION_BOUNDARY,
+                                                                     SEAM_REGRESSION_BOUNDARY})});
 
     StepsNs::FusionStepClass step = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
     const MosaicImages images = readMosaic(dataStore.get<DataNs::Mosaic>("mosaic"));
 
-    constexpr int UNCOVERED_X = 100;
-    constexpr int UNCOVERED_Y = 100;
-    EXPECT_EQ(images.mask.at<std::uint8_t>(UNCOVERED_Y, UNCOVERED_X), 0);
-    EXPECT_EQ(images.provenance.at<std::uint16_t>(UNCOVERED_Y, UNCOVERED_X), 0);
-    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(UNCOVERED_Y, UNCOVERED_X), cv::Vec3w(0, 0, 0));
+    EXPECT_EQ(images.mask.at<std::uint8_t>(SEAM_REGRESSION_BOUNDARY, SEAM_REGRESSION_BOUNDARY), 0);
+    EXPECT_EQ(images.provenance.at<std::uint16_t>(SEAM_REGRESSION_BOUNDARY, SEAM_REGRESSION_BOUNDARY), 0);
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(SEAM_REGRESSION_BOUNDARY, SEAM_REGRESSION_BOUNDARY), cv::Vec3w(0, 0, 0));
 }
 
 // absolute-pos peut donner des positions négatives : une translation commune ne change pas la mosaïque.
