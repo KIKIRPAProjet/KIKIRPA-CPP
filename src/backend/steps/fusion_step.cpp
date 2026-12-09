@@ -75,9 +75,11 @@ namespace StepsNs {
         struct SeamPairBuffers {
             int tileIdA = 0;
             int tileIdB = 0;
+            cv::Rect overlap;
             cv::Rect area;
             cv::Point localOrigin;
             cv::Mat labels;
+            cv::Mat validityMask;
             cv::Mat distanceA;
             cv::Mat distanceB;
             cv::Mat lowFrequencyA;
@@ -86,7 +88,7 @@ namespace StepsNs {
 
         struct SeamBlendAccumulator {
             cv::Mat correctionSum;
-            cv::Mat contributionCount;
+            cv::Mat normalizationWeightSum;
         };
 
         struct SeamMaskPair {
@@ -321,7 +323,8 @@ namespace StepsNs {
 
         bool prepareSeamPair(const DataNs::CompositeBlock& block, const PlacedTile& tileA, const PlacedTile& tileB,
                             SeamPairBuffers& pair) {
-            pair.area = block.blockRect & tileA.mosaicRect & tileB.mosaicRect;
+            pair.overlap = tileA.mosaicRect & tileB.mosaicRect;
+            pair.area = block.blockRect & pair.overlap;
             if (pair.area.empty()) return false;
 
             pair.tileIdA = tileA.tileId;
@@ -329,10 +332,13 @@ namespace StepsNs {
             const cv::Rect localArea(pair.area.tl() - block.blockRect.tl(), pair.area.size());
             pair.localOrigin = localArea.tl();
             pair.labels = block.provenance(localArea);
+            pair.validityMask = block.mask(localArea);
             cv::Mat maskA;
             cv::Mat maskB;
             cv::compare(pair.labels, cv::Scalar(tileA.tileId), maskA, cv::CMP_EQ);
             cv::compare(pair.labels, cv::Scalar(tileB.tileId), maskB, cv::CMP_EQ);
+            cv::bitwise_and(maskA, pair.validityMask, maskA);
+            cv::bitwise_and(maskB, pair.validityMask, maskB);
             if (!computeSeamDistance({maskA, maskB}, pair.distanceA) ||
                 !computeSeamDistance({maskB, maskA}, pair.distanceB))
                 return false;
@@ -342,29 +348,44 @@ namespace StepsNs {
             return true;
         }
 
+        float availableOverlapWeight(const SeamPairBuffers& pair, cv::Point localPosition) {
+            const int x = pair.area.x + localPosition.x;
+            const int y = pair.area.y + localPosition.y;
+            const int distanceToBoundary =
+                std::min({x - pair.overlap.x, pair.overlap.x + pair.overlap.width - 1 - x, y - pair.overlap.y,
+                          pair.overlap.y + pair.overlap.height - 1 - y});
+            return std::min(1.0F, static_cast<float>(distanceToBoundary) / static_cast<float>(SEAM_BLEND_RADIUS));
+        }
+
         void accumulateSeamRow(const SeamPairBuffers& pair, int row, SeamBlendAccumulator& accumulator) {
             const auto* labels = pair.labels.ptr<std::uint16_t>(row);
+            const auto* validityMask = pair.validityMask.ptr<std::uint8_t>(row);
             const auto* distanceA = pair.distanceA.ptr<float>(row);
             const auto* distanceB = pair.distanceB.ptr<float>(row);
             const auto* lowFrequencyA = pair.lowFrequencyA.ptr<float>(row);
             const auto* lowFrequencyB = pair.lowFrequencyB.ptr<float>(row);
             auto* correctionSum = accumulator.correctionSum.ptr<float>(pair.localOrigin.y + row);
-            auto* contributionCount = accumulator.contributionCount.ptr<int>(pair.localOrigin.y + row);
+            auto* normalizationWeightSum =
+                accumulator.normalizationWeightSum.ptr<float>(pair.localOrigin.y + row);
             for (int column = 0; column < pair.area.width; ++column) {
-                float correction = 0.0F;
+                if (validityMask[column] == 0) continue;
+                float seamWeight = 0.0F;
+                float luminanceDifference = 0.0F;
                 if (labels[column] == pair.tileIdA && distanceA[column] <= SEAM_BLEND_RADIUS) {
-                    const float weightB =
+                    seamWeight =
                         SEAM_BLEND_HALF * (1.0F - distanceA[column] / static_cast<float>(SEAM_BLEND_RADIUS));
-                    correction = weightB * (lowFrequencyB[column] - lowFrequencyA[column]);
+                    luminanceDifference = lowFrequencyB[column] - lowFrequencyA[column];
                 } else if (labels[column] == pair.tileIdB && distanceB[column] <= SEAM_BLEND_RADIUS) {
-                    const float weightA =
+                    seamWeight =
                         SEAM_BLEND_HALF * (1.0F - distanceB[column] / static_cast<float>(SEAM_BLEND_RADIUS));
-                    correction = weightA * (lowFrequencyA[column] - lowFrequencyB[column]);
+                    luminanceDifference = lowFrequencyA[column] - lowFrequencyB[column];
                 } else {
                     continue;
                 }
-                correctionSum[pair.localOrigin.x + column] += correction;
-                ++contributionCount[pair.localOrigin.x + column];
+                const float normalizationWeight = seamWeight * availableOverlapWeight(pair, {column, row});
+                if (normalizationWeight <= 0.0F) continue;
+                correctionSum[pair.localOrigin.x + column] += normalizationWeight * luminanceDifference;
+                normalizationWeightSum[pair.localOrigin.x + column] += normalizationWeight;
             }
         }
 
@@ -376,10 +397,11 @@ namespace StepsNs {
             for (int row = 0; row < block.blockRect.height; ++row) {
                 auto* pixels = block.imageRgb.ptr<cv::Vec<std::uint16_t, 3>>(row);
                 const auto* correctionSum = accumulator.correctionSum.ptr<float>(row);
-                const auto* contributionCount = accumulator.contributionCount.ptr<int>(row);
+                const auto* normalizationWeightSum = accumulator.normalizationWeightSum.ptr<float>(row);
                 for (int column = 0; column < block.blockRect.width; ++column) {
-                    if (contributionCount[column] == 0) continue;
-                    const float correction = correctionSum[column] / contributionCount[column];
+                    if (normalizationWeightSum[column] == 0.0F) continue;
+                    const float normalizationWeight = std::max(normalizationWeightSum[column], 1.0F);
+                    const float correction = correctionSum[column] / normalizationWeight;
                     for (int channel = 0; channel < CHANNEL_COUNT_COLOR; ++channel)
                         pixels[column][channel] =
                             cv::saturate_cast<std::uint16_t>(static_cast<float>(pixels[column][channel]) + correction);
@@ -390,7 +412,7 @@ namespace StepsNs {
         void blendSeamLuminance(DataNs::CompositeBlock& block, const FusionContext& context) {
             SeamBlendAccumulator accumulator{
                 cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
-                cv::Mat::zeros(block.blockRect.size(), CV_32SC1),
+                cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
             };
             for (std::size_t indexA = 0; indexA < context.tiles.size(); ++indexA)
                 for (std::size_t indexB = indexA + 1; indexB < context.tiles.size(); ++indexB) {

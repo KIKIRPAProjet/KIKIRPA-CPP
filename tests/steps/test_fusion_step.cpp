@@ -256,6 +256,89 @@ TEST(FusionStepTest, BlendsLowFrequencyLuminanceAndKeepsFineDetailsFromEachTerri
     EXPECT_EQ(images.provenance.at<std::uint16_t>(DETAIL_ROW, LARGE_SEAM_X), RIGHT_TILE_ID);
 }
 
+TEST(FusionStepTest, FadesCorrectionAtTheBoundaryOfANarrowOverlap) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    StepNs::DataStoreClass dataStore;
+    fillTwoTileStore(dataStore, temporaryDirectory.path / "tiles", smallScene());
+
+    constexpr int LEFT_LUMINANCE = 10000;
+    constexpr int RIGHT_LUMINANCE = 20000;
+    const fs::path flatTileDirectory = temporaryDirectory.path / "flat_tiles";
+    dataStore.replace("tiles",
+                      DataNs::TileList{makeTile(flatTileDirectory, LEFT_TILE_ID, 0,
+                                                cv::Mat(SMALL_TILE_HEIGHT, SMALL_TILE_WIDTH, CV_16UC3,
+                                                        cv::Scalar::all(LEFT_LUMINANCE))),
+                                       makeTile(flatTileDirectory, RIGHT_TILE_ID, 1,
+                                                cv::Mat(SMALL_TILE_HEIGHT, SMALL_TILE_WIDTH, CV_16UC3,
+                                                        cv::Scalar::all(RIGHT_LUMINANCE)))});
+
+    StepsNs::FusionStepClass step = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const MosaicImages images = readMosaic(dataStore.get<DataNs::Mosaic>("mosaic"));
+
+    constexpr int ROW = SMALL_TILE_HEIGHT / 2;
+    for (int channel = 0; channel < 3; ++channel) {
+        EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(ROW, SMALL_TILE_SHIFT - 1)[channel], LEFT_LUMINANCE);
+        EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(ROW, SMALL_TILE_SHIFT)[channel], LEFT_LUMINANCE);
+        EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(ROW, SMALL_TILE_WIDTH - 1)[channel], RIGHT_LUMINANCE);
+        EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(ROW, SMALL_TILE_WIDTH)[channel], RIGHT_LUMINANCE);
+    }
+}
+
+TEST(FusionStepTest, NormalizesOverlappingSeamsContinuously) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    StepNs::DataStoreClass dataStore;
+    const cv::Size TILE_SIZE(200, 200);
+    const fs::path tileDirectory = temporaryDirectory.path / "tiles";
+    dataStore.replace("tiles",
+                      DataNs::TileList{makeTile(tileDirectory, 0, 0,
+                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(10000))),
+                                       makeTile(tileDirectory, 1, 1,
+                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(20000))),
+                                       makeTile(tileDirectory, 2, 2,
+                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(30000)))});
+    dataStore.replace("positions", std::vector<DataNs::TilePositionData>{
+                                       {0, {0, 0}, 0.0}, {1, {0, 0}, 0.0}, {2, {0, 0}, 0.0}});
+    dataStore.replace("territories", std::vector<DataNs::TileTerritory>{
+                                         makeRectangleTerritory(0, {0, 0, 100, 200}),
+                                         makeRectangleTerritory(1, {100, 0, 100, 100}),
+                                         makeRectangleTerritory(2, {100, 100, 100, 100})});
+
+    StepsNs::FusionStepClass step = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const MosaicImages images = readMosaic(dataStore.get<DataNs::Mosaic>("mosaic"));
+
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(123, 99), cv::Vec3w(20000, 20000, 20000));
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(124, 99), cv::Vec3w(20000, 20000, 20000));
+}
+
+TEST(FusionStepTest, LeavesUncoveredPixelsUnchangedDuringSeamBlending) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    StepNs::DataStoreClass dataStore;
+    const cv::Size TILE_SIZE(200, 200);
+    const fs::path tileDirectory = temporaryDirectory.path / "tiles";
+    dataStore.replace("tiles",
+                      DataNs::TileList{makeTile(tileDirectory, 0, 0,
+                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(10000))),
+                                       makeTile(tileDirectory, 1, 1,
+                                                cv::Mat(TILE_SIZE, CV_16UC3, cv::Scalar::all(20000)))});
+    dataStore.replace("positions",
+                      std::vector<DataNs::TilePositionData>{{0, {0, 0}, 0.0}, {1, {0, 0}, 0.0}});
+    dataStore.replace("territories", std::vector<DataNs::TileTerritory>{
+                                         makeRectangleTerritory(0, {0, 0, 100, 200}),
+                                         makeRectangleTerritory(1, {100, 0, 100, 100})});
+
+    StepsNs::FusionStepClass step = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const MosaicImages images = readMosaic(dataStore.get<DataNs::Mosaic>("mosaic"));
+
+    constexpr int UNCOVERED_X = 100;
+    constexpr int UNCOVERED_Y = 100;
+    EXPECT_EQ(images.mask.at<std::uint8_t>(UNCOVERED_Y, UNCOVERED_X), 0);
+    EXPECT_EQ(images.provenance.at<std::uint16_t>(UNCOVERED_Y, UNCOVERED_X), 0);
+    EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(UNCOVERED_Y, UNCOVERED_X), cv::Vec3w(0, 0, 0));
+}
+
 // absolute-pos peut donner des positions négatives : une translation commune ne change pas la mosaïque.
 TEST(FusionStepTest, NegativePositionsGiveTheSameMosaic) {
     const TemporaryDirectoryClass temporaryDirectory;
