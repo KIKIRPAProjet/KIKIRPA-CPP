@@ -467,6 +467,24 @@ TEST(ExportStepTest, ExportsCroppedRegionToEightBitTiff) {
     EXPECT_EQ(cv::norm(exportedImage, expectedExport, cv::NORM_INF), 0.0);
 }
 
+TEST(ExportStepTest, RejectsEightBitTiffExportOverTheSource) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "source.tif";
+    const cv::Mat sourceImage = makeReferenceImage(CV_16UC3);
+    writeTiledImage(sourceTiff, sourceImage, makeTestIccProfile());
+
+    const fs::path aliasedOutput = temporaryDirectory.path / "." / "source.tif";
+    std::string errorMessage;
+    EXPECT_FALSE(StepsNs::exportTiffRegionToEightBitTiff(sourceTiff, {}, aliasedOutput, errorMessage));
+    EXPECT_EQ(errorMessage, "output TIFF must not be the source TIFF");
+
+    cv::Mat sourceAfterExport;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(sourceTiff)
+                    .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), sourceAfterExport, errorMessage))
+        << errorMessage;
+    EXPECT_EQ(cv::norm(sourceAfterExport, sourceImage, cv::NORM_INF), 0.0);
+}
+
 TEST(ExportStepTest, KeepsTheMosaicCacheWhenExportingJpeg) {
     ExportFixture fixture(CV_16UC3);
     configureJpegCacheRemoval(fixture.step, fixture.outputDirectory, "mosaic.jpg", true);

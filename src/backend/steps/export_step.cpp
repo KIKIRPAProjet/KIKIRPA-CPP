@@ -596,6 +596,29 @@ namespace StepsNs {
                                         std::string& errorMessage) {
         errorMessage.clear();
         try {
+            std::error_code resolvedError;
+            const fs::path resolvedTiffPath = fs::weakly_canonical(tiffPath, resolvedError);
+            if (!resolvedError) {
+                resolvedError.clear();
+                const fs::path resolvedOutputPath = fs::weakly_canonical(outputPath, resolvedError);
+                if (!resolvedError && resolvedTiffPath == resolvedOutputPath) {
+                    errorMessage = "output TIFF must not be the source TIFF";
+                    return false;
+                }
+            }
+
+            resolvedError.clear();
+            if (fs::exists(tiffPath, resolvedError) && !resolvedError) {
+                resolvedError.clear();
+                if (fs::exists(outputPath, resolvedError) && !resolvedError) {
+                    resolvedError.clear();
+                    if (fs::equivalent(tiffPath, outputPath, resolvedError) && !resolvedError) {
+                        errorMessage = "output TIFF must not be the source TIFF";
+                        return false;
+                    }
+                }
+            }
+
             const IONs::PyramidalTiffReaderClass reader(tiffPath);
             int imageWidth = 0;
             int imageHeight = 0;
