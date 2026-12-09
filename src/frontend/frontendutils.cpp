@@ -186,6 +186,25 @@ void applySpinBoxTextMargins(QAbstractSpinBox *spinBox)
         edit->setTextMargins(kSpinBoxLeftTextMarginPx, 0, kSpinBoxRightTextMarginPx, 0);
 }
 
+int boundedPanelWidth(int contentWidth, int minimumWidth, int maximumWidth)
+{
+    // Le plancher est appliqué en dernier : si la police rend le minimum plus large que le plafond, c'est le
+    // minimum qui gagne, sinon le panneau deviendrait illisible sur un écran à forte mise à l'échelle.
+    return qMax(minimumWidth, qMin(contentWidth, maximumWidth));
+}
+
+QString elideMiddle(const QString &text, int maximumCharacters)
+{
+    const QString ellipsis = QStringLiteral("…");
+    if (maximumCharacters <= ellipsis.size() || text.size() <= maximumCharacters)
+        return text;
+    const int keptCharacters = maximumCharacters - ellipsis.size();
+    // Le début porte le caractère en trop d'une longueur impaire : il situe le fichier, la fin le distingue.
+    const int headCharacters = (keptCharacters + 1) / 2;
+    const int tailCharacters = keptCharacters - headCharacters;
+    return text.left(headCharacters) + ellipsis + text.right(tailCharacters);
+}
+
 QLabel *logoLabel(int sideInPixels, QWidget *parent, const QString &resourcePath)
 {
     auto *label = new QLabel(parent);

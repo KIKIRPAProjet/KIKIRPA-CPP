@@ -72,7 +72,10 @@ protected:
 private:
     void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
     void createWorkspace();
+    // Plafond du panneau droit : dépend de la largeur disponible, donc recalculé à chaque redimensionnement.
     void updateRightPanelMaxWidth();
+    // Plancher et plafond : le plancher relit le contenu des onglets, à n'appeler que lorsqu'il a changé.
+    void refreshRightPanelWidthBounds();
 
     MainWindow *m_mainWindow = nullptr;
     ProjectGrid *m_projectGrid = nullptr;

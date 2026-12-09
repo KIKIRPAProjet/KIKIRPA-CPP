@@ -258,6 +258,9 @@ void MainWindow::applyStyleSheet()
         "QLabel[muted=\"true\"] { color:#999; }"
         // Transparence : évite que les labels, cases et curseurs peignent un fond #303030 par-dessus les QGroupBox.
         "QLabel,QCheckBox,QSlider,QWidget[transparent=\"true\"] { background:transparent; }"
+        // QTipLabel, la bulle d'aide de Qt, dérive de QLabel : sans cette règle, la transparence ci-dessus
+        // efface le fond que QStyle peignait (PE_PanelTipLabel) et laisse le texte sur du vide.
+        "QToolTip { background:#242424; color:#dedede; border:1px solid #4a4a4a; padding:4px; }"
         // Cartes de section creusées (#272727) avec marge haute explicite pour éviter que le titre soit rogné sous macOS.
         "QGroupBox { background:#272727; border:1px solid #3f3f3f; border-radius:6px;"
         " margin-top:16px; padding:14px 10px 10px 10px; }"

@@ -137,6 +137,13 @@ void installAutoHideScrollBars(QWidget *container);
 // Ajoute une marge interne horizontale au QLineEdit d'un QSpinBox / QDoubleSpinBox : QStyleSheetStyle ignore
 // `padding-left` sur SC_SpinBoxEditField dès que ::up-button / ::down-button sont stylés.
 void applySpinBoxTextMargins(QAbstractSpinBox *spinBox);
+// Largeur d'un panneau ramenée entre un plancher lisible et un plafond. Le plancher l'emporte : sur une très
+// grande police, mieux vaut un panneau trop large qu'un panneau illisible.
+int boundedPanelWidth(int contentWidth, int minimumWidth, int maximumWidth);
+// Raccourcit le milieu d'un texte trop long en gardant son début et sa fin. Un nom de fichier n'a pas d'espaces :
+// un QLabel en retour à la ligne lui réserve toute sa largeur, ce qui élargit le panneau qui le contient.
+// Rendu tel quel si maximumCharacters ne laisse pas la place aux points de suspension.
+QString elideMiddle(const QString &text, int maximumCharacters);
 // Logo du projet dans un carré de sideInPixels pixels logiques, net sur écran haute densité.
 // resourcePath : ":/logo/logo.png" (avec fond, en-têtes) ou ":/logo/logo_home.png" (gris sans fond, accueil).
 // Sans la ressource (cible qui n'embarque pas resources.qrc, comme les tests), le label est vide et caché.

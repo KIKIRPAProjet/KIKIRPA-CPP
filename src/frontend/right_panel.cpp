@@ -11,6 +11,7 @@
 #include <QFrame>
 #include <QFontMetrics>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 
 namespace {
@@ -106,20 +107,36 @@ void RightPanel::updateMinimumWidthFromContent()
     const int readableWidth =
         fontMetrics().horizontalAdvance(
             QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
-    int requiredWidth = qMax(kMinimumPanelWidth, readableWidth);
+    const int floorWidth = qMax(kMinimumPanelWidth, readableWidth);
+    int contentWidth = floorWidth;
 
     // Réserve la largeur d'une éventuelle barre de défilement verticale et des bordures du QTabWidget.
-    const int scrollMargin = style()->pixelMetric(QStyle::PM_ScrollBarExtent) + TAB_FRAME_MARGIN_PX;
+    // La largeur vient du QSS (sizeHint) et non de PM_ScrollBarExtent, plus large que la barre réellement peinte.
+    const int scrollMargin = verticalScrollBarWidth() + TAB_FRAME_MARGIN_PX;
     for (QWidget *page : {m_gridTab ? m_gridTab->widget() : nullptr,
                           static_cast<QWidget *>(m_assemblyTab),
                           static_cast<QWidget *>(m_alignmentTab),
                           static_cast<QWidget *>(m_masksTab)}) {
         if (page) {
-            requiredWidth = qMax(requiredWidth, page->minimumSizeHint().width() + scrollMargin);
+            contentWidth = qMax(contentWidth, page->minimumSizeHint().width() + scrollMargin);
         }
     }
 
+    // Borné : sans cela, un libellé insécable (un nom de fichier n'a pas d'espaces, donc un QLabel en retour à
+    // la ligne lui réserve toute sa largeur) imposait une largeur minimale quelconque, et le plafond de
+    // WorkspaceUI, qui ne descend jamais sous ce minimum, sautait avec lui.
+    const int requiredWidth = FrontendUtils::boundedPanelWidth(contentWidth, floorWidth, kMaximumPanelWidthPx);
     if (minimumWidth() != requiredWidth) {
         setMinimumWidth(requiredWidth);
     }
+}
+
+int RightPanel::verticalScrollBarWidth() const
+{
+    if (m_gridTab && m_gridTab->verticalScrollBar()) {
+        const int hintWidth = m_gridTab->verticalScrollBar()->sizeHint().width();
+        if (hintWidth > 0)
+            return hintWidth;
+    }
+    return style()->pixelMetric(QStyle::PM_ScrollBarExtent);
 }
