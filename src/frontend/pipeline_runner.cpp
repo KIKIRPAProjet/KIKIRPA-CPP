@@ -104,9 +104,11 @@ void PipelineRunnerClass::setupStateConnections() {
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
     connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
     // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
-    connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name) {
+    connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name, bool restartPending) {
         running = false;
         paused = true;
+        if (!restartPending)
+            startFromStepName.clear();
         emit pausedStateChanged(true);
         emit statusChanged(tr("Pipeline en pause après l'étape %1 (%2).").arg(atStep).arg(name));
         cleanUpThread();
@@ -236,10 +238,9 @@ void PipelineRunnerClass::pauseRun() {
 }
 
 void PipelineRunnerClass::resumeRun() {
-    // Relance le pipeline : les checkpoints existants permettent d'éviter le recalcul des étapes déjà faites.
     if (!paused) return;
-    startFromStepName.clear();
-    startRun(firstStepNumber, true);
+    // Une relance en pause avant le nettoyage reprend avec son script et son étape de départ d'origine.
+    startRun(firstStepNumber, startFromStepName.isEmpty());
 }
 
 void PipelineRunnerClass::cancelRun() {

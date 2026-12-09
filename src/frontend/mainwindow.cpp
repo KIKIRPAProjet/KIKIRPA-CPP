@@ -1982,6 +1982,10 @@ void MainWindow::requestPausedRunContinuation()
             tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de reprendre le calcul."));
         return;
     }
+    if (!pipelineRunner->getStartFromStepName().isEmpty()) {
+        pipelineRunner->resumeRun();
+        return;
+    }
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(1);
@@ -2084,7 +2088,7 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
+    const QString startStep = (firstStep >= 1 && firstStep <= static_cast<int>(steps.size()))
         ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
         : QString();
 

@@ -457,11 +457,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
     // Si une pause a été demandée, le pipeline s'arrête proprement avec le statut Paused.
     if (pipeline->getRunState().status == PipelineNs::RunStatus::Paused) {
-        const auto& completed = pipeline->getRunState().completedSteps;
+        const auto& runState = pipeline->getRunState();
+        const auto& completed = runState.completedSteps;
         const int count = static_cast<int>(completed.size());
         const QString name = count > 0 ? QString::fromStdString(completed.back()) : QString();
         emit resultsReady(collectResults(QSize()));   // les paires déjà mesurées restent consultables pendant la pause
-        emit pipelinePaused(count, name);
+        emit pipelinePaused(count, name, !runState.startFromStep.empty());
         return;
     }
 

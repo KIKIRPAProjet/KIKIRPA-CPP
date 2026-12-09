@@ -1125,6 +1125,48 @@ TEST_F(PipelineWorkerTestClass, PauseRequestedBeforeStartupIsHonored)
     EXPECT_EQ(pausedAtStep, 0);
 }
 
+TEST_F(PipelineWorkerTestClass, StartupPausePreservesTheConfirmedRestart)
+{
+    Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass initial;
+    bool initialSuccess = false;
+    QObject::connect(&initial, &PipelineWorkerClass::pipelineFinished,
+                     [&](bool success, const QString &, const QImage &) { initialSuccess = success; });
+    initial.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+    ASSERT_TRUE(initialSuccess);
+
+    const QString restartStep = QStringLiteral("phase-correlation");
+    script["run"]["completedSteps"] = Json::array({"import"});
+    PipelineRunnerClass runner;
+    runner.setScriptJson(QString::fromStdString(script.dump()));
+    runner.setStartFromStepName(restartStep);
+
+    QEventLoop pauseLoop;
+    QObject::connect(&runner, &PipelineRunnerClass::pausedStateChanged, &pauseLoop, &QEventLoop::quit);
+    const auto pauseAtStartup = QObject::connect(&runner, &PipelineRunnerClass::runScheduled,
+                                                 &runner, &PipelineRunnerClass::pauseRun);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &pauseLoop, &QEventLoop::quit);
+    runner.startRun(2);
+    pauseLoop.exec();
+    QObject::disconnect(pauseAtStartup);
+    ASSERT_TRUE(runner.isPaused());
+    EXPECT_EQ(runner.getStartFromStepName(), restartStep);
+
+    QStringList logs;
+    bool resumedSuccess = false;
+    QEventLoop resumeLoop;
+    QObject::connect(&runner, &PipelineRunnerClass::logMessage, &resumeLoop,
+                     [&](const QString &message) { logs.append(message); });
+    QObject::connect(&runner, &PipelineRunnerClass::runSucceeded, &resumeLoop, [&]() { resumedSuccess = true; });
+    QObject::connect(&runner, &PipelineRunnerClass::runFinished, &resumeLoop, &QEventLoop::quit);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &resumeLoop, &QEventLoop::quit);
+    runner.resumeRun();
+    resumeLoop.exec();
+
+    EXPECT_TRUE(resumedSuccess);
+    EXPECT_TRUE(logs.join(QLatin1Char('\n')).contains(QStringLiteral("Step 2/%1 OK").arg(TOTAL_PIPELINE_STEPS)));
+}
+
 // 2. Pause après la 1ère étape, puis reprise jusqu'à l'achèvement complet
 TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
