@@ -592,7 +592,6 @@ protected:
         timer.start();
         while (cachedImageCount(canvas) < expected && timer.elapsed() < 10000) {
             canvas.grab();
-            QThread::msleep(10);
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         }
         return cachedImageCount(canvas) >= expected;
