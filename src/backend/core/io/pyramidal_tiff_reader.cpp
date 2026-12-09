@@ -229,10 +229,15 @@ namespace IONs {
             return true;
         }
 
+        // Le décodage de la pleine résolution doit garder le nombre de canaux annoncé par l'en-tête.
+        //  - Orientations 1 à 4 : OpenCV (pyramid_cache.cpp) convertit MINISWHITE et YCbCr sans changer ce
+        //    nombre. Une palette ou du CMJN deviendraient du RGB à 3 canaux : ils sont refusés.
+        //  - Orientations 5 à 8 : libtiff lit les échantillons sans conversion : seuls MINISBLACK et RGB conviennent.
         bool validateImportPhotometric(
             TIFF* tiffFile,
             int imageType,
-            std::string& errorMessage) {
+            std::string& errorMessage,
+            bool decodedByLibtiff) {
             std::uint16_t photometric = 0;
             if (!TIFFGetField(tiffFile, TIFFTAG_PHOTOMETRIC, &photometric)) {
                 errorMessage = "missing TIFF photometric interpretation";
@@ -240,17 +245,19 @@ namespace IONs {
             }
 
             const int channels = CV_MAT_CN(imageType);
+            const bool gray = photometric == PHOTOMETRIC_MINISBLACK ||
+                (!decodedByLibtiff && photometric == PHOTOMETRIC_MINISWHITE);
+            const bool color = photometric == PHOTOMETRIC_RGB ||
+                (!decodedByLibtiff && photometric == PHOTOMETRIC_YCBCR);
             const bool supported =
-                (channels == CHANNEL_COUNT_GRAY &&
-                    photometric == PHOTOMETRIC_MINISBLACK) ||
-                ((channels == CHANNEL_COUNT_RGB ||
-                    channels == CHANNEL_COUNT_RGBA) &&
-                    photometric == PHOTOMETRIC_RGB);
+                (channels == CHANNEL_COUNT_GRAY && gray) ||
+                ((channels == CHANNEL_COUNT_RGB || channels == CHANNEL_COUNT_RGBA) && color);
 
             if (!supported)
                 errorMessage = "unsupported TIFF photometric interpretation";
             return supported;
         }
+
 
         bool applyImportOrientation(
             TIFF* tiffFile,
@@ -839,9 +846,8 @@ namespace IONs {
 
         ImageMetadata metadata;
         if (!getImageMetadata(file.get(), metadata, errorMessage) ||
-            (decodedByLibtiff && !validateImportPhotometric(file.get(), metadata.type, errorMessage)))
+            !validateImportPhotometric(file.get(), metadata.type, errorMessage, decodedByLibtiff))
             return false;
-
         TileHeader decodedHeader{
             metadata.width, metadata.height, metadata.type
         };

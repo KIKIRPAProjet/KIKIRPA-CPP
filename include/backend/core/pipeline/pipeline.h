@@ -69,6 +69,9 @@ namespace PipelineNs {
             // État et consignes du run (voir RunState).
             void setRunState(const RunState& newRunState) { runState = newRunState; }
             const RunState& getRunState() const { return runState; }
+            // Index du step en échec lors du dernier run() ; NO_FAILED_STEP si aucun step n'a échoué.
+            static constexpr std::size_t NO_FAILED_STEP = static_cast<std::size_t>(-1);
+            std::size_t getFailedStepIndex() const { return failedStepIndex; }
             // Fichier où le script complet (exportScript) est réécrit après chaque step ; vide : pas d'écriture.
             void setScriptPath(std::filesystem::path newScriptPath) { scriptPath = std::move(newScriptPath); }
 
@@ -85,6 +88,7 @@ namespace PipelineNs {
             StepNs::DataStoreClass dataStore;
             RunState runState;
             std::filesystem::path scriptPath;
+            std::size_t failedStepIndex = NO_FAILED_STEP;
             // shared_ptr : un std::atomic n'est pas déplaçable, alors que PipelineClass doit l'être (buildPipeline la renvoie).
             std::shared_ptr<std::atomic<bool>> pauseRequested = std::make_shared<std::atomic<bool>>(false);
 

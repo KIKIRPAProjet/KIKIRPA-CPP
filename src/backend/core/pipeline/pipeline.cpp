@@ -159,6 +159,7 @@ namespace PipelineNs {
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
     bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
         const size_t stepCount = steps.size();
+        failedStepIndex = NO_FAILED_STEP;
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
         // Consigne de reprise d'avant ce run. Remise telle quelle si le premier step à refaire échoue ou est mis
         // en pause : les anciens checkpoints restent valides et le prochain run refait les mêmes steps.
@@ -236,6 +237,7 @@ namespace PipelineNs {
             }
             if (!succeeded) {
                 report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
+                failedStepIndex = stepIndex;
                 if (stepIndex == startIndex)
                     restorePendingRerun();
                 runState.status = RunStatus::Failed;

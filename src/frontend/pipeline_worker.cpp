@@ -431,7 +431,7 @@ void PipelineWorkerClass::emitPipelineFailure(const std::string& executionError)
     }
 
     const auto& steps = pipeline->getSteps();
-    const std::size_t failedIndex = pipeline->getRunState().completedSteps.size();
+    const std::size_t failedIndex = pipeline->getFailedStepIndex();
     if (failedIndex >= steps.size()) {
         emit pipelineFailed(0, QString(), translateFailureReason(QString(), lastErrorLog));
         return;
