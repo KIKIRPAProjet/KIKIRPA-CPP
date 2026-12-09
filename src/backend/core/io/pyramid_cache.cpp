@@ -324,23 +324,23 @@ namespace IONs {
         }
 
         // Préparation sous verrou : réutilise un cache valide ou crée la pyramide.
-        bool preparePyramidCacheLocked(const fs::path& sourcePath, const fs::path& cacheDirectory,
-                                       PyramidCacheEntry& entry, std::string& errorMessage) {
+        bool preparePyramidCacheLocked(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
+                                       std::string& errorMessage) {
             try {
                 std::error_code errorCode;
-                fs::create_directories(cacheDirectory, errorCode);
+                fs::create_directories(request.cacheDirectory, errorCode);
                 if (errorCode) {
-                    errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
+                    errorMessage = "cannot create " + pathToUtf8(request.cacheDirectory) + ": " + errorCode.message();
                     return false;
                 }
-                if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
-                    readPyramidShape(sourcePath, entry, errorMessage)) {
+                if (isPyramidCacheValid(request.sourcePath, entry.pyramidPath) &&
+                    readPyramidShape(request.sourcePath, entry, errorMessage)) {
                     touchProvenance(entry.pyramidPath);
                     entry.reused = true;
                     return true;
                 }
                 errorMessage.clear();   // cache illisible : on le refait
-                return createPyramid(sourcePath, entry, errorMessage);
+                return createPyramid(request.sourcePath, entry, errorMessage);
             } catch (const std::exception& exception) {
                 errorMessage = exception.what();
                 return false;
@@ -392,7 +392,7 @@ namespace IONs {
             errorMessage = "pyramid preparation canceled";
             return false;
         }
-        return preparePyramidCacheLocked(request.sourcePath, request.cacheDirectory, entry, errorMessage);
+        return preparePyramidCacheLocked(request, entry, errorMessage);
     }
 
     bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
