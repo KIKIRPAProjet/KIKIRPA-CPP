@@ -472,6 +472,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             return;
         }
 
+        const PipelineResults results = collectResults(preview.size());
+        if (cancelRequested.load()) {
+            emit pipelineCancelled();
+            return;
+        }
+
         const auto& dataStore = pipeline->getDataStore();
 
         if (dataStore.has("mosaic")) {
@@ -483,7 +489,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             }
         }
         emit progressChanged(100);
-        emit resultsReady(collectResults(preview.size()));
+        emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
