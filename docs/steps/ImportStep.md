@@ -142,6 +142,55 @@ Un checkpoint écrit avant l'ajout des paramètres `tiles` et `columns` est jug�
 - une image est illisible ;
 - un TIFF ne peut pas être écrit.
 
+## Validation des tuiles
+
+L’import valide tous les en-têtes avant de commencer la génération des
+pyramides. Les coordonnées invalides, les TIFF illisibles et les formats
+non pris en charge sont signalés avec le chemin du fichier.
+
+Les différences de dimensions ou de type entre tuiles sont remontées dans
+`warnings`. Elles ne sont pas automatiquement considérées comme des erreurs.
+
+## Dynamique des pixels
+
+Chaque tuile conserve :
+
+- `observedMaximum` : maximum des pixels décodés à pleine résolution,
+  hors canal alpha ;
+- `effectiveBitDepth` : profondeur utile explicitement déclarée,
+  ou zéro lorsqu’elle est inconnue ;
+- une estimation de profondeur calculable à partir du maximum observé.
+
+Une image 16 bits sombre peut rester sous 4095 : l’estimation de 12 bits
+n’est donc pas une preuve de la profondeur du capteur.
+
+Le paramètre global `effectiveBitDepth` peut être remplacé pour une tuile
+par le champ du même nom dans la liste `tiles`.
+
+Le maximum observé est conservé dans la provenance du cache et dans les
+checkpoints. Une réutilisation du cache ne rescane pas les pixels.
+
+## Génération des pyramides
+
+`maximumWorkers` borne la concurrence ; zéro utilise la limite matérielle.
+`memoryBudgetMiB` borne le budget mémoire estimé, avec une valeur par défaut
+de 4096 MiB.
+
+Sur Windows et Linux, le budget est également limité à la moitié de la
+mémoire physique disponible. Sans mesure disponible, la génération reste
+séquentielle.
+
+Les identifiants et l’ordre des tuiles restent déterministes. Les résultats
+ne sont publiés qu’après la réussite de tout l’import.
+
+## Intégration avec les algorithmes
+
+Le helper `effectiveMaximumOf(tile)` utilise une profondeur déclarée,
+ou le maximum du type de stockage lorsqu’elle est inconnue.
+
+Le raccordement à la corrélation de phase et à l’égalisation doit être
+réalisé sur les versions fusionnées des PR #336 et #358.
+
 ## Tests
 
 `tests/steps/test_import_step.cpp` : liste avec des noms libres (identifiant, fichier, case, voisines), ordre de la liste sans effet, case lue dans le nom avec `format`, images rangées dans l'ordre des noms quand aucun nom ne donne la case, priorité des noms sur cet ordre, `columns` demandé quand il manque, TIFF pyramidaux distincts pour deux images de même nom, deux tuiles dans la même case, fichier absent, entrée mal formée, empreinte qui suit les fichiers de la liste, empreinte qui suit la présence de la pyramide mais pas sa date, et ménage des orphelines à la fin du run. Le step est aussi exécuté en début de pipeline par les tests des steps qui le suivent (`tests/steps/test_sift_step.cpp`, `test_lightglue_step.cpp`, `tests/intensity_correction/test_intensity_correction.cpp`), et son enregistrement est vérifié par `tests/core/test_pipeline.cpp`.

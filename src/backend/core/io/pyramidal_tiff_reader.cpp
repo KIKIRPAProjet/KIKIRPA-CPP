@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <ios>
 #include <limits>
 #include <string>
@@ -775,6 +776,41 @@ namespace IONs {
             iccProfile.resize(iccSize);
             std::memcpy(iccProfile.data(), iccBuffer, iccSize);
         }
+    }
+    bool PyramidalTiffReaderClass::readHeader(
+        TileHeader& header,
+        std::string& errorMessage) const {
+        header = {};
+        errorMessage.clear();
+
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(
+            openTiffForReading(tiffPath, errorMessage), TIFFClose);
+        if (!file)
+            return false;
+
+        ImageMetadata metadata;
+        if (!getImageMetadata(file.get(), metadata, errorMessage))
+            return false;
+
+        std::uint16_t photometric = 0;
+        if (!TIFFGetField(file.get(), TIFFTAG_PHOTOMETRIC, &photometric)) {
+            errorMessage = "missing TIFF photometric interpretation";
+            return false;
+        }
+
+        const int channels = CV_MAT_CN(metadata.type);
+        const bool supportedPhotometric =
+            (channels == 1 && photometric == PHOTOMETRIC_MINISBLACK) ||
+            ((channels == 3 || channels == 4) &&
+                photometric == PHOTOMETRIC_RGB);
+
+        if (!supportedPhotometric) {
+            errorMessage = "unsupported TIFF photometric interpretation";
+            return false;
+        }
+
+        header = { metadata.width, metadata.height, metadata.type };
+        return true;
     }
 
 }

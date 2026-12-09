@@ -3,6 +3,7 @@
 
 #include "core/data/tile.h"
 #include "core/step/step.h"
+#include "core/memory/import_memory.h"
 
 #include <nlohmann/json.hpp>   // IWYU pragma: keep (type complet de ImportInput::tiles)
 #include <nlohmann/json_fwd.hpp>
@@ -25,7 +26,7 @@ namespace StepsNs {
         // Nombre de colonnes de la grille, utilisé seulement si `tiles` est vide et qu'aucun nom ne correspond à `format` :
         // les TIFF du dossier, triés par nom, remplissent alors la grille ligne par ligne. 0 : non donné.
         int columns = 0;
-        // Liste des tuiles : [ { "file": "a.tif", "row": 0, "column": 0 }, ... ]. Vide : les tuiles sont les fichiers de
+        // Liste des tuiles : [ { "file": "a.tif", "row": 0, "column": 0 },  "effectiveBitDepth": 12 , ... ]. Vide : les tuiles sont les fichiers de
         // `path`, et leur case vient de leur nom (`format`) ou de l'ordre des noms (`columns`).
         Json tiles = Json::array();
         // Âge maximal, en jours, des pyramides gardées dans le cache après un import réussi. 0 ou négatif : ne rien
@@ -34,6 +35,11 @@ namespace StepsNs {
         // Dossier de cache du projet (core/io/work_directory.h) : les pyramides vont dans <cacheDirectory>/pyramids.
         // Vide : le cache par défaut du dossier de travail, <travail>/.cache/_default. Jamais à côté des images.
         std::string cacheDirectory;
+        // 0 : profondeur utile inconnue. Une valeur déclarée est vérifiée contre les pixels observés.
+        int effectiveBitDepth = 0;
+
+        // Limites de génération des pyramides.
+        MemoryNs::ImportMemoryLimits memoryLimits;
     };
 
     // Sortie du step.
@@ -55,16 +61,18 @@ namespace StepsNs {
     // (cacheDirectory vide : <travail>/.cache/_default, voir core/io/work_directory.h)
     // (voir core/io/pyramid_cache.h), ou réutilise celui qui a été produit à partir de la version actuelle de l'image
     // (par un import précédent ou par l'interface) ; les steps suivants lisent la tuile à partir de lui, pas de
-    // l'image d'origine. Les voisines (gauche, droite, haut, bas) sont déduites des cases. Une seule image est en
-    // mémoire à la fois.
-    //
+    // l'image d'origine. Les voisines (gauche, droite, haut, bas) sont déduites des cases. La génération utilise des lots bornés par le nombre de cœurs,
+    // le nombre maximal de travailleurs et le budget mémoire estimé.
+    // warnings : différences de dimensions ou de type entre les tuiles ;
+    // workerCount: concurrence maximale retenue.
     // À la fin d'un import réussi, il fait le ménage dans le cache : les pyramides dont la source a disparu, et
     // celles qui n'ont pas servi depuis `cacheMaxAgeDays` jours. Le ménage a lieu à la fin, et non au début, parce
     // que les pyramides de ce run viennent d'être employées : aucune n'est périmée, il n'y a donc pas de liste
     // d'exclusion à tenir. Un échec de ménage ne fait pas échouer l'import.
     //
     // Nom : "import".   Paramètres : path (string), format (string), columns (int), tiles (json),
-    //                               cacheMaxAgeDays (int), cacheDirectory (string).
+    //                               cacheMaxAgeDays (int), cacheDirectory (string), effectiveBitDepth (int, 0 par défaut),
+    // maximumWorkers(int, 0 par défaut), memoryBudgetMiB(int, 4096 par défaut).
     // Entrées : aucune.   Sortie : "Tiles" (clé "tiles").
     // getResult() : "tiles" (nombre de tuiles), "placement" ("list", "fileName" ou "nameOrder") et
     //               "removedCachedFiles" (fichiers retirés du cache à la fin), ou "error".

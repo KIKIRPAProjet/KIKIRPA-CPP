@@ -1,0 +1,125 @@
+// src/backend/core/memory/import_memory.cpp
+#include "core/memory/import_memory.h"
+
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/cvdef.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace MemoryNs {
+
+    namespace {
+
+        constexpr std::uint64_t BYTES_PER_KIB = 1024;
+        constexpr std::uint64_t BYTES_PER_MIB =
+            BYTES_PER_KIB * BYTES_PER_KIB;
+        constexpr std::uint64_t WORKING_COPY_FACTOR = 4;
+        constexpr std::uint64_t TASK_OVERHEAD_MIB = 64;
+        constexpr std::uint64_t AVAILABLE_MEMORY_DIVISOR = 2;
+
+    }
+
+    std::optional<std::uint64_t> availableMemoryBytes() {
+#if defined(_WIN32)
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        if (!GlobalMemoryStatusEx(&status))
+            return std::nullopt;
+        return static_cast<std::uint64_t>(status.ullAvailPhys);
+#elif defined(__linux__)
+        std::ifstream stream("/proc/meminfo");
+        std::string line;
+        while (std::getline(stream, line)) {
+            std::istringstream fields(line);
+            std::string name;
+            std::uint64_t value = 0;
+            std::string unit;
+            if (fields >> name >> value >> unit &&
+                name == "MemAvailable:" && unit == "kB")
+                return value * BYTES_PER_KIB;
+        }
+        return std::nullopt;
+#else
+        return std::nullopt;
+#endif
+    }
+
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) -- dimensions largeur, hauteur.
+    std::uint64_t estimatePyramidMemory(
+        int width, int height, int imageType) {
+        if (width <= 0 || height <= 0)
+            throw std::invalid_argument("invalid image dimensions");
+
+        const auto pixelBytes =
+            static_cast<std::uint64_t>(CV_ELEM_SIZE(imageType));
+        const auto pixelCount =
+            static_cast<std::uint64_t>(width) *
+            static_cast<std::uint64_t>(height);
+        const std::uint64_t overhead =
+            TASK_OVERHEAD_MIB * BYTES_PER_MIB;
+        const std::uint64_t maximum =
+            std::numeric_limits<std::uint64_t>::max();
+
+        if (pixelBytes == 0 ||
+            pixelCount > (maximum - overhead) /
+            WORKING_COPY_FACTOR / pixelBytes)
+            throw std::invalid_argument("image memory estimate overflows");
+
+        return pixelCount * pixelBytes * WORKING_COPY_FACTOR + overhead;
+    }
+
+    std::size_t chooseImportWorkerCount(
+        std::uint64_t largestTaskBytes,
+        std::size_t taskCount,
+        const ImportMemoryLimits& limits) {
+        if (limits.maximumWorkers < 0 || limits.memoryBudgetMiB <= 0)
+            throw std::invalid_argument("invalid import memory limits");
+        if (taskCount == 0)
+            return 0;
+        if (largestTaskBytes == 0)
+            throw std::invalid_argument("invalid import task memory estimate");
+
+        std::uint64_t budget =
+            static_cast<std::uint64_t>(limits.memoryBudgetMiB) *
+            BYTES_PER_MIB;
+        const auto available = availableMemoryBytes();
+        if (available)
+            budget = std::min(
+                budget, available.value() / AVAILABLE_MEMORY_DIVISOR);
+
+        if (largestTaskBytes > budget)
+            throw std::runtime_error(
+                "estimated pyramid memory exceeds the import budget");
+
+        std::size_t workers = std::max(
+            1U, std::thread::hardware_concurrency());
+        if (limits.maximumWorkers > 0)
+            workers = std::min(
+                workers, static_cast<std::size_t>(limits.maximumWorkers));
+
+        // Sans mesure de RAM disponible, reste séquentiel.
+        if (!available)
+            workers = 1;
+
+        workers = std::min(workers, taskCount);
+        return static_cast<std::size_t>(
+            std::min<std::uint64_t>(workers, budget / largestTaskBytes));
+    }
+
+}

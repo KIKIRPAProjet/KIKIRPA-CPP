@@ -16,6 +16,10 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include "core/memory/import_memory.h"
+
+#include <fstream>
+#include <stdexcept>
 
 #include <chrono>
 #include <cstddef>
@@ -278,8 +282,12 @@ TEST(ImportStepTest, FingerprintFollowsListedFiles) {
     const TestDirectory directory;
     Json tiles = writeFreeNamedGrid(directory.path);
     const Json before = makeImportStep(directory.path, tiles).externalInputsFingerprint();
-    ASSERT_TRUE(before.is_array());
-    EXPECT_EQ(before.size(), 4U);
+    ASSERT_TRUE(before.is_object());
+    ASSERT_TRUE(before.contains("importMetadataVersion"));
+    EXPECT_EQ(before.at("importMetadataVersion"), 1);
+    ASSERT_TRUE(before.contains("files"));
+    ASSERT_TRUE(before.at("files").is_array());
+    EXPECT_EQ(before.at("files").size(), 4U);
 
     cv::imwrite((directory.path / "5_no filter.tif").string(), cv::Mat(TILE_SIZE * 2, TILE_SIZE, CV_8UC1, cv::Scalar(0)));
     tiles[3]["file"] = "5_no filter.tif";
@@ -477,3 +485,168 @@ TEST(ImportStepTest, ReportsPyramidProgressForEachTile) {
         EXPECT_EQ(events[static_cast<std::size_t>(index)], std::make_tuple(index, 4, std::string("pyramids")));
     }
 }
+
+// NOLINTBEGIN(readability-magic-numbers, readability-function-size)
+
+TEST(ImportStepTest, ReportsTheFileWhenCoordinatesOverflow) {
+    const TestDirectory directory;
+    const std::string name =
+        "img_C999999999999999999999999999_R0.tif";
+    writeImage(directory.path / name);
+
+    auto step = makeImportStep(directory.path, Json::array());
+
+    EXPECT_FALSE(step.execute());
+    const std::string error =
+        step.getResult().at("error").get<std::string>();
+    EXPECT_NE(error.find(name), std::string::npos);
+    EXPECT_NE(error.find("column"), std::string::npos);
+}
+
+TEST(ImportStepTest, RejectsInvalidTiffBeforeCreatingPyramids) {
+    const TestDirectory directory;
+    const fs::path invalidPath = directory.path / "img_C0_R0.tif";
+    {
+        std::ofstream stream(invalidPath);
+        stream << "not a TIFF";
+    }
+
+    auto step = makeImportStep(directory.path, Json::array());
+
+    EXPECT_FALSE(step.execute());
+    EXPECT_NE(
+        step.getResult().at("error").get<std::string>().find(
+            "img_C0_R0.tif"),
+        std::string::npos);
+    EXPECT_TRUE(step.getOutput().tiles.empty());
+    EXPECT_FALSE(fs::exists(
+        IONs::pyramidCacheDirectory(testCacheDirectory(directory.path))));
+}
+
+TEST(ImportStepTest, WarnsAboutDifferentDimensionsAndTypes) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "img_C0_R0.tif",
+        cv::Mat(16, 16, CV_8UC1, cv::Scalar(100))));
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "img_C1_R0.tif",
+        cv::Mat(24, 16, CV_16UC3, cv::Scalar::all(1000))));
+
+    auto step = makeImportStep(directory.path, Json::array());
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().tiles.size(), 2U);
+    EXPECT_EQ(step.getResult().at("warnings").size(), 2U);
+}
+
+TEST(ImportStepTest, RecordsMaximumWithoutClaimingSensorDepth) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "img_C0_R0.tif",
+        cv::Mat(16, 16, CV_16UC1, cv::Scalar(4095))));
+
+    auto step = makeImportStep(directory.path, Json::array());
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().tiles.size(), 1U);
+    const auto& tile = *step.getOutput().tiles.front();
+
+    EXPECT_DOUBLE_EQ(tile.getObservedMaximum(), 4095.0);
+    EXPECT_EQ(tile.getEstimatedBitDepth(), 12);
+    EXPECT_EQ(tile.getEffectiveBitDepth(), 0);
+    EXPECT_DOUBLE_EQ(DataNs::effectiveMaximumOf(tile), 65535.0);
+}
+
+TEST(ImportStepTest, AppliesAnExplicitDepthFromTheTileList) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "tile.tif",
+        cv::Mat(16, 16, CV_16UC1, cv::Scalar(4095))));
+
+    Json entry = listedTile("tile.tif", 0, 0);
+    entry["effectiveBitDepth"] = 12;
+    auto step = makeImportStep(directory.path, Json::array({ entry }));
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const auto& tile = *step.getOutput().tiles.front();
+    EXPECT_EQ(tile.getEffectiveBitDepth(), 12);
+    EXPECT_DOUBLE_EQ(DataNs::effectiveMaximumOf(tile), 4095.0);
+}
+
+TEST(ImportStepTest, RejectsDepthContradictedByPixels) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "tile.tif",
+        cv::Mat(16, 16, CV_16UC1, cv::Scalar(5000))));
+
+    Json entry = listedTile("tile.tif", 0, 0);
+    entry["effectiveBitDepth"] = 12;
+    auto step = makeImportStep(directory.path, Json::array({ entry }));
+
+    EXPECT_FALSE(step.execute());
+    EXPECT_TRUE(step.getOutput().tiles.empty());
+    EXPECT_NE(
+        step.getResult().at("error").get<std::string>().find("tile.tif"),
+        std::string::npos);
+}
+
+TEST(ImportStepTest, ReusedPyramidKeepsTheObservedMaximum) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "tile.tif";
+    const fs::path cache = testCacheDirectory(directory.path);
+    ASSERT_TRUE(IONs::writeImage(
+        source, cv::Mat(16, 16, CV_16UC1, cv::Scalar(4095))));
+
+    IONs::PyramidCacheEntry first;
+    IONs::PyramidCacheEntry second;
+    std::string errorMessage;
+
+    ASSERT_TRUE(IONs::preparePyramidCache(
+        source, cache, first, errorMessage)) << errorMessage;
+    ASSERT_TRUE(IONs::preparePyramidCache(
+        source, cache, second, errorMessage)) << errorMessage;
+
+    EXPECT_FALSE(first.reused);
+    EXPECT_TRUE(second.reused);
+    EXPECT_DOUBLE_EQ(first.observedMaximum, 4095.0);
+    EXPECT_DOUBLE_EQ(second.observedMaximum, first.observedMaximum);
+}
+
+TEST(ImportStepTest, AlphaDoesNotDetermineTheObservedMaximum) {
+    const TestDirectory directory;
+    const fs::path source = directory.path / "tile.tif";
+    ASSERT_TRUE(IONs::writeImage(
+        source,
+        cv::Mat(16, 16, CV_16UC4, cv::Scalar(1000, 2000, 4095, 65535))));
+
+    IONs::PyramidCacheEntry entry;
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::preparePyramidCache(
+        source, testCacheDirectory(directory.path),
+        entry, errorMessage)) << errorMessage;
+
+    EXPECT_DOUBLE_EQ(entry.observedMaximum, 4095.0);
+}
+
+TEST(ImportStepTest, WorkerCountRespectsExplicitLimit) {
+    MemoryNs::ImportMemoryLimits limits;
+    limits.maximumWorkers = 1;
+    limits.memoryBudgetMiB = 256;
+
+    EXPECT_EQ(
+        MemoryNs::chooseImportWorkerCount(1, 4, limits), 1U);
+}
+
+TEST(ImportStepTest, RejectsATaskLargerThanTheMemoryBudget) {
+    MemoryNs::ImportMemoryLimits limits;
+    limits.memoryBudgetMiB = 1;
+
+    const std::uint64_t required =
+        MemoryNs::estimatePyramidMemory(16, 16, CV_16UC3);
+
+    EXPECT_THROW(
+        MemoryNs::chooseImportWorkerCount(required, 1, limits),
+        std::runtime_error);
+}
+
+// NOLINTEND(readability-magic-numbers, readability-function-size)

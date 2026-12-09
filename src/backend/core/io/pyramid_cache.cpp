@@ -15,6 +15,12 @@
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/core.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <stdexcept>
 
 #include <array>
 #include <chrono>
@@ -34,6 +40,7 @@ namespace IONs {
     namespace fs = std::filesystem;
 
     namespace {
+        double computeObservedMaximum(const cv::Mat& image);
 
         // Version du format du fichier produit, écrite dans la provenance et comparée à la relecture. À incrémenter
         // dès qu'un cache écrit par une version antérieure ne peut plus être relu tel quel.
@@ -44,7 +51,8 @@ namespace IONs {
         //   1 : BGR déclaré RGB, compression LZW. Ces provenances n'ont pas de champ "formatVersion" : l'empreinte
         //       y est à la racine du JSON, donc elles n'ont pas de champ "source" non plus et sont invalides
         //       d'elles-mêmes. Il n'y a rien à migrer : elles sont réécrites au prochain import.
-        constexpr int PYRAMID_FORMAT_VERSION = 3;
+        //   4 : provenance contenant le maximum observé à pleine résolution, hors canal alpha ;
+        constexpr int PYRAMID_FORMAT_VERSION = 4;
 
         // FNV-1a sur 32 bits : assez pour distinguer les images d'un même dossier, le nom de l'image restant lisible.
         constexpr std::uint32_t FNV_OFFSET_BASIS = 2166136261U;
@@ -113,10 +121,15 @@ namespace IONs {
         // Contenu du .source.json : voir la règle dans core/io/pyramid_cache.h. Seuls `source` et `formatVersion`
         // sont comparés par isPyramidCacheValid ; `lastRead`, comme tout champ ajouté ici plus tard, reste hors
         // de cette comparaison. Une pyramide qui vient d'être écrite compte comme employée maintenant.
-        nlohmann::json makeProvenance(const nlohmann::json& fingerprint) {
-            return nlohmann::json::object({{"source", fingerprint},
-                                           {"formatVersion", PYRAMID_FORMAT_VERSION},
-                                           {"lastRead", nowInSeconds()}});
+        nlohmann::json makeProvenance(
+            const nlohmann::json& fingerprint,
+            double observedMaximum) {
+            return nlohmann::json::object({
+                {"source", fingerprint},
+                {"formatVersion", PYRAMID_FORMAT_VERSION},
+                {"lastRead", nowInSeconds()},
+                {"observedMaximum", observedMaximum}
+                });
         }
 
         // Lecture défensive : la provenance est un fichier sur disque, un champ peut manquer ou avoir le mauvais
@@ -135,14 +148,17 @@ namespace IONs {
             if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
         }
 
-        bool writeProvenance(const fs::path& pyramidPath, const nlohmann::json& fingerprint,
-                             std::string& errorMessage) {
+        bool writeProvenance(
+            const fs::path& pyramidPath,
+            const nlohmann::json& fingerprint,
+            double observedMaximum,
+            std::string& errorMessage) {
             const fs::path destination = provenancePath(pyramidPath);
             const fs::path temporary = makeTemporaryPath(destination);
             bool written = false;
             {
                 std::ofstream stream(temporary, std::ios::binary);   // ouverture en écriture : contenu remplacé
-                stream << makeProvenance(fingerprint).dump();
+                stream << makeProvenance(fingerprint, observedMaximum).dump();
                 written = static_cast<bool>(stream);
             }
             if (written && replaceFile(temporary, destination, errorMessage)) return true;
@@ -215,13 +231,16 @@ namespace IONs {
             entry.width = image.cols;
             entry.height = image.rows;
             entry.type = image.type();
+            entry.observedMaximum = computeObservedMaximum(image);
             entry.reused = false;
             entry.levelZeroInSource = support.servesRegionsCheaply;
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
             if (!writePyramidFile(image, entry, options, errorMessage)) return false;
-            return writeProvenance(entry.pyramidPath, fingerprint, errorMessage);
+            return writeProvenance(
+                entry.pyramidPath, fingerprint,
+                entry.observedMaximum, errorMessage);
         }
 
         // Rafraîchit `lastRead` sans toucher au reste de la provenance : lire, modifier, réécrire par le
@@ -314,6 +333,55 @@ namespace IONs {
             return removedCount;
         }
 
+        double computeObservedMaximum(const cv::Mat& image) {
+            const int depth = image.depth();
+            const int channels = image.channels();
+
+            if ((depth != CV_8U && depth != CV_16U) ||
+                (channels != 1 && channels != 3 && channels != 4))
+                throw std::invalid_argument(
+                    "unsupported image type for intensity statistics");
+
+            double maximum = 0.0;
+            const int imageChannels = std::min(channels, 3);
+
+            for (int channelIndex = 0; channelIndex < imageChannels; ++channelIndex) {
+                cv::Mat channel;
+                cv::extractChannel(image, channel, channelIndex);
+
+                double channelMaximum = 0.0;
+                cv::minMaxLoc(channel, nullptr, &channelMaximum);
+                maximum = std::max(maximum, channelMaximum);
+            }
+
+            return maximum;
+        }
+
+        bool readObservedMaximum(
+            const nlohmann::json& provenance,
+            double& maximum) {
+            if (!provenance.is_object())
+                return false;
+
+            const auto field = provenance.find("observedMaximum");
+            if (field == provenance.end() || !field->is_number())
+                return false;
+
+            maximum = field->get<double>();
+            return std::isfinite(maximum) &&
+                maximum >= 0.0 &&
+                maximum <= DataNs::storageMaximumOf(CV_16U);
+        }
+
+        constexpr std::size_t CACHE_LOCK_COUNT = 64;
+
+        std::mutex& cacheMutex(const fs::path& pyramidPath) {
+            static std::array<std::mutex, CACHE_LOCK_COUNT> mutexes;
+            const std::size_t index =
+                std::hash<std::string>{}(pathToUtf8(pyramidPath)) % mutexes.size();
+            return mutexes[index];
+        }
+
     }
 
     fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
@@ -340,6 +408,9 @@ namespace IONs {
             // La version d'abord : un entier contre trois appels système, et un cache d'un autre format n'a pas à
             // être comparé à sa source pour être refusé.
             if (provenanceFormatVersion(provenance) != PYRAMID_FORMAT_VERSION) return false;
+            double observedMaximum = 0.0;
+            if (!readObservedMaximum(provenance, observedMaximum))
+                return false;
             return provenance.value("source", nlohmann::json()) == sourceFingerprint(sourcePath);
         } catch (const std::exception&) {
             return false;
@@ -353,13 +424,18 @@ namespace IONs {
         errorMessage.clear();
         try {
             std::error_code errorCode;
+            const std::lock_guard<std::mutex> cacheLock(
+                cacheMutex(entry.pyramidPath));
             fs::create_directories(cacheDirectory, errorCode);
             if (errorCode) {
                 errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
                 return false;
             }
             if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
-                readPyramidShape(sourcePath, entry, errorMessage)) {
+                readPyramidShape(sourcePath, entry, errorMessage) &&
+                readObservedMaximum(
+                    readProvenance(entry.pyramidPath), entry.observedMaximum) &&
+                entry.observedMaximum <= DataNs::storageMaximumOf(entry.type)) {
                 touchProvenance(entry.pyramidPath);
                 entry.reused = true;
                 return true;

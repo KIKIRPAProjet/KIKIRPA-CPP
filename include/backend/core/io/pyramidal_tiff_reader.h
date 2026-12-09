@@ -19,6 +19,12 @@ namespace IONs {
         cv::Mat pixels;                          // pixels correspondant à `region`
     };
 
+    struct TileHeader {
+        int width = 0;
+        int height = 0;
+        int type = 0;
+    };
+
     // Lecteur d'un TIFF pyramidal produit par createPyramidalTiledTiff.
     // Chaque lecture ouvre et ferme le fichier afin que les appels restent indépendants.
     class PyramidalTiffReaderClass {
@@ -84,6 +90,10 @@ namespace IONs {
                 double& scaleY,
                 std::string& errorMessage
             ) const;
+
+            // Valide l'en-tête du niveau 0 sans décoder les pixels.
+            // La lisibilité complète des pixels sera vérifiée pendant leur lecture.
+            bool readHeader(TileHeader& header, std::string& errorMessage) const;
 
         private:
             std::filesystem::path tiffPath;
