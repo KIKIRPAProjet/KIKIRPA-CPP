@@ -31,6 +31,7 @@
 #include <QPushButton>
 #include <QFileInfo>
 #include <QSignalBlocker>
+#include <QWheelEvent> 
 
 namespace {
 constexpr int kMaxGridSize = 20;
@@ -47,6 +48,22 @@ void setSilently(Widget *widget, Setter setter, const Value &value)
     const QSignalBlocker blocker(widget);
     (widget->*setter)(value);
 }
+
+template <typename BaseSpinBox>
+class NoWheelSpinBoxBase final : public BaseSpinBox
+{
+    public:
+        using BaseSpinBox::BaseSpinBox;
+
+    protected:
+        void wheelEvent(QWheelEvent *event) override
+        {
+            event->ignore();
+        }
+};
+
+using NoWheelSpinBox = NoWheelSpinBoxBase<QSpinBox>;
+using NoWheelDoubleSpinBox = NoWheelSpinBoxBase<QDoubleSpinBox>;
 }
 
 GridTab::GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas *canvas, QWidget *parent)
@@ -249,12 +266,12 @@ QWidget *GridTab::createGridDimensionsGroup(QWidget *parent)
 
     auto *dimensions = new QFormLayout;
     dimensions->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    m_gridRowsSpin = new QSpinBox(container);
+    m_gridRowsSpin = new NoWheelSpinBox(container);
     m_gridRowsSpin->setRange(1, kMaxGridSize);
     m_gridRowsSpin->setValue(m_projectGrid->state().gridRows);
     m_gridRowsSpin->setToolTip(tr("Nombre de rangées dans la grille des tuiles."));
 
-    m_gridColumnsSpin = new QSpinBox(container);
+    m_gridColumnsSpin = new NoWheelSpinBox(container);
     m_gridColumnsSpin->setRange(1, kMaxGridSize);
     m_gridColumnsSpin->setValue(m_projectGrid->state().gridColumns);
     m_gridColumnsSpin->setToolTip(tr("Nombre de colonnes dans la grille des tuiles."));
@@ -276,13 +293,13 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *captureForm = new QFormLayout;
     captureForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
-    m_horizontalOverlapSpin = new QSpinBox(captureGroup);
+    m_horizontalOverlapSpin = new NoWheelSpinBox(captureGroup);
     m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_horizontalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_horizontalOverlapSpin->setValue(m_projectGrid->state().horizontalOverlap);
     m_horizontalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles côte à côte."));
 
-    m_verticalOverlapSpin = new QSpinBox(captureGroup);
+    m_verticalOverlapSpin = new NoWheelSpinBox(captureGroup);
     m_verticalOverlapSpin->setRange(0, kMaxOverlapPercent);
     m_verticalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_verticalOverlapSpin->setValue(m_projectGrid->state().verticalOverlap);
@@ -314,7 +331,7 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     m_automaticUncertaintyCheck->setChecked(m_projectGrid->state().automaticUncertainty);
     m_automaticUncertaintyCheck->setToolTip(tr("Laisse chaque étape calculer automatiquement sa marge d'incertitude."));
 
-    m_uncertaintySpin = new QDoubleSpinBox(advancedWidget);
+    m_uncertaintySpin = new NoWheelDoubleSpinBox(advancedWidget);
     m_uncertaintySpin->setRange(0.0, kMaxUncertainty);
     m_uncertaintySpin->setDecimals(kUncertaintyDecimals);
     m_uncertaintySpin->setSuffix(tr(" px"));
