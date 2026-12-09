@@ -558,6 +558,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
         }
 
         const auto& dataStore = pipeline->getDataStore();
+        // Taille attendue si l'aperçu est vide : les coutures restent affichées (issue 330).
+        const PipelineResults results = collectResults(previewSizeOrExpected(preview, dataStore));
+        if (cancelRequested.load()) {
+            emit pipelineCancelled();
+            return;
+        }
 
         if (dataStore.has("mosaic")) {
             const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
@@ -568,7 +574,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             }
         }
         emit progressChanged(100);
-        emit resultsReady(collectResults(previewSizeOrExpected(preview, dataStore)));
+        emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
