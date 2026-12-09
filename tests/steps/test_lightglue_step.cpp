@@ -63,6 +63,7 @@ constexpr double FRACTIONAL_COUNT = 2.5;
 constexpr double NOMINAL_OVERLAP = 0.2;
 constexpr double ALTERNATE_OVERLAP = 0.3;
 constexpr double INVALID_OVERLAP_MAGNITUDE = 0.1;
+constexpr unsigned LIGHTGLUE_PARAMETER_COUNT = 5;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -251,7 +252,7 @@ void configurationAndRegistry(Fixtures& fixtures) {
     Json script = {{"pipeline", {{"steps", Json::array({Json{{"name", "import"}}, Json{{"name", "lightglue"},
         {"parameters", {{{"valueType", "string"}, {"name", "modelPath"}, {"value", "fixture.onnx"}}}}}})}}}};
     const auto pipeline = PipelineNs::buildPipeline(script);
-    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == 5,
+    require(pipeline.getSteps().size() == 2 && pipeline.getSteps()[1]->getConfigJson()["parameters"].size() == LIGHTGLUE_PARAMETER_COUNT,
             "JSON builds import -> lightglue and preserves defaults");
     const auto reject = [&](const Json& cfg) {
         bool rejected = false;
