@@ -454,9 +454,14 @@ void MainWindow::setupSavedResultsConnections()
             setMode(top && top->isModeEnabled(load.mode) ? load.mode : 0);
             switchingProject = false;
         }
-        updateStatus(success ? (complete ? tr("Projet terminé : résultats chargés sans recalcul.")
-                                        : tr("Résultats disponibles chargés. Le calcul peut être repris."))
-                             : tr("Chargement des résultats impossible : %1").arg(error));
+        if (!success)
+            updateStatus(tr("Chargement des résultats impossible : %1").arg(error));
+        else if (complete)
+            updateStatus(tr("Projet terminé : résultats chargés sans recalcul."));
+        else if (restoredSteps == 0)
+            updateStatus(tr("Aucun résultat enregistré : validez la grille puis lancez le calcul."));
+        else
+            updateStatus(tr("Résultats disponibles chargés. Le calcul peut être repris."));
         if (!success || complete)
             return;
         // Une sortie illisible arrête la lecture avant ce qu'annonçaient les manifestes : les steps suivants seront
