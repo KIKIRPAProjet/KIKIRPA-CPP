@@ -241,7 +241,7 @@ void ProjectGrid::compareReferenceImage()
     emit comparisonReady(gridState.referenceImagePath, tilePath, reference, tile);
 }
 
-void ProjectGrid::validateGrid()
+ProjectGrid::ValidationResult ProjectGrid::checkAndMarkGridValidated()
 {
     QStringList errors;
     const int cellCount = gridState.gridRows * gridState.gridColumns;
@@ -286,7 +286,13 @@ void ProjectGrid::validateGrid()
 
     gridState.gridValidated = errors.isEmpty();
     emit gridValidated(gridState.gridValidated);
-    emit gridValidationCompleted(gridState.gridValidated, activeTiles, errors);
+    return {gridState.gridValidated, activeTiles, errors};
+}
+
+void ProjectGrid::validateGrid()
+{
+    const ValidationResult result = checkAndMarkGridValidated();
+    emit gridValidationCompleted(result.valid, result.activeTileCount, result.errors);
 }
 
 void ProjectGrid::invalidateGrid()

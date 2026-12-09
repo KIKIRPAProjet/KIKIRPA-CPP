@@ -17,13 +17,20 @@
 #include <QMouseEvent>
 #include <QPointingDevice>
 #include <QScrollBar>
+#include <QFutureWatcher>
+#include <QEventLoop>
+#include <QTemporaryDir>
 #include <QThread>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -160,16 +167,295 @@ TEST(PreviewBenchmark, FindPyramidPathValidatesCacheAndAvoidsCollision) {
     fs::remove_all(tempDir, ec);
 }
 
-void ensureQApplication() {
-    static QApplication *app = nullptr;
-    if (!QApplication::instance()) {
-        qputenv("QT_QPA_PLATFORM", "offscreen");
-        static int argc = 1;
-        static char appName[] = "test_preview_benchmark";
-        static char* argv[] = {appName, nullptr};
-        // Keep Qt's offscreen platform alive until process exit after synthetic widget events.
-        app = new QApplication(argc, argv);
+std::unique_ptr<QApplication> ensureQApplication(int &argc, char **argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    return std::make_unique<QApplication>(argc, argv);
+}
+
+// Observe les véritables tâches de lecture, sans ajouter de compteur dans le code de production.
+class ThumbnailProbeClass {
+public:
+    ThumbnailProbeClass() {
+        canvas.resize(800, 600);
+        canvas.setMode(FrontendUtils::kModeGrid);
+        for (auto *candidate : canvas.findChildren<QFutureWatcherBase*>()) {
+            if (auto *preview = dynamic_cast<QFutureWatcher<QImage>*>(candidate)) {
+                watcher = preview;
+                QObject::connect(watcher, &QFutureWatcherBase::finished, &canvas, [this]() {
+                    ++readCount;
+                    decoded = watcher->result();
+                });
+            }
+            if (auto *viewport = dynamic_cast<QFutureWatcher<FrontendUtils::PyramidalViewport>*>(candidate)) {
+                viewportWatcher = viewport;
+                QObject::connect(viewportWatcher, &QFutureWatcherBase::finished, &canvas, [this]() {
+                    ++viewportReadCount;
+                    viewportImage = viewportWatcher->result().image;
+                });
+            }
+        }
     }
+
+    void setPath(const QString& path) {
+        canvas.setImagePaths({path});
+        canvas.setGridState(1, 1, {GridTile{path, false}}, 0);
+    }
+
+    void paint() {
+        frame = QImage(canvas.size(), QImage::Format_ARGB32);
+        canvas.render(&frame);
+    }
+
+    bool settle(int minimumReads = 1) {
+        QElapsedTimer timeout;
+        timeout.start();
+        // Un seul rendu par actualisation : le banc mesure l'invalidation du cache,
+        // sans remplacer une future terminée dont le signal attend encore dans Qt.
+        QApplication::sendPostedEvents(watcher);
+        paint();
+        while (timeout.elapsed() < 5000) {
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+            if (!watcher->isRunning() && readCount >= minimumReads) {
+                // La future peut être finie alors que son finished est encore en file dans Qt.
+                watcher->future().waitForFinished();
+                QApplication::sendPostedEvents(watcher);
+                return readCount >= minimumReads;
+            }
+            QThread::msleep(1);
+        }
+        return false;
+    }
+
+    bool refresh(const QString& path, int minimumReads = 1) { setPath(path); return settle(minimumReads); }
+
+    bool waitForViewport(int expectedReads) {
+        QElapsedTimer timeout;
+        timeout.start();
+        while (timeout.elapsed() < 5000) {
+            paint();
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+            if (viewportReadCount >= expectedReads && !viewportWatcher->isRunning() && !watcher->isRunning())
+                return true;
+            QThread::msleep(1);
+        }
+        return false;
+    }
+
+    ArtworkCanvas canvas;
+    QFutureWatcher<QImage>* watcher = nullptr;
+    int readCount = 0;
+    QImage decoded;
+    QImage frame;
+    QFutureWatcher<FrontendUtils::PyramidalViewport>* viewportWatcher = nullptr;
+    int viewportReadCount = 0;
+    QImage viewportImage;
+};
+
+TEST(ThumbnailCacheTest, RepeatedGridRefreshesReuseGrayAndColorThumbnails) {
+    const QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    for (const int channels : {1, 3}) {
+        const QString path = directory.filePath(QStringLiteral("image_%1_pyramid.tif").arg(channels));
+        cv::Mat source(BENCHMARK_HEIGHT, BENCHMARK_WIDTH, CV_MAKETYPE(CV_16U, channels));
+        cv::RNG random(12345);
+        random.fill(source, cv::RNG::UNIFORM, 2000, 60000);
+        std::string error;
+        ASSERT_TRUE(IONs::createPyramidalTiledTiff(source, IONs::pathFromUtf8(path.toStdString()), error)) << error;
+        // Écarte l'initialisation des polices et du pool Qt de la comparaison avant/après.
+        ThumbnailProbeClass warmup;
+        ASSERT_NE(warmup.watcher, nullptr);
+        ASSERT_TRUE(warmup.refresh(path));
+        std::vector<double> durations;
+        int reads = 0;
+        for (int repeat = 0; repeat < ITERATIONS; ++repeat) {
+            ThumbnailProbeClass probe;
+            QElapsedTimer timer;
+            timer.start();
+            for (int refresh = 0; refresh < 4; ++refresh)
+                ASSERT_TRUE(probe.refresh(path));
+            ASSERT_FALSE(probe.decoded.isNull());
+            durations.push_back(static_cast<double>(timer.nsecsElapsed()) / 1000000.0);
+            reads += probe.readCount;
+        }
+        std::sort(durations.begin(), durations.end());
+        std::cout << "THUMBNAIL_BENCH channels=" << channels << " refreshes=4 repeats=" << ITERATIONS
+                  << " reads=" << reads << " median_ms=" << durations.at(durations.size() / 2) << '\n';
+        EXPECT_EQ(reads, ITERATIONS);
+    }
+}
+
+bool writeThumbnail(const QString& path, const cv::Scalar& color)
+{
+    std::string error;
+    return IONs::createPyramidalTiledTiff(cv::Mat(600, 800, CV_16UC3, color),
+                                        IONs::pathFromUtf8(path.toStdString()), error);
+}
+
+bool containsColor(const QImage& image, const QColor& color)
+{
+    for (int row = 0; row < image.height(); ++row)
+        for (int column = 0; column < image.width(); ++column)
+            if (image.pixelColor(column, row) == color) return true;
+    return false;
+}
+
+TEST(ThumbnailCacheTest, SourceModificationAndDeletionNeverShowAnOldThumbnail) {
+    const QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("œuvre_作品_pyramid.tif"));
+    const fs::path file = IONs::pathFromUtf8(path.toStdString());
+    ASSERT_TRUE(writeThumbnail(path, cv::Scalar(4096, 8192, 12288)));
+    ThumbnailProbeClass probe;
+    ASSERT_TRUE(probe.refresh(path));
+    const auto modified = fs::last_write_time(file);
+    const auto size = fs::file_size(file);
+    fs::last_write_time(file, modified + std::chrono::seconds(1));
+    ASSERT_TRUE(probe.refresh(path, 2));
+    EXPECT_EQ(fs::file_size(file), size);
+    EXPECT_EQ(probe.readCount, 2);   // même taille : la date suffit à périmer l'ancienne lecture
+    ASSERT_TRUE(writeThumbnail(path, cv::Scalar(16384, 32768, 49152)));
+    fs::last_write_time(file, modified + std::chrono::seconds(2));
+    ASSERT_TRUE(probe.refresh(path, 3));
+    EXPECT_EQ(probe.readCount, 3);
+    const QColor updated(64, 128, 192);
+    EXPECT_EQ(probe.decoded.pixelColor(0, 0), updated);
+    probe.paint();   // finished a inséré l'image ; ce rendu vérifie les pixels réellement affichés
+    EXPECT_TRUE(containsColor(probe.frame, updated));
+    ASSERT_TRUE(fs::remove(file));
+    ASSERT_TRUE(probe.refresh(path, 4));
+    EXPECT_TRUE(probe.decoded.isNull());
+    EXPECT_FALSE(containsColor(probe.frame, updated));
+    ASSERT_TRUE(writeThumbnail(path, cv::Scalar(16384, 32768, 49152)));
+    fs::last_write_time(file, modified + std::chrono::seconds(3));
+    ASSERT_TRUE(probe.refresh(path, 5));
+    EXPECT_EQ(probe.readCount, 5);
+    EXPECT_EQ(probe.decoded.pixelColor(0, 0), updated);
+}
+
+TEST(ThumbnailCacheTest, LateResultDoesNotOverwriteTheNewSourceVersion) {
+    const QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("late_pyramid.tif"));
+    ASSERT_TRUE(writeThumbnail(path, cv::Scalar(4096, 8192, 12288)));
+    ThumbnailProbeClass probe;
+    probe.setPath(path);
+    probe.paint();
+    probe.watcher->future().waitForFinished();   // finished attend encore dans la file de l'interface
+    EXPECT_EQ(probe.readCount, 0);
+    const auto modified = fs::last_write_time(IONs::pathFromUtf8(path.toStdString()));
+    ASSERT_TRUE(writeThumbnail(path, cv::Scalar(16384, 32768, 49152)));
+    fs::last_write_time(IONs::pathFromUtf8(path.toStdString()), modified + std::chrono::seconds(1));
+    probe.setPath(path);
+    probe.paint();   // ne remplace pas la future dont le finished attend encore
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    EXPECT_EQ(probe.readCount, 1);
+    ASSERT_TRUE(probe.refresh(path, 2));
+    EXPECT_EQ(probe.readCount, 2);
+    EXPECT_EQ(probe.decoded.pixelColor(0, 0), QColor(64, 128, 192));
+}
+
+TEST(ThumbnailCacheTest, CacheNotificationRetriesAnEarlierFailureOnlyOnce) {
+    const QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("invalid_pyramid.tif"));
+    std::ofstream(IONs::pathFromUtf8(path.toStdString())) << "invalid TIFF";
+    ThumbnailProbeClass probe;
+    probe.setPath(path);
+    probe.paint();
+    probe.watcher->future().waitForFinished();
+    EXPECT_EQ(probe.readCount, 0);
+    probe.canvas.refreshPyramidCache();
+    QApplication::processEvents(QEventLoop::AllEvents, 10);
+    ASSERT_TRUE(probe.settle(2));
+    EXPECT_EQ(probe.readCount, 2);
+    EXPECT_TRUE(probe.decoded.isNull());
+    ASSERT_TRUE(probe.settle());
+    EXPECT_EQ(probe.readCount, 2);
+
+    // La grille et l'indicateur de chargement ne modifient pas le cache disque.
+    probe.canvas.setImagePaths({path});
+    probe.canvas.setPyramidLoading(true);
+    probe.canvas.setPyramidLoading(false);
+    ASSERT_TRUE(probe.settle());
+    EXPECT_EQ(probe.readCount, 2);
+}
+
+// Les clés en échec sont retenues dans un ensemble : avec une seule clé, la seconde image illisible chassait la
+// première, qui repartait en lecture à chaque dessin.
+TEST(ThumbnailCacheTest, TwoUnreadableSourcesAreBothRemembered) {
+    const QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QVector<GridTile> tiles;
+    QStringList paths;
+    for (int index = 0; index < 2; ++index) {
+        const QString path = directory.filePath(QStringLiteral("invalid_%1.tif").arg(index));
+        std::ofstream(IONs::pathFromUtf8(path.toStdString())) << "invalid TIFF";
+        paths.append(path);
+        tiles.append(GridTile{path, false});
+    }
+    ThumbnailProbeClass probe;
+    ASSERT_NE(probe.watcher, nullptr);
+    probe.canvas.setImagePaths(paths);
+    probe.canvas.setGridState(1, 2, tiles, 0);
+
+    // Le canevas ne lit qu'un aperçu à la fois : il faut redessiner pour que la seconde case soit demandée.
+    QElapsedTimer timeout;
+    timeout.start();
+    while (probe.readCount < 2 && timeout.elapsed() < 5000) {
+        probe.paint();
+        QApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(1);
+    }
+    ASSERT_EQ(probe.readCount, 2);   // une lecture par case, toutes deux en échec
+
+    for (int repeat = 0; repeat < 5; ++repeat) {
+        probe.paint();
+        QApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    EXPECT_EQ(probe.readCount, 2);
+}
+
+TEST(ThumbnailCacheTest, PublishedPyramidKeepsTheSuccessfulThumbnail) {
+    const QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("source.tif"));
+    const auto previousCache = FrontendUtils::projectCacheDirectory();
+    FrontendUtils::setProjectCacheDirectory(IONs::pathFromUtf8(directory.path().toStdString()) / "cache");
+    EXPECT_TRUE(IONs::writeImage(IONs::pathFromUtf8(path.toStdString()), cv::Mat(600, 800, CV_16UC3, cv::Scalar(0, 0, 49152))));
+    ThumbnailProbeClass probe;
+    EXPECT_TRUE(probe.refresh(path));
+    const QImage original = probe.decoded;
+    IONs::PyramidCacheEntry entry;
+    std::string error;
+    EXPECT_TRUE(IONs::preparePyramidCache(IONs::pathFromUtf8(path.toStdString()),
+        IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory()), entry, error)) << error;
+    probe.canvas.refreshPyramidCache();
+    EXPECT_TRUE(probe.refresh(path));
+    EXPECT_EQ(probe.readCount, 1);
+    EXPECT_EQ(probe.decoded, original);
+    FrontendUtils::setProjectCacheDirectory(IONs::pathFromUtf8(directory.path().toStdString()) / "other_cache");
+    EXPECT_TRUE(probe.refresh(path, 2));
+    EXPECT_EQ(probe.readCount, 2);   // mêmes chemins, autre projet : ses métadonnées restent indépendantes
+    FrontendUtils::setProjectCacheDirectory(previousCache);
+}
+
+TEST(ThumbnailCacheTest, ChangedPyramidalFileReloadsTheZoomedRegion) {
+    const QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("mosaic_pyramid.tif"));
+    const fs::path file = IONs::pathFromUtf8(path.toStdString());
+    std::string error;
+    const auto write = [&](const cv::Scalar& color) {
+        return IONs::createPyramidalTiledTiff(cv::Mat(BENCHMARK_HEIGHT, BENCHMARK_WIDTH, CV_16UC3, color), file, error);
+    };
+    ASSERT_TRUE(write(cv::Scalar(4096, 8192, 12288))) << error;
+    ThumbnailProbeClass probe;
+    ASSERT_NE(probe.viewportWatcher, nullptr);
+    probe.canvas.setMode(FrontendUtils::kModeExport);
+    probe.canvas.setMosaicFilePath(path);
+    probe.canvas.setZoom(100);
+    ASSERT_TRUE(probe.waitForViewport(1));
+    EXPECT_EQ(probe.viewportImage.pixelColor(0, 0), QColor(16, 32, 48));
+    const auto modified = fs::last_write_time(file);
+    ASSERT_TRUE(write(cv::Scalar(16384, 32768, 49152))) << error;
+    fs::last_write_time(file, modified + std::chrono::seconds(1));
+    ASSERT_TRUE(probe.waitForViewport(2));
+    EXPECT_EQ(probe.viewportImage.pixelColor(0, 0), QColor(64, 128, 192));
 }
 
 void sendMouseEvent(QWidget &widget, QEvent::Type type, const QPointF &position,
@@ -181,7 +467,6 @@ void sendMouseEvent(QWidget &widget, QEvent::Type type, const QPointF &position,
 }
 
 TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
-    ensureQApplication();
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
 
@@ -215,7 +500,6 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
 }
 
 TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {
-    ensureQApplication();
     ArtworkCanvas canvas;
     canvas.resize(800, 600);
     canvas.setMode(FrontendUtils::kModeGrid);
@@ -353,7 +637,6 @@ protected:
 // Une mise à jour de la grille (sélection, permutation, annulation) repasse la même liste de tuiles : les aperçus
 // déjà lus doivent rester en cache. Avec 9 × 9 tuiles, chaque déplacement relisait les 81 aperçus un par un.
 TEST_F(ArtworkCanvasCacheTest, GridUpdateWithSamePathsKeepsPreviews) {
-    ensureQApplication();
     const fs::path tempDir = fs::temp_directory_path() / "kikirpa_canvas_cache_test";
     std::error_code ec;
     fs::remove_all(tempDir, ec);
@@ -386,4 +669,11 @@ TEST_F(ArtworkCanvasCacheTest, GridUpdateWithSamePathsKeepsPreviews) {
     EXPECT_EQ(cachedImageCount(canvas), 0);
 
     fs::remove_all(tempDir, ec);
+}
+
+int main(int argc, char **argv) {
+    // Détruire Qt avant les objets statiques de la plateforme, notamment après les événements souris.
+    const auto application = ensureQApplication(argc, argv);
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }

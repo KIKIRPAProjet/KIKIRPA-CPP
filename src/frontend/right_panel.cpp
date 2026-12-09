@@ -58,6 +58,13 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
     addTab(makeScrollable(m_masksTab, this), tr("Calques"));
 }
 
+void RightPanel::showGridTab()
+{
+    if (m_gridTab) {
+        setCurrentWidget(m_gridTab);
+    }
+}
+
 //affichage de l'onglet pair
 void RightPanel::showPairTab()
 {
