@@ -242,8 +242,8 @@ TEST(FusionStepTest, BlendsLowFrequencyLuminanceAndKeepsFineDetailsFromEachTerri
     const cv::Vec3w& leftSeamPixel = images.imageRgb.at<cv::Vec3w>(SMOOTH_ROW, LARGE_SEAM_X - 1);
     const cv::Vec3w& rightSeamPixel = images.imageRgb.at<cv::Vec3w>(SMOOTH_ROW, LARGE_SEAM_X);
     for (int channel = 0; channel < 3; ++channel) {
-        EXPECT_NEAR(leftSeamPixel[channel], (LEFT_LUMINANCE + RIGHT_LUMINANCE) / 2, 2);
-        EXPECT_NEAR(rightSeamPixel[channel], (LEFT_LUMINANCE + RIGHT_LUMINANCE) / 2, 2);
+        EXPECT_NEAR(leftSeamPixel[channel], (LEFT_LUMINANCE + RIGHT_LUMINANCE) / 2.0, 2);
+        EXPECT_NEAR(rightSeamPixel[channel], (LEFT_LUMINANCE + RIGHT_LUMINANCE) / 2.0, 2);
         EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(SMOOTH_ROW, 300)[channel], LEFT_LUMINANCE);
         EXPECT_EQ(images.imageRgb.at<cv::Vec3w>(SMOOTH_ROW, 400)[channel], RIGHT_LUMINANCE);
     }

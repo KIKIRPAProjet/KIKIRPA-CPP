@@ -15,9 +15,12 @@
 #include "core/step/data_store.h"
 
 #include <nlohmann/json.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
+#include <opencv2/core/saturate.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -84,6 +87,11 @@ namespace StepsNs {
         struct SeamBlendAccumulator {
             cv::Mat correctionSum;
             cv::Mat contributionCount;
+        };
+
+        struct SeamMaskPair {
+            const cv::Mat& own;
+            const cv::Mat& adjacent;
         };
 
         // Dossier des trois TIFF : <cacheDirectory>/mosaic, à côté des pyramides du même cache. Sans cacheDirectory :
@@ -297,15 +305,15 @@ namespace StepsNs {
             return luminance(crop).clone();
         }
 
-        bool computeSeamDistance(const cv::Mat& ownMask, const cv::Mat& adjacentMask, cv::Mat& distance) {
+        bool computeSeamDistance(const SeamMaskPair& masks, cv::Mat& distance) {
             static const cv::Mat neighbors = cv::getStructuringElement(cv::MORPH_CROSS, cv::Size(3, 3));
             cv::Mat adjacentPixels;
-            cv::dilate(adjacentMask, adjacentPixels, neighbors);
+            cv::dilate(masks.adjacent, adjacentPixels, neighbors);
             cv::Mat seamPixels;
-            cv::bitwise_and(ownMask, adjacentPixels, seamPixels);
+            cv::bitwise_and(masks.own, adjacentPixels, seamPixels);
             if (cv::countNonZero(seamPixels) == 0) return false;
 
-            cv::Mat distanceInput(ownMask.size(), CV_8UC1, cv::Scalar(VALID_PIXEL));
+            cv::Mat distanceInput(masks.own.size(), CV_8UC1, cv::Scalar(VALID_PIXEL));
             distanceInput.setTo(cv::Scalar(0), seamPixels);
             cv::distanceTransform(distanceInput, distance, cv::DIST_L2, cv::DIST_MASK_PRECISE);
             return true;
@@ -325,8 +333,8 @@ namespace StepsNs {
             cv::Mat maskB;
             cv::compare(pair.labels, cv::Scalar(tileA.tileId), maskA, cv::CMP_EQ);
             cv::compare(pair.labels, cv::Scalar(tileB.tileId), maskB, cv::CMP_EQ);
-            if (!computeSeamDistance(maskA, maskB, pair.distanceA) ||
-                !computeSeamDistance(maskB, maskA, pair.distanceB))
+            if (!computeSeamDistance({maskA, maskB}, pair.distanceA) ||
+                !computeSeamDistance({maskB, maskA}, pair.distanceB))
                 return false;
 
             pair.lowFrequencyA = readLowFrequencyLuminance(tileA, pair.area);
@@ -345,10 +353,12 @@ namespace StepsNs {
             for (int column = 0; column < pair.area.width; ++column) {
                 float correction = 0.0F;
                 if (labels[column] == pair.tileIdA && distanceA[column] <= SEAM_BLEND_RADIUS) {
-                    const float weightB = SEAM_BLEND_HALF * (1.0F - distanceA[column] / SEAM_BLEND_RADIUS);
+                    const float weightB =
+                        SEAM_BLEND_HALF * (1.0F - distanceA[column] / static_cast<float>(SEAM_BLEND_RADIUS));
                     correction = weightB * (lowFrequencyB[column] - lowFrequencyA[column]);
                 } else if (labels[column] == pair.tileIdB && distanceB[column] <= SEAM_BLEND_RADIUS) {
-                    const float weightA = SEAM_BLEND_HALF * (1.0F - distanceB[column] / SEAM_BLEND_RADIUS);
+                    const float weightA =
+                        SEAM_BLEND_HALF * (1.0F - distanceB[column] / static_cast<float>(SEAM_BLEND_RADIUS));
                     correction = weightA * (lowFrequencyA[column] - lowFrequencyB[column]);
                 } else {
                     continue;
@@ -372,7 +382,7 @@ namespace StepsNs {
                     const float correction = correctionSum[column] / contributionCount[column];
                     for (int channel = 0; channel < CHANNEL_COUNT_COLOR; ++channel)
                         pixels[column][channel] =
-                            cv::saturate_cast<std::uint16_t>(pixels[column][channel] + correction);
+                            cv::saturate_cast<std::uint16_t>(static_cast<float>(pixels[column][channel]) + correction);
                 }
             }
         }
