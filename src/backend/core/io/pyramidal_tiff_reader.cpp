@@ -831,9 +831,15 @@ namespace IONs {
         if (!file)
             return false;
 
+        // Orientations 5 à 8 : la pyramide est lue par libtiff sans conversion de couleur (pyramid_cache.cpp).
+        // Les orientations 1 à 4 passent par OpenCV, qui accepte les mêmes fichiers que l'import de base.
+        std::uint16_t orientation = ORIENTATION_TOPLEFT;
+        TIFFGetFieldDefaulted(file.get(), TIFFTAG_ORIENTATION, &orientation);
+        const bool decodedByLibtiff = orientation >= ORIENTATION_LEFTTOP;
+
         ImageMetadata metadata;
         if (!getImageMetadata(file.get(), metadata, errorMessage) ||
-            !validateImportPhotometric(file.get(), metadata.type, errorMessage))
+            (decodedByLibtiff && !validateImportPhotometric(file.get(), metadata.type, errorMessage)))
             return false;
 
         TileHeader decodedHeader{

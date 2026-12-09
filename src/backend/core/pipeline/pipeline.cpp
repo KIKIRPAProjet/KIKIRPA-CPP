@@ -160,8 +160,16 @@ namespace PipelineNs {
     bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
         const size_t stepCount = steps.size();
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
-        // Restauré si le premier step à refaire échoue ou est mis en pause : les anciens checkpoints restent valides.
+        // Consigne de reprise d'avant ce run. Remise telle quelle si le premier step à refaire échoue ou est mis
+        // en pause : les anciens checkpoints restent valides et le prochain run refait les mêmes steps.
         const std::vector<std::string> previousCompletedSteps = runState.completedSteps;
+        const std::string previousStartFromStep = runState.startFromStep;
+        const bool previousSkipCompletedSteps = runState.skipCompletedSteps;
+        const auto restorePendingRerun = [&]() {
+            runState.completedSteps = previousCompletedSteps;
+            runState.startFromStep = previousStartFromStep;
+            runState.skipCompletedSteps = previousSkipCompletedSteps;
+            };
 
         // 1. Où démarrer ?
         size_t startIndex = 0;
@@ -187,7 +195,7 @@ namespace PipelineNs {
             for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
-            runState.completedSteps = previousCompletedSteps;
+            restorePendingRerun();
             runState.status = RunStatus::Failed;
             saveScript(log);
             return false;
@@ -202,7 +210,7 @@ namespace PipelineNs {
 
             if (pauseRequested->exchange(false)) {   // pause demandée : arrêt propre entre deux steps
                 if (stepIndex == startIndex)
-                    runState.completedSteps = previousCompletedSteps;
+                    restorePendingRerun();
                 runState.status = RunStatus::Paused;
                 saveScript(log);
                 report(log, messagePrefix + " paused", false);
@@ -229,7 +237,7 @@ namespace PipelineNs {
             if (!succeeded) {
                 report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
                 if (stepIndex == startIndex)
-                    runState.completedSteps = previousCompletedSteps;
+                    restorePendingRerun();
                 runState.status = RunStatus::Failed;
                 saveScript(log);
                 return false;   // reprise possible : completedSteps et checkpoints sont à jour
