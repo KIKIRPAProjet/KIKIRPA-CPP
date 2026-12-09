@@ -37,6 +37,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QEventLoop>
 #include <QtCore/QByteArray>
 #include <QtCore/QObject>
@@ -44,6 +45,8 @@
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QThread>
+#include <QtCore/QThreadPool>
 #include <QtCore/QUrl>
 #include <QtCore/qglobal.h>
 #include <QtGui/QAction>
@@ -149,6 +152,26 @@ namespace {
                          texture16(cv::Rect(0, 0, FULL_PIPELINE_TILE_WIDTH, FULL_PIPELINE_TILE_HEIGHT)));
         IONs::writeImage(directory / IONs::pathFromUtf8(prefix + "C01_R00.tif"),
                          texture16(cv::Rect(FULL_PIPELINE_TILE_SHIFT, 0, FULL_PIPELINE_TILE_WIDTH, FULL_PIPELINE_TILE_HEIGHT)));
+    }
+
+    // Renomme une tuile que le canevas est peut-être en train de lire. Sous Windows, un fichier dont un fil
+    // d'aperçu tient encore le descripteur ne peut pas être renommé : on attend qu'il le relâche au lieu de
+    // laisser échouer le test au hasard de l'ordonnancement.
+    constexpr int RENAME_TIMEOUT_MS = 5000;
+    constexpr int RENAME_RETRY_MS = 10;
+
+    bool renameWhenReleased(const fs::path& from, const fs::path& to) {
+        QElapsedTimer timeout;
+        timeout.start();
+        while (timeout.elapsed() < RENAME_TIMEOUT_MS) {
+            QThreadPool::globalInstance()->waitForDone();
+            QApplication::processEvents();
+            std::error_code error;
+            fs::rename(from, to, error);
+            if (!error) return true;
+            QThread::msleep(RENAME_RETRY_MS);
+        }
+        return false;
     }
 
     // 4 tuiles 16 bits en grille 2x2 (20 % de recouvrement horizontal et vertical).
@@ -950,7 +973,7 @@ TEST_F(PipelineWorkerTestClass, RunButtonWithInvalidGridRedirectsToGridTabAndKee
     // Rend une tuile introuvable pour provoquer une erreur de validation tout en gardant toutes les cases remplies.
     const fs::path missingTile = tilesDirectory / "img_C01_R00.tif";
     const fs::path backupTile = rootDirectory / "img_C01_R00_backup.tif";
-    fs::rename(missingTile, backupTile);
+    ASSERT_TRUE(renameWhenReleased(missingTile, backupTile));
 
     bool warningShown = false;
     QTimer::singleShot(0, &window, [&warningShown]() {
@@ -972,7 +995,7 @@ TEST_F(PipelineWorkerTestClass, RunButtonWithInvalidGridRedirectsToGridTabAndKee
     EXPECT_TRUE(validateButton->isEnabled());
 
     // Après correction (fichier restauré), l'utilisateur peut toujours cliquer sur « Valider la grille ».
-    fs::rename(backupTile, missingTile);
+    ASSERT_TRUE(renameWhenReleased(backupTile, missingTile));
     bool infoShown = false;
     QTimer::singleShot(0, &window, [&infoShown]() {
         if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {

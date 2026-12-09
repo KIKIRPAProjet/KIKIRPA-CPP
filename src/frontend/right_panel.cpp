@@ -1,4 +1,5 @@
 #include "right_panel.h"
+#include "frontendutils.h"
 #include "mainwindow.h"
 #include "workspace_center.h"
 #include "artworkcanvas.h"
@@ -10,6 +11,8 @@
 #include <QFrame>
 #include <QFontMetrics>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QStyle>
 
 namespace {
 
@@ -19,13 +22,16 @@ namespace {
 // paraît disparaître quand on le redimensionne.
 constexpr int kMinimumPanelWidth = 300;
 constexpr int kMinimumPanelCharacterCount = 36;
+constexpr int TAB_FRAME_MARGIN_PX = 6;
 
 QScrollArea *makeScrollable(QWidget *page, QWidget *parent)
 {
     auto *scrollArea = new QScrollArea(parent);
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scrollArea->setWidget(page);
+    FrontendUtils::installAutoHideScrollBars(scrollArea);
     return scrollArea;
 }
 }
@@ -94,4 +100,43 @@ void RightPanel::setActiveStep(int stepNumber)
     if (m_assemblyTab) {
         m_assemblyTab->setActiveStep(stepNumber);
     }
+}
+
+void RightPanel::updateMinimumWidthFromContent()
+{
+    const int readableWidth =
+        fontMetrics().horizontalAdvance(
+            QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
+    const int floorWidth = qMax(kMinimumPanelWidth, readableWidth);
+    int contentWidth = floorWidth;
+
+    // Réserve la largeur d'une éventuelle barre de défilement verticale et des bordures du QTabWidget.
+    // La largeur vient du QSS (sizeHint) et non de PM_ScrollBarExtent, plus large que la barre réellement peinte.
+    const int scrollMargin = verticalScrollBarWidth() + TAB_FRAME_MARGIN_PX;
+    for (QWidget *page : {m_gridTab ? m_gridTab->widget() : nullptr,
+                          static_cast<QWidget *>(m_assemblyTab),
+                          static_cast<QWidget *>(m_alignmentTab),
+                          static_cast<QWidget *>(m_masksTab)}) {
+        if (page) {
+            contentWidth = qMax(contentWidth, page->minimumSizeHint().width() + scrollMargin);
+        }
+    }
+
+    // Borné : sans cela, un libellé insécable (un nom de fichier n'a pas d'espaces, donc un QLabel en retour à
+    // la ligne lui réserve toute sa largeur) imposait une largeur minimale quelconque, et le plafond de
+    // WorkspaceUI, qui ne descend jamais sous ce minimum, sautait avec lui.
+    const int requiredWidth = FrontendUtils::boundedPanelWidth(contentWidth, floorWidth, kMaximumPanelWidthPx);
+    if (minimumWidth() != requiredWidth) {
+        setMinimumWidth(requiredWidth);
+    }
+}
+
+int RightPanel::verticalScrollBarWidth() const
+{
+    if (m_gridTab && m_gridTab->verticalScrollBar()) {
+        const int hintWidth = m_gridTab->verticalScrollBar()->sizeHint().width();
+        if (hintWidth > 0)
+            return hintWidth;
+    }
+    return style()->pixelMetric(QStyle::PM_ScrollBarExtent);
 }

@@ -346,6 +346,7 @@ QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
         "QWidget#recentProjectsContainer { background:transparent; border:none; }"));
     recentCardsScroll->viewport()->setAutoFillBackground(false);
     cardsContainer->setAutoFillBackground(false);
+    FrontendUtils::installAutoHideScrollBars(recentCardsScroll);
 
     layers->addWidget(recentCardsScroll);
     layers->setCurrentWidget(recentCardsScroll);
