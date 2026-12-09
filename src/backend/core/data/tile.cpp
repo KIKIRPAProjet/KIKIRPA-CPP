@@ -28,8 +28,8 @@ namespace DataNs {
 
     }
 
-    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Signature publique existante : identité, chemins, dimensions et type.
     // Construit la fiche et calcule la pyramide. Aucun pixel n'est lu : tout se déduit des dimensions de la pleine résolution.
+    // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Signature publique existante : identité, chemins, dimensions et type.
     TileClass::TileClass(int tileId, std::filesystem::path sourcePath, std::filesystem::path tiffPath, int fullWidth, int fullHeight, int tileType)
         : id(tileId), source(std::move(sourcePath)), tiff(std::move(tiffPath)), type(tileType) {
         for (int levelIndex = 0; levelIndex < LEVEL_COUNT; ++levelIndex) {

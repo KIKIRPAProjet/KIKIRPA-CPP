@@ -19,6 +19,7 @@
 #include "core/memory/import_memory.h"
 
 #include <fstream>
+#include <ios>
 #include <stdexcept>
 #include <array>
 #include <tiff.h>
@@ -715,7 +716,7 @@ namespace {
         }
         write32(0);
 
-        const std::string pixels(WIDTH * HEIGHT, static_cast<char>(100));
+        const std::string pixels(static_cast<std::size_t>(WIDTH) * HEIGHT, static_cast<char>(100));
         output.write(pixels.data(), static_cast<std::streamsize>(pixels.size()));
         output.close();
         ASSERT_TRUE(output);
