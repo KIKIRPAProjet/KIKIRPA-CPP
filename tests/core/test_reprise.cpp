@@ -261,21 +261,21 @@ void testerPause(const fs::path& dossier) {
              "script terminé sauvegardé après la reprise");
 }
 
+Json lireScript(const fs::path& chemin) {
+    std::ifstream input(chemin, std::ios::binary);
+    return Json::parse(input, nullptr, false);
+}
+
 void testerArretAvantSuppressionCheckpoints(const fs::path& dossier) {
-    std::cout << "Arrêt avant suppression des checkpoints\n";
     fs::remove_all(dossier);
     const fs::path scriptPath = dossier / "run.json";
     Banc initial(dossier);
     initial.p.setScriptPath(scriptPath);
     verifier(initial.lancerEtCompter({1, 1}), "run initial complet");
-
-    std::ifstream scriptInput(scriptPath, std::ios::binary);
-    const Json scriptInitial = Json::parse(scriptInput, nullptr, false);
-    scriptInput.close();
+    const Json scriptInitial = lireScript(scriptPath);
     verifier(!scriptInitial.is_discarded() && scriptInitial.at("run").at("status") == "completed" &&
                  scriptInitial.at("run").at("completedSteps").size() == 2,
              "run.json initial terminé");
-
     Banc modifie(dossier);
     modifie.p.configure(scriptInitial);
     modifie.p.setScriptPath(scriptPath);
@@ -284,16 +284,12 @@ void testerArretAvantSuppressionCheckpoints(const fs::path& dossier) {
     verifier(!modifie.lancer(), "arrêt pris avant suppression des checkpoints");
     verifier(modifie.p.getRunState().status == PipelineNs::RunStatus::Paused, "statut paused");
     verifier(modifie.execA == 0 && modifie.execB == 0, "aucun step exécuté");
-
-    std::ifstream apresInput(scriptPath, std::ios::binary);
-    const Json scriptApres = Json::parse(apresInput, nullptr, false);
-    apresInput.close();
+    const Json scriptApres = lireScript(scriptPath);
     verifier(!scriptApres.is_discarded() && scriptApres.at("run").at("status") == "completed" &&
                  scriptApres.at("run").at("completedSteps").size() == 2,
              "run.json conservé intact");
     verifier(fs::exists(dossier / "00_a" / "x.txt") && fs::exists(dossier / "01_b" / "y.txt"),
              "fichiers de checkpoints conservés");
-
     Banc reprise(dossier);
     reprise.p.configure(scriptInitial);
     verifier(reprise.lancerEtCompter({0, 0}), "anciens checkpoints réutilisés");
