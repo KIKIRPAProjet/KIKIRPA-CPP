@@ -183,7 +183,7 @@ Utf8CodePoint decodeUtf8CodePoint(const std::string &value, std::size_t index) {
   Utf8CodePoint decoded;
   decoded.byteCount = utf8CodePointByteCount(first, value.size() - index);
   if (decoded.byteCount == 0)
-    return decoded;
+    return {UNICODE_REPLACEMENT_CHARACTER, 1};
   decoded.value = first & utf8PayloadMask(decoded.byteCount);
   if (!appendUtf8ContinuationBytes(decoded, value, index))
     return {UNICODE_REPLACEMENT_CHARACTER, 1};
