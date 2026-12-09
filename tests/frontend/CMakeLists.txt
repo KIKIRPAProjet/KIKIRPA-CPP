@@ -26,9 +26,10 @@ gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES LABELS "integratio
 
 add_executable(test_frontend_preview_benchmark test_preview_benchmark.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_preview_benchmark)
-target_link_libraries(test_frontend_preview_benchmark PRIVATE kikirpa_frontend GTest::gtest_main)
+# GTest::gtest et non gtest_main : le fichier définit son propre main(), qui crée la QApplication offscreen
+# avant les tests et la détruit avant les objets statiques de la plateforme Qt.
+target_link_libraries(test_frontend_preview_benchmark PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_preview_benchmark PRIVATE cxx_std_17)
-# Les tests du canevas créent eux-mêmes une QApplication offscreen (ensureQApplication).
 gtest_discover_tests(test_frontend_preview_benchmark PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_pipeline_results test_pipeline_results.cpp)

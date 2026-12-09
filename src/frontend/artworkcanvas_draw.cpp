@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <map>
+#include <system_error>
 #include <utility>
 
 namespace {
@@ -38,6 +40,25 @@ constexpr double TILE_GAP_FRACTION = 0.04;   // espace entre deux tuiles voisine
 constexpr double MIN_SCALE = 1e-3;
 constexpr qreal OVERLAY_OPACITY = 0.65;
 constexpr qreal kMaxViewportPixels = 4'194'304.0;
+
+// Durée pendant laquelle une taille et une date déjà lues servent telles quelles : assez courte pour qu'un
+// fichier remplacé pendant que la vue est immobile se voie, assez longue pour qu'un survol ne lise pas le disque.
+constexpr qint64 kFileRevisionTtlMs = 250;
+
+// La date native conserve aussi les changements rapprochés ; aucune lecture des pixels pour vérifier le cache.
+QString readFileRevision(const QString &path)
+{
+    const auto filePath = IONs::pathFromUtf8(path.toStdString());
+    std::error_code error;
+    const auto size = std::filesystem::file_size(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    const auto modified = std::filesystem::last_write_time(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    return QStringLiteral("%1:%2").arg(static_cast<qulonglong>(size))
+        .arg(static_cast<qlonglong>(modified.time_since_epoch().count()));
+}
 
 QSize boundedViewportSize(const QSize &requested)
 {
@@ -356,6 +377,21 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+// Une seule interrogation du disque par fichier et par tranche de kFileRevisionTtlMs, partagée par les clés
+// d'aperçu, de viewport et par la résolution des niveaux de pyramide.
+QString ArtworkCanvas::fileRevision(const QString &path) const
+{
+    if (!m_fileRevisionClock.isValid())
+        m_fileRevisionClock.start();
+    const qint64 now = m_fileRevisionClock.elapsed();
+    const auto known = m_fileRevisions.constFind(path);
+    if (known != m_fileRevisions.constEnd() && now - known->readAtMs < kFileRevisionTtlMs)
+        return known->value;
+    const QString revision = readFileRevision(path);
+    m_fileRevisions.insert(path, FileRevision{revision, now});
+    return revision;
+}
+
 // Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
@@ -405,7 +441,7 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 
     QImage preview = m_originalMosaicPreview;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
         if (const QImage *cached = m_imageCache.object(previewKey))
             preview = *cached;
         else if (!m_panning)
@@ -433,9 +469,12 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
         return;   // l'aperçu suffit
 
     auto pyramid = m_pyramidLevels.constFind(path);
-    if (pyramid == m_pyramidLevels.constEnd()) {   // première fois : ouvrir le TIFF une seule fois
+    const QString sourceRevision = fileRevision(path);
+    if (pyramid == m_pyramidLevels.constEnd()
+        || pyramid->revision != sourceRevision + QLatin1Char('|') + fileRevision(pyramid->path)) {
         const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
-        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}};
+        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}, {}};
+        entry.revision = sourceRevision + QLatin1Char('|') + fileRevision(entry.path);
         std::vector<cv::Size> sizes;
         std::string error;
         if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
@@ -468,8 +507,9 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
     const qreal readZoom = 100.0 * screenSize.width() / block.width();
 
-    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6")
-                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width());
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6|%7|%8")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width())
+                            .arg(pyramid->revision, m_projectCacheDirectory);
     if (const QImage *cached = m_imageCache.object(key))
         p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
     else if (!m_panning)
@@ -934,7 +974,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
     const int bucket = previewBucket(r, screenScale);
-    const QString key = QStringLiteral("%1|%2").arg(path).arg(bucket);
+    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(fileRevision(path), m_projectCacheDirectory);
 
     QImage image;
     if (const QImage *cached = m_imageCache.object(key)) {
@@ -945,7 +985,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     }
     if (image.isNull()) {
         p.fillRect(r, QColor("#262626"));
-        const bool unreadable = key == m_failedPreviewKey && !m_pyramidLoading;
+        const bool unreadable = m_failedPreviewKeys.contains(key) && !m_pyramidLoading;
         p.setPen(unreadable ? QColor("#d35b55") : QColor("#b0b0b0"));
         p.drawText(r, Qt::AlignCenter, unreadable ? tr("Image illisible") : tr("Chargement…"));
         return;
