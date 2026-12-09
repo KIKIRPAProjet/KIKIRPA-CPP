@@ -62,7 +62,6 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPixmap>
-#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QInputDialog>
@@ -86,7 +85,6 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
-#include <memory>
 
 #ifdef Q_OS_WIN
 #include <wincodec.h>
@@ -2137,47 +2135,40 @@ void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::func
     waitDialog->setWindowModality(Qt::WindowModal);
     waitDialog->setMinimumDuration(0);
     waitDialog->setAttribute(Qt::WA_DeleteOnClose);
+
+    // La boîte est le contexte des connexions. Sa fermeture annule la navigation et sa destruction
+    // déconnecte les signaux du moteur.
+    connect(waitDialog, &QProgressDialog::canceled, waitDialog, &QWidget::close);
+
+    const auto finish = [this, waitDialog, action]() {
+        if (!waitDialog->isVisible() || pipelineRunner->isBusy())
+            return;
+        waitDialog->hide();
+        waitDialog->deleteLater();
+        action();
+    };
+
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, waitDialog,
+            [finish](bool isPaused) {
+                if (isPaused)
+                    finish();
+            });
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, waitDialog,
+            [this, waitDialog, finish]() {
+                if (!waitDialog->isVisible())
+                    return;
+                // Le gestionnaire de restauration peut avoir déclenché une reprise automatique.
+                if (pipelineRunner->isRunning()) {
+                    waitDialog->setLabelText(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                                "Veuillez patienter."));
+                    pipelineRunner->pauseRun();
+                    return;
+                }
+                finish();
+            });
     waitDialog->show();
-
-    // Le moteur annonce sa libération de plusieurs façons selon ce qui l'occupait : la première qui arrive
-    // doit agir seule, elle coupe donc les autres.
-    auto connections = std::make_shared<QList<QMetaObject::Connection>>();
-    const auto release = [connections]() {
-        for (const QMetaObject::Connection &connection : *connections)
-            QObject::disconnect(connection);
-        connections->clear();
-    };
-
-    // WA_DeleteOnClose supprime la boîte dès sa fermeture, alors que les connexions ci-dessous vivent avec
-    // la fenêtre : sans QPointer, la fermer puis attendre la pause déréférencerait un pointeur mort.
-    const QPointer<QProgressDialog> dialog(waitDialog);
-    const auto finish = [release, dialog, action]() {
-        release();
-        if (dialog)
-            dialog->close();
-        if (action)
-            action();
-    };
-
-    // Boîte fermée par l'opérateur : il renonce au retour à l'accueil, mais la mise en pause déjà demandée
-    // va jusqu'au bout et le bouton de lancement proposera de reprendre. « canceled » couvre le bouton et la
-    // croix, « destroyed » le rejet par Échap, qui supprime la boîte sans passer par l'un ni l'autre.
-    connect(waitDialog, &QProgressDialog::canceled, this, [release, dialog]() {
-        release();
-        if (dialog)
-            dialog->close();
-    });
-    connect(waitDialog, &QObject::destroyed, this, release);
-
-    connections->append(connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this,
-                                [finish](bool isPaused) {
-                                    // L'annulation émet aussi ce signal, avec false : runCancelled la traite.
-                                    if (isPaused)
-                                        finish();
-                                }));
-    connections->append(connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, finish));
-    connections->append(connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, finish));
-    connections->append(connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, this, finish));
 }
 
 void MainWindow::setLogVisible(bool visible)

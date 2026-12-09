@@ -314,6 +314,8 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
         {
             QMutexLocker locker(&pipelineMutex);
             pipeline = std::move(builtPipeline);
+            if (pauseRequested.load() || cancelRequested.load())
+                pipeline->requestPause();
         }
     } catch (const std::exception& exception) {
         emit pipelineFailed(0, QString(), tr("La configuration du pipeline est invalide ou incomplète."));
@@ -506,9 +508,6 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
     lastErrorLog.clear();
-
-    pauseRequested.store(false);
-    cancelRequested.store(false);
 
     if (!initializePipeline(scriptJsonText, startFromStep, skipCompletedSteps, isResume)) return;
 

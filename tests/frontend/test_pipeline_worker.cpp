@@ -1111,6 +1111,20 @@ TEST_F(PipelineWorkerTestClass, ReportsPyramidProgressDuringImportStep) {
     EXPECT_EQ(updates[2].percentage, FULL_PROGRESS_PERCENT / static_cast<int>(TOTAL_PIPELINE_STEPS));
 }
 
+TEST_F(PipelineWorkerTestClass, PauseRequestedBeforeStartupIsHonored)
+{
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    PipelineWorkerClass worker;
+    int pausedAtStep = -1;
+    QObject::connect(&worker, &PipelineWorkerClass::pipelinePaused,
+                     [&](int atStep, const QString &) { pausedAtStep = atStep; });
+
+    worker.requestPause();
+    worker.runPipeline(QString::fromStdString(script.dump()), QString(), true, false);
+
+    EXPECT_EQ(pausedAtStep, 0);
+}
+
 // 2. Pause après la 1ère étape, puis reprise jusqu'à l'achèvement complet
 TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
