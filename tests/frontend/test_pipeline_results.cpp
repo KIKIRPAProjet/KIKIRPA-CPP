@@ -230,6 +230,38 @@ TEST(PipelineResultsTest, DiagonalSeamIsNotTracedTwice) {
     EXPECT_LE(seamLength(seams), STAIRCASE_LENGTH);
 }
 
+// Frontière avec créneau à petite échelle d'aperçu : la couture garde la géométrie exacte sans raccourci diagonal.
+TEST(PipelineResultsTest, SeamLinesPreserveNotchesAtReducedPreviewScale) {
+    constexpr double SCALE = 0.1;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {99, 0}, {99, 39}, {109, 39}, {109, 59}, {99, 59}, {99, 99}, {0, 99}}}, {{}}},
+        {1, {{{100, 0}, {199, 0}, {199, 99}, {100, 99}, {100, 60}, {110, 60}, {110, 40}, {100, 40}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(20, 10), SCALE);
+    ASSERT_EQ(seams.lines.size(), 1);
+    EXPECT_EQ(seams.lines.at(0).size(), 6);
+    EXPECT_NEAR(seamLength(seams), (100.0 + 20.0) * SCALE, 1e-6);
+}
+
+// Frontières de blocs de 512 px (Dijkstra) : deux blocs d'une même tuile ne créent pas de couture interne,
+// tandis qu'une couture exactement sur x = 512 ou y = 512 entre deux tuiles différentes est bien détectée.
+TEST(PipelineResultsTest, SeamLinesCrossBlockBoundaryWithoutSplittingSameTile) {
+    constexpr int BLOCK = DataNs::BLOCK_SIZE;
+    constexpr int DOUBLE_BLOCK = 2 * BLOCK;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0,
+         {{{0, 0}, {BLOCK - 1, 0}, {BLOCK - 1, BLOCK - 1}, {0, BLOCK - 1}},
+          {{BLOCK, 0}, {DOUBLE_BLOCK - 1, 0}, {DOUBLE_BLOCK - 1, BLOCK - 1}, {BLOCK, BLOCK - 1}}},
+         {{}, {}}},
+        {1, {{{0, BLOCK}, {BLOCK - 1, BLOCK}, {BLOCK - 1, DOUBLE_BLOCK - 1}, {0, DOUBLE_BLOCK - 1}}}, {{}}},
+        {2, {{{BLOCK, BLOCK}, {DOUBLE_BLOCK - 1, BLOCK}, {DOUBLE_BLOCK - 1, DOUBLE_BLOCK - 1}, {BLOCK, DOUBLE_BLOCK - 1}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(DOUBLE_BLOCK, DOUBLE_BLOCK), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    for (const QPolygonF &line : seams.lines)
+        for (const QPointF &point : line)
+            EXPECT_GE(point.y(), static_cast<double>(BLOCK)) << "aucune couture interne entre deux blocs de la tuile 0";
+    EXPECT_DOUBLE_EQ(seamLength(seams), static_cast<double>(DOUBLE_BLOCK + BLOCK));
+}
+
 // Toutes les tuiles, avec leur case de grille : la vue Alignement les place toutes.
 TEST(PipelineResultsTest, ResultTilesKeepIdsSizesAndGridCells) {
     DataNs::TileList tiles = makeTiles();

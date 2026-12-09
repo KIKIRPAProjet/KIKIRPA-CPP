@@ -51,8 +51,6 @@
 #include <QtGui/QMouseEvent>
 #include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QApplication>
-#include <QSettings>
-#include <QTemporaryDir>
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
@@ -1804,13 +1802,47 @@ TEST(AlignmentTabTest, UpdatesFilteredMembershipAndKeepsSortedRowCellsTogether)
     EXPECT_EQ(table->item(1, 2)->text(), firstError);
 }
 
+// Vérifie que drawSeamLines trace les coutures purement verticales et horizontales (rectangle englobant d'épaisseur 0)
+// et respecte le bouton bascule de visibilité du mode Ligne de couture.
+TEST(PipelineWorkerTest, ArtworkCanvasSeamRenderingDrawsStraightLinesAndRespectsToggle) {
+    ArtworkCanvas canvas;
+    canvas.resize(400, 300);
+    QImage mosaic(200, 200, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    canvas.setImagePaths({QStringLiteral("dummy.tif")});
+    canvas.setMosaicPreview(mosaic);
+    canvas.setMode(FrontendUtils::kModeSeam);
+    canvas.setZoom(100);
+
+    SeamLines seams;
+    seams.frame = QSize(200, 200);
+    seams.lines.append(QPolygonF({QPointF(100.0, 0.0), QPointF(100.0, 200.0)}));
+    seams.lines.append(QPolygonF({QPointF(0.0, 100.0), QPointF(200.0, 100.0)}));
+    seams.lines.append(QPolygonF({QPointF(5000.0, 0.0), QPointF(5000.0, 200.0)}));
+    canvas.setSeamLines(seams);
+
+    const QRect r = canvas.mosaicDisplayedRect();
+    ASSERT_FALSE(r.isEmpty());
+    const QPoint verticalSample(r.center().x(), r.top() + r.height() / 4);
+    const QPoint horizontalSample(r.left() + r.width() / 4, r.center().y());
+    const QPoint backgroundSample(r.left() + r.width() / 4, r.top() + r.height() / 4);
+
+    QImage withSeams(canvas.size(), QImage::Format_ARGB32);
+    canvas.render(&withSeams);
+    EXPECT_GT(withSeams.pixelColor(verticalSample).red(), 150);
+    EXPECT_GT(withSeams.pixelColor(horizontalSample).red(), 150);
+    EXPECT_LT(withSeams.pixelColor(backgroundSample).red(), 20);
+
+    canvas.setSeamModeLineVisible(false);
+    QImage withoutSeams(canvas.size(), QImage::Format_ARGB32);
+    canvas.render(&withoutSeams);
+    EXPECT_LT(withoutSeams.pixelColor(verticalSample).red(), 20);
+    EXPECT_LT(withoutSeams.pixelColor(horizontalSample).red(), 20);
+}
+
 int main(int argc, char** argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen"); // NOLINT(misc-include-cleaner)
     QApplication app(argc, argv); // NOLINT(misc-include-cleaner)
-    // L'ouverture d'un projet de test ne doit pas modifier les projets récents de l'utilisateur.
-    QTemporaryDir settingsDirectory;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

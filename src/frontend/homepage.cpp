@@ -59,6 +59,30 @@ namespace {
     constexpr int RECENT_AREA_BOTTOM_MARGIN = 24;
     constexpr int HOME_LOGO_SIZE = 400;
     constexpr qreal HOME_LOGO_OPACITY = 0.12;
+    constexpr int MAX_RECENT_PROJECTS = 10;
+
+    QString canonicalProjectPath(const QString& path)
+    {
+        const QFileInfo fileInfo(path);
+        return fileInfo.isFile() ? fileInfo.canonicalFilePath() : QString();
+    }
+
+    QStringList readRecentProjectPaths(QSettings& settings)
+    {
+        const QStringList storedPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
+        QStringList recentPaths;
+        for (const QString& path : storedPaths) {
+            // Une cible et son lien symbolique représentent le même projet.
+            const QString canonicalPath = canonicalProjectPath(path);
+            if (!canonicalPath.isEmpty() && !recentPaths.contains(canonicalPath))
+                recentPaths.append(canonicalPath);
+            if (recentPaths.size() == MAX_RECENT_PROJECTS)
+                break;
+        }
+        if (recentPaths != storedPaths)
+            settings.setValue(QStringLiteral("recentProjects"), recentPaths);
+        return recentPaths;
+    }
 
 }
 
@@ -116,18 +140,10 @@ void HomePage::refreshRecentProjects()
         }
     }
 
-    QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
-    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
-    QStringList validPaths;
-    for (const QString &path : recentPaths) {
-        const QString absolutePath = QFileInfo(path).absoluteFilePath();
-        if (QFileInfo::exists(absolutePath) && !validPaths.contains(absolutePath))
-            validPaths.append(absolutePath);
-    }
-    if (validPaths != recentPaths) {
-        recentPaths = validPaths;
-        settings.setValue(QStringLiteral("recentProjects"), recentPaths);
-    }
+    // Le format natif reste celui de l'application ; les tests choisissent un INI isolé.
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    const QStringList recentPaths = readRecentProjectPaths(settings);
 
     const auto formatModifiedDate = [](const QDateTime &dateTime) {
         return dateTime.isValid()
@@ -214,15 +230,16 @@ void HomePage::refreshRecentProjects()
 
 void HomePage::rememberRecentProject(const QString &path)
 {
-    const QString absolutePath = QFileInfo(path).absoluteFilePath();
-    if (!QFileInfo::exists(absolutePath))
+    const QString canonicalPath = canonicalProjectPath(path);
+    if (canonicalPath.isEmpty())
         return;
 
-    QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
-    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
-    recentPaths.removeAll(absolutePath);
-    recentPaths.prepend(absolutePath);
-    while (recentPaths.size() > 10)
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    QStringList recentPaths = readRecentProjectPaths(settings);
+    recentPaths.removeAll(canonicalPath);
+    recentPaths.prepend(canonicalPath);
+    while (recentPaths.size() > MAX_RECENT_PROJECTS)
         recentPaths.removeLast();
     settings.setValue(QStringLiteral("recentProjects"), recentPaths);
     refreshRecentProjects();
