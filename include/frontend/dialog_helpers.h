@@ -18,6 +18,15 @@ void showReferenceComparisonDialog(QWidget *parent, const QString &referencePath
 void showComparisonDialog(QWidget *parent, PipelineRunnerClass *pipelineRunner);
 bool confirmRunRestart(QWidget *parent, int firstStep,
                        const std::vector<FrontendUtils::PipelineStepInfo> &steps);
+enum class PipelineInvalidationScope : std::uint8_t
+{
+    FullGrid,
+    DownstreamChoices
+};
+
+// Demande confirmation avant une modification qui invalide des résultats existants du pipeline.
+bool confirmPipelineInvalidation(QWidget *parent, PipelineInvalidationScope scope,
+                                 const QString &actionDescription);
 void showCreditsDialog(QWidget *parent);
 
 enum class PipelineErrorAction : std::uint8_t

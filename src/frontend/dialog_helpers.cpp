@@ -13,6 +13,7 @@
 #include <QLabel>
 #include <QLinearGradient>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPolygonF>
 #include <QPushButton>
@@ -381,7 +382,44 @@ bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep,
     return confirmation.exec() == QDialog::Accepted;
 }
 
+bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent,
+                                                PipelineInvalidationScope scope,
+                                                const QString &actionDescription)
+{
+    QMessageBox warning(parent);
+    warning.setIcon(QMessageBox::Warning);
+    warning.setWindowTitle(translate("Annulation des résultats du pipeline"));
 
+    const QString headline = actionDescription.isEmpty()
+        ? translate("Êtes-vous sûr de vouloir appliquer cette modification ?")
+        : translate("Êtes-vous sûr de vouloir effectuer l'action suivante : « %1 » ?")
+              .arg(actionDescription);
+    warning.setText(headline);
+
+    if (scope == PipelineInvalidationScope::FullGrid) {
+        warning.setInformativeText(translate(
+            "Attention : cette modification annulera la validation de la grille ainsi que "
+            "tous les résultats du pipeline (alignement, lignes de couture et mosaïque finale).\n\n"
+            "La navigation vers les étapes suivantes sera verrouillée jusqu'à ce que vous "
+            "relanciez le pipeline."));
+    } else {
+        warning.setInformativeText(translate(
+            "Attention : cette modification rendra obsolètes les résultats aval "
+            "(lignes de couture, mosaïque finale et export).\n\n"
+            "Vous devrez relancer le pipeline à partir des étapes concernées pour "
+            "obtenir un nouveau résultat final."));
+    }
+
+    QPushButton *confirmButton = warning.addButton(
+        translate("Appliquer et invalider"), QMessageBox::DestructiveRole);
+    // Annuler par défaut évite une perte de résultats sur un appui involontaire sur Entrée.
+    QPushButton *cancelButton = warning.addButton(
+        translate("Annuler"), QMessageBox::RejectRole);
+    warning.setDefaultButton(cancelButton);
+    warning.exec();
+
+    return warning.clickedButton() == confirmButton;
+}
 
 void DialogHelpers::showCreditsDialog(QWidget *parent)
 {
