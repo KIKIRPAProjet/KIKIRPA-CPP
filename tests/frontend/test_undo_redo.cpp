@@ -82,6 +82,9 @@ protected:
         m_tilePaths = tilePaths;
 
         m_window = std::make_unique<MainWindow>();
+        m_window->m_invalidationConfirmer = [](DialogHelpers::PipelineInvalidationScope, const QString &) {
+            return true;
+        };
         m_window->resize(1000, 700);
         m_window->initializeNewProject(QStringLiteral("TestUndo"), toQString(m_tempDir), m_tilePaths);
         m_window->show();
@@ -114,6 +117,13 @@ protected:
     {
         QObject::disconnect(runner, &PipelineRunnerClass::runFailed, m_window.get(), &MainWindow::showPipelineError);
     }
+    void setInvalidationConfirmer(
+        std::function<bool(DialogHelpers::PipelineInvalidationScope, const QString &)> confirmer)
+    {
+        m_window->m_invalidationConfirmer = std::move(confirmer);
+    }
+    bool hasResultTiles() const { return m_window->hasResultTiles; }
+    bool hasFinalMosaic() const { return m_window->hasFinalMosaic; }
     void applyGridChange(const QString &label, const std::function<void()> &op)
     {
         m_window->applyGridChange(label, op);
@@ -696,6 +706,94 @@ TEST_F(UndoRedoTestFixture, NewProjectClearsUndoHistory)
 
     EXPECT_FALSE(m_window->undoAction()->isEnabled());
     EXPECT_FALSE(m_window->redoAction()->isEnabled());
+}
+
+TEST_F(UndoRedoTestFixture, CancellingGridParameterChangePreservesPipelineResults)
+{
+    setupSampleResults();
+    ASSERT_TRUE(hasResultTiles());
+    ASSERT_TRUE(hasFinalMosaic());
+    const int initialOverlap = grid()->state().horizontalOverlap;
+
+    int promptCount = 0;
+    DialogHelpers::PipelineInvalidationScope receivedScope = DialogHelpers::PipelineInvalidationScope::DownstreamChoices;
+    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope scope, const QString &) {
+        ++promptCount;
+        receivedScope = scope;
+        return false;
+    });
+
+    const auto spinBoxes = gridTab()->findChildren<QSpinBox *>();
+    ASSERT_GE(spinBoxes.size(), 4);
+    QSpinBox *horizontalOverlapSpin = spinBoxes.at(2);
+    horizontalOverlapSpin->setValue(initialOverlap + 5);
+    QApplication::processEvents();
+
+    EXPECT_EQ(promptCount, 1);
+    EXPECT_EQ(receivedScope, DialogHelpers::PipelineInvalidationScope::FullGrid);
+    EXPECT_EQ(grid()->state().horizontalOverlap, initialOverlap);
+    EXPECT_EQ(horizontalOverlapSpin->value(), initialOverlap);
+    EXPECT_TRUE(hasResultTiles());
+    EXPECT_TRUE(hasFinalMosaic());
+    EXPECT_EQ(pairs().size(), 1);
+    EXPECT_EQ(projectUndoStack()->count(), 0);
+}
+
+TEST_F(UndoRedoTestFixture, ConfirmingGridParameterChangeInvalidatesPipelineResults)
+{
+    setupSampleResults();
+    ASSERT_TRUE(hasResultTiles());
+    const int initialOverlap = grid()->state().horizontalOverlap;
+
+    int promptCount = 0;
+    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope, const QString &) {
+        ++promptCount;
+        return true;
+    });
+
+    const auto spinBoxes = gridTab()->findChildren<QSpinBox *>();
+    ASSERT_GE(spinBoxes.size(), 4);
+    QSpinBox *horizontalOverlapSpin = spinBoxes.at(2);
+    horizontalOverlapSpin->setValue(initialOverlap + 5);
+    QApplication::processEvents();
+
+    EXPECT_EQ(promptCount, 1);
+    EXPECT_EQ(grid()->state().horizontalOverlap, initialOverlap + 5);
+    EXPECT_FALSE(hasResultTiles());
+    EXPECT_FALSE(hasFinalMosaic());
+    EXPECT_TRUE(pairs().isEmpty());
+}
+
+TEST_F(UndoRedoTestFixture, CancellingAssemblyChoiceChangePreservesDownstreamResults)
+{
+    setupSampleResults();
+    ASSERT_TRUE(hasFinalMosaic());
+
+    int promptCount = 0;
+    DialogHelpers::PipelineInvalidationScope receivedScope = DialogHelpers::PipelineInvalidationScope::FullGrid;
+    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope scope, const QString &) {
+        ++promptCount;
+        receivedScope = scope;
+        return false;
+    });
+
+    auto *assemblyTab = ui()->rightPanel()->findChild<AssemblyTab *>();
+    ASSERT_NE(assemblyTab, nullptr);
+    const auto combos = assemblyTab->findChildren<QComboBox *>();
+    ASSERT_GE(combos.size(), 4);
+    QComboBox *seamCombo = combos.at(3);
+    const int initialIndex = seamCombo->currentIndex();
+    const std::string initialSeamStep = grid()->state().pipelineChoices.seamStep;
+
+    seamCombo->setCurrentIndex(initialIndex == 0 ? 1 : 0);
+    QApplication::processEvents();
+
+    EXPECT_EQ(promptCount, 1);
+    EXPECT_EQ(receivedScope, DialogHelpers::PipelineInvalidationScope::DownstreamChoices);
+    EXPECT_EQ(seamCombo->currentIndex(), initialIndex);
+    EXPECT_EQ(grid()->state().pipelineChoices.seamStep, initialSeamStep);
+    EXPECT_TRUE(hasFinalMosaic());
+    EXPECT_EQ(projectUndoStack()->count(), 0);
 }
 
 int main(int argc, char **argv)

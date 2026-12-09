@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "artworkcanvas.h"
+#include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
 #include "project_setup_model.h"
@@ -129,7 +130,14 @@ private:
     void restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                 const PipelineViewSnapshot &results,
                                 const QString &statusMessage);
-    void applyGridChange(const QString &description, const std::function<void()> &operation);
+    // Indique si des résultats existants seraient perdus pour la portée d'invalidation donnée.
+    bool hasResultsToInvalidate(DialogHelpers::PipelineInvalidationScope scope) const;
+    // Applique une modification de projet avec historique undo/redo et confirmation si destructive.
+    bool applyGridChange(
+        const QString &description,
+        const std::function<void()> &operation,
+        std::optional<DialogHelpers::PipelineInvalidationScope> invalidationScope =
+            DialogHelpers::PipelineInvalidationScope::FullGrid);
     void renameProject(const QString &newName);
     void applyLayerVisibilityChange(const QString &description, bool seamVisible,
                                     bool alignmentErrorVisible);
@@ -148,6 +156,8 @@ private:
     void setupUndoConnections();
 
     bool m_restoringUndoState = false;
+    // Permet aux tests unitaires de simuler la réponse sans ouvrir de boîte modale.
+    std::function<bool(DialogHelpers::PipelineInvalidationScope, const QString &)> m_invalidationConfirmer;
     bool projectModified = false;
     // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
     bool unsavedChangesDiscarded = false;

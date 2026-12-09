@@ -195,10 +195,15 @@ void AssemblyTab::applyChoices()
     choices.seamStep = selectedData(m_seamCombo);
     if (choices == m_projectGrid->state().pipelineChoices)
         return;
-    m_mainWindow->applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, choices]() {
-        m_projectGrid->setPipelineChoices(choices);   // le projet prévient l'interface, qui rappelle updateChoices
-    });
-    m_mainWindow->updateStatus(tr("Méthodes modifiées : les résultats précédents sont périmés. Relancez les étapes concernées."));
+    if (m_mainWindow->applyGridChange(
+            tr("Modifier les méthodes de la chaîne"),
+            [this, choices]() {
+                m_projectGrid->setPipelineChoices(choices); // le projet prévient l'interface, qui rappelle updateChoices
+            },
+            DialogHelpers::PipelineInvalidationScope::DownstreamChoices)) {
+        m_mainWindow->updateStatus(
+            tr("Méthodes modifiées : les résultats précédents sont périmés. Relancez les étapes concernées."));
+    }
 }
 
 void AssemblyTab::updateChoices(const FrontendNs::PipelineChoices &requestedChoices)

@@ -1540,9 +1540,10 @@ bool MainWindow::chooseReferenceImage()
         this, tr("Importer une image de référence"), QString(),
         tr("Images (*.tif *.tiff *.png *.jpg *.jpeg *.bmp);;Tous les fichiers (*)"));
     if (!path.isEmpty()) {
-        applyGridChange(tr("Importer une image de référence"), [this, path]() {
-            projectGrid->importReferenceImage(path);
-        });
+        applyGridChange(
+            tr("Importer une image de référence"),
+            [this, path]() { projectGrid->importReferenceImage(path); },
+            std::nullopt);
     }
     return !projectGrid->state().referenceImagePath.isEmpty();
 }
@@ -2326,12 +2327,35 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     updateStatus(statusMessage);
 }
 
-void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation)
+bool MainWindow::hasResultsToInvalidate(DialogHelpers::PipelineInvalidationScope scope) const
+{
+    const bool hasDownstreamOrResume =
+        hasSeamResults || hasFinalMosaic || !pendingResumeScriptJson.isEmpty() || savedLoad.resume;
+    if (scope == DialogHelpers::PipelineInvalidationScope::FullGrid)
+        return hasResultTiles || !m_pairs.isEmpty() || hasDownstreamOrResume;
+    return hasDownstreamOrResume;
+}
+
+bool MainWindow::applyGridChange(
+    const QString &description,
+    const std::function<void()> &operation,
+    std::optional<DialogHelpers::PipelineInvalidationScope> invalidationScope)
 {
     if (m_restoringUndoState) {
         if (operation)
             operation();
-        return;
+        return true;
+    }
+    if (invalidationScope.has_value() && hasResultsToInvalidate(*invalidationScope)) {
+        const bool confirmed = m_invalidationConfirmer
+            ? m_invalidationConfirmer(*invalidationScope, description)
+            : DialogHelpers::confirmPipelineInvalidation(this, *invalidationScope, description);
+        if (!confirmed) {
+            // Rétablit visuellement les contrôles (spinboxes, comboboxes...) à leur valeur précédente.
+            refreshGridControls();
+            updateStatus(tr("Modification annulée : les résultats du pipeline sont conservés."));
+            return false;
+        }
     }
     const ProjectGrid::State beforeGrid = projectGrid->state();
     const PipelineViewSnapshot beforeResults = capturePipelineViewSnapshot();
@@ -2340,7 +2364,7 @@ void MainWindow::applyGridChange(const QString &description, const std::function
     const ProjectGrid::State afterGrid = projectGrid->state();
     const PipelineViewSnapshot afterResults = capturePipelineViewSnapshot();
     if (afterGrid == beforeGrid)
-        return;
+        return false;
 
     if (m_projectUndoStack) {
         m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
@@ -2352,6 +2376,7 @@ void MainWindow::applyGridChange(const QString &description, const std::function
                 restoreProjectSnapshot(afterGrid, afterResults, tr("Rétabli : %1").arg(description));
             }));
     }
+    return true;
 }
 
 void MainWindow::renameProject(const QString &newName)
