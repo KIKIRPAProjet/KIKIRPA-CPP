@@ -2,7 +2,7 @@
 
 Code : [export_step.h](../../include/backend/steps/export_step.h) / [export_step.cpp](../../src/backend/steps/export_step.cpp), namespace `StepsNs`.
 
-Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite sur disque par l'assemblage, sous le nom `mosaic.tif` (ou un nom configuré) dans le dossier choisi. Il ne crée ni fichier JSON, ni fichier de provenance, ni masque séparé, et les pixels ne passent pas par la mémoire : le fichier est copié tel quel. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...).
+Dernier step du pipeline. Il **publie** la mosaïque assemblée en TIFF tuilé, avec une pyramide d'aperçus, une compression sélectionnable et un canal alpha facultatif tiré du masque. Les pixels sont lus et réécrits par blocs; chaque réduction de la pyramide est mise en cache sur disque afin que la mémoire reste bornée. Un JPEG léger peut être créé à côté. Une sortie `.jpg` ou `.jpeg` demande directement un JPEG Baseline 8 bits. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...). Le profil ICC, la résolution et les champs TIFF descriptifs utiles sont conservés.
 
 ## Entrées et sorties
 
@@ -16,9 +16,9 @@ Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite 
 - `imagePath` : TIFF tuilé RGB 16 bits, écrit bloc par bloc par l'assemblage avec `IONs::TiledTiffWriterClass` ([core/TiledTiffWriter.md](../core/TiledTiffWriter.md)) ;
 - `canvasSize` : comparé aux dimensions lues dans l'en-tête du TIFF.
 
-`provenancePath` et `maskPath` ne sont pas exportés.
+`provenancePath` n'est pas exporté. `maskPath` ne sert que si `alpha` est activé.
 
-`getOutput()` fournit le chemin publié, les dimensions et l'indication TIFF/BigTIFF (lue dans l'en-tête). `getResult()` contient `image` (`path`, `bigTiff`), `canvasSize` et, si `removeMosaicCache` a été demandé, `removedMosaicCacheFiles`, ou `error`.
+`getOutput()` fournit le chemin publié, les dimensions et l'indication TIFF/BigTIFF. `getResult()` contient `image` (`path`, `bigTiff`), `canvasSize`, éventuellement `preview` (`path`, `canvasSize`) et `removedMosaicCacheFiles`, ou `error`.
 
 ## Paramètres
 
@@ -26,36 +26,41 @@ Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite 
 |---|---|---|---|
 | `outputDirectory` | string | vide | dossier où publier l'image ; vide = dossier Téléchargements de l'utilisateur courant. Créé s'il n'existe pas |
 | `filename` | string | `mosaic.tif` | nom du fichier de sortie. S'il n'a pas d'extension, `.tif` est ajouté. Avec une extension `.jpg` ou `.jpeg`, l'image est convertie en JPEG Baseline 8 bits en streaming (sous-échantillonnée uniquement au-delà de 65 500 px). S'il existe déjà dans le dossier, un suffixe ` (1)`, ` (2)`... est ajouté |
-| `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après une copie TIFF réussie (voir ci-dessous ; ignoré en JPEG) |
+| `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après un export TIFF réussi (voir ci-dessous ; ignoré en JPEG) |
+| `pyramid` | bool | `true` | écrire des niveaux réduits en SubIFD, jusqu'à ce que le grand côté soit inférieur ou égal à 1 024 px |
+| `alpha` | bool | `false` | ajouter le masque 8 bits comme canal alpha 16 bits non prémultiplié; les pixels invalides ont alpha 0 |
+| `preview` | bool | `true` | créer `<nom>_preview.jpg`, avec un grand côté limité à 4 000 px; ignoré pour une sortie JPEG |
+| `compression` | string | `deflate` | compression TIFF : `none`, `lzw`, `deflate` ou `zstd`; prédicteur horizontal utilisé quand le codec le permet |
 
 ## Fonctionnement
 
 1. **Contrôle** : l'en-tête de `imagePath` est lu sans décoder de pixel. Le fichier doit être un TIFF tuilé, à 3 canaux de 16 bits, aux dimensions de `canvasSize`.
 2. **Nom unique** : si `<filename>` ou une de ses copies numérotées existe déjà dans le dossier de sortie, le step prend le numéro qui suit le plus élevé présent : `<nom> (1).tif`, `<nom> (2).tif`, etc. Le dernier export est ainsi toujours celui de numéro maximal, même si des copies intermédiaires ont été supprimées.
-3. **Publication** : pour un TIFF, `IONs::copyFileReplacing` copie le fichier sous un nom temporaire dans `outputDirectory`, puis le renomme vers le chemin unique déterminé. Pour un JPEG (`.jpg`/`.jpeg`), l'image est lue par bandes de 512 lignes via `PyramidalTiffReaderClass`, convertie en RGB 8 bits et encodée en JPEG Baseline (qualité 85, avec profil ICC embarqué s'il est présent) via `libjpeg` dans un fichier temporaire renommé atomiquement. L'ancien fichier existant n'est donc jamais écrasé. Une erreur pendant la copie ou l'encodage ne pollue pas la destination et le temporaire est supprimé.
+3. **Réécriture tuilée** : l'image et le masque facultatif sont lus par blocs de 512 px. Le niveau 0 est écrit dans un TIFF temporaire; chaque niveau suivant est réduit par 2, écrit en SubIFD et stocké temporairement comme TIFF tuilé pour alimenter le niveau d'après. Le TIFF final n'est publié qu'une fois tous les niveaux écrits. Les champs ICC, résolution, date, artiste, droits d'auteur, description, marque et modèle sont recopiés.
+4. **Aperçu** : si demandé, le TIFF final est lu par blocs et converti en JPEG Baseline 8 bits (qualité 85, profil ICC conservé), limité à 4 000 px par côté.
+5. **Sortie JPEG** : pour `.jpg`/`.jpeg`, la mosaïque source est lue par bandes, convertie en RGB 8 bits et encodée en JPEG Baseline via `libjpeg` (qualité 85, avec profil ICC). Le TIFF pyramidal et ses options ne s'appliquent pas à cette sortie.
 
-Le format du fichier (blocs de 512 × 512, Deflate avec prédicteur horizontal, TIFF ou BigTIFF selon la taille) est celui qu'a choisi le writer de l'assemblage : l'export ne le réécrit pas. C'est ce qui permet de supprimer la mosaïque après coup : le fichier publié en est une copie au bit près.
+Le TIFF final utilise des blocs de 512 × 512 et la compression choisie. Il est écrit en BigTIFF lorsque l'estimation de taille le demande. L'export est une réécriture sans perte de la mosaïque pleine résolution, hormis le cas JPEG.
 
-**Copie et non déplacement** : la sortie de l'assemblage reste en place. On peut ainsi refaire l'export (par exemple vers un autre dossier) sans refaire l'assemblage, dont le checkpoint reste valable. Le prix est la place sur le disque : l'image existe deux fois. Si `imagePath` est déjà le fichier de destination, rien n'est copié.
+**Publication et non déplacement** : la sortie de l'assemblage reste en place. On peut ainsi refaire l'export (par exemple vers un autre dossier) sans refaire l'assemblage, dont le checkpoint reste valable. Le prix est la place sur le disque : l'image existe deux fois. Chaque TIFF exporté est réencodé par blocs pour produire la pyramide et l'alpha facultatif.
 
 Les fichiers annexes d'anciennes exécutions ne sont pas supprimés.
 
 ## Supprimer le cache de la mosaïque
 
 Avec `removeMosaicCache` à `true` lors d'un export TIFF (ce paramètre est ignoré pour un export JPEG afin de préserver la mosaïque 16 bits sans perte), les **trois** TIFF écrits par `fusion` dans `<cacheDirectory>/mosaic`
-(image, provenance, masque) sont supprimés après une copie réussie, et leur dossier avec eux s'il ne reste rien
-dedans. Sur une grille 10 × 10, c'est **40 à 60 Gio** récupérés pour une perte quasi nulle : l'image publiée est une
-copie exacte de la mosaïque, et `fusion` sait la refaire.
+(image, provenance, masque) sont supprimés après un export TIFF réussi, et leur dossier avec eux s'il ne reste rien
+dedans. La pleine résolution de l'image reste sans perte; le TIFF publié contient les options demandées.
 
 Deux garde-fous :
 
-- **après** la copie, jamais avant : la mosaïque n'est jetable qu'une fois publiée ailleurs ;
+- **après** la publication complète, jamais avant : la mosaïque n'est jetable qu'une fois le TIFF et l'aperçu demandé écrits ;
 - **seulement dans un vrai dossier de cache** : `fusion` dépose un fichier vide `.fusion-cache`
   (`DataNs::MOSAIC_CACHE_MARKER`) dans le dossier où il écrit. Un fichier dont le dossier n'a pas ce marqueur
   (checkpoint d'une version qui écrivait ailleurs, même dans un dossier nommé `mosaic`) n'est pas un cache : rien
   n'est supprimé et `removedMosaicCacheFiles` vaut 0. Le marqueur ne part qu'avec les trois fichiers ;
 - **jamais le fichier qui vient d'être publié**. Si le dossier de sortie tombe sur le cache, la destination peut
-  être l'un des trois fichiers, et `copyFileReplacing` n'a alors rien copié : le supprimer détruirait l'export.
+  être l'un des trois fichiers : le supprimer détruirait l'export.
   La numérotation du nom rend ce cas pratiquement inatteignable aujourd'hui, mais une option `overwrite` (prévue
   par #133) le rendrait réel.
 
@@ -76,11 +81,11 @@ Une suppression qui échoue ne fait pas échouer l'export : le compte réel est 
 - `canvasSize` n'est pas strictement positive ;
 - l'image est introuvable ou illisible ;
 - ses dimensions diffèrent de `canvasSize`, ou ce n'est pas un TIFF tuilé RGB 16 bits ;
-- le dossier de sortie ne peut pas être créé, ou la copie ou le renommage échoue.
+- le dossier de sortie ne peut pas être créé, ou l'écriture ou le renommage échoue.
 
 ## Checkpoint
 
-L'export n'a pas de sortie dans le DataStore. Son empreinte de reprise (`externalInputsFingerprint`) suit l'existence, la taille et la date de modification du dernier fichier publié. Après `execute()`, c'est le fichier qui vient d'être écrit ; à la reprise d'un run, avant `execute()`, le step le retrouve sur le disque (numéro maximal). Tant que ce fichier est là, inchangé, le checkpoint reste valable et la reprise ne crée pas de copie de plus ; s'il est supprimé ou modifié, l'export est refait.
+L'export n'a pas de sortie dans le DataStore. Son empreinte de reprise (`externalInputsFingerprint`) suit l'existence, la taille et la date de modification du TIFF et de l'aperçu si activé. Après `execute()`, ce sont les fichiers qui viennent d'être écrits ; à la reprise d'un run, avant `execute()`, le step les retrouve sur le disque (numéro maximal). Tant que ces fichiers sont là, inchangés, le checkpoint reste valable ; si l'un est supprimé ou modifié, l'export est refait.
 
 L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/checkpoint_types.cpp`) : seuls les chemins et les dimensions sont écrits, les pixels restent dans les TIFF.
 
@@ -93,7 +98,7 @@ L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/
 
 ## Mémoire
 
-Aucune image n'est chargée : l'en-tête est lu par libtiff et la copie passe par le système de fichiers.
+La mémoire de travail est bornée à quelques blocs 512 × 512. Les niveaux intermédiaires sont stockés sur disque plutôt que de charger la mosaïque ou une pyramide complète en mémoire.
 
 ## État de l'enchaînement
 

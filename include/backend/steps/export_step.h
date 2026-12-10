@@ -10,6 +10,8 @@
 
 namespace StepsNs {
 
+    inline constexpr int JPEG_BASELINE_MAXIMUM_SIDE = 65500;
+
     using Json = StepNs::Json;
 
     struct ExportInput {
@@ -20,6 +22,14 @@ namespace StepsNs {
         // Supprimer le cache de la mosaïque (les trois TIFF de `fusion`) après un export réussi. Faux par
         // défaut : voir le header pour ce que ça coûte à une reprise.
         bool removeMosaicCache = false;
+        // Écrire les réductions dans des SubIFD, jusqu'à une largeur et une hauteur sous 1 024 px.
+        bool pyramid = true;
+        // Ajouter le masque 8 bits au TIFF de sortie comme canal alpha 16 bits non prémultiplié.
+        bool alpha = false;
+        // Créer un aperçu JPEG dont le grand côté ne dépasse pas 4 000 px.
+        bool preview = true;
+        // Valeurs : none, lzw, deflate ou zstd. Deflate est la valeur par défaut.
+        std::string compression = "deflate";
     };
 
     struct ExportOutput {
@@ -34,12 +44,16 @@ namespace StepsNs {
     bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
-                                        std::string& errorMessage);
+                                        std::string& errorMessage,
+                                        int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE);
 
-    // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : contrôle de son
-    // en-tête (dimensions, RGB 16 bits tuilé), puis copie sous un nom temporaire et renommage (ou conversion en JPEG
-    // Baseline 8 bits en streaming si filename se termine par .jpg / .jpeg). Les pixels ne sont jamais chargés en entier
-    // en mémoire. Si un export de ce nom existe déjà, le fichier prend le numéro qui suit le plus élevé présent :
+    // True when the TIFF path is taken, or when reservePreview is true and its companion JPEG already exists.
+    bool isExportPathOccupied(const std::filesystem::path& imagePath, bool reservePreview = false);
+
+    // Publie la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : vérifie son en-tête
+    // (dimensions, RGB 16 bits tuilé), puis la réécrit par blocs dans un TIFF tuilé avec pyramide, alpha et compression
+    // sélectionnables. Un aperçu JPEG 8 bits est créé à côté si demandé. Les pixels restent bornés à quelques blocs en
+    // mémoire. Si un export de ce nom existe déjà, le fichier prend le numéro qui suit le plus élevé présent :
     // " (1)", " (2)"... Le checkpoint du step reste valable tant que ce dernier export est là, inchangé.
     //
     // Avec removeMosaicCache (export TIFF uniquement, ignoré en JPEG), les trois TIFF de `fusion`
@@ -52,10 +66,9 @@ namespace StepsNs {
     //     l'export, qui écrit une copie de plus (" (1)") ;
     //   - l'aperçu de la mosaïque de l'interface n'a plus rien à lire.
     //
-    // Nom : "export". Paramètres : outputDirectory (string, vide = Téléchargements), filename (string, vide =
-    // mosaic.tif), removeMosaicCache (bool, faux par défaut).
-    // Entrée : "Mosaic" ("mosaic"). Sortie de fichier : mosaic.tif/mosaic.jpg ou nom incrémenté (ni provenance ni masque).
-    // getResult() : "image", "canvasSize" et, avec removeMosaicCache sur TIFF, "removedMosaicCacheFiles".
+    // Nom : "export". Paramètres : outputDirectory, filename, removeMosaicCache, pyramid, alpha, preview, compression.
+    // Entrée : "Mosaic" ("mosaic"). Sortie de fichier : TIFF/JPEG numéroté et, si demandé, aperçu JPEG.
+    // getResult() : "image", "canvasSize", optionnellement "preview" et "removedMosaicCacheFiles".
     // Ce step est terminal : il ne publie pas de donnée pour un step suivant.
     class ExportStepClass : public StepNs::StepClass {
 
