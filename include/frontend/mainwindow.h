@@ -161,6 +161,8 @@ private:
     // modifie pendant qu'il tourne ou qu'une reprise réutilise ce script. Comparés aux choix actuels à la fin du calcul.
     FrontendNs::PipelineChoices runPipelineChoices;
     nlohmann::json runScript;
+    // Script et choix des résultats du cache (dernier calcul lancé, ou résultats relus à l'ouverture), enregistrés avec
+    // le projet. Vidé seulement quand la grille change : un choix modifié laisse ces résultats lisibles, à recalculer.
     ProjectResultsConfiguration resultsConfiguration;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;

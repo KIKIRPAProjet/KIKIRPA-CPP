@@ -397,6 +397,9 @@ void MainWindow::setupPipelineConnections()
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
+        // Le calcul réécrit run.json et les checkpoints du cache avec ce script : c'est lui que l'enregistrement du
+        // projet doit garder pour que la réouverture relise ces résultats, même interrompus.
+        resultsConfiguration = {runScript, runPipelineChoices};
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
@@ -454,12 +457,11 @@ void MainWindow::setupPipelineConnections()
         });
         if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1)
             appliedManualCorrections = choices.manualCorrections;
+        // Un calcul relancé après manual-matches garde les corrections appliquées avant lui.
+        resultsConfiguration.choices.manualCorrections = appliedManualCorrections;
         // Des choix ajoutés puis retirés pendant le calcul reviennent à ceux du script : rien à recalculer.
-        if (hasFinalMosaic) {
-            resultsConfiguration = {runScript, choices};
-            resultsConfiguration.choices.manualCorrections = appliedManualCorrections;
+        if (hasFinalMosaic)
             resultsNeedRecalculation = !(resultsConfiguration.choices == projectGrid->state().pipelineChoices);
-        }
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
@@ -527,14 +529,15 @@ void MainWindow::setupSavedResultsConnections()
             [this](bool success, bool complete, const QString &error, int restoredSteps) {
         const SavedResultsLoad load = savedLoad;
         savedLoad = {};
+        // Les résultats relus restent ceux du cache, même incomplets ou masqués par un choix modifié entre-temps.
+        if (success)
+            resultsConfiguration = load.resultsConfiguration;
         if (pipelineResultsStale) {
             refreshManualCorrectionState();
             return;
         }
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
-        if (hasFinalMosaic)
-            resultsConfiguration = load.resultsConfiguration;
         if (success && load.resultsConfiguration.script.is_object()) {
             appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
             resultsNeedRecalculation =
@@ -1199,6 +1202,9 @@ void MainWindow::invalidatePipelineResults()
 {
     markPipelineResultsStale();
     appliedManualCorrections.clear();
+    // Une autre grille rend caducs les résultats du cache : le projet enregistré ne les relira plus. Un choix du
+    // pipeline modifié (markPipelineResultsStale seul) les garde, à recalculer.
+    resultsConfiguration = {};
     hasResultTiles = false;
     m_pairs.clear();
     refreshResultNavigation();
@@ -1872,7 +1878,7 @@ bool MainWindow::saveProjectToFile()
     }
     if (!ProjectSerializer::saveToFile(
             path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
-            backendScript, hasFinalMosaic ? resultsConfiguration : ProjectResultsConfiguration{})) {
+            backendScript, resultsConfiguration)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
