@@ -9,4 +9,9 @@
         <file alias="polytech.png">credits/polytech.png</file>
         <file alias="umons.png">credits/umons.png</file>
     </qresource>
+    <qresource prefix="/icons">
+        <file alias="check.png">icons/check.png</file>
+        <file alias="chevron_up.png">icons/chevron_up.png</file>
+        <file alias="chevron_down.png">icons/chevron_down.png</file>
+    </qresource>
 </RCC>

@@ -90,10 +90,18 @@ public:
     void setState(const State &state);
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
+    struct ValidationResult {
+        bool valid = false;
+        int activeTileCount = 0;
+        QStringList errors;
+    };
+
     void initializeGridFromPaths();
     void importTiles(const QString &directoryPath);
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
+    // Vérifie la grille, met à jour son état validé et renvoie le résultat sans émettre gridValidationCompleted.
+    ValidationResult checkAndMarkGridValidated();
     void validateGrid();
     // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
     void invalidateGrid();
@@ -155,6 +163,7 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
+    void resizeGrid(int rows, int columns);
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();
