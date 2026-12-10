@@ -178,6 +178,14 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
     loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
     if (!readResumeData(project, loadedProject, errorMessage)) return false;
+    const auto results = project.value(QStringLiteral("resultsConfiguration")).toObject();
+    const auto resultsScript = results.value(QStringLiteral("script"));
+    const auto resultsChoices = results.value(QStringLiteral("pipeline"));
+    if (resultsScript.isObject() && resultsChoices.isObject()) {
+        loadedProject.resultsConfiguration.script = nlohmann::json::parse(
+            QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        loadedProject.resultsConfiguration.choices = pipelineChoicesFromJson(resultsChoices.toObject());
+    }
 
     ProjectGrid::State &gridState = loadedProject.gridState;
     gridState.tileDirectory =
@@ -237,25 +245,25 @@ bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
         projectData.cacheKey =
             QString::fromStdString(IONs::newProjectCacheKey(projectData.projectName.toStdString()));
         projectData.backendScript = nullptr;
+        projectData.resultsConfiguration = {};
         return true;
     }
-    if (!projectData.backendScript.is_object())
-        return false;
-    // Types vérifiés avant la lecture : un "run" mal formé (fichier modifié à la main) ferait lever json::value(),
-    // et l'exception sortirait du slot d'ouverture du projet, que Qt ne rattrape pas. Un tel script est retiré.
-    const auto run = projectData.backendScript.find("run");
-    const bool hasCheckpointDirectory = run != projectData.backendScript.end() && run->is_object() &&
-                                        run->contains("checkpointDirectory") &&
-                                        run->at("checkpointDirectory").is_string();
-    if (!hasCheckpointDirectory) {
-        projectData.backendScript = nullptr;
-        return false;
-    }
-    const std::string savedCheckpoints = run->at("checkpointDirectory").get<std::string>();
-    const std::filesystem::path expectedCheckpoints =
+    const auto expectedCheckpoints =
         (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
-    if (savedCheckpoints.empty() || IONs::pathFromUtf8(savedCheckpoints).lexically_normal() != expectedCheckpoints)
+    const auto usesProjectCache = [&expectedCheckpoints](const nlohmann::json &script) {
+        const auto run = script.find("run");
+        if (run == script.end() || !run->is_object())
+            return false;
+        const auto directory = run->find("checkpointDirectory");
+        if (directory == run->end() || !directory->is_string())
+            return false;
+        const auto &path = directory->get_ref<const std::string &>();
+        return !path.empty() && IONs::pathFromUtf8(path).lexically_normal() == expectedCheckpoints;
+    };
+    if (!usesProjectCache(projectData.backendScript))
         projectData.backendScript = nullptr;
+    if (!usesProjectCache(projectData.resultsConfiguration.script))
+        projectData.resultsConfiguration = {};
     return false;
 }
 
@@ -263,7 +271,8 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
                                    const QString &cacheKey, const QString &lastExportDirectory, int mode,
                                    const ProjectGrid::State &gridState,
                                    QString *errorMessage,
-                                   const nlohmann::json &backendScript)
+                                   const nlohmann::json &backendScript,
+                                   const ProjectResultsConfiguration &resultsConfiguration)
 {
     if (mode < 0 || mode > LAST_PROJECT_MODE) {
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
@@ -290,6 +299,14 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     if (backendScript.is_object())
         project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(
             QByteArray::fromStdString(backendScript.dump())).object());
+
+    if (resultsConfiguration.script.is_object()) {
+        project.insert(QStringLiteral("resultsConfiguration"), QJsonObject{
+            {QStringLiteral("script"), QJsonDocument::fromJson(
+                QByteArray::fromStdString(resultsConfiguration.script.dump())).object()},
+            {QStringLiteral("pipeline"), pipelineChoicesToJson(resultsConfiguration.choices)}
+        });
+    }
 
     QJsonArray tiles;
     for (const QString &tile : gridState.tilePaths)
