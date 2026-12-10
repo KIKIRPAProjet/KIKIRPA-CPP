@@ -13,6 +13,7 @@
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
+#include "project_serializer.h"
 #include "project_setup_model.h"
 
 class QAction;
@@ -123,6 +124,7 @@ private:
         bool exportVisible = false;
         bool resultsNeedRecalculation = false;
         std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
+        ProjectResultsConfiguration resultsConfiguration;
     };
 
     PipelineViewSnapshot capturePipelineViewSnapshot() const;
@@ -158,6 +160,8 @@ private:
     // Choix dont est tiré le script transmis au runner, donc ceux qu'applique le calcul, même si l'opérateur les
     // modifie pendant qu'il tourne ou qu'une reprise réutilise ce script. Comparés aux choix actuels à la fin du calcul.
     FrontendNs::PipelineChoices runPipelineChoices;
+    nlohmann::json runScript;
+    ProjectResultsConfiguration resultsConfiguration;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
@@ -166,6 +170,7 @@ private:
     // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
     struct SavedResultsLoad {
         QString scriptJson;
+        ProjectResultsConfiguration resultsConfiguration;
         int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
         int expectedSteps = 0;         // steps à jour d'après les manifestes
         bool resume = false;           // « Ouvrir et reprendre »
@@ -185,6 +190,7 @@ private:
     // Tente de reprendre un calcul sauvegardé en attente si la configuration validée correspond toujours.
     bool tryResumePendingProject(const nlohmann::json &currentScript);
     void requestRun(int firstStep);
+    void startPipeline(int firstStep, bool reuseCheckpoints);
     void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);

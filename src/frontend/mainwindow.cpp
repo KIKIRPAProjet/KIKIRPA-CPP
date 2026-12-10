@@ -455,8 +455,11 @@ void MainWindow::setupPipelineConnections()
         if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1)
             appliedManualCorrections = choices.manualCorrections;
         // Des choix ajoutés puis retirés pendant le calcul reviennent à ceux du script : rien à recalculer.
-        if (hasFinalMosaic)
-            resultsNeedRecalculation = !(choices == projectGrid->state().pipelineChoices);
+        if (hasFinalMosaic) {
+            resultsConfiguration = {runScript, choices};
+            resultsConfiguration.choices.manualCorrections = appliedManualCorrections;
+            resultsNeedRecalculation = !(resultsConfiguration.choices == projectGrid->state().pipelineChoices);
+        }
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
@@ -524,11 +527,20 @@ void MainWindow::setupSavedResultsConnections()
             [this](bool success, bool complete, const QString &error, int restoredSteps) {
         const SavedResultsLoad load = savedLoad;
         savedLoad = {};
-        refreshManualCorrectionState(); // le moteur est libre : la relance redevient possible
-        if (pipelineResultsStale)
+        if (pipelineResultsStale) {
+            refreshManualCorrectionState();
             return;
+        }
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        if (hasFinalMosaic)
+            resultsConfiguration = load.resultsConfiguration;
+        if (success && load.resultsConfiguration.script.is_object()) {
+            appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
+            resultsNeedRecalculation =
+                !(load.resultsConfiguration.choices == projectGrid->state().pipelineChoices);
+        }
+        refreshManualCorrectionState();
         auto *top = workspaceUI->topToolbars();
         if (top)
             top->setExportVisible(hasFinalMosaic);
@@ -547,6 +559,10 @@ void MainWindow::setupSavedResultsConnections()
             updateStatus(tr("Aucun résultat enregistré : validez la grille puis lancez le calcul."));
         else
             updateStatus(tr("Résultats disponibles chargés. Le calcul peut être repris."));
+        if (success && load.resume && resultsNeedRecalculation) {
+            startPipeline(1, true);
+            return;
+        }
         if (!success || complete)
             return;
         // Une sortie illisible arrête la lecture avant ce qu'annonçaient les manifestes : les steps suivants seront
@@ -554,7 +570,7 @@ void MainWindow::setupSavedResultsConnections()
         const bool damaged = restoredSteps < load.expectedSteps;
         if (load.resume) {
             resumeLoadedProject(load.scriptJson, load.resumeValidated && !damaged);
-        } else if (damaged) {
+        } else if (damaged && !resultsNeedRecalculation) {
             pendingResumeScriptJson = load.scriptJson;
             updateStatus(tr("Des résultats enregistrés sont illisibles : lancez le calcul ou validez la grille pour reprendre."));
         }
@@ -1219,6 +1235,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
+    resultsConfiguration = {};
     appliedManualCorrections.clear();
     pipelineResultsStale = false;
     resultsNeedRecalculation = false;
@@ -1336,7 +1353,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     auto *resumeBtn = new QPushButton(tr("Ouvrir et reprendre"), &dialog);
     resumeBtn->setCursor(Qt::PointingHandCursor);
     resumeBtn->setEnabled(summary.canResume);
-    resumeBtn->setVisible(!summary.isComplete);
+    resumeBtn->setVisible(!summary.isComplete || summary.resultsNeedRecalculation);
     if (summary.canResume) {
         resumeBtn->setProperty("primary", true);
     }
@@ -1365,6 +1382,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (pipelineRunner->isPaused())
         pipelineRunner->cancelRun();
     switchingProject = true;
+    resultsConfiguration = {};
     appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
     resultsNeedRecalculation = false;
@@ -1443,6 +1461,10 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (!summary.backendScript.is_null())
     {
         savedLoad.scriptJson = QString::fromStdString(summary.backendScript.dump());
+        if (summary.usesResultsConfiguration)
+            savedLoad.resultsConfiguration = projectData.resultsConfiguration;
+        else
+            savedLoad.resultsConfiguration = {summary.backendScript, projectData.gridState.pipelineChoices};
         savedLoad.mode = projectData.mode;
         savedLoad.expectedSteps = summary.restoredStepCount;
         pipelineRunner->loadSavedResults(savedLoad.scriptJson);
@@ -1850,7 +1872,7 @@ bool MainWindow::saveProjectToFile()
     }
     if (!ProjectSerializer::saveToFile(
             path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
-            backendScript)) {
+            backendScript, hasFinalMosaic ? resultsConfiguration : ProjectResultsConfiguration{})) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
@@ -2021,6 +2043,11 @@ void MainWindow::requestPausedRunContinuation()
 
 void MainWindow::requestRun(int firstStep)
 {
+    startPipeline(firstStep, false);
+}
+
+void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
+{
     if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
@@ -2113,9 +2140,9 @@ void MainWindow::requestRun(int firstStep)
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
     pendingResumeScriptJson.clear();
     setRunScript(scriptJson);
-    pipelineRunner->setStartFromStepName(startStep);
+    pipelineRunner->setStartFromStepName(reuseCheckpoints ? QString() : startStep);
     continuingFromValidatedCheckpoint = false;
-    pipelineRunner->startRun(firstStep);
+    pipelineRunner->startRun(firstStep, reuseCheckpoints);
 }
 
 void MainWindow::setRunScript(const QString &scriptJson)
@@ -2123,6 +2150,7 @@ void MainWindow::setRunScript(const QString &scriptJson)
     // Les scripts transmis ici sont tirés des choix actuels : celui d'un projet rouvert a été comparé à la
     // configuration validée (tryResumePendingProject), et toute modification des choix annule la reprise.
     runPipelineChoices = projectGrid->state().pipelineChoices;
+    runScript = nlohmann::json::parse(scriptJson.toStdString());
     pipelineRunner->setScriptJson(scriptJson);
 }
 
@@ -2472,6 +2500,7 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.pipelineResultsStale = pipelineResultsStale;
     snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
     snapshot.appliedManualCorrections = appliedManualCorrections;
+    snapshot.resultsConfiguration = resultsConfiguration;
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         snapshot.seams = canvasView->seamLines();
         snapshot.resultTiles = canvasView->resultTiles();
@@ -2495,6 +2524,7 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     pipelineResultsStale = results.pipelineResultsStale;
     resultsNeedRecalculation = results.resultsNeedRecalculation;
     appliedManualCorrections = results.appliedManualCorrections;
+    resultsConfiguration = results.resultsConfiguration;
     hasResultTiles = !results.resultTiles.isEmpty();
     hasSeamResults = !results.seams.isEmpty();
     hasFinalMosaic = !results.originalMosaicPreview.isNull();

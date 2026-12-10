@@ -10,6 +10,7 @@
 #include "image_layer_loader.h"
 #include "left_toolbar.h"
 #include "mainwindow.h"
+#include "menubar_manager.h"
 #include "pipeline_results.h"
 #include "pipeline_worker.h"
 #include "pipeline_runner.h"
@@ -753,6 +754,94 @@ TEST_F(PipelineWorkerTestClass, CorrectionAddedThenRemovedDuringRunLeavesNothing
     ASSERT_NE(editStep, 0);
     EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
     EXPECT_TRUE(recalculate->parentWidget()->isHidden());
+}
+
+TEST_F(PipelineWorkerTestClass, ReopenedMosaicKeepsPendingCorrectionAndRecalculationAppliesIt) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    auto correction = makeManualCorrection();
+    correction.pointsInA.front()[0] += FULL_PIPELINE_TILE_SHIFT;
+
+    {
+        MainWindow window;
+        auto *grid = window.findChild<ProjectGrid *>();
+        ASSERT_NE(grid, nullptr);
+        bool edited = false;
+        ASSERT_TRUE(runReopenedProject(window, [&](int step) {
+            if (edited || step < 2)
+                return;
+            auto choices = grid->state().pipelineChoices;
+            choices.manualCorrections.push_back(correction);
+            grid->setPipelineChoices(choices);
+            edited = true;
+        }));
+        ASSERT_TRUE(edited);
+        auto *menu = window.findChild<MenuBarManager *>();
+        ASSERT_NE(menu, nullptr);
+        emit menu->saveProjectRequested();
+    }
+
+    MainWindow reopened;
+    bool complete = false;
+    bool resumeVisible = false;
+    ASSERT_TRUE(openSavedProject(reopened, complete, resumeVisible));
+    EXPECT_TRUE(complete);
+    EXPECT_TRUE(resumeVisible);
+    auto *canvas = reopened.findChild<ArtworkCanvas *>();
+    auto *grid = reopened.findChild<ProjectGrid *>();
+    auto *pairMode = reopened.findChild<QPushButton *>(QStringLiteral("mode2"));
+    auto *recalculate = reopened.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    auto *runner = reopened.findChild<PipelineRunnerClass *>();
+    ASSERT_NE(canvas, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(pairMode, nullptr);
+    ASSERT_NE(recalculate, nullptr);
+    ASSERT_NE(runner, nullptr);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    EXPECT_EQ(grid->state().pipelineChoices.manualCorrections,
+              (std::vector<FrontendNs::ManualCorrection>{correction}));
+    ASSERT_TRUE(pairMode->isEnabled());
+    pairMode->click();
+    ASSERT_TRUE(recalculate->isEnabled());
+    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    EXPECT_EQ(recalculate->text(), QStringLiteral("Appliquer et recalculer"));
+
+    bool succeeded = false;
+    bool pointApplied = false;
+    QEventLoop loop;
+    QObject::connect(runner, &PipelineRunnerClass::runSucceeded, &loop, [&]() { succeeded = true; });
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+    QObject::connect(runner, &PipelineRunnerClass::resultsReady, &loop, [&](const PipelineResults &results) {
+        for (const auto &pair : results.pairs) {
+            if (pair.tileIndexA == correction.tileIdA && pair.tileIndexB == correction.tileIdB)
+                pointApplied = pair.status == FrontendUtils::PairStatus::Validated && pair.totalMatches == 1;
+        }
+    });
+    QStringList unexpectedModals;
+    QTimer handleModal;
+    QObject::connect(&handleModal, &QTimer::timeout, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        for (auto *button : dialog->findChildren<QPushButton *>()) {
+            if (button->text() == QStringLiteral("Lancer")) {
+                button->click();
+                return;
+            }
+        }
+        recordAndCloseUnexpectedModal(unexpectedModals);
+    });
+    handleModal.start(UNEXPECTED_MODAL_POLL_MS);
+    QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, &QEventLoop::quit);
+    recalculate->click();
+    ASSERT_TRUE(runner->isRunning());
+    loop.exec();
+
+    EXPECT_TRUE(unexpectedModals.isEmpty()) << unexpectedModals.join(QStringLiteral(", ")).toStdString();
+    EXPECT_TRUE(succeeded);
+    EXPECT_TRUE(pointApplied);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    EXPECT_EQ(recalculate->text(), QStringLiteral("Recalculer"));
 }
 
 // Sortie supprimée dans le cache d'un projet terminé : les manifestes la cachent au dialogue, le chargement la voit.
