@@ -7,12 +7,6 @@
 #include <QStringList>
 #include <nlohmann/json.hpp>
 
-struct ProjectResultsConfiguration
-{
-    nlohmann::json script;
-    FrontendNs::PipelineChoices choices;
-};
-
 struct ProjectData
 {
     QString projectName;
@@ -24,7 +18,6 @@ struct ProjectData
     ProjectGrid::State gridState;
     int mode = 0;
     nlohmann::json backendScript;
-    ProjectResultsConfiguration resultsConfiguration;
 };
 
 // État consultable avant de lancer un calcul ; les checkpoints sont contrôlés sans les modifier.
@@ -40,8 +33,6 @@ struct ProjectResumeSummary
     int totalStepCount = 0;
     bool isComplete = false;
     bool canResume = false;
-    bool resultsNeedRecalculation = false;
-    bool usesResultsConfiguration = false;
     QString text() const;
 };
 
@@ -63,6 +54,5 @@ public:
                            const QString &cacheKey, const QString &lastExportDirectory, int mode,
                            const ProjectGrid::State &gridState,
                            QString *errorMessage = nullptr,
-                           const nlohmann::json &backendScript = nullptr,
-                           const ProjectResultsConfiguration &resultsConfiguration = {});
+                           const nlohmann::json &backendScript = nullptr);
 };

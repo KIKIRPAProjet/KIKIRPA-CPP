@@ -31,8 +31,7 @@ public:
     void setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair);
     // Met à jour une paire dans le tableau et la fiche sans reconstruire la liste ni interrompre la saisie en cours.
     void updatePair(const FrontendUtils::PairAlignmentInfo &pair);
-    // canRelaunch faux (calcul en cours ou en pause) : le bouton reste visible mais grisé, une relance serait refusée.
-    void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges, bool canRelaunch = true);
+    void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges);
     void cancelPointPickingUi();
     void resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
                                      const QVector<QPointF> &pointsInB,
