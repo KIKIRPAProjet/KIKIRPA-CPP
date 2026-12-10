@@ -229,7 +229,7 @@ void HomePage::refreshRecentProjects()
         cardLayout->addWidget(details, 1, 0, 1, 2);
         recentCardsLayout->addWidget(card, cardCount, 0);
         connect(deleteButton, &QToolButton::clicked, this, [this, path, recentName]() {
-            deleteRecentProject(path, recentName);
+            confirmRecentProjectDeletion(path, recentName);
         });
         connect(card, &QPushButton::clicked, this, [this, path]() {
             loadProjectFromPath(path);
@@ -293,26 +293,30 @@ void HomePage::loadProjectFromPath(const QString &path)
     emit projectLoaded(path);
 }
 
-void HomePage::deleteRecentProject(const QString &path, const QString &projectName)
+void HomePage::confirmRecentProjectDeletion(const QString &path, const QString &projectName)
 {
-    const auto answer = QMessageBox::question(
-        this, tr("Supprimer le projet"),
-        tr("Supprimer le fichier de projet « %1 » de l’ordinateur ?\n\n"
-           "Les images et les dossiers de sortie référencés ne seront pas supprimés.")
-            .arg(projectName),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes)
-        return;
+    // Le projet ouvert derrière l'accueil sera fermé : l'utilisateur doit le savoir avant de répondre.
+    const bool isOpenProject = currentProjectCreated && !currentProjectPath.isEmpty()
+                               && canonicalProjectPath(currentProjectPath) == path;
+    QString question = tr("Supprimer le projet « %1 » ?\n\n"
+                          "Le fichier du projet et son cache de calcul (pyramides, mosaïque intermédiaire, "
+                          "points de reprise) seront supprimés définitivement.\n"
+                          "Les photos des tuiles et les images exportées ne sont jamais supprimées.")
+                           .arg(projectName);
+    if (isOpenProject)
+        question += tr("\n\nCe projet est ouvert : il sera fermé, et ses modifications non enregistrées seront perdues.");
+    const auto answer = QMessageBox::question(this, tr("Supprimer le projet"), question,
+                                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer == QMessageBox::Yes)
+        emit recentProjectDeletionRequested(path);
+}
 
-    if (!QFile::remove(path)) {
-        QMessageBox::warning(this, tr("Suppression impossible"),
-                             tr("Le fichier du projet n’a pas pu être supprimé."));
-        return;
-    }
-
+void HomePage::forgetRecentProject(const QString &path)
+{
     QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
                        QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
-    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
+    // readRecentProjectPaths écarte déjà les fichiers disparus ; le chemin est retiré même s'il existe encore.
+    QStringList recentPaths = readRecentProjectPaths(settings);
     recentPaths.removeAll(path);
     settings.setValue(QStringLiteral("recentProjects"), recentPaths);
     refreshRecentProjects();

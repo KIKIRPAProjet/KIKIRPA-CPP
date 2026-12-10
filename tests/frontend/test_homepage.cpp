@@ -2,10 +2,10 @@
 #include "homepage.h"
 
 #include "core/io/unicode_path.h"
+#include "message_box_answerer.h"
 
 #include <gtest/gtest.h>
 
-#include <QAbstractButton>
 #include <QApplication>
 #include <QDir>
 #include <QFile>
@@ -25,7 +25,6 @@
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
-#include <QTimer>
 #include <QToolButton>
 #include <QWidget>
 
@@ -163,54 +162,78 @@ namespace {
         EXPECT_EQ(clickedPaths, (QStringList{second, first}));
     }
 
-    TEST_F(HomePageRecentProjectsTestClass, DeleteConfirmationRemovesOnlyTheProjectFile) {
-        const QString tilePath = directory.filePath(QStringLiteral("tiles/source.tif"));
-        ASSERT_TRUE(QDir().mkpath(QFileInfo(tilePath).absolutePath()));
-        QFile tileFile(tilePath);
-        ASSERT_TRUE(tileFile.open(QIODevice::WriteOnly));
-        ASSERT_EQ(tileFile.write("tile"), 4);
-        tileFile.close();
-        const QString projectPath = createProject(QStringLiteral("project.kikproj"));
-        const QString outputDirectory = directory.filePath(QStringLiteral("output"));
-        ASSERT_TRUE(QDir().mkpath(outputDirectory));
-        writeJson(projectPath, {{QStringLiteral("tiles"), QJsonArray{tilePath}},
-                                {QStringLiteral("outputDirectory"), outputDirectory}});
+    QToolButton* deleteButton(const QPushButton& card) {
+        return card.findChild<QToolButton*>(QStringLiteral("deleteRecentProjectButton"));
+    }
 
+    // L'accueil ne supprime rien lui-même : il confirme, puis passe la demande à la fenêtre principale
+    // (test_project_deletion.cpp). Le bouton ne doit pas non plus ouvrir le projet de sa carte.
+    TEST_F(HomePageRecentProjectsTestClass, DeleteButtonRequestsDeletionOnlyAfterConfirmation) {
+        const QString projectPath = createProject(QStringLiteral("project.kikproj"), QStringLiteral("Retable"));
         HomePage page;
         page.rememberRecentProject(projectPath);
-        auto cards = recentCards(page);
+        const auto cards = recentCards(page);
         ASSERT_EQ(cards.size(), 1U);
-        auto* deleteButton = cards.front()->findChild<QToolButton*>(
-            QStringLiteral("deleteRecentProjectButton"));
-        ASSERT_NE(deleteButton, nullptr);
+        auto* button = deleteButton(*cards.front());
+        ASSERT_NE(button, nullptr);
+        QStringList requestedDeletions;
         QStringList openedProjects;
+        QObject::connect(&page, &HomePage::recentProjectDeletionRequested, &page,
+                         [&requestedDeletions](const QString& path) { requestedDeletions.append(path); });
         QObject::connect(&page, &HomePage::projectLoaded, &page,
                          [&openedProjects](const QString& path) { openedProjects.append(path); });
 
-        QTimer::singleShot(0, []() {
-            auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-            ASSERT_NE(dialog, nullptr);
-            ASSERT_NE(dialog->button(QMessageBox::No), nullptr);
-            dialog->button(QMessageBox::No)->click();
-        });
-        deleteButton->click();
+        {
+            const MessageBoxAnswererClass answerer({QMessageBox::No});
+            button->click();
+            EXPECT_TRUE(answerer.allAnswered());
+            EXPECT_EQ(answerer.unexpectedCount(), 0);
+            ASSERT_EQ(answerer.texts().size(), 1);
+            EXPECT_TRUE(answerer.texts().front().contains(QStringLiteral("Retable")));
+            EXPECT_TRUE(answerer.texts().front().contains(QStringLiteral("cache")));
+            EXPECT_TRUE(answerer.texts().front().contains(QStringLiteral("photos")));
+            EXPECT_FALSE(answerer.texts().front().contains(QStringLiteral("est ouvert")));
+        }
+        EXPECT_TRUE(requestedDeletions.isEmpty());
+
+        {
+            const MessageBoxAnswererClass answerer({QMessageBox::Yes});
+            button->click();
+            EXPECT_TRUE(answerer.allAnswered());
+            EXPECT_EQ(answerer.unexpectedCount(), 0);
+        }
+        EXPECT_EQ(requestedDeletions, QStringList{projectPath});
+        EXPECT_TRUE(openedProjects.isEmpty());
         EXPECT_TRUE(QFileInfo::exists(projectPath));
         EXPECT_EQ(rememberedPaths(), QStringList{projectPath});
-        EXPECT_TRUE(openedProjects.isEmpty());
+    }
 
-        QTimer::singleShot(0, []() {
-            auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-            ASSERT_NE(dialog, nullptr);
-            ASSERT_NE(dialog->button(QMessageBox::Yes), nullptr);
-            dialog->button(QMessageBox::Yes)->click();
-        });
-        deleteButton->click();
-        EXPECT_FALSE(QFileInfo::exists(projectPath));
-        EXPECT_TRUE(QFileInfo::exists(tilePath));
-        EXPECT_TRUE(QFileInfo::exists(outputDirectory));
-        EXPECT_TRUE(rememberedPaths().isEmpty());
-        EXPECT_TRUE(recentCards(page).empty());
-        EXPECT_TRUE(openedProjects.isEmpty());
+    TEST_F(HomePageRecentProjectsTestClass, DeleteConfirmationWarnsThatTheOpenProjectWillBeClosed) {
+        const QString projectPath = createProject(QStringLiteral("open.kikproj"), QStringLiteral("Ouvert"));
+        HomePage page;
+        page.rememberRecentProject(projectPath);
+        // Chemin relatif : l'accueil compare les chemins canoniques, comme la liste des récents.
+        page.setCurrentProjectInfo(true, QDir::current().relativeFilePath(projectPath), QStringLiteral("Ouvert"), 0);
+        const auto cards = recentCards(page);
+        ASSERT_EQ(cards.size(), 1U);
+        auto* button = deleteButton(*cards.front());
+        ASSERT_NE(button, nullptr);
+        const MessageBoxAnswererClass answerer({QMessageBox::No});
+        button->click();
+        ASSERT_EQ(answerer.texts().size(), 1);
+        EXPECT_TRUE(answerer.texts().front().contains(QStringLiteral("est ouvert")));
+    }
+
+    TEST_F(HomePageRecentProjectsTestClass, ForgetRecentProjectRemovesOnlyThatEntry) {
+        const QString first = createProject(QStringLiteral("first.kikproj"));
+        const QString second = createProject(QStringLiteral("second.kikproj"));
+        HomePage page;
+        page.rememberRecentProject(first);
+        page.rememberRecentProject(second);
+        page.forgetRecentProject(first);
+        EXPECT_EQ(rememberedPaths(), QStringList{second});
+        EXPECT_EQ(recentCards(page).size(), 1U);
+        EXPECT_TRUE(QFileInfo::exists(first));
     }
 
     TEST_F(HomePageRecentProjectsTestClass, UnicodeNameAndPathSurvivePageRecreation) {

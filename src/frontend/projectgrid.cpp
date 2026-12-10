@@ -663,6 +663,24 @@ void ProjectGrid::cancelBackgroundPyramidGeneration()
     pyramidWatcher.cancel();
 }
 
+void ProjectGrid::stopBackgroundPyramidGeneration()
+{
+    // pyramidCancelRequested reste faux : ce n'est pas le calcul qui prend le relais, rien à annoncer au journal.
+    if (pyramidTaskStarted && !pyramidWatcher.isFinished()) {
+        pyramidWatcher.cancel();
+        pyramidWatcher.waitForFinished();
+    }
+    waitForCancelledPyramidTasks();
+}
+
+void ProjectGrid::waitForCancelledPyramidTasks()
+{
+    // Leur signal finished arrive plus tard par la boucle d'événements et les retire de la liste ; isGeneratingPyramids
+    // les voit déjà finies.
+    for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers))
+        retired->waitForFinished();
+}
+
 // Une pyramide prête (ou en échec) : la grille se redessine avec elle, ou l'erreur part dans le Journal.
 void ProjectGrid::handlePyramidResult(int resultIndex)
 {

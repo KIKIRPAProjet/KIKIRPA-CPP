@@ -24,6 +24,8 @@ public slots:
     void createProject();
     void openProject();
     void rememberRecentProject(const QString &path);
+    // Retire un chemin de la liste des projets récents, sans toucher au fichier.
+    void forgetRecentProject(const QString &path);
     void setCurrentProjectInfo(bool created, const QString &path,
                                const QString &name, int tileCount);
 
@@ -32,6 +34,9 @@ signals:
                                   const QStringList &tilePaths);
     void projectLoaded(const QString &path);
     void currentProjectRequested();
+    // Suppression confirmée par l'utilisateur. La fenêtre principale la fait : elle seule sait si le projet est
+    // ouvert, si un calcul l'utilise, et peut le fermer avant de supprimer son fichier et son cache.
+    void recentProjectDeletionRequested(const QString &path);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -39,7 +44,7 @@ protected:
 private:
     void refreshRecentProjects();
     void loadProjectFromPath(const QString &path);
-    void deleteRecentProject(const QString &path, const QString &projectName);
+    void confirmRecentProjectDeletion(const QString &path, const QString &projectName);
 
     QGridLayout* recentCardsLayout = nullptr;
     QScrollArea* recentCardsScroll = nullptr;

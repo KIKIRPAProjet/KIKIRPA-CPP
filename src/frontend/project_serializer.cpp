@@ -230,6 +230,19 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     return true;
 }
 
+QString ProjectSerializer::readCacheKey(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    if (!document.isObject())
+        return {};
+    const QString cacheKey = document.object().value(QStringLiteral("cacheKey")).toString();
+    // Le fichier peut avoir été modifié à la main : une clé « .. » ou un chemin ferait viser un autre dossier.
+    return IONs::isValidCacheKey(cacheKey.toStdString()) ? cacheKey : QString();
+}
+
 bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
 {
     const std::string key = projectData.cacheKey.toStdString();

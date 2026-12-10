@@ -188,6 +188,9 @@ private slots:
     void applyLoadedProject(const QString &path);
     void resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
+    // Suppression confirmée depuis l'accueil : le .kikproj, son entrée récente et son cache de calcul. Les photos et
+    // les exports ne sont jamais touchés. Le projet ouvert est fermé d'abord, et refusé si un calcul l'utilise.
+    void deleteRecentProject(const QString &path);
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
@@ -230,6 +233,9 @@ private:
     std::filesystem::path projectCacheDirectory() const;
     // Donne au projet ouvert sa clé de cache, et à l'aperçu et à la grille le dossier qui va avec.
     void useProjectCache(const QString &key);
+    // Revient à l'état sans projet du démarrage : grille vide, résultats et journal effacés, aucun cache, aucun
+    // fichier. Aucun enregistrement n'est proposé : seule la suppression du projet ouvert y mène.
+    void closeProject();
     // Dossier proposé par la fenêtre d'export : le dernier choisi, sinon <travail>/<projet>.
     QString defaultExportDirectory() const;
 };

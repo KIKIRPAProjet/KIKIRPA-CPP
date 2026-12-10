@@ -50,6 +50,8 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -484,6 +486,8 @@ void MainWindow::setupHomePageConnections()
             this, &MainWindow::applyLoadedProject);
     connect(workspaceUI->homePage(), &HomePage::currentProjectRequested,
             this, &MainWindow::openCurrentProjectFromHome);
+    connect(workspaceUI->homePage(), &HomePage::recentProjectDeletionRequested,
+            this, &MainWindow::deleteRecentProject);
     // Tout retour à l'espace de travail reprend le projet (carte « Projet courant », fin d'un calcul…) :
     // la réponse « Ne pas enregistrer » donnée depuis l'accueil ne vaut plus.
     connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this]() {
@@ -1334,6 +1338,110 @@ void MainWindow::openCurrentProjectFromHome()
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     setMode(1);
     updateStatus(tr("Projet courant : %1").arg(projectName));
+}
+
+void MainWindow::deleteRecentProject(const QString &path)
+{
+    // Avant la suppression : un chemin canonique n'existe que pour un fichier présent.
+    const QString deletedPath = QFileInfo(path).canonicalFilePath();
+    const bool deletesOpenProject = projectCreated && !projectPath.isEmpty() && !deletedPath.isEmpty()
+                                    && QFileInfo(projectPath).canonicalFilePath() == deletedPath;
+    const QString deletedCacheKey = ProjectSerializer::readCacheKey(path);
+    // Un .kikproj copié garde la clé de l'original : son cache est alors celui du projet ouvert.
+    const bool usesOpenCache = deletesOpenProject || (!deletedCacheKey.isEmpty() && deletedCacheKey == cacheKey);
+    if (usesOpenCache && pipelineRunner->isBusy()) {
+        QMessageBox::warning(this, tr("Suppression impossible"),
+                             tr("Un calcul est en cours sur ce projet. Attendez sa fin ou mettez-le en pause "
+                                "avant de le supprimer."));
+        return;
+    }
+
+    // Le fichier d'abord : s'il résiste, rien d'autre n'a changé, ni la liste, ni le projet ouvert, ni le cache.
+    if (!QFile::remove(path)) {
+        QMessageBox::warning(this, tr("Suppression impossible"),
+                             tr("Le fichier du projet n'a pas pu être supprimé :\n%1")
+                                 .arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    workspaceUI->homePage()->forgetRecentProject(path);
+    // Fermé, et non laissé ouvert sur un fichier disparu : un Ctrl+S le recréerait sans rien dire, et l'accueil
+    // n'aurait plus de carte pour y revenir.
+    if (deletesOpenProject)
+        closeProject();
+
+    if (deletedCacheKey.isEmpty()) {
+        updateStatus(tr("Projet supprimé."));
+        return;   // projet d'avant le dossier de travail, ou clé invalide : aucun cache ne lui appartient
+    }
+    if (usesOpenCache && !deletesOpenProject) {
+        updateStatus(tr("Projet supprimé. Son cache, partagé avec le projet ouvert, est conservé."));
+        return;
+    }
+    const std::filesystem::path cacheDirectory = IONs::cacheDirectoryForKey(deletedCacheKey.toStdString());
+    std::error_code existsError;
+    // Garde de la suppression, comme « Libérer l'espace » : seul un sous-dossier direct de <travail>/.cache.
+    if (!std::filesystem::exists(cacheDirectory, existsError) || !IONs::isProjectCacheDirectory(cacheDirectory)) {
+        updateStatus(tr("Projet supprimé."));
+        return;
+    }
+    // Une préparation de pyramides annulée au changement de projet peut encore écrire dans ce cache.
+    projectGrid->waitForCancelledPyramidTasks();
+    bool failed = false;
+    FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    std::error_code removeError;
+    if (!failed)
+        std::filesystem::remove(cacheDirectory, removeError);   // vide : le dossier lui-même
+    if (failed || removeError) {
+        QMessageBox::warning(this, tr("Cache non vidé"),
+                             tr("Le projet a été supprimé, mais une partie de son cache n'a pas pu l'être. "
+                                "Vous pouvez supprimer ce dossier vous-même :\n%1")
+                                 .arg(QDir::toNativeSeparators(
+                                     QString::fromStdString(IONs::pathToUtf8(cacheDirectory)))));
+        return;
+    }
+    updateStatus(tr("Projet supprimé, son cache de calcul est vidé."));
+}
+
+void MainWindow::closeProject()
+{
+    // Plus rien ne doit écrire dans le cache du projet : il va être vidé.
+    projectGrid->stopBackgroundPyramidGeneration();
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
+    switchingProject = true;
+    appliedManualCorrections.clear();
+    pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
+    hasFinalMosaic = false;
+    pendingResumeScriptJson.clear();
+    savedLoad = {};
+    mosaicFilePath.clear();
+    pipelineRunner->invalidateImageLayers();
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setMosaicPreview(QImage());
+        canvasView->setMosaicFilePath(QString());
+    }
+    applyPipelineResults(PipelineResults());
+    if (LogPanel *log = workspaceUI->logPanel())
+        log->clearLog();
+    if (auto *top = workspaceUI->topToolbars()) {
+        top->setExportVisible(false);
+        top->resetModesAvailability();
+    }
+    projectName = QStringLiteral("Polyptik");
+    workspaceUI->centerArea()->setProjectNameText(projectName);
+    useProjectCache(QString());
+    lastExportDirectory.clear();
+    projectPath.clear();
+    projectCreated = false;
+    projectGrid->setState(ProjectGrid::State{});
+    refreshProjectInfo();
+    workspaceUI->homePage()->setCurrentProjectInfo(false, QString(), QString(), 0);
+    switchingProject = false;
+    projectModified = false;
+    unsavedChangesDiscarded = false;
+    clearUndoHistory();
+    refreshWindowTitle();
 }
 
 void MainWindow::setMode(int mode)
