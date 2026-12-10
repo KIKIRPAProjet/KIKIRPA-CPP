@@ -157,6 +157,7 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
+    void resizeGrid(int rows, int columns);
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();
