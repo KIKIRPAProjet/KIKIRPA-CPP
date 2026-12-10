@@ -411,4 +411,47 @@ TEST_F(ProjectGridTest, GrowingGridRestoresOverflowAndDropsEmptyEntries)
     EXPECT_TRUE(grid.state().gridTiles.at(2).path.isEmpty());
 }
 
+TEST_F(ProjectGridTest, ImportingTilesWithAnyPrefixUsesCoordinates)
+{
+    ASSERT_TRUE(directory.isValid());
+    const QStringList fileNames = {QStringLiteral("Bles_C1_R0.tif"), QStringLiteral("Bles_C0_R0.tif")};
+    for (const QString &fileName : fileNames) {
+        const std::filesystem::path path = IONs::pathFromUtf8(
+            directory.filePath(fileName).toStdString());
+        ASSERT_TRUE(IONs::writeImage(path, cv::Mat(8, 8, CV_8UC3, cv::Scalar(10, 20, 30))));
+    }
+
+    ProjectGrid grid;
+    grid.importTiles(directory.path());
+
+    EXPECT_EQ(grid.state().gridRows, 1);
+    EXPECT_EQ(grid.state().gridColumns, 2);
+    EXPECT_EQ(QFileInfo(grid.state().gridTiles.at(0).path).completeBaseName(), QStringLiteral("Bles_C0_R0"));
+    EXPECT_EQ(QFileInfo(grid.state().gridTiles.at(1).path).completeBaseName(), QStringLiteral("Bles_C1_R0"));
+}
+
+// Ordre de capture par colonnes : ajouter une ligne ne doit déplacer aucune tuile.
+TEST_F(ProjectGridTest, GrowingGridKeepsEachTileInItsCell)
+{
+    ProjectGrid::State initialState;
+    initialState.gridRows = 2;
+    initialState.gridColumns = 3;
+    initialState.captureOrder = 1;
+    initialState.gridTiles.resize(6);
+    for (int cell = 0; cell < 6; ++cell) {
+        initialState.gridTiles[cell].path = QStringLiteral("img_C%1_R%2.tif").arg(cell % 3).arg(cell / 3);
+        initialState.tilePaths.append(initialState.gridTiles[cell].path);
+    }
+
+    ProjectGrid grid;
+    grid.setState(initialState);
+    grid.setGridRows(3);
+
+    ASSERT_EQ(grid.state().gridTiles.size(), 9);
+    for (int cell = 0; cell < 6; ++cell)
+        EXPECT_EQ(grid.state().gridTiles.at(cell).path, initialState.gridTiles.at(cell).path);
+    for (int cell = 6; cell < 9; ++cell)
+        EXPECT_TRUE(grid.state().gridTiles.at(cell).path.isEmpty());
+}
+
 }

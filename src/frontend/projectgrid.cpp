@@ -53,7 +53,7 @@ struct TileCoordinates
 std::optional<TileCoordinates> tileCoordinates(const QString &path)
 {
     static const QRegularExpression pattern(
-        QStringLiteral("^img_C([0-9]+)_R([0-9]+)$"),
+        QStringLiteral("_C([0-9]+)_R([0-9]+)$"),
         QRegularExpression::CaseInsensitiveOption);
     const QRegularExpressionMatch match = pattern.match(QFileInfo(path).completeBaseName());
     if (!match.hasMatch())
@@ -416,16 +416,17 @@ void ProjectGrid::resizeGrid(int rows, int columns)
     QVector<GridTile> resizedTiles(newCellCount);
     QVector<GridTile> overflowTiles;
 
-    // Conserve les positions dans l'ordre de capture.
-    // Les tuiles qui ne rentrent plus sont mises de côté.
-    for (int orderIndex = 0; orderIndex < oldOrder.size(); ++orderIndex) {
-        const int oldCell = oldOrder.at(orderIndex);
+    // Chaque tuile garde sa ligne et sa colonne.
+    // Les tuiles qui ne rentrent plus sont mises de côté, dans l'ordre de capture.
+    for (const int oldCell : oldOrder) {
         if (oldCell >= gridState.gridTiles.size())
             continue;
 
         const GridTile& tile = gridState.gridTiles.at(oldCell);
-        if (orderIndex < newOrder.size()) {
-            resizedTiles[newOrder.at(orderIndex)] = tile;
+        const int row = oldCell / gridState.gridColumns;
+        const int column = oldCell % gridState.gridColumns;
+        if (row < rows && column < columns) {
+            resizedTiles[row * columns + column] = tile;
         }
         else if (!tile.path.isEmpty()) {
             overflowTiles.append(tile);
@@ -458,15 +459,15 @@ void ProjectGrid::resizeGrid(int rows, int columns)
     for (; overflowIndex < overflowTiles.size(); ++overflowIndex)
         resizedTiles.append(overflowTiles.at(overflowIndex));
 
-    const int selectedOrderIndex =
-        oldOrder.indexOf(gridState.selectedGridCell);
+    const int selectedRow = gridState.selectedGridCell / gridState.gridColumns;
+    const int selectedColumn = gridState.selectedGridCell % gridState.gridColumns;
 
     gridState.gridRows = rows;
     gridState.gridColumns = columns;
     gridState.gridTiles = std::move(resizedTiles);
     gridState.selectedGridCell =
-        selectedOrderIndex >= 0 && selectedOrderIndex < newOrder.size()
-        ? newOrder.at(selectedOrderIndex)
+        gridState.selectedGridCell >= 0 && selectedRow < rows && selectedColumn < columns
+        ? selectedRow * columns + selectedColumn
         : qBound(0, gridState.selectedGridCell, newCellCount - 1);
 
     gridState.gridValidated = false;
