@@ -1028,6 +1028,10 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+    }
     refreshPairViews();
     refreshResultNavigation();
 }
@@ -1040,6 +1044,7 @@ void MainWindow::markPipelineResultsStale()
     hasFinalMosaic = false;
     continuingFromValidatedCheckpoint = false;
     pipelineRunner->invalidateImageLayers();
+    workspaceUI->setImageLayers({}, {});
     mosaicFilePath.clear();
     if (auto *top = workspaceUI->topToolbars())
         top->setExportVisible(false);
@@ -1047,6 +1052,10 @@ void MainWindow::markPipelineResultsStale()
         canvas->setSeamLines(SeamLines());
         canvas->setMosaicPreview(QImage());
         canvas->setMosaicFilePath(QString());
+    }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(QImage());
     }
     refreshResultNavigation();
 }
@@ -1491,6 +1500,10 @@ void MainWindow::refreshProjectInfo()
 {
     refreshWindowTitle();
     workspaceUI->updateFromGridState(projectName, projectGrid->state());
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+    }
 
     const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
     const QString lockedTip = hasTiles ? QString() : tr("Importez d'abord un dossier de tuiles");

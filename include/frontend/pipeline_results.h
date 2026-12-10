@@ -11,6 +11,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <QMetaType>
+#include <QImage>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QRectF>
@@ -47,6 +48,7 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
+    QImage excludedMaskOverlay;   // zones sans pixel source valide, à la taille de l'aperçu final
 };
 Q_DECLARE_METATYPE(PipelineResults)
 

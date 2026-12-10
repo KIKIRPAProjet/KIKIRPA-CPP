@@ -104,6 +104,21 @@ public:
         globalImageLayerOpacity = 1.0;
         update();
     }
+    bool hasBrightnessCorrection() const;
+    void setReferenceImage(const QImage &image) { m_referenceImage = image; update(); }
+    bool hasReferenceImage() const { return !m_referenceImage.isNull(); }
+    void setReferenceVisible(bool visible);
+    bool isReferenceVisible() const { return referenceVisible; }
+    void setExcludedMaskOverlay(const QImage &image) { m_excludedMaskOverlay = image; update(); }
+    bool hasExcludedMaskOverlay() const { return !m_excludedMaskOverlay.isNull(); }
+    void setExcludedMaskVisible(bool visible);
+    bool isExcludedMaskVisible() const { return excludedMaskVisible; }
+    void setTileOutlinesVisible(bool visible);
+    bool areTileOutlinesVisible() const { return tileOutlinesVisible; }
+    void setControlPointsVisible(bool visible);
+    bool areControlPointsVisible() const { return controlPointsVisible; }
+    void setBrightnessCorrectionVisible(bool visible);
+    bool isBrightnessCorrectionVisible() const { return brightnessCorrectionVisible; }
 
     // Facteur de rendu commun aux couches TIFF en mode Image finale.
     void setGlobalImageLayerOpacity(qreal opacity)
@@ -188,6 +203,7 @@ public:
             fitToWindow();
         else
             update();
+        emit layerVisibilityChanged();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
     void setSeamModeLineVisible(bool visible); // afficher ou masquer la ligne de couture en mode Ligne de couture
@@ -255,6 +271,7 @@ public:
         void pointPickingStarted();
         void pointPickingStopped();
         void pointPickingCancelled();
+        void layerVisibilityChanged();
         void pointPickingEdited(const QString &description,
                                 const ArtworkCanvas::PointPickingState &before,
                                 const ArtworkCanvas::PointPickingState &after);
@@ -287,6 +304,7 @@ private:
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
+    void drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
     // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
     void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
@@ -373,6 +391,8 @@ private:
     bool comparison = false;
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
+    QImage m_referenceImage;
+    QImage m_excludedMaskOverlay;
     QString m_mosaicFilePath;
     QSize m_mosaicFullDimensions;
     struct CachedSeamPath {
@@ -387,6 +407,11 @@ private:
     bool seamVisible = false;
     bool seamModeLineVisible = true;
     bool tileProvenanceVisible = false;
+    bool tileOutlinesVisible = false;
+    bool controlPointsVisible = true;
+    bool referenceVisible = false;
+    bool excludedMaskVisible = false;
+    bool brightnessCorrectionVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
     bool m_pairIsolated = false;
