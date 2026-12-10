@@ -81,6 +81,8 @@ constexpr qreal BOUNDARY_WIDTH = 1.5;   // coutures, jonction d'une paire en éc
 constexpr qreal POINT_RADIUS = 5.5;
 constexpr qreal MANUAL_POINT_RADIUS = 4.8;
 constexpr qreal MANUAL_LINE_WIDTH = 1.2;
+// Taille (en pixels écran) des numéros des points manuels : fixe à tout zoom, car le texte est dessiné hors du repère zoomé.
+constexpr int MANUAL_INDEX_PIXEL_SIZE = 12;
 constexpr qreal PAIR_HIT_TOLERANCE_PX = 5.0;   // distance d'écran à laquelle un clic touche un lien ou une jonction
 const QColor POINT_COLOR(56, 189, 248);              // bleu ciel : points appariés et leurs liens
 const QColor LINK_COLOR(56, 189, 248, 190);
@@ -680,11 +682,14 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
     strokePath(p, links, MANUAL_COLOR, MANUAL_LINE_WIDTH);
 
     const qreal radius = scaledPointRadius(MANUAL_POINT_RADIUS, zoomPercent);
-    const qreal zoomScale = qMax(1.0, zoomPercent / 100.0);
+    // Les numéros sont dessinés en coordonnées écran, avec une police de taille fixe : le painter est ici agrandi
+    // jusqu'à x16, et un texte passé par cette transformation (police réduite à la main, plancher 2 pt) est rastérisé
+    // à une taille effective qui varie avec le zoom. FreeType peut alors échouer (« render glyph failed »), ce qui fait
+    // planter Qt. Seule la position du numéro suit le zoom.
+    const QTransform sceneToDevice = p.worldTransform();
     QFont indexFont = p.font();
-    indexFont.setPointSizeF(qMax(2.0, 9.0 / zoomScale));
-    p.setFont(indexFont);
-    const QPointF labelOffset(4.0 / zoomScale, -3.0 / zoomScale);
+    indexFont.setPixelSize(MANUAL_INDEX_PIXEL_SIZE);
+    const QPointF labelOffset(4.0, -3.0);
 
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
@@ -696,8 +701,12 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
             p.setPen(ring);
             p.setBrush(MANUAL_COLOR);
             p.drawEllipse(pt, radius, radius);
+            p.save();
+            p.resetTransform();
+            p.setFont(indexFont);
             p.setPen(MANUAL_COLOR);
-            p.drawText(pt + labelOffset, indexText);
+            p.drawText(sceneToDevice.map(pt) + labelOffset, indexText);
+            p.restore();
         }
     }
 

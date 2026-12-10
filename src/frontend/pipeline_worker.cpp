@@ -162,11 +162,19 @@ namespace {
     }
 
     // Solution de repli si le pipeline s'arrête avant le calcul des positions (affiche la première tuile).
-    // Bande de lignes de la mosaïque fusionnée, réduite à `previewWidth` de large, en RVB 8 bits. Vide si illisible.
-    cv::Mat readFusedBand(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& band, cv::Size reducedSize) {
+    // Bloc de la mosaïque fusionnée (pleine résolution), réduit à `reducedSize`, en RVB 8 bits. Vide si illisible ;
+    // `error` dit pourquoi. Un bloc a une taille bornée : la mémoire ne dépend pas de la largeur de la mosaïque.
+    cv::Mat readFusedBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& block, cv::Size reducedSize,
+                           std::string& error) {
         cv::Mat pixels;
-        std::string error;
-        if (!reader.readRegion(0, band, pixels, error) || pixels.channels() != 3) return {};
+        if (!reader.readRegion(0, block, pixels, error)) {
+            if (error.empty()) error = "lecture du bloc impossible";
+            return {};
+        }
+        if (pixels.channels() != 3) {
+            error = "le fichier final n'est pas en RVB";
+            return {};
+        }
         cv::Mat reduced;
         cv::resize(pixels, reduced, reducedSize, 0, 0, cv::INTER_AREA);
         if (reduced.depth() == CV_16U) reduced.convertTo(reduced, CV_8U, 1.0 / 256.0);
@@ -176,24 +184,92 @@ namespace {
     // Aperçu du fichier produit par fusion : territoires découpés par les coutures, intensités corrigées, donc la même
     // image que le TIFF final. Lu par bandes de DataNs::BLOCK_SIZE lignes : la pleine résolution n'est jamais chargée
     // en entier. Image vide si le fichier manque ou est illisible.
-    QImage renderFusedMosaicPreview(const DataNs::Mosaic& mosaic) {
+    // Aperçu lu depuis un niveau réduit de la pyramide : le plus petit niveau encore au moins aussi large que l'aperçu.
+    // Sur une très grande mosaïque, c'est de loin le chemin le plus léger : la pleine résolution n'est pas relue.
+    // Matrice vide si le fichier n'a pas de niveau réduit exploitable ; l'appelant retombe alors sur la lecture par bandes.
+    cv::Mat readFusedPreviewFromPyramid(const IONs::PyramidalTiffReaderClass& reader, cv::Size previewSize) {
+        std::vector<cv::Size> levels;
+        std::string error;
+        if (!reader.readPyramidDimensions(levels, error) || levels.size() < 2) return {};
+        int chosenLevel = 0;
+        for (int level = static_cast<int>(levels.size()) - 1; level > 0; --level) {
+            if (levels[static_cast<std::size_t>(level)].width >= previewSize.width) {
+                chosenLevel = level;
+                break;
+            }
+        }
+        if (chosenLevel == 0) return {};
+        cv::Mat pixels;
+        if (!reader.readLevel(chosenLevel, pixels, error) || pixels.channels() != 3) return {};
+        cv::Mat reduced;
+        cv::resize(pixels, reduced, previewSize, 0, 0, cv::INTER_AREA);
+        if (reduced.depth() == CV_16U) reduced.convertTo(reduced, CV_8U, 1.0 / 256.0);
+        return reduced.depth() == CV_8U ? reduced : cv::Mat();
+    }
+
+    // Côté (en pixels pleine résolution) des blocs lus pour l'aperçu quand la pyramide ne suffit pas : ~25 Mo en RVB 16 bits.
+    constexpr int PREVIEW_READ_BLOCK = 2048;
+
+    // Taille de l'aperçu de la mosaïque fusionnée ; vide si la taille de la fusion est inconnue. Même réduction que
+    // renderFusedMosaicPreview : les coutures restent à l'échelle de l'image affichée même sans aperçu.
+    cv::Size fusedPreviewSize(const cv::Size& canvasSize) {
+        if (canvasSize.width <= 0 || canvasSize.height <= 0) return {};
+        const double scale = std::min(1.0, static_cast<double>(PREVIEW_TARGET_WIDTH) / canvasSize.width);
+        return {std::max(1, cvRound(canvasSize.width * scale)), std::max(1, cvRound(canvasSize.height * scale))};
+    }
+
+    // `failure` reçoit la raison quand l'image retournée est vide.
+    QImage renderFusedMosaicPreview(const DataNs::Mosaic& mosaic, std::string& failure) {
         const cv::Size size = mosaic.canvasSize;
-        if (size.width <= 0 || size.height <= 0 || !std::filesystem::exists(mosaic.imagePath)) return {};
+        if (size.width <= 0 || size.height <= 0) {
+            failure = "dimensions de la mosaïque inconnues";
+            return {};
+        }
+        if (!std::filesystem::exists(mosaic.imagePath)) {
+            failure = "fichier final introuvable : " + IONs::pathToUtf8(mosaic.imagePath);
+            return {};
+        }
         const double scale = std::min(1.0, static_cast<double>(PREVIEW_TARGET_WIDTH) / size.width);
         const cv::Size previewSize(std::max(1, cvRound(size.width * scale)), std::max(1, cvRound(size.height * scale)));
-        cv::Mat preview(previewSize, CV_8UC3, cv::Scalar::all(0));
         const IONs::PyramidalTiffReaderClass reader(mosaic.imagePath);
-        for (int top = 0; top < size.height; top += DataNs::BLOCK_SIZE) {
-            const cv::Rect band(0, top, size.width, std::min(DataNs::BLOCK_SIZE, size.height - top));
-            const int previewTop = std::min(previewSize.height, cvRound(top * scale));
-            const int previewBottom = std::min(previewSize.height, cvRound(band.br().y * scale));
-            if (previewBottom <= previewTop) continue;
-            const cv::Mat reduced = readFusedBand(reader, band, cv::Size(previewSize.width, previewBottom - previewTop));
-            if (reduced.empty()) return {};
-            reduced.copyTo(preview.rowRange(previewTop, previewBottom));
+        try {
+            const cv::Mat fromPyramid = readFusedPreviewFromPyramid(reader, previewSize);
+            if (!fromPyramid.empty())
+                return QImage(fromPyramid.data, fromPyramid.cols, fromPyramid.rows, static_cast<int>(fromPyramid.step),
+                              QImage::Format_RGB888).copy();
+        } catch (const std::exception&) {
+            // Mémoire insuffisante ou lecture impossible : on essaie la lecture par blocs ci-dessous.
         }
-        // Le fichier est en RVB (TiledTiffWriterClass), sans conversion à la lecture.
-        return QImage(preview.data, preview.cols, preview.rows, static_cast<int>(preview.step), QImage::Format_RGB888).copy();
+        try {
+            // Lecture par blocs de PREVIEW_READ_BLOCK px : jamais une bande pleine largeur, qui dépasse la mémoire
+            // sur une très grande mosaïque. Les bords de blocs sont arrondis de la même façon des deux côtés : pas de trou.
+            cv::Mat preview(previewSize, CV_8UC3, cv::Scalar::all(0));
+            for (int top = 0; top < size.height; top += PREVIEW_READ_BLOCK) {
+                const int bottom = std::min(size.height, top + PREVIEW_READ_BLOCK);
+                const int previewTop = std::min(previewSize.height, cvRound(top * scale));
+                const int previewBottom = std::min(previewSize.height, cvRound(bottom * scale));
+                if (previewBottom <= previewTop) continue;
+                for (int left = 0; left < size.width; left += PREVIEW_READ_BLOCK) {
+                    const int right = std::min(size.width, left + PREVIEW_READ_BLOCK);
+                    const int previewLeft = std::min(previewSize.width, cvRound(left * scale));
+                    const int previewRight = std::min(previewSize.width, cvRound(right * scale));
+                    if (previewRight <= previewLeft) continue;
+                    std::string error;
+                    const cv::Mat reduced = readFusedBlock(reader, cv::Rect(left, top, right - left, bottom - top),
+                                                           cv::Size(previewRight - previewLeft, previewBottom - previewTop), error);
+                    if (reduced.empty()) {
+                        failure = error.empty() ? "lecture du fichier final impossible" : error;
+                        return {};
+                    }
+                    reduced.copyTo(preview(cv::Rect(previewLeft, previewTop, previewRight - previewLeft, previewBottom - previewTop)));
+                }
+            }
+            // Le fichier est en RVB (TiledTiffWriterClass), sans conversion à la lecture.
+            return QImage(preview.data, preview.cols, preview.rows, static_cast<int>(preview.step), QImage::Format_RGB888).copy();
+        } catch (const std::exception& exception) {
+            failure = std::string("mémoire insuffisante ou lecture impossible : ") + exception.what();
+            return {};
+        }
     }
 
     // Largeur pleine résolution de la mosaïque montrée par l'aperçu : celle de la fusion, sinon la boîte des tuiles
@@ -205,6 +281,15 @@ namespace {
         const BoundingBox box = computeBoundingBox(dataStore.get<std::vector<DataNs::TilePositionData>>("positions"),
                                                    dataStore.get<DataNs::TileList>("tiles"));
         return box.isValid() ? box.width() : 0.0;
+    }
+
+    // Taille de référence pour les coutures et les positions : celle de l'aperçu, ou à défaut celle qu'il aurait eue. Un
+    // aperçu absent (image trop lourde) ne doit pas faire disparaître les coutures : le canevas lit le TIFF final.
+    QSize previewSizeOrExpected(const QImage& preview, const StepNs::DataStoreClass& dataStore) {
+        if (!preview.isNull()) return preview.size();
+        if (!dataStore.has("mosaic")) return {};
+        const cv::Size expected = fusedPreviewSize(dataStore.get<DataNs::Mosaic>("mosaic").canvasSize);
+        return QSize(expected.width, expected.height);
     }
 
     QImage renderFallbackPreview(const DataNs::TileList& tiles) {
@@ -411,7 +496,7 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
         if (!preview.isNull()) {
             emit intermediatePreviewReady(preview);
         }
-        emit resultsReady(collectResults(preview.size()));
+        emit resultsReady(collectResults(previewSizeOrExpected(preview, dataStore)));
         emit stepCompleted(stepIndex, stepCount, QString());
         if (stepIndex < stepCount) {
             emit stepStarted(stepIndex + 1, stepCount, QString());
@@ -475,13 +560,13 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             return;
         }
 
-        const PipelineResults results = collectResults(preview.size());
+        const auto& dataStore = pipeline->getDataStore();
+        // Taille attendue si l'aperçu est vide : les coutures restent affichées (issue 330).
+        const PipelineResults results = collectResults(previewSizeOrExpected(preview, dataStore));
         if (cancelRequested.load()) {
             emit pipelineCancelled();
             return;
         }
-
-        const auto& dataStore = pipeline->getDataStore();
 
         if (dataStore.has("mosaic")) {
             const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
@@ -555,7 +640,7 @@ void PipelineWorkerClass::publishRestoredResults() {
         if (std::filesystem::is_regular_file(mosaic.imagePath))
             emit mosaicFileReady(QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
     }
-    emit resultsReady(collectResults(preview.size()));
+    emit resultsReady(collectResults(previewSizeOrExpected(preview, dataStore)));
     emit imageLayersReady(layers, layerBounds);
     emit savedPreviewReady(preview);
 }
@@ -626,8 +711,12 @@ QImage PipelineWorkerClass::generatePreviewImage() {
     // Priorité à l'image fusionnée : c'est elle que l'export publie.
     if (dataStore.has("mosaic")) {
         try {
-            const QImage fused = renderFusedMosaicPreview(dataStore.get<DataNs::Mosaic>("mosaic"));
+            std::string failure;
+            const QImage fused = renderFusedMosaicPreview(dataStore.get<DataNs::Mosaic>("mosaic"), failure);
             if (!fused.isNull()) return fused;
+            emit logMessageReceived(tr("Avertissement : l'aperçu de la mosaïque finale n'a pas pu être généré (%1). "
+                                       "Le fichier final reste disponible.").arg(QString::fromStdString(failure)),
+                                    QStringLiteral("warning"));
         } catch (const std::exception& exception) {
             emit logMessageReceived(tr("Avertissement lecture de la mosaïque : %1").arg(exception.what()), QStringLiteral("warning"));
         }

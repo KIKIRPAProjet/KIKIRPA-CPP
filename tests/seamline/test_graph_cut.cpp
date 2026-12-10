@@ -5,10 +5,13 @@
 #include "algorithms/seamline/graph_cut/image_pretreatment.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/pyramid_cache.h"
+#include "core/memory/memory_scope.h"
 #include "core/step/data_store.h"
 #include "steps/graph_cut_step.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -17,13 +20,21 @@
 #include <opencv2/core/saturate.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+// Fichier de tests : valeurs numériques de scénarios synthétiques, corps TEST_F longs et symboles OpenCV/JSON
+// regroupés par l'en-tête parapluie. Ces règles de style ne s'y appliquent pas.
+// NOLINTBEGIN(readability-magic-numbers,readability-function-size,misc-include-cleaner)
 
 namespace {
 
@@ -59,6 +70,7 @@ namespace {
         std::string id;        // "rLL_cCC", sert d'ID interne
         cv::Point position;    // coin supérieur gauche dans la mosaïque
         double exposureGain;   // simule une exposition différente d'une tuile à l'autre
+        cv::Size size = TILE_SIZE;   // dimensions de la tuile (par défaut la tuile type)
     };
 
     // Valeur d'un canal de la scène au point (x, y), en coordonnées de la mosaïque.
@@ -69,7 +81,7 @@ namespace {
 
     // Image 16 bits de la scène vue par une tuile : deux tuiles qui se chevauchent montrent les mêmes pixels de la scène.
     cv::Mat makeTileImage(const TileSpec& spec) {
-        cv::Mat image(TILE_SIZE, CV_16UC3);
+        cv::Mat image(spec.size, CV_16UC3);
         for (int y = 0; y < image.rows; ++y)
             for (int x = 0; x < image.cols; ++x)
                 for (int channel = 0; channel < 3; ++channel)
@@ -109,7 +121,7 @@ namespace {
     // Matrice 8 x 8 : la moitié gauche appartient à la tuile 0, la moitié droite à la tuile 1.
     constexpr int SPLIT_SIZE = 8;
     cv::Mat makeSplitIndexMatrix() {
-        cv::Mat indexMatrix(SPLIT_SIZE, SPLIT_SIZE, CV_8U, cv::Scalar(GraphCutNs::NO_TILE));
+        cv::Mat indexMatrix(SPLIT_SIZE, SPLIT_SIZE, CV_16U, cv::Scalar(GraphCutNs::NO_TILE));
         indexMatrix(cv::Rect(0, 0, SPLIT_SIZE / 2, SPLIT_SIZE)).setTo(0);
         indexMatrix(cv::Rect(SPLIT_SIZE / 2, 0, SPLIT_SIZE / 2, SPLIT_SIZE)).setTo(1);
         return indexMatrix;
@@ -118,6 +130,80 @@ namespace {
     // Tailles et coins des deux tuiles de makeSplitIndexMatrix().
     const std::vector<cv::Size> SPLIT_TILE_SIZES{cv::Size(SPLIT_SIZE / 2, SPLIT_SIZE), cv::Size(SPLIT_SIZE / 2, SPLIT_SIZE)};
     const std::vector<cv::Point> SPLIT_TILE_CORNERS{cv::Point(0, 0), cv::Point(SPLIT_SIZE / 2, 0)};
+
+    double computeGridScale(const cv::UMat& firstMask, const cv::Size& firstTileSize) {
+        const cv::Size maskSize = firstMask.size();
+        return static_cast<double>(std::max(maskSize.width, maskSize.height)) /
+               static_cast<double>(std::max(firstTileSize.width, firstTileSize.height));
+    }
+
+    std::vector<cv::Rect> buildTileRects(const GraphCutNs::PreprocessedTiles& tiles) {
+        std::vector<cv::Rect> tileRects;
+        tileRects.reserve(tiles.tileSizes.size());
+        for (std::size_t i = 0; i < tiles.tileSizes.size(); ++i)
+            tileRects.emplace_back(tiles.originalCorners[i], tiles.tileSizes[i]);
+        return tileRects;
+    }
+
+    // Référence de l'ancienne projection pleine résolution pour vérifier l'équivalence sur le jeu existant.
+    cv::Mat buildReferenceFullIndexMatrix(const cv::Mat& smallLabelMap,
+                                          const std::vector<cv::Rect>& tileRects,
+                                          double gridScale) {
+        int canvasWidth = 0;
+        int canvasHeight = 0;
+        std::vector<cv::Point2f> centers;
+        for (const cv::Rect& r : tileRects) {
+            canvasWidth = std::max(canvasWidth, r.x + r.width);
+            canvasHeight = std::max(canvasHeight, r.y + r.height);
+            centers.emplace_back(static_cast<float>(r.x) + static_cast<float>(r.width) * 0.5F,
+                                 static_cast<float>(r.y) + static_cast<float>(r.height) * 0.5F);
+        }
+        cv::Mat reference(canvasHeight, canvasWidth, CV_16U, cv::Scalar(GraphCutNs::NO_TILE));
+        for (int y = 0; y < canvasHeight; ++y) {
+            const int sy = std::min(smallLabelMap.rows - 1, static_cast<int>(y * gridScale));
+            const auto* sRow = smallLabelMap.ptr<std::uint16_t>(sy);
+            auto* rRow = reference.ptr<std::uint16_t>(y);
+            for (int x = 0; x < canvasWidth; ++x) {
+                const int sx = std::min(smallLabelMap.cols - 1, static_cast<int>(x * gridScale));
+                const std::uint16_t wanted = sRow[sx];
+                if (wanted < tileRects.size() && tileRects[wanted].contains(cv::Point(x, y))) {
+                    rRow[x] = wanted;
+                    continue;
+                }
+                float bestDist = 1e30F;
+                std::uint16_t bestTile = GraphCutNs::NO_TILE;
+                for (std::size_t i = 0; i < tileRects.size(); ++i) {
+                    if (!tileRects[i].contains(cv::Point(x, y))) continue;
+                    const float dist = wanted >= tileRects.size()
+                        ? 0.0F
+                        : static_cast<float>(cv::norm(centers[i] - centers[wanted]));
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestTile = static_cast<std::uint16_t>(i);
+                    }
+                }
+                rRow[x] = bestTile;
+            }
+        }
+        return reference;
+    }
+
+    cv::Mat rasterizeTerritories(const std::vector<DataNs::TileTerritory>& territories, const cv::Size& canvasSize) {
+        cv::Mat canvas(canvasSize, CV_16U, cv::Scalar(GraphCutNs::NO_TILE));
+        for (const DataNs::TileTerritory& territory : territories) {
+            for (std::size_t p = 0; p < territory.polygons.size(); ++p) {
+                cv::Mat mask = cv::Mat::zeros(canvasSize, CV_8U);
+                cv::drawContours(mask, std::vector<std::vector<cv::Point>>{territory.polygons[p]}, -1,
+                                 cv::Scalar(255), cv::FILLED, cv::LINE_8);
+                if (p < territory.holes.size() && !territory.holes[p].empty()) {
+                    cv::drawContours(mask, territory.holes[p], -1, cv::Scalar(0), cv::FILLED, cv::LINE_8);
+                    cv::drawContours(mask, territory.holes[p], -1, cv::Scalar(255), 1, cv::LINE_8);
+                }
+                canvas.setTo(static_cast<std::uint16_t>(territory.tileIndex), mask);
+            }
+        }
+        return canvas;
+    }
 
     bool contains(const std::string& text, const std::string& part) {
         return text.find(part) != std::string::npos;
@@ -197,7 +283,7 @@ TEST(GraphCutStepChecksTest, ExecuteFailsWhenPositionCountDiffersFromTileCount) 
 }
 
 TEST(GraphCutStepChecksTest, ExecuteFailsWhenTooManyTilesAreProvided) {
-    constexpr std::size_t TILE_COUNT = 255;   // GraphCutNs::NO_TILE vaut généralement 255
+    constexpr std::size_t TILE_COUNT = static_cast<std::size_t>(GraphCutNs::NO_TILE);
     StepsNs::GraphCutInput input;
     input.tilePaths.assign(TILE_COUNT, "a_C00_R00.tif");
     input.positions.assign(TILE_COUNT, {0, cv::Point2d(0, 0)});
@@ -206,7 +292,7 @@ TEST(GraphCutStepChecksTest, ExecuteFailsWhenTooManyTilesAreProvided) {
     const bool isSuccessful = step.execute();
 
     EXPECT_FALSE(isSuccessful);
-    EXPECT_TRUE(contains(step.getResult()["error"], "got 255, max 254")) << step.getResult()["error"];
+    EXPECT_TRUE(contains(step.getResult()["error"], "got 65535, max 65534")) << step.getResult()["error"];
 }
 
 class GraphCutInvalidScaleTestClass : public ::testing::TestWithParam<double> {};
@@ -240,6 +326,7 @@ TEST_F(GraphCutStepTest, ExecuteFailsWhenATileFileCannotBeRead) {
 
     EXPECT_FALSE(isSuccessful);
     EXPECT_TRUE(contains(step.getResult()["error"], "Image pretreatment error")) << step.getResult()["error"];
+    EXPECT_TRUE(step.getOutput().territories.empty());
 }
 
 // Dans le pipeline, chaque position est associée à sa tuile par TileClass::getId() : une tuile sans position fait échouer le step.
@@ -314,7 +401,7 @@ TEST_F(GraphCutStepTest, ExecuteReadsTilesAndPositionsFromTheDataStore) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", tiles);
     dataStore.add("positions", written.positions);
-    StepsNs::GraphCutStepClass step{StepsNs::GraphCutInput{}};   
+    StepsNs::GraphCutStepClass step{StepsNs::GraphCutInput{}};
     step.setDataStore(dataStore);
 
     const bool isSuccessful = step.execute();
@@ -324,38 +411,49 @@ TEST_F(GraphCutStepTest, ExecuteReadsTilesAndPositionsFromTheDataStore) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Coupe de graphe : carte de provenance
+// Coupe de graphe : carte de provenance réduite (CV_16U) et équivalence des territoires
 // ---------------------------------------------------------------------------------------------------------------------
 
 TEST_P(GraphCutScaleTest, TerritoriesTileTheMosaicExactly) {
     const StepsNs::GraphCutInput input = writeTiles(makeGridSpecs(), GetParam());
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
-    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, indexMatrix))
+    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap))
         << graphCut.getErrorMessage();
+    EXPECT_EQ(smallLabelMap.type(), CV_16U);
 
-    std::vector<cv::Rect> tileRects;
-    for (std::size_t i = 0; i < tiles.tileSizes.size(); ++i) {
-        tileRects.emplace_back(tiles.originalCorners[i], tiles.tileSizes[i]);
-    }
-    const std::vector<DataNs::TileTerritory> territories = graphCut.extractPolygons(indexMatrix, tileRects);
+    const std::vector<cv::Rect> tileRects = buildTileRects(tiles);
+    const double gridScale = computeGridScale(tiles.masksUmatSmall[0], tiles.tileSizes[0]);
+    const std::vector<DataNs::TileTerritory> territories = graphCut.extractPolygons(smallLabelMap, tileRects, gridScale);
 
-    // Vérification basique des aires (pavage)
     EXPECT_EQ(territories.size(), 4u);
     for (const auto& territory : territories) {
         EXPECT_FALSE(territory.polygons.empty());
     }
 
-    // Vérification de la conservation du centre
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+
+    // Vérification de la conservation du centre dans les territoires vectorisés.
+    int canvasW = 0;
+    int canvasH = 0;
+    for (const cv::Rect& r : tileRects) {
+        canvasW = std::max(canvasW, r.br().x);
+        canvasH = std::max(canvasH, r.br().y);
+    }
+    const cv::Mat recomposed = rasterizeTerritories(territories, cv::Size(canvasW, canvasH));
     for (std::size_t i = 0; i < tiles.tileSizes.size(); ++i) {
-        cv::Point center = tiles.originalCorners[i] + cv::Point(tiles.tileSizes[i].width / 2, tiles.tileSizes[i].height / 2);
-        EXPECT_EQ(indexMatrix.at<uchar>(center.y, center.x), static_cast<uchar>(i))
+        const cv::Point center = tiles.originalCorners[i] + cv::Point(tiles.tileSizes[i].width / 2, tiles.tileSizes[i].height / 2);
+        EXPECT_EQ(recomposed.at<std::uint16_t>(center.y, center.x), static_cast<std::uint16_t>(i))
             << "La tuile " << i << " a perdu son centre.";
     }
 }
@@ -364,30 +462,45 @@ TEST_P(GraphCutScaleTest, EveryPixelGoesToATileThatCoversIt) {
     const StepsNs::GraphCutInput input = writeTiles(makeGridSpecs(), GetParam());
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
-    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, indexMatrix))
+    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap))
         << graphCut.getErrorMessage();
 
-    int wrongPixelCount = 0;
-    for (int y = 0; y < indexMatrix.rows; ++y) {
-        for (int x = 0; x < indexMatrix.cols; ++x) {
-            const uchar assignedTile = indexMatrix.at<uchar>(y, x);
-            bool isCovered = false;
-            for (std::size_t tileIndex = 0; tileIndex < tiles.tileSizes.size(); ++tileIndex)
-                isCovered = isCovered || cv::Rect(tiles.originalCorners[tileIndex], tiles.tileSizes[tileIndex]).contains(cv::Point(x, y));
-            const bool isAssignedToCoveringTile =
-                assignedTile != GraphCutNs::NO_TILE &&
-                cv::Rect(tiles.originalCorners[assignedTile], tiles.tileSizes[assignedTile]).contains(cv::Point(x, y));
-            if (isCovered != isAssignedToCoveringTile)
-                ++wrongPixelCount;
-        }
-    }
-    EXPECT_EQ(wrongPixelCount, 0);
+    const std::vector<cv::Rect> tileRects = buildTileRects(tiles);
+    const double gridScale = computeGridScale(tiles.masksUmatSmall[0], tiles.tileSizes[0]);
+    const std::vector<DataNs::TileTerritory> territories = graphCut.extractPolygons(smallLabelMap, tileRects, gridScale);
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+}
+
+TEST_P(GraphCutScaleTest, TerritoriesMatchReferenceMappingOnExistingDataset) {
+    const StepsNs::GraphCutInput input = writeTiles(makeGridSpecs(), GetParam());
+    GraphCutNs::PreprocessedTiles tiles;
+    ASSERT_TRUE(prepareTiles(input, tiles));
+
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    cv::Mat smallLabelMap;
+    GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
+    GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
+
+    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap))
+        << graphCut.getErrorMessage();
+
+    const std::vector<cv::Rect> tileRects = buildTileRects(tiles);
+    const double gridScale = computeGridScale(tiles.masksUmatSmall[0], tiles.tileSizes[0]);
+    const std::vector<DataNs::TileTerritory> territories = graphCut.extractPolygons(smallLabelMap, tileRects, gridScale);
+    const cv::Mat reference = buildReferenceFullIndexMatrix(smallLabelMap, tileRects, gridScale);
+    const cv::Mat actual = rasterizeTerritories(territories, reference.size());
+
+    EXPECT_EQ(cv::countNonZero(actual != reference), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(Scales, GraphCutScaleTest, ::testing::Values(1.0, SCALE_HALF, SCALE_THIRD));
@@ -398,41 +511,41 @@ TEST_F(GraphCutSeamFinderTest, ComputeSeamlineLeavesPixelsCoveredByNoTileUnassig
     const StepsNs::GraphCutInput input = writeTiles({{"r00_c00", cv::Point(0, 0), 1.0}, {"r01_c01", farCorner, 1.0}}, DEFAULT_SCALE);
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     // On sabote le chemin de la tuile isolée. Si l'algorithme tente de la lire, la coupe échouera.
     std::vector<std::string> hackedPaths = input.tilePaths;
     hackedPaths[1] = (tileDirectory / "this_file_does_not_exist.tif").string();
 
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
     // Le succès garantit que la tuile isolée n'a jamais été ouverte (car NOT_USED)
-    ASSERT_TRUE(graphCut.computeSeamline(hackedPaths, fullRes, reducedGrid, indexMatrix))
+    ASSERT_TRUE(graphCut.computeSeamline(hackedPaths, fullRes, reducedGrid, smallLabelMap))
         << graphCut.getErrorMessage();
 
-    EXPECT_EQ(indexMatrix.at<uchar>(0, 0), 0);
-    EXPECT_EQ(indexMatrix.at<uchar>(farCorner.y, farCorner.x), 1);
-    EXPECT_EQ(indexMatrix.at<uchar>(0, indexMatrix.cols - 1), GraphCutNs::NO_TILE);
-    EXPECT_EQ(indexMatrix.at<uchar>(indexMatrix.rows - 1, 0), GraphCutNs::NO_TILE);
+    EXPECT_EQ(smallLabelMap.at<std::uint16_t>(0, 0), 0);
+    EXPECT_EQ(smallLabelMap.at<std::uint16_t>(tiles.cornersSmall[1].y, tiles.cornersSmall[1].x), 1);
+    EXPECT_EQ(smallLabelMap.at<std::uint16_t>(0, smallLabelMap.cols - 1), GraphCutNs::NO_TILE);
+    EXPECT_EQ(smallLabelMap.at<std::uint16_t>(smallLabelMap.rows - 1, 0), GraphCutNs::NO_TILE);
 }
 
 TEST_F(GraphCutSeamFinderTest, ComputeSeamlineGivesTheWholeMosaicToASingleTile) {
     const StepsNs::GraphCutInput input = writeTiles({{"r00_c00", cv::Point(0, 0), 1.0}}, DEFAULT_SCALE);
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
-    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, indexMatrix))
+    ASSERT_TRUE(graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap))
         << graphCut.getErrorMessage();
 
-    EXPECT_EQ(indexMatrix.size(), TILE_SIZE);
-    EXPECT_EQ(cv::countNonZero(indexMatrix), 0); 
+    EXPECT_EQ(smallLabelMap.size(), tiles.masksUmatSmall[0].size());
+    EXPECT_EQ(cv::countNonZero(smallLabelMap), 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -441,58 +554,54 @@ TEST_F(GraphCutSeamFinderTest, ComputeSeamlineGivesTheWholeMosaicToASingleTile) 
 
 TEST(GraphCutClassErrorTest, ComputeSeamlineFailsWithoutTiles) {
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
-    
-    // 1. On crée des vecteurs vides en mémoire
+    cv::Mat smallLabelMap;
+
     std::vector<cv::Size> emptySizes;
     std::vector<cv::Point> emptyCorners;
     std::vector<cv::UMat> emptyMasks;
-    
-    // 2. On initialise les vues en leur passant les vecteurs
+
     GraphCutNs::FullResolutionGeometry fullRes{emptySizes, emptyCorners};
     GraphCutNs::ReducedGrid reducedGrid{DEFAULT_SCALE, emptyCorners, emptyMasks};
 
-    const bool isSuccessful = graphCut.computeSeamline({}, fullRes, reducedGrid, indexMatrix);
+    const bool isSuccessful = graphCut.computeSeamline({}, fullRes, reducedGrid, smallLabelMap);
 
     EXPECT_FALSE(isSuccessful);
-    EXPECT_TRUE(contains(graphCut.getErrorMessage(), "Tile count must be between 1 and 254")) << graphCut.getErrorMessage();
+    EXPECT_TRUE(contains(graphCut.getErrorMessage(), "Tile count must be between 1 and 65534")) << graphCut.getErrorMessage();
 }
 
 TEST(GraphCutClassErrorTest, ComputeSeamlineFailsWhenTileCountReachesTheReservedValue) {
-    constexpr std::size_t TILE_COUNT = 255;
+    constexpr std::size_t TILE_COUNT = static_cast<std::size_t>(GraphCutNs::NO_TILE);
     GraphCutNs::GraphCutSeamFinderClass graphCut;
     const std::vector<std::string> paths(TILE_COUNT, "a_C00_R00.tif");
-    
-    // 1. Initialisation des vecteurs en mémoire avec la bonne taille
+
     std::vector<cv::Size> sizes(TILE_COUNT, TILE_SIZE);
     std::vector<cv::Point> corners(TILE_COUNT, cv::Point(0, 0));
     std::vector<cv::UMat> masks(TILE_COUNT);
-    
-    // 2. Initialisation des vues
+
     GraphCutNs::FullResolutionGeometry fullRes{sizes, corners};
     GraphCutNs::ReducedGrid reducedGrid{DEFAULT_SCALE, corners, masks};
-    
-    cv::Mat indexMatrix;
 
-    const bool isSuccessful = graphCut.computeSeamline(paths, fullRes, reducedGrid, indexMatrix);
+    cv::Mat smallLabelMap;
+
+    const bool isSuccessful = graphCut.computeSeamline(paths, fullRes, reducedGrid, smallLabelMap);
 
     EXPECT_FALSE(isSuccessful);
-    EXPECT_TRUE(contains(graphCut.getErrorMessage(), "got 255")) << graphCut.getErrorMessage();
+    EXPECT_TRUE(contains(graphCut.getErrorMessage(), "got 65535")) << graphCut.getErrorMessage();
 }
 
 TEST(GraphCutClassErrorTest, ComputeSeamlineFailsWhenListsDoNotMatchTheTileCount) {
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    
+
     std::vector<cv::Size> sizes(2, TILE_SIZE);
     std::vector<cv::Point> corners(2, cv::Point(0, 0));
     std::vector<cv::UMat> masks(2);
-    
+
     GraphCutNs::FullResolutionGeometry fullRes{sizes, corners};
     GraphCutNs::ReducedGrid reducedGrid{DEFAULT_SCALE, corners, masks};
 
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
 
-    const bool isSuccessful = graphCut.computeSeamline({"only_one_C00_R00.tif"}, fullRes, reducedGrid, indexMatrix);
+    const bool isSuccessful = graphCut.computeSeamline({"only_one_C00_R00.tif"}, fullRes, reducedGrid, smallLabelMap);
 
     EXPECT_FALSE(isSuccessful);
     EXPECT_TRUE(contains(graphCut.getErrorMessage(), "one entry per tile size")) << graphCut.getErrorMessage();
@@ -502,16 +611,16 @@ TEST_F(GraphCutSeamFinderTest, ComputeSeamlineNamesTheUnreadableTileInTheErrorMe
     StepsNs::GraphCutInput input = writeTiles(makePairSpecs(), DEFAULT_SCALE);
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     const std::string missingPath = (tileDirectory / "gone_C01_R00.tif").string();
-    input.tilePaths[1] = missingPath;   
-    
+    input.tilePaths[1] = missingPath;
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
+    cv::Mat smallLabelMap;
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
-    const bool isSuccessful = graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, indexMatrix);
+    const bool isSuccessful = graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap);
 
     EXPECT_FALSE(isSuccessful);
     EXPECT_TRUE(contains(graphCut.getErrorMessage(), missingPath)) << graphCut.getErrorMessage();
@@ -521,23 +630,23 @@ TEST_F(GraphCutSeamFinderTest, ErrorMessageIsClearedByASuccessfulCall) {
     const StepsNs::GraphCutInput input = writeTiles(makePairSpecs(), DEFAULT_SCALE);
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
-    
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
-    cv::Mat indexMatrix;
-    
+    cv::Mat smallLabelMap;
+
     std::vector<cv::Size> emptySizes;
     std::vector<cv::Point> emptyCorners;
     std::vector<cv::UMat> emptyMasks;
     GraphCutNs::FullResolutionGeometry emptyFullRes{emptySizes, emptyCorners};
     GraphCutNs::ReducedGrid emptyReducedGrid{DEFAULT_SCALE, emptyCorners, emptyMasks};
 
-    ASSERT_FALSE(graphCut.computeSeamline({}, emptyFullRes, emptyReducedGrid, indexMatrix));
+    ASSERT_FALSE(graphCut.computeSeamline({}, emptyFullRes, emptyReducedGrid, smallLabelMap));
     ASSERT_FALSE(graphCut.getErrorMessage().empty());
 
     GraphCutNs::FullResolutionGeometry fullRes{tiles.tileSizes, tiles.originalCorners};
     GraphCutNs::ReducedGrid reducedGrid{input.scale, tiles.cornersSmall, tiles.masksUmatSmall};
 
-    const bool isSuccessful = graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, indexMatrix);
+    const bool isSuccessful = graphCut.computeSeamline(input.tilePaths, fullRes, reducedGrid, smallLabelMap);
 
     EXPECT_TRUE(isSuccessful);
     EXPECT_TRUE(graphCut.getErrorMessage().empty());
@@ -568,9 +677,9 @@ TEST(GraphCutPolygonsTest, ExtractPolygonsGivesOnePolygonPerTileForASplitMosaic)
 TEST(GraphCutPolygonsTest, ExtractPolygonsReportsAHoleInsideATerritory) {
     constexpr int SIZE = 9;
     constexpr int HOLE_SIZE = 3;
-    cv::Mat indexMatrix(SIZE, SIZE, CV_8U, cv::Scalar(0));
-    indexMatrix(cv::Rect(HOLE_SIZE, HOLE_SIZE, HOLE_SIZE, HOLE_SIZE)).setTo(1);   
-    
+    cv::Mat indexMatrix(SIZE, SIZE, CV_16U, cv::Scalar(0));
+    indexMatrix(cv::Rect(HOLE_SIZE, HOLE_SIZE, HOLE_SIZE, HOLE_SIZE)).setTo(1);
+
     GraphCutNs::GraphCutSeamFinderClass graphCut;
 
     std::vector<cv::Rect> splitRects = {
@@ -608,3 +717,422 @@ TEST(GraphCutPolygonsTest, ExtractPolygonsReturnsNothingForZeroTiles) {
     std::vector<cv::Rect> emptyRects;
     EXPECT_TRUE(graphCut.extractPolygons(makeSplitIndexMatrix(), emptyRects).empty());
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Nouvelles garanties : RAM bornée (100k x 100k), 300 tuiles (CV_16U), raffinement pleine résolution, intensité, pyramide
+// ---------------------------------------------------------------------------------------------------------------------
+
+TEST_F(GraphCutStepTest, BoundedMemoryOn100kCanvas) {
+    constexpr int HUGE_CANVAS = 100000;
+    const cv::Point clusterOffset(HUGE_CANVAS - TILE_SIZE.width - OVERLAP_STEP_X,
+                                  HUGE_CANVAS - TILE_SIZE.height - 4);
+    const std::vector<TileSpec> specs{
+        {"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL},
+        {"r00_c01", cv::Point(OVERLAP_STEP_X, 4), GAIN_MEDIUM},
+        {"r99_c98", clusterOffset, GAIN_LOW},
+        {"r99_c99", clusterOffset + cv::Point(OVERLAP_STEP_X, 4), GAIN_HIGH}};
+    const StepsNs::GraphCutInput input = writeTiles(specs, StepsNs::DEFAULT_GRAPH_CUT_SCALE);
+    StepsNs::GraphCutStepClass step(input);
+
+    nlohmann::json memoryJson;
+    bool isSuccessful = false;
+    {
+        MemoryNs::MemoryScopeClass memoryScope(memoryJson, "graphcut100k");
+        isSuccessful = step.execute();
+    }
+
+    ASSERT_TRUE(isSuccessful) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().territories.size(), 4u);
+    for (std::size_t i = 0; i < 4; ++i)
+        EXPECT_FALSE(step.getOutput().territories[i].polygons.empty());
+
+    const double deltaMib =
+        memoryJson["graphcut100k"]["peakMib"].get<double>() - memoryJson["graphcut100k"]["beforeMib"].get<double>();
+    EXPECT_LT(deltaMib, 150.0) << memoryJson.dump();
+
+    GraphCutNs::PreprocessedTiles tiles;
+    ASSERT_TRUE(prepareTiles(input, tiles));
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(step.getOutput().territories, buildTileRects(tiles));
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+
+    // Vérifie aussi extractPolygons directement sur un canevas de 100 000 x 100 000 à échelle 0.01.
+    constexpr double TINY_SCALE = 0.01;
+    cv::Mat smallMap(1000, 1000, CV_16U, cv::Scalar(GraphCutNs::NO_TILE));
+    smallMap(cv::Rect(0, 0, 10, 10)).setTo(0);
+    smallMap(cv::Rect(990, 990, 10, 10)).setTo(1);
+    const std::vector<cv::Rect> hugeRects{
+        cv::Rect(0, 0, 1000, 1000),
+        cv::Rect(99000, 99000, 1000, 1000)};
+    nlohmann::json extractMem;
+    std::vector<DataNs::TileTerritory> hugeTerritories;
+    {
+        MemoryNs::MemoryScopeClass memoryScope(extractMem, "extract100k");
+        hugeTerritories = verifier.extractPolygons(smallMap, hugeRects, TINY_SCALE);
+    }
+    const double extractDeltaMib =
+        extractMem["extract100k"]["peakMib"].get<double>() - extractMem["extract100k"]["beforeMib"].get<double>();
+    EXPECT_LT(extractDeltaMib, 100.0) << extractMem.dump();
+    EXPECT_TRUE(verifier.verifyTiling(hugeTerritories, hugeRects).isExactTiling);
+}
+
+// Une composante connexe dont la carte réduite dépasse le seuil de 16 millions de pixels alors que les tuiles n'en
+// portent que 80 000 : deux bandes en L (5000 x 8 et 8 x 5000) qui partagent un coin de 8 x 8. À l'échelle 1.0, la
+// boîte englobante fait 5000 x 5000 = 25 millions de pixels, ce qui force la coupe paire par paire et la
+// vectorisation par blocs, sans carte réduite globale. La paire de tuiles éloignées du test ci-dessus ne couvre que
+// des composantes disjointes, pas cette branche.
+TEST_F(GraphCutStepTest, LargeConnectedComponentUsesBlockwisePath) {
+    constexpr int BAND_LENGTH = 5000;
+    constexpr int BAND_WIDTH = 8;
+    const std::vector<TileSpec> specs{
+        {"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL, cv::Size(BAND_LENGTH, BAND_WIDTH)},
+        {"r01_c00", cv::Point(0, 0), GAIN_MEDIUM, cv::Size(BAND_WIDTH, BAND_LENGTH)}};
+    const StepsNs::GraphCutInput input = writeTiles(specs, 1.0);
+    StepsNs::GraphCutStepClass step(input);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().territories.size(), 2u);
+    for (const DataNs::TileTerritory& territory : step.getOutput().territories)
+        EXPECT_FALSE(territory.polygons.empty());
+
+    const std::vector<cv::Rect> tileRects{cv::Rect(cv::Point(0, 0), specs[0].size),
+                                          cv::Rect(cv::Point(0, 0), specs[1].size)};
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(step.getOutput().territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+}
+
+TEST_F(GraphCutStepTest, Handles300SyntheticTiles) {
+    constexpr int GRID_COLS = 20;
+    constexpr int GRID_ROWS = 15;
+    constexpr int MINI_W = 40;
+    constexpr int MINI_H = 30;
+    constexpr int STEP_X = 30;
+    constexpr int STEP_Y = 22;
+
+    StepsNs::GraphCutInput input;
+    input.scale = SCALE_HALF;
+    std::vector<cv::Rect> expectedRects;
+    for (int r = 0; r < GRID_ROWS; ++r) {
+        for (int c = 0; c < GRID_COLS; ++c) {
+            const cv::Point pos(c * STEP_X, r * STEP_Y);
+            cv::Mat tile(MINI_H, MINI_W, CV_16UC3);
+            for (int y = 0; y < MINI_H; ++y)
+                for (int x = 0; x < MINI_W; ++x)
+                    for (int ch = 0; ch < 3; ++ch)
+                        tile.at<cv::Vec3w>(y, x)[ch] = getSceneValue(pos.x + x, pos.y + y, ch);
+            const std::string path =
+                (tileDirectory / ("grid_C" + std::to_string(c) + "_R" + std::to_string(r) + ".tif")).string();
+            ASSERT_TRUE(cv::imwrite(path, tile));
+            input.positions.push_back({static_cast<int>(input.tilePaths.size()), cv::Point2d(pos.x, pos.y)});
+            input.tilePaths.push_back(path);
+            expectedRects.emplace_back(pos, cv::Size(MINI_W, MINI_H));
+        }
+    }
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const std::vector<DataNs::TileTerritory>& territories = step.getOutput().territories;
+    ASSERT_EQ(territories.size(), 300u);
+    for (std::size_t i = 0; i < 300u; ++i) {
+        EXPECT_EQ(territories[i].tileIndex, static_cast<int>(i));
+        EXPECT_FALSE(territories[i].polygons.empty()) << "tile " << i;
+    }
+
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(territories, expectedRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+}
+
+TEST_F(GraphCutSeamFinderTest, RefinesCoarseSeamToSmoothFullResPath) {
+    // Deux tuiles 160x120 qui se chevauchent sur 60x120 : une bande diagonale de 10 px où A et B sont proches
+    // (visible à l'échelle 0.25) contient une vallée fine de 1 px de large où A == B exactement.
+    constexpr int W = 160;
+    constexpr int H = 120;
+    constexpr int STEP_X = 100;
+    constexpr int OVERLAP_W = W - STEP_X;
+    cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(10000, 10000, 10000));
+    cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(50000, 50000, 50000));
+    auto valleyX = [=](int y) { return 20 + (y * 20) / H; };
+    for (int y = 0; y < H; ++y) {
+        const int vx = valleyX(y);
+        for (int ox = std::max(0, vx - 5); ox <= std::min(OVERLAP_W - 1, vx + 5); ++ox) {
+            const int dist = std::abs(ox - vx);
+            tileA.at<cv::Vec3w>(y, STEP_X + ox) = cv::Vec3w(30000 - dist * 400, 30000 - dist * 400, 30000 - dist * 400);
+            tileB.at<cv::Vec3w>(y, ox) = cv::Vec3w(30000 + dist * 400, 30000 + dist * 400, 30000 + dist * 400);
+        }
+    }
+    const std::string pathA = (tileDirectory / "smooth_A.tif").string();
+    const std::string pathB = (tileDirectory / "smooth_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    StepsNs::GraphCutInput input;
+    input.tilePaths = {pathA, pathB};
+    input.positions = {{0, {0.0, 0.0}, 0.0}, {1, {static_cast<double>(STEP_X), 0.0}, 0.0}};
+    input.scale = StepsNs::DEFAULT_GRAPH_CUT_SCALE;
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const cv::Mat recomposed = rasterizeTerritories(step.getOutput().territories, cv::Size(STEP_X + W, H));
+    int maxDeviation = 0;
+    for (int y = 0; y < H; ++y) {
+        int seamX = -1;
+        for (int x = STEP_X - 1; x < W; ++x) {
+            if (recomposed.at<std::uint16_t>(y, x) == 0 && recomposed.at<std::uint16_t>(y, x + 1) == 1) {
+                seamX = x;
+                break;
+            }
+        }
+        ASSERT_GE(seamX, STEP_X) << "row " << y;
+        maxDeviation = std::max(maxDeviation, std::abs((seamX - STEP_X) - valleyX(y)));
+    }
+    EXPECT_LE(maxDeviation, 2);
+}
+
+TEST_F(GraphCutSeamFinderTest, RefinesVerticalNeighboursHorizontalSeam) {
+    constexpr int W = 120;
+    constexpr int H = 160;
+    constexpr int STEP_Y = 100;
+    constexpr int OVERLAP_H = H - STEP_Y;
+    cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(10000, 10000, 10000));
+    cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(50000, 50000, 50000));
+    auto valleyY = [=](int x) { return 20 + (x * 20) / W; };
+    for (int x = 0; x < W; ++x) {
+        const int vy = valleyY(x);
+        for (int oy = std::max(0, vy - 5); oy <= std::min(OVERLAP_H - 1, vy + 5); ++oy) {
+            const int dist = std::abs(oy - vy);
+            tileA.at<cv::Vec3w>(STEP_Y + oy, x) = cv::Vec3w(30000 - dist * 400, 30000 - dist * 400, 30000 - dist * 400);
+            tileB.at<cv::Vec3w>(oy, x) = cv::Vec3w(30000 + dist * 400, 30000 + dist * 400, 30000 + dist * 400);
+        }
+    }
+    const std::string pathA = (tileDirectory / "hsmooth_A.tif").string();
+    const std::string pathB = (tileDirectory / "hsmooth_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    StepsNs::GraphCutInput input;
+    input.tilePaths = {pathA, pathB};
+    input.positions = {{0, {0.0, 0.0}, 0.0}, {1, {0.0, static_cast<double>(STEP_Y)}, 0.0}};
+    input.scale = StepsNs::DEFAULT_GRAPH_CUT_SCALE;
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const cv::Mat recomposed = rasterizeTerritories(step.getOutput().territories, cv::Size(W, STEP_Y + H));
+    int maxDeviation = 0;
+    for (int x = 0; x < W; ++x) {
+        int seamY = -1;
+        for (int y = STEP_Y - 1; y < H; ++y) {
+            if (recomposed.at<std::uint16_t>(y, x) == 0 && recomposed.at<std::uint16_t>(y + 1, x) == 1) {
+                seamY = y;
+                break;
+            }
+        }
+        ASSERT_GE(seamY, STEP_Y) << "col " << x;
+        maxDeviation = std::max(maxDeviation, std::abs((seamY - STEP_Y) - valleyY(x)));
+    }
+    EXPECT_LE(maxDeviation, 2);
+}
+
+TEST_F(GraphCutStepTest, AppliesIntensityCorrectionBeforeSeamCost) {
+    // Tuile 0 à gain 1.0, tuile 1 à gain 2.0 :
+    // - moitié gauche du recouvrement (ox < 20) : tileB = 2 * tileA (coïncide après division par gain 2.0) ;
+    // - moitié droite du recouvrement (ox >= 20) : tileB = 1 * tileA (coïnciderait sans correction, mais diffère après).
+    // Avec correction d'intensité, la couture doit donc passer dans la moitié gauche (x < STEP_X + 20).
+    constexpr int W = 120;
+    constexpr int H = 90;
+    constexpr int STEP_X = 80;
+    constexpr int HALF_OVERLAP = (W - STEP_X) / 2;
+    cv::Mat tileA(H, W, CV_16UC3);
+    cv::Mat tileB(H, W, CV_16UC3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            for (int ch = 0; ch < 3; ++ch) {
+                const ushort sceneA = cv::saturate_cast<ushort>(8000 + (getSceneValue(x, y, ch) % 16000));
+                const ushort sceneB = cv::saturate_cast<ushort>(8000 + (getSceneValue(STEP_X + x, y, ch) % 16000));
+                tileA.at<cv::Vec3w>(y, x)[ch] = sceneA;
+                const double factor = (x < HALF_OVERLAP) ? 2.0 : 1.0;
+                tileB.at<cv::Vec3w>(y, x)[ch] = cv::saturate_cast<ushort>(sceneB * factor);
+            }
+        }
+    }
+
+    const std::string pathA = (tileDirectory / "corr_A.tif").string();
+    const std::string pathB = (tileDirectory / "corr_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    DataNs::TileList tiles{
+        std::make_shared<DataNs::TileClass>(0, pathA, "", W, H, CV_16UC3),
+        std::make_shared<DataNs::TileClass>(1, pathB, "", W, H, CV_16UC3)};
+    const std::vector<DataNs::TilePositionData> positions{{0, {0.0, 0.0}, 0.0}, {1, {static_cast<double>(STEP_X), 0.0}, 0.0}};
+    DataNs::IntensityCorrection correction;
+    correction.tileGains = {1.0, 2.0};
+    correction.fieldStrength = 0.0;
+
+    StepNs::DataStoreClass dataStore;
+    dataStore.add("tiles", tiles);
+    dataStore.add("positions", positions);
+    dataStore.add("intensityCorrection", correction);
+
+    StepsNs::GraphCutStepClass step;
+    step.setDataStore(dataStore);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const cv::Mat recomposed = rasterizeTerritories(step.getOutput().territories, cv::Size(STEP_X + W, H));
+    const cv::Rect rightOverlap(STEP_X + HALF_OVERLAP, 0, HALF_OVERLAP, H);
+    // La moitié droite du recouvrement doit être entièrement attribuée à la tuile 1 (la couture est passée à gauche).
+    EXPECT_EQ(cv::countNonZero(recomposed(rightOverlap) == 0), 0);
+
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check =
+        verifier.verifyTiling(step.getOutput().territories, {cv::Rect(0, 0, W, H), cv::Rect(STEP_X, 0, W, H)});
+    EXPECT_TRUE(check.isExactTiling);
+}
+
+TEST_F(GraphCutStepTest, ReadsPyramidLevelAndAppliesAreaResize) {
+    constexpr int W = 128;
+    constexpr int H = 96;
+    cv::Mat source(H, W, CV_16UC3);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            for (int ch = 0; ch < 3; ++ch)
+                source.at<cv::Vec3w>(y, x)[ch] = getSceneValue(x, y, ch);
+
+    const std::filesystem::path srcPath = tileDirectory / "pyramid_src.tif";
+    ASSERT_TRUE(cv::imwrite(srcPath.string(), source));
+    IONs::PyramidCacheEntry entry;
+    std::string cacheError;
+    ASSERT_TRUE(IONs::preparePyramidCache(srcPath, tileDirectory / "cache", entry, cacheError)) << cacheError;
+    // La source disparaît : une lecture qui contournerait le cache (repli sur l'image de l'œuvre) échouerait.
+    ASSERT_TRUE(std::filesystem::remove(srcPath));
+    ASSERT_FALSE(std::filesystem::exists(srcPath));
+
+    const GraphCutNs::SmallTileRequest req{
+        srcPath.string(), entry.pyramidPath.string(), cv::Size(32, 24), 0.25, 1.0, 0.0};
+    const cv::Mat smallFloat = GraphCutNs::ImagePretreatmentClass::readSmallTile(req);
+
+    ASSERT_EQ(smallFloat.size(), cv::Size(32, 24));
+    EXPECT_EQ(smallFloat.type(), CV_32FC3);
+
+    // Doit correspondre à deux réductions INTER_AREA successives (niveau 2 de la pyramide).
+    cv::Mat expected;
+    cv::cvtColor(source, expected, cv::COLOR_BGR2RGB);
+    cv::resize(expected, expected, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+    cv::resize(expected, expected, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+    expected.convertTo(expected, CV_32FC3, 255.0 / 65535.0);
+    EXPECT_LE(cv::norm(smallFloat, expected, cv::NORM_INF), 1e-3);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Revue : identité des tuiles, polygones hors tuiles, correction directe et DataStore
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+    // Territoire d'un seul rectangle plein, publié sous l'identifiant `tileId`.
+    DataNs::TileTerritory makeRectTerritory(int tileId, const cv::Rect& rect) {
+        DataNs::TileTerritory territory;
+        territory.tileIndex = tileId;
+        territory.polygons.push_back({rect.tl(), cv::Point(rect.br().x - 1, rect.y),
+                                      cv::Point(rect.br().x - 1, rect.br().y - 1), cv::Point(rect.x, rect.br().y - 1)});
+        territory.holes.emplace_back();
+        return territory;
+    }
+
+    const std::vector<cv::Rect> SIDE_BY_SIDE_RECTS{cv::Rect(0, 0, 10, 10), cv::Rect(10, 0, 10, 10)};
+
+    std::vector<DataNs::TileTerritory> makeSideBySideTerritories() {
+        return {makeRectTerritory(0, SIDE_BY_SIDE_RECTS[0]), makeRectTerritory(1, SIDE_BY_SIDE_RECTS[1])};
+    }
+
+}
+
+TEST(GraphCutVerifyTilingTest, AcceptsTerritoriesPublishedUnderTheirOwnIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    EXPECT_TRUE(graphCut.verifyTiling(makeSideBySideTerritories(), SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsSwappedTileIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    territories[0].tileIndex = 1;
+    territories[1].tileIndex = 0;
+
+    EXPECT_FALSE(graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsDuplicateAndOutOfRangeTileIds) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> duplicated = makeSideBySideTerritories();
+    duplicated[1].tileIndex = 0;
+    EXPECT_FALSE(graphCut.verifyTiling(duplicated, SIDE_BY_SIDE_RECTS).isExactTiling);
+
+    std::vector<DataNs::TileTerritory> outOfRange = makeSideBySideTerritories();
+    outOfRange[1].tileIndex = 7;
+    EXPECT_FALSE(graphCut.verifyTiling(outOfRange, SIDE_BY_SIDE_RECTS).isExactTiling);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsAPolygonInABlockWithoutAnyTile) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    const int farAway = 3 * DataNs::BLOCK_SIZE;
+    const DataNs::TileTerritory stray = makeRectTerritory(1, cv::Rect(farAway, farAway, 6, 6));
+    territories[1].polygons.push_back(stray.polygons[0]);
+    territories[1].holes.emplace_back();
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS);
+
+    EXPECT_FALSE(check.isExactTiling);
+    EXPECT_GT(check.differentPixelCount, 0);
+}
+
+TEST(GraphCutVerifyTilingTest, RejectsAPolygonOverhangingItsTileInsideTheSameBlock) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    std::vector<DataNs::TileTerritory> territories = makeSideBySideTerritories();
+    territories[0] = makeRectTerritory(0, cv::Rect(0, 0, 10, 14));   // dépasse la tuile 0 vers le bas
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(territories, SIDE_BY_SIDE_RECTS);
+
+    EXPECT_FALSE(check.isExactTiling);
+    EXPECT_GT(check.differentPixelCount, 0);
+}
+
+// Les tuiles du DataStore remplacent celles de l'entrée directe : la correction d'intensité de l'entrée directe
+// (ici un nombre de gains qui ne correspond pas) ne doit pas leur être appliquée.
+TEST_F(GraphCutStepTest, ExecuteIgnoresDirectIntensityCorrectionWhenStoredTilesReplaceTheDirectOnes) {
+    const StepsNs::GraphCutInput written = writeTiles(makePairSpecs(), DEFAULT_SCALE);
+    DataNs::TileList tiles;
+    for (std::size_t tileIndex = 0; tileIndex < written.tilePaths.size(); ++tileIndex)
+        tiles.push_back(std::make_shared<DataNs::TileClass>(static_cast<int>(tileIndex), written.tilePaths[tileIndex], "",
+                                                            TILE_SIZE.width, TILE_SIZE.height, CV_16UC3));
+    StepNs::DataStoreClass dataStore;
+    dataStore.add("tiles", tiles);
+    dataStore.add("positions", written.positions);
+
+    StepsNs::GraphCutInput direct;
+    DataNs::IntensityCorrection mismatching;
+    mismatching.tileGains = {1.0, 1.0, 1.0, 1.0, 1.0};
+    direct.intensityCorrection = mismatching;
+    StepsNs::GraphCutStepClass step{direct};
+    step.setDataStore(dataStore);
+
+    const bool isSuccessful = step.execute();
+
+    ASSERT_TRUE(isSuccessful) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().territories.size(), 2u);
+}
+
+// NOLINTEND(readability-magic-numbers,readability-function-size,misc-include-cleaner)
