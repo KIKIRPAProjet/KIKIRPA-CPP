@@ -164,6 +164,9 @@ private:
     // Script et choix des résultats du cache (dernier calcul lancé, ou résultats relus à l'ouverture), enregistrés avec
     // le projet. Vidé seulement quand la grille change : un choix modifié laisse ces résultats lisibles, à recalculer.
     ProjectResultsConfiguration resultsConfiguration;
+    // Steps de tête dont le cache a des checkpoints valides (calcul terminé, ou steps relus à l'ouverture). Une relance
+    // depuis manual-matches exige que tous ceux qui le précèdent le soient, sinon le backend la refuse.
+    int validResultStepCount = 0;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;

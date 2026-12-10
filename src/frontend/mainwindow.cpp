@@ -399,6 +399,7 @@ void MainWindow::setupPipelineConnections()
         // Le calcul réécrit run.json et les checkpoints du cache avec ce script : c'est lui que l'enregistrement du
         // projet doit garder pour que la réouverture relise ces résultats, même interrompus.
         resultsConfiguration = {runScript, runPipelineChoices};
+        validResultStepCount = 0;   // ses checkpoints sont réécrits au fil du calcul : connus seulement à sa fin
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
@@ -458,6 +459,7 @@ void MainWindow::setupPipelineConnections()
             appliedManualCorrections = choices.manualCorrections;
         // Un calcul relancé après manual-matches garde les corrections appliquées avant lui.
         resultsConfiguration.choices.manualCorrections = appliedManualCorrections;
+        validResultStepCount = static_cast<int>(steps.size());
         // Des choix ajoutés puis retirés pendant le calcul reviennent à ceux du script : rien à recalculer.
         if (hasFinalMosaic)
             resultsNeedRecalculation = !(resultsConfiguration.choices == projectGrid->state().pipelineChoices);
@@ -528,13 +530,13 @@ void MainWindow::setupSavedResultsConnections()
             [this](bool success, bool complete, const QString &error, int restoredSteps) {
         const SavedResultsLoad load = savedLoad;
         savedLoad = {};
-        // Les résultats relus restent ceux du cache, même incomplets ou masqués par un choix modifié entre-temps.
-        if (success)
-            resultsConfiguration = load.resultsConfiguration;
+        // resultsConfiguration a été fixé au lancement de la lecture (applyLoadedProject) : une grille changée
+        // entre-temps l'a vidé, et il ne doit pas être rétabli (pipelineResultsStale).
         if (pipelineResultsStale) {
             refreshManualCorrectionState();
             return;
         }
+        validResultStepCount = success ? restoredSteps : 0;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
         if (success && load.resultsConfiguration.script.is_object()) {
@@ -1035,8 +1037,15 @@ void MainWindow::relaunchFromManualCorrections()
     const auto manualStep = std::find_if(steps.begin(), steps.end(), [](const FrontendUtils::PipelineStepInfo &step) {
         return step.technicalName == "manual-matches";
     });
-    if (manualStep != steps.end())
-        requestRun(static_cast<int>(manualStep - steps.begin()) + 1);
+    if (manualStep == steps.end())
+        return;
+    // Le backend refuse de partir de manual-matches si un step qui le précède n'a pas de checkpoint valide (projet
+    // rouvert dont une sortie est illisible, calcul interrompu) : le calcul reprend alors au premier step à refaire.
+    const int manualIndex = static_cast<int>(manualStep - steps.begin());
+    if (validResultStepCount >= manualIndex)
+        requestRun(manualIndex + 1);
+    else
+        startPipeline(1, true);
 }
 
 void MainWindow::refreshCurrentPairSelection()
@@ -1204,6 +1213,7 @@ void MainWindow::invalidatePipelineResults()
     // Une autre grille rend caducs les résultats du cache : le projet enregistré ne les relira plus. Un choix du
     // pipeline modifié les garde au contraire, à recalculer (voir pipelineChoicesChanged).
     resultsConfiguration = {};
+    validResultStepCount = 0;
     hasResultTiles = false;
     m_pairs.clear();
     refreshResultNavigation();
@@ -1241,6 +1251,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         pipelineRunner->cancelRun();
     switchingProject = true;
     resultsConfiguration = {};
+    validResultStepCount = 0;
     appliedManualCorrections.clear();
     pipelineResultsStale = false;
     resultsNeedRecalculation = false;
@@ -1388,6 +1399,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         pipelineRunner->cancelRun();
     switchingProject = true;
     resultsConfiguration = {};
+    validResultStepCount = 0;
     appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
     pipelineResultsStale = false;
     resultsNeedRecalculation = false;
@@ -1470,6 +1482,8 @@ void MainWindow::applyLoadedProject(const QString &path)
             savedLoad.resultsConfiguration = projectData.resultsConfiguration;
         else
             savedLoad.resultsConfiguration = {summary.backendScript, projectData.gridState.pipelineChoices};
+        // Ce sont les résultats du cache dès maintenant : un enregistrement pendant la lecture doit les garder.
+        resultsConfiguration = savedLoad.resultsConfiguration;
         savedLoad.mode = projectData.mode;
         savedLoad.expectedSteps = summary.restoredStepCount;
         pipelineRunner->loadSavedResults(savedLoad.scriptJson);

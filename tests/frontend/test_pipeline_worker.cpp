@@ -955,6 +955,121 @@ TEST_F(PipelineWorkerTestClass, ResumingReopenedProjectAppliesPendingCorrection)
     EXPECT_EQ(recalculate->text(), QStringLiteral("Recalculer"));
 }
 
+// Ctrl+S pendant la lecture des résultats d'un projet rouvert : l'enregistrement garde le script des résultats du cache,
+// sans quoi la réouverture suivante ne relirait plus la mosaïque.
+TEST_F(PipelineWorkerTestClass, SavingWhileResultsLoadKeepsTheirConfiguration) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    FrontendNs::ManualCorrection correction;
+    {
+        MainWindow window;
+        ASSERT_TRUE(runThenSavePendingCorrection(window, correction));
+    }
+
+    MainWindow reopened;
+    auto *runner = reopened.findChild<PipelineRunnerClass *>();
+    auto *menu = reopened.findChild<MenuBarManager *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(menu, nullptr);
+    bool savedDuringLoad = false;
+    QObject::connect(runner, &PipelineRunnerClass::statusChanged, &reopened, [&](const QString &status) {
+        if (savedDuringLoad || !runner->isBusy() || !status.startsWith(QStringLiteral("Chargement des résultats")))
+            return;
+        savedDuringLoad = true;
+        emit menu->saveProjectRequested();
+    });
+    bool complete = false;
+    bool resumeVisible = false;
+    ASSERT_TRUE(openSavedProject(reopened, complete, resumeVisible));
+    ASSERT_TRUE(savedDuringLoad);
+
+    ProjectData saved;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(
+        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj")), &saved));
+    EXPECT_TRUE(saved.resultsConfiguration.script.is_object());
+    EXPECT_TRUE(saved.resultsConfiguration.choices.manualCorrections.empty());
+    EXPECT_EQ(saved.gridState.pipelineChoices.manualCorrections,
+              (std::vector<FrontendNs::ManualCorrection>{correction}));
+}
+
+// Grille changée pendant la lecture des résultats : ceux-ci sont périmés, et l'enregistrement qui suit ne doit plus
+// annoncer le script qui les a produits (la réouverture relirait une mosaïque de l'ancienne grille).
+TEST_F(PipelineWorkerTestClass, GridChangedWhileResultsLoadDropsTheirConfiguration) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    FrontendNs::ManualCorrection correction;
+    {
+        MainWindow window;
+        ASSERT_TRUE(runThenSavePendingCorrection(window, correction));
+    }
+
+    MainWindow reopened;
+    auto *runner = reopened.findChild<PipelineRunnerClass *>();
+    auto *grid = reopened.findChild<ProjectGrid *>();
+    auto *menu = reopened.findChild<MenuBarManager *>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(menu, nullptr);
+    bool gridChangedDuringLoad = false;
+    QObject::connect(runner, &PipelineRunnerClass::statusChanged, &reopened, [&](const QString &status) {
+        if (gridChangedDuringLoad || !runner->isBusy() || !status.startsWith(QStringLiteral("Chargement des résultats")))
+            return;
+        gridChangedDuringLoad = true;
+        grid->swapGridTiles(0, 1);
+    });
+    bool complete = false;
+    bool resumeVisible = false;
+    ASSERT_TRUE(openSavedProject(reopened, complete, resumeVisible));
+    ASSERT_TRUE(gridChangedDuringLoad);
+    auto *canvas = reopened.findChild<ArtworkCanvas *>();
+    ASSERT_NE(canvas, nullptr);
+    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+
+    emit menu->saveProjectRequested();
+    ProjectData saved;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(
+        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.kikproj")), &saved));
+    EXPECT_TRUE(saved.resultsConfiguration.script.is_null());
+}
+
+// Projet rouvert dont un checkpoint précédant manual-matches est illisible : « Appliquer et recalculer » ne peut pas
+// partir de manual-matches (le backend le refuse) et reprend donc au premier step à refaire.
+TEST_F(PipelineWorkerTestClass, RelaunchWithCorrectionsAfterDamagedPrefixRestartsAtFirstInvalidStep) {
+    writeFullPipelineTiles(tilesDirectory);
+    saveAndReopen(makeScript(tilesDirectory, outputDirectory, checkpointDirectory));
+    FrontendNs::ManualCorrection correction;
+    {
+        MainWindow window;
+        ASSERT_TRUE(runThenSavePendingCorrection(window, correction));
+    }
+    // Les dossiers de checkpoint sont nommés <rang>_<step> : celui de la corrélation de phase précède manual-matches.
+    const std::string suffix = "_phase-correlation";
+    bool removedManifest = false;
+    for (const auto &entry : fs::directory_iterator(cacheFor(tilesDirectory) / "checkpoints")) {
+        const std::string name = IONs::pathToUtf8(entry.path().filename());
+        if (entry.is_directory() && name.size() > suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            removedManifest = fs::remove(entry.path() / "manifest.json");
+    }
+    ASSERT_TRUE(removedManifest);
+
+    MainWindow reopened;
+    bool complete = true;
+    bool resumeVisible = false;
+    ASSERT_TRUE(openSavedProject(reopened, complete, resumeVisible));
+    EXPECT_FALSE(complete);
+    auto *alignment = reopened.findChild<AlignmentTab *>();
+    ASSERT_NE(alignment, nullptr);
+    ASSERT_TRUE(waitForRun(reopened, [alignment]() { emit alignment->relaunchWithCorrectionsRequested(); }));
+
+    auto *canvas = reopened.findChild<ArtworkCanvas *>();
+    auto *recalculate = reopened.findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
+    ASSERT_NE(canvas, nullptr);
+    ASSERT_NE(recalculate, nullptr);
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
+    EXPECT_EQ(recalculate->text(), QStringLiteral("Recalculer"));
+}
+
 // Point enregistré en attente, puis appliqué par un recalcul que le projet n'a pas enregistré : run.json suit alors les
 // choix du projet, pas les résultats enregistrés, et la réouverture ne demande plus de recalcul.
 TEST_F(PipelineWorkerTestClass, RecalculationFinishedAfterSavingLeavesNothingPendingAfterReopening) {
