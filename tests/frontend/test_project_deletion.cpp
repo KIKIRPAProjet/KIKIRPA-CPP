@@ -1,6 +1,7 @@
 // tests/frontend/test_project_deletion.cpp
 // Suppression d'un projet depuis l'accueil (#383), telle que la fait la fenêtre principale après la confirmation de
 // HomePage : le .kikproj, son entrée récente et son cache de calcul partent ; les photos et les exports restent.
+#include "frontendutils.h"
 #include "homepage.h"
 #include "mainwindow.h"
 #include "message_box_answerer.h"
@@ -230,6 +231,28 @@ TEST_F(ProjectDeletionTestClass, OpenProjectIsClosedBeforeItsCacheIsCleared) {
     EXPECT_FALSE(QFileInfo::exists(projectPath));
     EXPECT_TRUE(rememberedPaths().isEmpty());
     EXPECT_FALSE(QFileInfo::exists(cacheDirectory));
+    expectPhotosExportsAndOtherCachesKept();
+}
+
+// Revue de la #397 : un projet ancien (sans clé) reçoit une clé à l'ouverture. Supprimé sans avoir été enregistré,
+// c'est le cache de cette clé active qui est vidé, même si le fichier ne la contient pas.
+TEST_F(ProjectDeletionTestClass, OpenLegacyProjectClearsItsActiveCache) {
+    ProjectGrid::State grid;
+    grid.tileDirectory = QFileInfo(photoPath).absolutePath();
+    grid.tilePaths = {photoPath};
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, PROJECT_NAME, QString(), QString(), 0, grid));
+    MainWindow window;
+    openProject(window, projectPath);
+    const QString activeCache = fromPath(FrontendUtils::projectCacheDirectory());
+    ASSERT_NE(activeCache, cacheDirectory);
+    writeFile(activeCache + QStringLiteral("/checkpoints/run.json"), "{}");
+
+    const MessageBoxAnswererClass noBoxExpected;
+    deleteFromHome(window, projectPath);
+
+    EXPECT_EQ(noBoxExpected.unexpectedCount(), 0) << noBoxExpected.texts().join(QStringLiteral(" | ")).toStdString();
+    EXPECT_FALSE(QFileInfo::exists(projectPath));
+    EXPECT_FALSE(QFileInfo::exists(activeCache));
     expectPhotosExportsAndOtherCachesKept();
 }
 

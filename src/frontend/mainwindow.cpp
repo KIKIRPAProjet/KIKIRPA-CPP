@@ -1522,7 +1522,8 @@ void MainWindow::deleteRecentProject(const QString &path)
     const QString deletedPath = QFileInfo(path).canonicalFilePath();
     const bool deletesOpenProject = projectCreated && !projectPath.isEmpty() && !deletedPath.isEmpty()
                                     && QFileInfo(projectPath).canonicalFilePath() == deletedPath;
-    const QString deletedCacheKey = ProjectSerializer::readCacheKey(path);
+    // Projet ouvert : sa clé active, que le fichier n'a pas forcément (projet ancien ouvert, puis non enregistré).
+    const QString deletedCacheKey = deletesOpenProject ? cacheKey : ProjectSerializer::readCacheKey(path);
     // Un .kikproj copié garde la clé de l'original : son cache est alors celui du projet ouvert.
     const bool usesOpenCache = deletesOpenProject || (!deletedCacheKey.isEmpty() && deletedCacheKey == cacheKey);
     if (usesOpenCache && pipelineRunner->isBusy()) {

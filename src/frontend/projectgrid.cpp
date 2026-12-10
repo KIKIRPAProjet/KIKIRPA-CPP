@@ -811,6 +811,10 @@ void ProjectGrid::waitForCancelledPyramidTasks()
     // les voit déjà finies.
     for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers))
         retired->waitForFinished();
+    // Annulée mais pas écartée : un projet sans pyramide à préparer laisse l'ancienne tâche dans pyramidWatcher.
+    // Une préparation active (non annulée) continue.
+    if (pyramidTaskStarted && pyramidWatcher.isCanceled())
+        pyramidWatcher.waitForFinished();
 }
 
 // Une pyramide prête (ou en échec) : la grille se redessine avec elle, ou l'erreur part dans le Journal.

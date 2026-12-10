@@ -13,9 +13,13 @@
 #include <QSpinBox>
 #include <QString>
 #include <QWidget>
+#include <QTemporaryDir>
 #include <QtGlobal>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <system_error>
 
 namespace {
 
@@ -106,6 +110,30 @@ TEST(FrontendUtilsTestClass, AutoHideScrollBarsFollowTheHostHover) {
     EXPECT_FALSE(scrollBar->property("hostHovered").toBool());
 
     FrontendUtils::installAutoHideScrollBars(nullptr);   // ne doit pas planter
+}
+
+// Revue de la #397 : un lien à la place de <cache>/pyramids ne doit pas faire vider le dossier qu'il vise.
+TEST(FrontendUtilsTestClass, ClearProjectCacheDoesNotFollowALinkedPyramidsDirectory)
+{
+    namespace fs = std::filesystem;
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const fs::path base = fs::path(root.path().toStdWString());
+    const fs::path outside = base / "dehors";
+    const fs::path cache = base / "cache";
+    fs::create_directories(outside);
+    fs::create_directories(cache);
+    std::ofstream(outside / "source_pyramid.tif") << "image";
+    std::error_code linkError;
+    fs::create_directory_symlink(outside, cache / "pyramids", linkError);
+    if (linkError) GTEST_SKIP() << "The host cannot create symbolic links: " << linkError.message();
+
+    bool failed = false;
+    FrontendUtils::clearProjectCache(cache, &failed);
+
+    EXPECT_FALSE(failed);
+    EXPECT_TRUE(fs::exists(outside / "source_pyramid.tif"));
+    EXPECT_FALSE(fs::exists(cache / "pyramids"));
 }
 
 } // namespace
