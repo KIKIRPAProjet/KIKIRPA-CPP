@@ -671,8 +671,9 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     EXPECT_EQ(grid->state().pipelineChoices.manualCorrections.size(), 1U);
     EXPECT_EQ(table->rowCount(), pairCount);
     EXPECT_TRUE(pairMode->isChecked());
-    EXPECT_FALSE(finalMode->isEnabled());
-    EXPECT_TRUE(canvas->mosaicPreview().isNull());
+    // Une correction ne périme pas les résultats : l'image finale reste consultable, à recalculer (#396).
+    EXPECT_TRUE(finalMode->isEnabled());
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
 
     auto *recalculate = alignment->findChild<QPushButton *>(QStringLiteral("recalculatePairsButton"));
     ASSERT_NE(recalculate, nullptr);
@@ -891,6 +892,13 @@ TEST_F(PipelineWorkerTestClass, CorrectionAddedAfterRunIsPendingAfterReopening) 
     {
         MainWindow window;
         ASSERT_TRUE(runThenSavePendingCorrection(window, correction));
+        // Dans la session aussi, le point ajouté après le calcul laisse la mosaïque et l'export disponibles.
+        auto *canvas = window.findChild<ArtworkCanvas *>();
+        auto *finalMode = window.findChild<QPushButton *>(QStringLiteral("mode4"));
+        ASSERT_NE(canvas, nullptr);
+        ASSERT_NE(finalMode, nullptr);
+        EXPECT_FALSE(canvas->mosaicPreview().isNull());
+        EXPECT_TRUE(finalMode->isEnabled());
     }
 
     MainWindow reopened;

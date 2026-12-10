@@ -338,16 +338,15 @@ void MainWindow::setupProjectGridConnections()
         }
     });
     connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
-        if (pipelineRunner->isRunning()) {
-            // Modification pendant un calcul (ex. points ajoutés à une paire sans correspondance) : le calcul en
-            // cours va produire son TIFF final, on garde donc ses résultats au lieu de les déclarer périmés. Sa fin
-            // compare ses choix aux choix actuels pour savoir s'il reste à recalculer (runSucceeded).
-            resultsNeedRecalculation = true;
-            // Une reprise après pause doit repartir des choix actuels, pas de la reprise validée.
-            continuingFromValidatedCheckpoint = false;
-        } else {
-            markPipelineResultsStale();
-        }
+        // Un choix modifié (point ajouté, méthode changée) ne périme pas les résultats : la mosaïque, les coutures et
+        // l'export restent disponibles, à recalculer. Pendant un calcul, le TIFF qu'il produit est gardé de même, et
+        // sa fin compare ses choix aux choix actuels (runSucceeded). Seul un changement de grille les invalide.
+        resultsNeedRecalculation = true;
+        // Une reprise après pause doit repartir des choix actuels, pas de la reprise validée.
+        continuingFromValidatedCheckpoint = false;
+        if (hasFinalMosaic && !pipelineRunner->isRunning())
+            updateStatus(tr("Choix modifié : l'image affichée ne le prend pas encore en compte. "
+                            "Relancez le calcul pour l'appliquer."));
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
         refreshManualCorrectionState();
@@ -1203,7 +1202,7 @@ void MainWindow::invalidatePipelineResults()
     markPipelineResultsStale();
     appliedManualCorrections.clear();
     // Une autre grille rend caducs les résultats du cache : le projet enregistré ne les relira plus. Un choix du
-    // pipeline modifié (markPipelineResultsStale seul) les garde, à recalculer.
+    // pipeline modifié les garde au contraire, à recalculer (voir pipelineChoicesChanged).
     resultsConfiguration = {};
     hasResultTiles = false;
     m_pairs.clear();
