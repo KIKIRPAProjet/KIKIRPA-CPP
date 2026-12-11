@@ -303,6 +303,8 @@ private:
     void drawSeamLines(QPainter &p, const QRectF &imageRect) const;
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    // Surcouches communes à la mosaïque fusionnée et aux calques, dans leur cadre d'affichage respectif.
+    void drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     void drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,

@@ -180,8 +180,8 @@ namespace {
         if (mosaic.maskPath.empty() || !std::filesystem::exists(mosaic.maskPath))
             throw std::runtime_error("fusion mask TIFF is missing");
 
-        const double scale = std::min(static_cast<double>(previewSize.width()) / mosaic.canvasSize.width,
-                                      static_cast<double>(previewSize.height()) / mosaic.canvasSize.height);
+        // La hauteur de l'aperçu est déjà arrondie : elle ne doit pas créer une autre échelle de bandes.
+        const double scale = static_cast<double>(previewSize.width()) / mosaic.canvasSize.width;
         QImage overlay(previewSize, QImage::Format_ARGB32);
         overlay.fill(Qt::transparent);
         const IONs::PyramidalTiffReaderClass reader(mosaic.maskPath);
@@ -353,6 +353,8 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
         {
             QMutexLocker locker(&pipelineMutex);
             pipeline = std::move(builtPipeline);
+            if (pauseRequested.load() || cancelRequested.load())
+                pipeline->requestPause();
         }
     } catch (const std::exception& exception) {
         emit pipelineFailed(0, QString(), tr("La configuration du pipeline est invalide ou incomplète."));
@@ -494,11 +496,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
     // Si une pause a été demandée, le pipeline s'arrête proprement avec le statut Paused.
     if (pipeline->getRunState().status == PipelineNs::RunStatus::Paused) {
-        const auto& completed = pipeline->getRunState().completedSteps;
+        const auto& runState = pipeline->getRunState();
+        const auto& completed = runState.completedSteps;
         const int count = static_cast<int>(completed.size());
         const QString name = count > 0 ? QString::fromStdString(completed.back()) : QString();
         emit resultsReady(collectResults(QSize()));   // les paires déjà mesurées restent consultables pendant la pause
-        emit pipelinePaused(count, name);
+        emit pipelinePaused(count, name, !runState.startFromStep.empty());
         return;
     }
 
@@ -545,9 +548,6 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
     lastErrorLog.clear();
-
-    pauseRequested.store(false);
-    cancelRequested.store(false);
 
     if (!initializePipeline(scriptJsonText, startFromStep, skipCompletedSteps, isResume)) return;
 

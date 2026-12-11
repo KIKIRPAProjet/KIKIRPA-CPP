@@ -13,6 +13,7 @@
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
+#include "project_serializer.h"
 #include "project_setup_model.h"
 
 class QAction;
@@ -100,7 +101,7 @@ private:
     void showReferenceComparison(const QString &referencePath, const QString &tilePath,
                                  const QImage &referenceImage, const QImage &tileImage);
     void setMode(int mode);
-    void refreshProjectInfo();
+    void refreshProjectInfo(bool reloadReference = false);
     void refreshResultNavigation();
     void invalidatePipelineResults();
     void markPipelineResultsStale();
@@ -123,6 +124,7 @@ private:
         bool exportVisible = false;
         bool resultsNeedRecalculation = false;
         std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
+        ProjectResultsConfiguration resultsConfiguration;
     };
 
     PipelineViewSnapshot capturePipelineViewSnapshot() const;
@@ -155,6 +157,16 @@ private:
     bool pipelineResultsStale = false;
     // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
     bool resultsNeedRecalculation = false;
+    // Choix dont est tiré le script transmis au runner, donc ceux qu'applique le calcul, même si l'opérateur les
+    // modifie pendant qu'il tourne ou qu'une reprise réutilise ce script. Comparés aux choix actuels à la fin du calcul.
+    FrontendNs::PipelineChoices runPipelineChoices;
+    nlohmann::json runScript;
+    // Script et choix des résultats du cache (dernier calcul lancé, ou résultats relus à l'ouverture), enregistrés avec
+    // le projet. Vidé seulement quand la grille change : un choix modifié laisse ces résultats lisibles, à recalculer.
+    ProjectResultsConfiguration resultsConfiguration;
+    // Steps de tête dont le cache a des checkpoints valides (calcul terminé, ou steps relus à l'ouverture). Une relance
+    // depuis manual-matches exige que tous ceux qui le précèdent le soient, sinon le backend la refuse.
+    int validResultStepCount = 0;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
@@ -163,6 +175,7 @@ private:
     // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
     struct SavedResultsLoad {
         QString scriptJson;
+        ProjectResultsConfiguration resultsConfiguration;
         int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
         int expectedSteps = 0;         // steps à jour d'après les manifestes
         bool resume = false;           // « Ouvrir et reprendre »
@@ -172,6 +185,8 @@ private:
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
+    // Transmet au runner un script tiré des choix actuels et mémorise ces choix (runPipelineChoices).
+    void setRunScript(const QString &scriptJson);
     // Ouvre le mode Tuiles, le panneau latéral et l'onglet Grille centré sur la validation.
     void focusGridValidation();
     // Finalise la validation (script backend + écriture JSON) ; en mode non interactif, redirige vers la grille en cas d'erreur.
@@ -180,6 +195,7 @@ private:
     // Tente de reprendre un calcul sauvegardé en attente si la configuration validée correspond toujours.
     bool tryResumePendingProject(const nlohmann::json &currentScript);
     void requestRun(int firstStep);
+    void startPipeline(int firstStep, bool reuseCheckpoints);
     void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);
@@ -188,6 +204,9 @@ private:
     void refreshRightPanelVisibility();
     // Masque ou affiche le journal et garde son action de menu cohérente.
     void setLogVisible(bool visible);
+    // Attend derrière une boîte modale que le moteur de calcul se libère, puis exécute l'action.
+    // Fermer la boîte renonce à l'action ; le calcul, lui, finit sa mise en pause ou sa lecture.
+    void runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action);
 
 private slots:
     void initializeNewProject(const QString &name, const QString &tileDirectory,
@@ -199,8 +218,6 @@ private slots:
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
     void showComparisonDialog();
-    void showCancelRunButton();
-    void removeCancelRunButton();
     // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
     void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
 

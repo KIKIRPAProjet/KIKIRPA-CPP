@@ -19,6 +19,8 @@ public:
     explicit MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent = nullptr);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setReferenceImagePath(const QString &path);
+    // Un nouvel import explicite peut remplacer le fichier sans changer son chemin.
+    void reloadReferenceImage(const QString &path);
     void setExcludedMaskOverlay(const QImage &overlay);
     void setLayerVisibility(bool seamVisible, bool alignmentErrorVisible);
 

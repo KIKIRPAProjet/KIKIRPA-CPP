@@ -116,8 +116,6 @@ HomePage::HomePage(QWidget *parent)
     auto *open = FrontendUtils::makeButton(tr("Importer un projet…"), side);
     sideLayout->addWidget(open);
     sideLayout->addStretch();
-    sideLayout->addWidget(FrontendUtils::mutedLabel(
-        tr("À propos"), side));
     layout->addWidget(side);
 
     layout->addWidget(createRecentProjectsArea(), 1);
@@ -348,6 +346,7 @@ QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
         "QWidget#recentProjectsContainer { background:transparent; border:none; }"));
     recentCardsScroll->viewport()->setAutoFillBackground(false);
     cardsContainer->setAutoFillBackground(false);
+    FrontendUtils::installAutoHideScrollBars(recentCardsScroll);
 
     layers->addWidget(recentCardsScroll);
     layers->setCurrentWidget(recentCardsScroll);

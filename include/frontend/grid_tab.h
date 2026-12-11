@@ -58,7 +58,6 @@ private:
     QPushButton *m_importFolderButton = nullptr;
     QPushButton *m_addTileButton = nullptr;
     QPushButton *m_removeTileButton = nullptr;
-    QPushButton *m_emptyCellButton = nullptr;
     QSpinBox *m_horizontalOverlapSpin = nullptr;
     QSpinBox *m_verticalOverlapSpin = nullptr;
     QCheckBox *m_linkedOverlapCheck = nullptr;

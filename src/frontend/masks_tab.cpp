@@ -1,6 +1,7 @@
 #include "masks_tab.h"
 #include "mainwindow.h"
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 
 #include <QVBoxLayout>
 #include <QLabel>
@@ -17,12 +18,15 @@
 
 namespace {
 constexpr int MAX_OPACITY_PERCENT = 100;
+constexpr int LAYERS_LAYOUT_SPACING_PX = 8;
+constexpr int LAYER_FORM_VERTICAL_SPACING_PX = 8;
 }
 
 MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
     : QWidget(parent), m_mainWindow(mainWindow), m_canvas(canvas)
 {
     auto *layersLayout = new QVBoxLayout(this);
+    layersLayout->setSpacing(LAYERS_LAYOUT_SPACING_PX);
     layersLayout->addWidget(new QLabel(tr("Calques")));
     m_referenceCheck = new QCheckBox(tr("Image de référence"), this);
     m_referenceCheck->setObjectName(QStringLiteral("referenceLayerCheck"));
@@ -42,8 +46,11 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     m_brightnessCorrectionCheck->setObjectName(QStringLiteral("brightnessCorrectionCheck"));
 
     for (QCheckBox *check : {m_referenceCheck, m_tileOutlinesCheck, m_maskCheck, m_controlPointsCheck,
-                             m_alignmentErrorCheck, m_seamCheck, m_provenanceCheck, m_brightnessCorrectionCheck})
+                             m_alignmentErrorCheck, m_seamCheck, m_provenanceCheck, m_brightnessCorrectionCheck}) {
+        // Conserve l'espacement corrigé sur main, pour tous les nouveaux calques aussi.
+        check->setAttribute(Qt::WA_LayoutUsesWidgetRect);
         layersLayout->addWidget(check);
+    }
 
     connect(m_referenceCheck, &QCheckBox::toggled, this, [this](bool visible) {
         m_canvas->setReferenceVisible(visible);
@@ -89,9 +96,11 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, &MasksTab::syncLayerVisibilityControls);
 
     imageLayerControls = new QGroupBox(tr("Images superposées"), this);
-    auto *opacityForm = new QFormLayout(imageLayerControls);
+    auto *opacityForm = FrontendUtils::makePanelFormLayout(imageLayerControls);
+    opacityForm->setVerticalSpacing(LAYER_FORM_VERTICAL_SPACING_PX);
     fusedMosaicCheck = new QCheckBox(tr("Afficher la mosaïque fusionnée"), imageLayerControls);
     fusedMosaicCheck->setObjectName(QStringLiteral("fusedMosaicCheck"));
+    fusedMosaicCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     fusedMosaicCheck->setChecked(true);
     globalOpacitySlider = new QSlider(Qt::Horizontal, imageLayerControls);
     globalOpacitySlider->setObjectName(QStringLiteral("globalOpacitySlider"));
@@ -106,6 +115,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     layerOpacitySlider->setRange(0, MAX_OPACITY_PERCENT);
     layerVisibilityCheck = new QCheckBox(tr("Afficher la tuile"), imageLayerControls);
     layerVisibilityCheck->setObjectName(QStringLiteral("layerVisibilityCheck"));
+    layerVisibilityCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
 
     opacityForm->addRow(fusedMosaicCheck);
     opacityForm->addRow(tr("Opacité globale"), globalOpacitySlider);
@@ -160,9 +170,13 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
 
 void MasksTab::setReferenceImagePath(const QString &path)
 {
-    if (m_referenceImagePath == path)
+    if (m_referenceImagePath == path && (path.isEmpty() || m_canvas->hasReferenceImage()))
         return;
-    m_referenceImagePath = path;
+    reloadReferenceImage(path);
+}
+
+void MasksTab::reloadReferenceImage(const QString &path)
+{
     QImage image;
     if (!path.isEmpty()) {
         QImageReader reader(path);
@@ -174,14 +188,15 @@ void MasksTab::setReferenceImagePath(const QString &path)
                 reader.setScaledSize(previewSize);
         }
         image = reader.read();
-        if (image.isNull()) {
-            m_mainWindow->showGridMessage(
-                tr("Image de référence illisible"),
+        if (image.isNull() && m_mainWindow) {
+            // Un rafraîchissement automatique ne doit pas ouvrir une boîte modale pour une ancienne référence.
+            m_mainWindow->updateStatus(
                 tr("L'image de référence « %1 » n'a pas pu être chargée : %2")
-                    .arg(QFileInfo(path).fileName(), reader.errorString()),
-                true);
+                    .arg(QFileInfo(path).fileName(), reader.errorString()));
         }
     }
+    // Une lecture échouée n'est pas mise en cache ; un prochain import doit pouvoir réessayer.
+    m_referenceImagePath = image.isNull() ? QString() : path;
     m_canvas->setReferenceImage(image);
     if (image.isNull())
         m_canvas->setReferenceVisible(false);

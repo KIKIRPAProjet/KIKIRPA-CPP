@@ -471,6 +471,13 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     if (!m_mosaicFilePath.isEmpty())
         drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
+    drawMosaicOverlays(p, imageRect, preview.size());
+    if (withSeams) drawSeamLines(p, imageRect);
+    return true;
+}
+
+void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize)
+{
     if (referenceVisible && !m_referenceImage.isNull()) {
         const QSizeF referenceSize = QSizeF(m_referenceImage.size()).scaled(imageRect.size(), Qt::KeepAspectRatio);
         const QRectF referenceRect(imageRect.center() - QPointF(referenceSize.width(), referenceSize.height()) / 2.0,
@@ -483,13 +490,12 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     if (excludedMaskVisible && !m_excludedMaskOverlay.isNull())
         p.drawImage(imageRect, m_excludedMaskOverlay);
 
-    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    // Les territoires sont dans le repère de l'aperçu ; les worldRect des calques ont une autre origine et échelle.
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(previewSize);
     QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
     toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
     drawMosaicTiles(p, imageRect, toScreen);
     drawTileOutlines(p, imageRect, toScreen);
-    if (withSeams) drawSeamLines(p, imageRect);
-    return true;
 }
 
 void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
@@ -602,6 +608,7 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
         p.drawImage(target, image);
     }
     p.restore();
+    drawMosaicOverlays(p, frame, m_originalMosaicPreview.size());
     if (seamVisible) drawSeamLines(p, frame);
     return true;
 }
