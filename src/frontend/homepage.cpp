@@ -1,3 +1,4 @@
+// src/frontend/homepage.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : conserver les projets récents simplifie le retour vers un projet existant ;
@@ -21,10 +22,13 @@
 #include "frontendutils.h"
 
 #include <QDateTime>
-#include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
+#include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -36,8 +40,53 @@
 #include <QMessageBox>
 #include <QObject>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
+#include <QStackedLayout>
+#include <QStyle>
+#include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+
+#include <memory>
+#include <vector>
+namespace {
+
+    constexpr int RECENT_CARD_MIN_WIDTH = 210;
+    constexpr int RECENT_CARD_MAX_WIDTH = 260;
+    constexpr int RECENT_CARD_HEIGHT = 150;
+    constexpr int RECENT_CARD_SPACING = 16;
+    constexpr int RECENT_AREA_HORIZONTAL_MARGIN = 30;
+    constexpr int RECENT_AREA_TOP_MARGIN = 26;
+    constexpr int RECENT_AREA_BOTTOM_MARGIN = 24;
+    constexpr int HOME_LOGO_SIZE = 400;
+    constexpr qreal HOME_LOGO_OPACITY = 0.12;
+    constexpr int MAX_RECENT_PROJECTS = 10;
+
+    QString canonicalProjectPath(const QString& path)
+    {
+        const QFileInfo fileInfo(path);
+        return fileInfo.isFile() ? fileInfo.canonicalFilePath() : QString();
+    }
+
+    QStringList readRecentProjectPaths(QSettings& settings)
+    {
+        const QStringList storedPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
+        QStringList recentPaths;
+        for (const QString& path : storedPaths) {
+            // Une cible et son lien symbolique représentent le même projet.
+            const QString canonicalPath = canonicalProjectPath(path);
+            if (!canonicalPath.isEmpty() && !recentPaths.contains(canonicalPath))
+                recentPaths.append(canonicalPath);
+            if (recentPaths.size() == MAX_RECENT_PROJECTS)
+                break;
+        }
+        if (recentPaths != storedPaths)
+            settings.setValue(QStringLiteral("recentProjects"), recentPaths);
+        return recentPaths;
+    }
+
+}
 
 HomePage::HomePage(QWidget *parent)
     : QWidget(parent)
@@ -50,9 +99,15 @@ HomePage::HomePage(QWidget *parent)
     side->setStyleSheet(QStringLiteral("background:#202020;"));
     auto *sideLayout = new QVBoxLayout(side);
     sideLayout->setContentsMargins(20, 24, 20, 20);
+    // En haut à gauche : le logo du projet suivi du nom de l'application.
+    auto *brandRow = new QHBoxLayout;
+    brandRow->setSpacing(10);
+    brandRow->addWidget(FrontendUtils::logoLabel(40, side));
     auto *brand = new QLabel(tr("KIK-IRPA Assemblage"), side);
     brand->setStyleSheet(QStringLiteral("font-size:18px;font-weight:600;color:#d5d5d5;"));
-    sideLayout->addWidget(brand);
+    brand->setWordWrap(true); // la colonne fait 245 px : à côté du logo, le nom passe sur deux lignes
+    brandRow->addWidget(brand, 1);
+    sideLayout->addLayout(brandRow);
     sideLayout->addSpacing(14);
     sideLayout->addWidget(FrontendUtils::mutedLabel(
         tr("Assemblage de tuiles haute résolution\n"
@@ -63,23 +118,9 @@ HomePage::HomePage(QWidget *parent)
     auto *open = FrontendUtils::makeButton(tr("Importer un projet…"), side);
     sideLayout->addWidget(open);
     sideLayout->addStretch();
-    sideLayout->addWidget(FrontendUtils::mutedLabel(
-        tr("Manuel d'utilisation · Raccourcis clavier · À propos"), side));
     layout->addWidget(side);
 
-    auto *recentArea = new QWidget(this);
-    auto *recentLayout = new QVBoxLayout(recentArea);
-    recentLayout->setContentsMargins(30, 26, 30, 24);
-    recentLayout->addWidget(new QLabel(tr("Projets récents"), recentArea));
-    recentEmptyLabel = FrontendUtils::mutedLabel(tr("Aucun projet récent."), recentArea);
-    recentLayout->addWidget(recentEmptyLabel);
-    auto *cardsContainer = new QWidget(recentArea);
-    recentCardsLayout = new QHBoxLayout(cardsContainer);
-    recentCardsLayout->setContentsMargins(0, 0, 0, 0);
-    recentCardsLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-    recentLayout->addWidget(cardsContainer);
-    recentLayout->addStretch();
-    layout->addWidget(recentArea, 1);
+    layout->addWidget(createRecentProjectsArea(), 1);
 
     connect(newProject, &QPushButton::clicked, this, &HomePage::createProject);
     connect(open, &QPushButton::clicked, this, &HomePage::openProject);
@@ -91,26 +132,18 @@ void HomePage::refreshRecentProjects()
     if (!recentCardsLayout || !recentEmptyLabel)
         return;
 
-    while (QLayoutItem *item = recentCardsLayout->takeAt(0)) {
-        if (QWidget *widget = item->widget()) {
+    while (QLayoutItem* layoutItem = recentCardsLayout->takeAt(0)) {
+        const std::unique_ptr<QLayoutItem> ownedItem(layoutItem);
+        if (QWidget* widget = ownedItem->widget()) {
             widget->hide();
             widget->deleteLater();
         }
-        delete item;
     }
 
-    QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
-    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
-    QStringList validPaths;
-    for (const QString &path : recentPaths) {
-        const QString absolutePath = QFileInfo(path).absoluteFilePath();
-        if (QFileInfo::exists(absolutePath) && !validPaths.contains(absolutePath))
-            validPaths.append(absolutePath);
-    }
-    if (validPaths != recentPaths) {
-        recentPaths = validPaths;
-        settings.setValue(QStringLiteral("recentProjects"), recentPaths);
-    }
+    // Le format natif reste celui de l'application ; les tests choisissent un INI isolé.
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    const QStringList recentPaths = readRecentProjectPaths(settings);
 
     const auto formatModifiedDate = [](const QDateTime &dateTime) {
         return dateTime.isValid()
@@ -121,21 +154,27 @@ void HomePage::refreshRecentProjects()
     int cardCount = 0;
     if (currentProjectCreated && currentProjectPath.isEmpty()) {
         auto *card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
-        card->setMinimumSize(210, 100);
-        card->setMaximumWidth(260);
-        card->setStyleSheet(QStringLiteral("text-align:left;padding:12px;background:#252525;"
-            "border:1px solid #383838;border-radius:5px;"));
+        card->setToolTip(currentProjectName);
+        card->setStyleSheet(QStringLiteral(
+            "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
+            "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
+            "QLabel { border:none; background:transparent; padding:0px; }"));
         auto *cardLayout = new QVBoxLayout(card);
+        cardLayout->setContentsMargins(14, 12, 14, 12);
+        cardLayout->setSpacing(6);
         auto *name = new QLabel(currentProjectName, card);
         name->setStyleSheet(QStringLiteral("font-size:14px;font-weight:600;"));
+        name->setWordWrap(true);
+        name->setAttribute(Qt::WA_TransparentForMouseEvents);
         auto *details = new QLabel(tr("%1 tuile(s)\nModifié le : %2")
                                        .arg(currentTileCount)
                                        .arg(tr("Non enregistré")), card);
         details->setProperty("muted", true);
         details->setWordWrap(true);
+        details->setAttribute(Qt::WA_TransparentForMouseEvents);
         cardLayout->addWidget(name);
         cardLayout->addWidget(details);
-        recentCardsLayout->addWidget(card);
+        recentCardsLayout->addWidget(card, cardCount, 0);
         connect(card, &QPushButton::clicked, this, &HomePage::currentProjectRequested);
         ++cardCount;
     }
@@ -157,44 +196,61 @@ void HomePage::refreshRecentProjects()
             }
         }
 
-        auto *card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
-        card->setMinimumSize(210, 100);
-        card->setMaximumWidth(260);
-        card->setStyleSheet(QStringLiteral("text-align:left;padding:12px;background:#252525;"
-            "border:1px solid #383838;border-radius:5px;"));
-        auto *cardLayout = new QVBoxLayout(card);
+        auto* card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());
+        card->setToolTip(recentName + QStringLiteral("\n") + path);
+        card->setStyleSheet(QStringLiteral(
+            "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
+            "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
+            "QLabel { border:none; background:transparent; padding:0px; }"));
+        auto *cardLayout = new QGridLayout(card);
+        cardLayout->setContentsMargins(14, 12, 14, 12);
+        cardLayout->setSpacing(6);
         auto *name = new QLabel(recentName, card);
         name->setStyleSheet(QStringLiteral("font-size:14px;font-weight:600;"));
         name->setWordWrap(true);
+        name->setAttribute(Qt::WA_TransparentForMouseEvents);
+        cardLayout->addWidget(name, 0, 0);
+        auto *deleteButton = new QToolButton(card);
+        deleteButton->setObjectName(QStringLiteral("deleteRecentProjectButton"));
+        deleteButton->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+        deleteButton->setToolTip(tr("Supprimer ce projet"));
+        deleteButton->setAccessibleName(tr("Supprimer le projet %1").arg(recentName));
+        deleteButton->setAutoRaise(true);
+        deleteButton->setFixedSize(32, 32);
+        cardLayout->addWidget(deleteButton, 0, 1, Qt::AlignTop | Qt::AlignRight);
         auto *details = new QLabel(tr("%1 tuile(s)\nModifié le %2")
                                        .arg(recentTileCount)
                                        .arg(formatModifiedDate(QFileInfo(path).lastModified())), card);
         details->setProperty("muted", true);
         details->setWordWrap(true);
-        cardLayout->addWidget(name);
-        cardLayout->addWidget(details);
-        recentCardsLayout->addWidget(card);
+        details->setAttribute(Qt::WA_TransparentForMouseEvents);
+        cardLayout->addWidget(details, 1, 0, 1, 2);
+        recentCardsLayout->addWidget(card, cardCount, 0);
+        connect(deleteButton, &QToolButton::clicked, this, [this, path, recentName]() {
+            confirmRecentProjectDeletion(path, recentName);
+        });
         connect(card, &QPushButton::clicked, this, [this, path]() {
             loadProjectFromPath(path);
         });
         ++cardCount;
     }
 
-    recentCardsLayout->addStretch();
     recentEmptyLabel->setVisible(cardCount == 0);
+    arrangeRecentProjectCards();
 }
 
 void HomePage::rememberRecentProject(const QString &path)
 {
-    const QString absolutePath = QFileInfo(path).absoluteFilePath();
-    if (!QFileInfo::exists(absolutePath))
+    const QString canonicalPath = canonicalProjectPath(path);
+    if (canonicalPath.isEmpty())
         return;
 
-    QSettings settings(QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
-    QStringList recentPaths = settings.value(QStringLiteral("recentProjects")).toStringList();
-    recentPaths.removeAll(absolutePath);
-    recentPaths.prepend(absolutePath);
-    while (recentPaths.size() > 10)
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    QStringList recentPaths = readRecentProjectPaths(settings);
+    recentPaths.removeAll(canonicalPath);
+    recentPaths.prepend(canonicalPath);
+    while (recentPaths.size() > MAX_RECENT_PROJECTS)
         recentPaths.removeLast();
     settings.setValue(QStringLiteral("recentProjects"), recentPaths);
     refreshRecentProjects();
@@ -218,25 +274,8 @@ void HomePage::createProject()
     if (!ok || name.isEmpty())
         return;
 
-    const QString selectedTileDirectory = QFileDialog::getExistingDirectory(
-        this, tr("Choisir le dossier des tuiles"));
-    if (selectedTileDirectory.isEmpty())
-        return;
-
-    const QString selectedOutputDirectory = QFileDialog::getExistingDirectory(
-        this, tr("Choisir le dossier de sortie"));
-    if (selectedOutputDirectory.isEmpty())
-        return;
-
-    const QFileInfoList tileFiles = QDir(selectedTileDirectory).entryInfoList(
-        {QStringLiteral("*.tif"), QStringLiteral("*.tiff")},
-        QDir::Files, QDir::Name);
-    QStringList tilePaths;
-    for (const QFileInfo &tileFile : tileFiles)
-        tilePaths.append(tileFile.absoluteFilePath());
-
-    emit projectCreationRequested(name, selectedTileDirectory,
-                                  selectedOutputDirectory, tilePaths);
+    // Le projet est créé vide : les tuiles s'importent ensuite dans le mode Tuiles (#182).
+    emit projectCreationRequested(name, QString(), QStringList());
 }
 
 void HomePage::openProject()
@@ -250,4 +289,159 @@ void HomePage::openProject()
 void HomePage::loadProjectFromPath(const QString &path)
 {
     emit projectLoaded(path);
+}
+
+void HomePage::confirmRecentProjectDeletion(const QString &path, const QString &projectName)
+{
+    // Le projet ouvert derrière l'accueil sera fermé : l'utilisateur doit le savoir avant de répondre.
+    const bool isOpenProject = currentProjectCreated && !currentProjectPath.isEmpty()
+                               && canonicalProjectPath(currentProjectPath) == path;
+    QString question = tr("Supprimer le projet « %1 » ?\n\n"
+                          "Le fichier du projet et son cache de calcul (pyramides, mosaïque intermédiaire, "
+                          "points de reprise) seront supprimés définitivement.\n"
+                          "Les photos des tuiles et les images exportées ne sont jamais supprimées.")
+                           .arg(projectName);
+    if (isOpenProject)
+        question += tr("\n\nCe projet est ouvert : il sera fermé, et ses modifications non enregistrées seront perdues.");
+    const auto answer = QMessageBox::question(this, tr("Supprimer le projet"), question,
+                                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer == QMessageBox::Yes)
+        emit recentProjectDeletionRequested(path);
+}
+
+void HomePage::forgetRecentProject(const QString &path)
+{
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    // readRecentProjectPaths écarte déjà les fichiers disparus ; le chemin est retiré même s'il existe encore.
+    QStringList recentPaths = readRecentProjectPaths(settings);
+    recentPaths.removeAll(path);
+    settings.setValue(QStringLiteral("recentProjects"), recentPaths);
+    refreshRecentProjects();
+}
+
+QWidget* HomePage::createRecentProjectsArea()
+{
+    auto* recentArea = new QWidget(this);
+    auto* recentLayout =
+        new QVBoxLayout(recentArea);
+    recentLayout->setContentsMargins(
+        RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_TOP_MARGIN,
+        RECENT_AREA_HORIZONTAL_MARGIN, RECENT_AREA_BOTTOM_MARGIN);
+
+    auto* title =
+        new QLabel(tr("Projets récents"), recentArea);
+    recentLayout->addWidget(title);
+
+    recentEmptyLabel =
+        FrontendUtils::mutedLabel(tr("Aucun projet récent."), recentArea);
+    recentLayout->addWidget(recentEmptyLabel);
+    recentLayout->addWidget(createRecentProjectsSurface(recentArea), 1);
+    return recentArea;
+}
+
+QWidget* HomePage::createRecentProjectsSurface(QWidget* parent)
+{
+    auto* surface = new QWidget(parent);
+    auto* layers = new QStackedLayout(surface);
+    layers->setContentsMargins(0, 0, 0, 0);
+    layers->setStackingMode(QStackedLayout::StackAll);
+
+    auto* watermark = FrontendUtils::logoLabel(
+        HOME_LOGO_SIZE, surface, QStringLiteral(":/logo/logo_home.png"));
+    watermark->setMinimumSize(0, 0);
+    watermark->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    watermark->setAlignment(Qt::AlignCenter);
+    watermark->setAttribute(Qt::WA_TransparentForMouseEvents);
+    watermark->setStyleSheet(QStringLiteral("background:transparent; border:none;"));
+    auto* opacity =
+        new QGraphicsOpacityEffect(watermark);
+    opacity->setOpacity(HOME_LOGO_OPACITY);
+    watermark->setGraphicsEffect(opacity);
+    layers->addWidget(watermark);
+
+    recentCardsScroll = new QScrollArea(surface);
+    recentCardsScroll->setObjectName(QStringLiteral("recentProjectsScroll"));
+    recentCardsScroll->setWidgetResizable(true);
+    recentCardsScroll->setFrameShape(QFrame::NoFrame);
+    recentCardsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    recentCardsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    recentCardsScroll->viewport()->setObjectName(
+        QStringLiteral("recentProjectsViewport"));
+    recentCardsScroll->viewport()->installEventFilter(this);
+
+    auto* cardsContainer =
+        new QWidget(recentCardsScroll);
+    cardsContainer->setObjectName(QStringLiteral("recentProjectsContainer"));
+    recentCardsLayout =
+        new QGridLayout(cardsContainer);
+    recentCardsLayout->setContentsMargins(0, 0, 0, 0);
+    recentCardsLayout->setSpacing(RECENT_CARD_SPACING);
+    recentCardsLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    recentCardsLayout->setSizeConstraint(QLayout::SetNoConstraint);
+    recentCardsScroll->setWidget(cardsContainer);
+
+    // Seuls les fonds de la zone défilante sont transparents, pas les cartes.
+    recentCardsScroll->setStyleSheet(QStringLiteral(
+        "QScrollArea#recentProjectsScroll,"
+        "QWidget#recentProjectsViewport,"
+        "QWidget#recentProjectsContainer { background:transparent; border:none; }"));
+    recentCardsScroll->viewport()->setAutoFillBackground(false);
+    cardsContainer->setAutoFillBackground(false);
+    FrontendUtils::installAutoHideScrollBars(recentCardsScroll);
+
+    layers->addWidget(recentCardsScroll);
+    layers->setCurrentWidget(recentCardsScroll);
+    return surface;
+}
+
+bool HomePage::eventFilter(QObject* watched, QEvent* event)
+{
+    if (recentCardsScroll &&
+        watched == recentCardsScroll->viewport() &&
+        event->type() == QEvent::Resize) {
+        // Attendre que Qt ait terminé le redimensionnement, notamment
+        // l'apparition ou la disparition de la barre verticale.
+        QTimer::singleShot(0, this, &HomePage::arrangeRecentProjectCards);
+    }
+
+    return QWidget::eventFilter(watched, event);
+}
+
+void HomePage::arrangeRecentProjectCards()
+{
+    if (!recentCardsLayout || !recentCardsScroll)
+        return;
+
+    const int availableWidth =
+        qMax(1, recentCardsScroll->viewport()->width());
+    const int columnCount = qMax(
+        1, (availableWidth + RECENT_CARD_SPACING) /
+        (RECENT_CARD_MIN_WIDTH + RECENT_CARD_SPACING));
+    const int cardWidth = qMin(
+        RECENT_CARD_MAX_WIDTH,
+        qMax(1, (availableWidth -
+            (columnCount - 1) * RECENT_CARD_SPACING) / columnCount));
+
+    std::vector<QWidget*> cards;
+    while (QLayoutItem* layoutItem = recentCardsLayout->takeAt(0)) {
+        const std::unique_ptr<QLayoutItem> ownedItem(layoutItem);
+        if (QWidget* card = ownedItem->widget())
+            cards.push_back(card);
+    }
+
+    const int cardCount = static_cast<int>(cards.size());
+    for (int cardIndex = 0; cardIndex < cardCount; ++cardIndex) {
+        QWidget* card = cards.at(static_cast<std::size_t>(cardIndex));
+        card->setFixedSize(cardWidth, RECENT_CARD_HEIGHT);
+        recentCardsLayout->addWidget(
+            card, cardIndex / columnCount, cardIndex % columnCount);
+    }
+
+    const int rowCount = (cardCount + columnCount - 1) / columnCount;
+    const int contentHeight = rowCount > 0
+        ? rowCount * RECENT_CARD_HEIGHT +
+        (rowCount - 1) * RECENT_CARD_SPACING
+        : 0;
+    recentCardsLayout->parentWidget()->setMinimumHeight(contentHeight);
 }

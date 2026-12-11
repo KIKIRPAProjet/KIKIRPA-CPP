@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/pipeline/pipeline.h"
+#include "core/step/step.h"
 
 #include <filesystem>
 #include <memory>
@@ -25,8 +26,15 @@ namespace PipelineNs {
     // d'un step n'est produite par aucun step précédent avec le même type.
     PipelineClass buildPipeline(const Json& scriptJson);
 
-    // Lit le fichier JSON puis appelle buildPipeline. Lève std::runtime_error si le fichier est illisible ou le JSON
-    // invalide, std::invalid_argument si le pipeline est invalide.
-    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile);
+    // Donne `cacheDirectory` au paramètre "cacheDirectory" de chaque step qui le déclare (import, fusion) et pour qui
+    // le script ne le donne pas ou le laisse vide. Un dossier déjà écrit dans le script est gardé. Ne lève pas : un
+    // script mal formé est laissé tel quel, buildPipeline le signalera. `cacheDirectory` vide : ne fait rien.
+    void fillEmptyCacheDirectory(Json& scriptJson, const std::filesystem::path& cacheDirectory);
+
+    // Lit le fichier JSON, remplit les dossiers de cache vides avec `defaultCacheDirectory` (fillEmptyCacheDirectory),
+    // puis appelle buildPipeline. Lève std::runtime_error si le fichier est illisible ou le JSON invalide,
+    // std::invalid_argument si le pipeline est invalide.
+    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile,
+                                        const std::filesystem::path& defaultCacheDirectory = {});
 
 }

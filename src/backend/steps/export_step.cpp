@@ -9,29 +9,41 @@
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/file_fingerprint.h"
+#include "core/io/file_replacement.h"
+#include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tiled_tiff_writer.h"
+#include "core/io/unicode_path.h"
 
+#include <nlohmann/json.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <csetjmp>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <limits>
-#include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
+
+// clang-format off
+#include <jpeglib.h>
+// clang-format on
 
 #ifdef _WIN32
 #include <windows.h>
@@ -44,32 +56,22 @@ namespace StepsNs {
 
     namespace {
 
-        using BlockIndex = std::map<std::pair<int, int>, const DataNs::CompositeBlock*>;
+        // Format attendu de l'image de la mosaïque : RGB, 16 bits par canal, tuilée.
+        constexpr std::uint16_t EXPECTED_SAMPLES_PER_PIXEL = 3;
+        constexpr std::uint16_t EXPECTED_BITS_PER_SAMPLE = 16;
+        constexpr int JPEG_MAX_SIDE = 65500;
+        constexpr int JPEG_BASELINE_QUALITY = 85;
+        constexpr int RGB_CHANNELS = 3;
+        constexpr double SIXTEEN_TO_EIGHT_BIT_DIVISOR = 257.0;
 
-        struct BlockGridBuilder {
-            BlockIndex blocks;
-            int width = 0;
-            int height = 0;
-        };
-
-        struct BlockGridShape {
-            cv::Size canvasSize;
-            int columnCount = 0;
-            int rowCount = 0;
-        };
-
-        struct TiffWriteStatus {
+        // Ce que l'en-tête du TIFF de la mosaïque dit de l'image, lu sans décoder de pixel.
+        struct TiffHeader {
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            std::uint16_t samplesPerPixel = 0;
+            std::uint16_t bitsPerSample = 0;
+            bool isTiled = false;
             bool isBigTiff = false;
-            std::string errorMessage;
-        };
-
-        struct OutputPaths {
-            fs::path image;
-        };
-
-        struct PendingFile {
-            fs::path temporaryPath;
-            fs::path destinationPath;
         };
 
         fs::path downloadsDirectory() {
@@ -91,251 +93,149 @@ namespace StepsNs {
             throw std::runtime_error("cannot resolve the current user's Downloads directory");
         }
 
-        OutputPaths makeOutputPaths(const fs::path& directory) {
-            return {directory / "mosaic.tif"};
-        }
-
-        fs::path temporaryPath(const fs::path& path) {
-            static std::atomic<std::uint64_t> sequence{0};
-            const auto timeValue = std::chrono::steady_clock::now().time_since_epoch().count();
-            fs::path result = path;
-            result += "." + std::to_string(timeValue) + "." + std::to_string(sequence.fetch_add(1)) + ".tmp";
-            return result;
-        }
-
-        bool validateBlock(const DataNs::CompositeBlock& block, std::string& errorMessage) {
-            const cv::Rect& rectangle = block.blockRect;
-            if (rectangle.x < 0 || rectangle.y < 0 || rectangle.width <= 0 || rectangle.height <= 0 ||
-                rectangle.width > DataNs::BLOCK_SIZE || rectangle.height > DataNs::BLOCK_SIZE ||
-                rectangle.x % DataNs::BLOCK_SIZE != 0 || rectangle.y % DataNs::BLOCK_SIZE != 0) {
-                errorMessage = "composite block rectangle must be positive and aligned to the block grid";
-                return false;
+        fs::path configuredOutputDirectory(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
+                return downloadsDirectory();
             }
-            if (block.imageRgb.dims != 2 || block.imageRgb.type() != CV_16UC3 ||
-                block.imageRgb.size() != rectangle.size()) {
-                errorMessage = "composite block image has an unexpected type or size";
-                return false;
-            }
-            return true;
-        }
-
-        bool addBlockToIndex(const DataNs::CompositeBlock& block, BlockGridBuilder& grid, std::string& errorMessage) {
-            if (!validateBlock(block, errorMessage)) return false;
-            const cv::Rect& rectangle = block.blockRect;
-            const std::int64_t right = static_cast<std::int64_t>(rectangle.x) + rectangle.width;
-            const std::int64_t bottom = static_cast<std::int64_t>(rectangle.y) + rectangle.height;
-            if (right > std::numeric_limits<int>::max() || bottom > std::numeric_limits<int>::max()) {
-                errorMessage = "composite canvas dimensions exceed the supported range";
-                return false;
-            }
-            const auto gridPosition = std::make_pair(rectangle.x / DataNs::BLOCK_SIZE, rectangle.y / DataNs::BLOCK_SIZE);
-            if (!grid.blocks.emplace(gridPosition, &block).second) {
-                errorMessage = "multiple composite blocks occupy the same grid position";
-                return false;
-            }
-            grid.width = std::max(grid.width, static_cast<int>(right));
-            grid.height = std::max(grid.height, static_cast<int>(bottom));
-            return true;
-        }
-
-        bool validateBlockDimensions(const DataNs::CompositeBlock& block, cv::Size canvasSize,
-                                     std::string& errorMessage) {
-            const cv::Rect& rectangle = block.blockRect;
-            if (rectangle.width != std::min(DataNs::BLOCK_SIZE, canvasSize.width - rectangle.x) ||
-                rectangle.height != std::min(DataNs::BLOCK_SIZE, canvasSize.height - rectangle.y)) {
-                errorMessage = "composite block dimensions do not match its position in the output grid";
-                return false;
-            }
-            return true;
-        }
-
-        bool validateBlockRow(const BlockIndex& blocks, int rowIndex, const BlockGridShape& shape,
-                              std::string& errorMessage) {
-            for (int columnIndex = 0; columnIndex < shape.columnCount; ++columnIndex) {
-                const auto blockEntry = blocks.find({columnIndex, rowIndex});
-                if (blockEntry == blocks.end()) {
-                    errorMessage = "composite blocks do not cover the complete output grid";
-                    return false;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "outputDirectory" && parameter.contains("value") &&
+                    parameter["value"].is_string()) {
+                    const std::string directory = parameter["value"].get<std::string>();
+                    return directory.empty() ? downloadsDirectory() : IONs::pathFromUtf8(directory);
                 }
-                if (!validateBlockDimensions(*blockEntry->second, shape.canvasSize, errorMessage)) return false;
             }
-            return true;
+            return downloadsDirectory();
         }
 
-        bool validateBlockGrid(const BlockIndex& blocks, cv::Size canvasSize, std::string& errorMessage) {
-            const BlockGridShape shape{canvasSize,
-                                       1 + (canvasSize.width - 1) / DataNs::BLOCK_SIZE,
-                                       1 + (canvasSize.height - 1) / DataNs::BLOCK_SIZE};
-            const std::size_t expectedBlockCount =
-                static_cast<std::size_t>(shape.columnCount) * static_cast<std::size_t>(shape.rowCount);
-            if (blocks.size() != expectedBlockCount) {
-                errorMessage = "composite blocks do not cover the complete output grid";
-                return false;
+        std::string sanitizeFilename(const std::string& filename) {
+            if (filename.empty()) {
+                return "mosaic.tif";
             }
-            for (int rowIndex = 0; rowIndex < shape.rowCount; ++rowIndex)
-                if (!validateBlockRow(blocks, rowIndex, shape, errorMessage)) return false;
-            return true;
-        }
-
-        bool indexBlocks(const DataNs::CompositeBlockList& blocks, BlockIndex& blockByGridPosition,
-                         cv::Size& canvasSize, std::string& errorMessage) {
-            if (blocks.empty()) {
-                errorMessage = "no composite blocks were provided";
-                return false;
+            const fs::path filenamePath = IONs::pathFromUtf8(filename).filename();
+            std::string cleanName = IONs::pathToUtf8(filenamePath);
+            if (filenamePath.extension().empty()) {
+                cleanName += ".tif";
             }
-            BlockGridBuilder grid;
-            for (const DataNs::CompositeBlock& block : blocks)
-                if (!addBlockToIndex(block, grid, errorMessage)) return false;
-            canvasSize = {grid.width, grid.height};
-            blockByGridPosition = std::move(grid.blocks);
-            return validateBlockGrid(blockByGridPosition, canvasSize, errorMessage);
+            return cleanName.empty() ? "mosaic.tif" : cleanName;
         }
 
-        bool configureTiff(TIFF* tiffFile, cv::Size canvasSize, const cv::Mat& sampleImage, std::string& errorMessage) {
-            const std::uint16_t channelCount = static_cast<std::uint16_t>(sampleImage.channels());
-            const std::uint16_t bitsPerSample = static_cast<std::uint16_t>(sampleImage.elemSize1() * 8);
-            const std::uint16_t photometric = channelCount == 1 ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_RGB;
-            if (!TIFFSetField(tiffFile, TIFFTAG_IMAGEWIDTH, static_cast<std::uint32_t>(canvasSize.width)) ||
-                !TIFFSetField(tiffFile, TIFFTAG_IMAGELENGTH, static_cast<std::uint32_t>(canvasSize.height)) ||
-                !TIFFSetField(tiffFile, TIFFTAG_SAMPLESPERPIXEL, channelCount) ||
-                !TIFFSetField(tiffFile, TIFFTAG_BITSPERSAMPLE, bitsPerSample) ||
-                !TIFFSetField(tiffFile, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT) ||
-                !TIFFSetField(tiffFile, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT) ||
-                !TIFFSetField(tiffFile, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) ||
-                !TIFFSetField(tiffFile, TIFFTAG_PHOTOMETRIC, photometric) ||
-                !TIFFSetField(tiffFile, TIFFTAG_COMPRESSION, COMPRESSION_LZW) ||
-                !TIFFSetField(tiffFile, TIFFTAG_TILEWIDTH, static_cast<std::uint32_t>(DataNs::BLOCK_SIZE)) ||
-                !TIFFSetField(tiffFile, TIFFTAG_TILELENGTH, static_cast<std::uint32_t>(DataNs::BLOCK_SIZE))) {
-                errorMessage = "cannot configure TIFF image";
-                return false;
+        // Lecture défensive, comme les autres paramètres : une configuration incomplète garde le défaut.
+        bool configuredRemoveMosaicCache(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) return false;
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "removeMosaicCache" && parameter.contains("value") &&
+                    parameter["value"].is_boolean())
+                    return parameter["value"].get<bool>();
             }
-            return true;
+            return false;
         }
 
-        bool shouldUseBigTiff(cv::Size canvasSize, const cv::Mat& sampleImage) {
-            const long double pixelCount = static_cast<long double>(canvasSize.width) * canvasSize.height;
-            const long double bytesPerPixel = sampleImage.elemSize();
-            const int columnCount = 1 + (canvasSize.width - 1) / DataNs::BLOCK_SIZE;
-            const int rowCount = 1 + (canvasSize.height - 1) / DataNs::BLOCK_SIZE;
-            const long double tileCount = static_cast<long double>(columnCount) * rowCount;
-            const long double conservativeFileSize = pixelCount * bytesPerPixel * 1.5L + tileCount * 256 + 1024 * 1024;
-            return conservativeFileSize >= std::numeric_limits<std::uint32_t>::max();
-        }
-
-        struct TiffTileWriter {
-            TIFF* file;
-            cv::Size canvasSize;
-            std::size_t tileBytes;
-            cv::Mat buffer;
-
-            bool write(const DataNs::CompositeBlock& block, std::string& errorMessage) {
-                const cv::Mat& image = block.imageRgb;
-                buffer.setTo(cv::Scalar::all(0));
-                image.copyTo(buffer(cv::Rect{0, 0, image.cols, image.rows}));
-                const ttile_t tileIndex =
-                    TIFFComputeTile(file, static_cast<std::uint32_t>(block.blockRect.x),
-                                    static_cast<std::uint32_t>(block.blockRect.y), 0, 0);
-                if (TIFFWriteEncodedTile(file, tileIndex, buffer.data, static_cast<tmsize_t>(tileBytes)) == -1) {
-                    errorMessage = "cannot write TIFF tile";
-                    return false;
+        std::string configuredFilename(const Json& configJson) {
+            if (!configJson.contains("parameters") || !configJson["parameters"].is_array()) {
+                return "mosaic.tif";
+            }
+            for (const Json& parameter : configJson.at("parameters")) {
+                if (parameter.value("name", "") == "filename" && parameter.contains("value") &&
+                    parameter["value"].is_string()) {
+                    return sanitizeFilename(parameter["value"].get<std::string>());
                 }
-                return true;
             }
+            return "mosaic.tif";
+        }
 
-            bool writeGrid(const BlockIndex& blocks, std::string& errorMessage) {
-                const int columnCount = 1 + (canvasSize.width - 1) / DataNs::BLOCK_SIZE;
-                const int rowCount = 1 + (canvasSize.height - 1) / DataNs::BLOCK_SIZE;
-                for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex)
-                    for (int columnIndex = 0; columnIndex < columnCount; ++columnIndex)
-                        if (!write(*blocks.at({columnIndex, rowIndex}), errorMessage)) return false;
-                return true;
-            }
+        // Copies numérotées d'un même export : <nom><ext> est le rang 0, « <nom> (1)<ext> » le rang 1, etc. Un nouvel
+        // export prend le rang qui suit le plus élevé présent : le dernier export est toujours celui de rang maximal,
+        // même si l'utilisateur a supprimé des copies intermédiaires.
+        struct ExportName {
+            fs::path directory;
+            std::string stem;
+            std::string extension;
         };
 
-        bool writeImageTiff(const BlockIndex& blockByGridPosition, cv::Size canvasSize,
-                            const fs::path& outputPath, TiffWriteStatus& status) {
-            const cv::Mat& sampleImage = blockByGridPosition.begin()->second->imageRgb;
-            status.isBigTiff = shouldUseBigTiff(canvasSize, sampleImage);
-            TIFF* rawTiffFile = TIFFOpen(outputPath.string().c_str(), status.isBigTiff ? "w8" : "w");
+        constexpr std::size_t MAXIMUM_RANK_DIGITS = 18;   // tient dans un std::uint64_t
+
+        ExportName splitExportName(const fs::path& directory, const std::string& filename) {
+            const fs::path target = directory / IONs::pathFromUtf8(filename);
+            return {directory, IONs::pathToUtf8(target.stem()), IONs::pathToUtf8(target.extension())};
+        }
+
+        fs::path exportPath(const ExportName& name, std::uint64_t rank) {
+            if (rank == 0) return name.directory / IONs::pathFromUtf8(name.stem + name.extension);
+            return name.directory / IONs::pathFromUtf8(name.stem + " (" + std::to_string(rank) + ")" + name.extension);
+        }
+
+        // Rang d'une copie numérotée « <nom> (<rang>)<ext> », ou rien si le fichier n'en est pas une.
+        std::optional<std::uint64_t> parseRank(const std::string& fileName, const ExportName& name) {
+            const std::string prefix = name.stem + " (";
+            const std::string suffix = ")" + name.extension;
+            if (fileName.size() <= prefix.size() + suffix.size() || fileName.compare(0, prefix.size(), prefix) != 0 ||
+                fileName.compare(fileName.size() - suffix.size(), suffix.size(), suffix) != 0)
+                return std::nullopt;
+            const std::string digits = fileName.substr(prefix.size(), fileName.size() - prefix.size() - suffix.size());
+            const bool isNumber = std::all_of(digits.begin(), digits.end(), [](char character) {
+                return std::isdigit(static_cast<unsigned char>(character)) != 0;
+            });
+            if (!isNumber || digits.size() > MAXIMUM_RANK_DIGITS) return std::nullopt;
+            return std::stoull(digits);
+        }
+
+        // Rang le plus élevé déjà présent dans le dossier, ou rien si aucun export de ce nom n'existe.
+        std::optional<std::uint64_t> latestExportRank(const ExportName& name) {
+            std::optional<std::uint64_t> latest;
+            std::error_code errorCode;
+            if (fs::exists(exportPath(name, 0), errorCode)) latest = 0;
+            if (!fs::is_directory(name.directory, errorCode)) return latest;
+            for (const fs::directory_entry& entry : fs::directory_iterator(name.directory)) {
+                const auto rank = parseRank(IONs::pathToUtf8(entry.path().filename()), name);
+                if (rank && (!latest || *rank > *latest)) latest = rank;
+            }
+            return latest;
+        }
+
+        // Fichier du prochain export : <nom><ext> s'il n'existe aucun export de ce nom, sinon le rang suivant.
+        fs::path nextExportPath(const fs::path& directory, const std::string& filename) {
+            const ExportName name = splitExportName(directory, filename);
+            const auto latest = latestExportRank(name);
+            return exportPath(name, latest ? *latest + 1 : 0);
+        }
+
+        bool readTiffHeader(const fs::path& path, TiffHeader& header, std::string& errorMessage) {
+            TIFF* rawTiffFile = IONs::openTiff(path, "r");
             if (!rawTiffFile) {
-                status.errorMessage = "cannot open output TIFF '" + outputPath.string() + "'";
+                errorMessage = "cannot open mosaic image '" + IONs::pathToUtf8(path) + "'";
                 return false;
             }
             const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile(rawTiffFile, &TIFFClose);
-
-            if (!configureTiff(tiffFile.get(), canvasSize, sampleImage, status.errorMessage)) return false;
-            const std::size_t tileBytes = static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE *
-                                          sampleImage.elemSize();
-            TiffTileWriter writer{tiffFile.get(), canvasSize, tileBytes,
-                                  cv::Mat::zeros(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, sampleImage.type())};
-            if (!writer.writeGrid(blockByGridPosition, status.errorMessage)) return false;
-            if (!TIFFWriteDirectory(tiffFile.get())) {
-                status.errorMessage = "cannot finalize TIFF directory";
+            if (!TIFFGetField(tiffFile.get(), TIFFTAG_IMAGEWIDTH, &header.width) ||
+                !TIFFGetField(tiffFile.get(), TIFFTAG_IMAGELENGTH, &header.height) ||
+                !TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_SAMPLESPERPIXEL, &header.samplesPerPixel) ||
+                !TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_BITSPERSAMPLE, &header.bitsPerSample)) {
+                errorMessage = "cannot read the header of mosaic image '" + IONs::pathToUtf8(path) + "'";
                 return false;
             }
+            header.isTiled = TIFFIsTiled(tiffFile.get()) != 0;
+            header.isBigTiff = TIFFIsBigTIFF(tiffFile.get()) != 0;
             return true;
         }
 
-        void publishFile(const PendingFile& file) {
-#ifdef _WIN32
-            if (!MoveFileExW(file.temporaryPath.c_str(), file.destinationPath.c_str(),
-                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
-                                        "cannot replace output '" + file.destinationPath.string() + "'");
+        // Contrôle que le fichier annoncé par l'assemblage est bien l'image décrite (dimensions et format), avant
+        // de le publier.
+        bool validateMosaicImage(const DataNs::Mosaic& mosaic, TiffHeader& header, std::string& errorMessage) {
+            if (mosaic.canvasSize.width <= 0 || mosaic.canvasSize.height <= 0) {
+                errorMessage = "mosaic canvas size must be positive";
+                return false;
             }
-#else
-            std::error_code errorCode;
-            fs::rename(file.temporaryPath, file.destinationPath, errorCode);
-            if (errorCode) throw fs::filesystem_error("cannot replace output", file.temporaryPath, file.destinationPath, errorCode);
-#endif
-        }
-
-        struct TemporaryFileCleanup {
-            std::vector<fs::path> paths;
-            ~TemporaryFileCleanup() {
-                for (const fs::path& path : paths) {
-                    std::error_code ignored;
-                    fs::remove(path, ignored);
-                }
+            if (!readTiffHeader(mosaic.imagePath, header, errorMessage)) return false;
+            if (header.width != static_cast<std::uint32_t>(mosaic.canvasSize.width) ||
+                header.height != static_cast<std::uint32_t>(mosaic.canvasSize.height)) {
+                errorMessage = "mosaic image dimensions do not match the mosaic canvas size";
+                return false;
             }
-        };
-
-        Json outputFingerprint(const OutputPaths& paths) {
-            const fs::path& path = paths.image;
-            std::error_code errorCode;
-            const bool exists = fs::exists(path, errorCode);
-            if (errorCode) throw fs::filesystem_error("cannot inspect export output", path, errorCode);
-            if (!exists) {
-                return {{"path", path.u8string()}, {"exists", false}};
+            if (header.samplesPerPixel != EXPECTED_SAMPLES_PER_PIXEL ||
+                header.bitsPerSample != EXPECTED_BITS_PER_SAMPLE || !header.isTiled) {
+                errorMessage = "mosaic image must be a tiled 16-bit RGB TIFF";
+                return false;
             }
-            const std::uintmax_t fileSize = fs::file_size(path, errorCode);
-            if (errorCode) throw fs::filesystem_error("cannot read export output size", path, errorCode);
-            const auto modifiedTime = fs::last_write_time(path, errorCode);
-            if (errorCode) throw fs::filesystem_error("cannot read export output time", path, errorCode);
-            return {{"path", path.u8string()},
-                    {"exists", true},
-                    {"size", fileSize},
-                    {"modified", modifiedTime.time_since_epoch().count()}};
-        }
-
-        fs::path configuredOutputDirectory(const Json& configJson) {
-            std::string directory;
-            for (const Json& parameter : configJson.at("parameters")) {
-                if (parameter.at("name") == "outputDirectory") {
-                    directory = parameter.at("value").get<std::string>();
-                    break;
-                }
-            }
-            return directory.empty() ? downloadsDirectory() : fs::u8path(directory);
-        }
-
-        bool writeOutputFile(const BlockIndex& blocks, cv::Size canvasSize, const fs::path& destination,
-                             TiffWriteStatus& status) {
-            const PendingFile pendingFile{temporaryPath(destination), destination};
-            TemporaryFileCleanup cleanup;
-            cleanup.paths.push_back(pendingFile.temporaryPath);
-            if (!writeImageTiff(blocks, canvasSize, pendingFile.temporaryPath, status)) return false;
-            publishFile(pendingFile);
             return true;
         }
 
@@ -345,52 +245,466 @@ namespace StepsNs {
             fs::create_directories(directory, directoryError);
             if (!directoryError) return true;
             result["error"] =
-                "cannot create output directory '" + directory.string() + "': " + directoryError.message();
+                "cannot create output directory '" + IONs::pathToUtf8(directory) + "': " + directoryError.message();
             return false;
         }
 
-        void recordExportSuccess(const OutputPaths& paths, const DataNs::CompositeBlockList& blocks,
-                                 ExportOutput& output, Json& result) {
-            output.imagePath = paths.image;
-            result["image"] = {{"path", paths.image.u8string()}, {"bigTiff", output.isBigTiff}};
-            result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
-            output.blockCount = blocks.size();
-            result["blockCount"] = output.blockCount;
+        bool hasJpegExtension(const fs::path& path) {
+            std::string extension = IONs::pathToUtf8(path.extension());
+            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) {
+                return static_cast<char>(std::tolower(character));
+            });
+            return extension == ".jpg" || extension == ".jpeg";
         }
 
-        bool exportBlocks(const DataNs::CompositeBlockList& blocks, const Json& config, ExportOutput& output,
-                          Json& result) {
-            BlockIndex blockByGridPosition;
+        struct JpegErrorContext {
+            jpeg_error_mgr pub{};
+            std::jmp_buf jumpBuffer{};
+            char message[JMSG_LENGTH_MAX]{};
+        };
+
+        void handleJpegErrorExit(j_common_ptr cinfo) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            auto* errorContext = reinterpret_cast<JpegErrorContext*>(cinfo->err);
+            (*cinfo->err->format_message)(cinfo, errorContext->message);
+            std::longjmp(errorContext->jumpBuffer, 1);
+        }
+
+        // Chaque appel libjpeg susceptible de faire longjmp tourne sous son propre setjmp :
+        // aucun objet C++ non trivial (cv::Mat) ni cinfo/errorContext n'appartient à cette frame.
+        template <typename Action>
+        bool runJpegCall(JpegErrorContext& errorContext, std::string& errorMessage, Action&& action) {
+            if (setjmp(errorContext.jumpBuffer) != 0) {
+                errorMessage = std::string("JPEG encoding failed: ") + errorContext.message;
+                return false;
+            }
+            action();
+            return true;
+        }
+
+        struct JpegCompressor {
+            jpeg_compress_struct cinfo{};
+            JpegErrorContext errorContext;
+            bool created = false;
+
+            JpegCompressor() {
+                cinfo.err = jpeg_std_error(&errorContext.pub);
+                errorContext.pub.error_exit = &handleJpegErrorExit;
+            }
+
+            ~JpegCompressor() {
+                if (!created) return;
+                if (setjmp(errorContext.jumpBuffer) == 0) jpeg_destroy_compress(&cinfo);
+            }
+
+            JpegCompressor(const JpegCompressor&) = delete;
+            JpegCompressor& operator=(const JpegCompressor&) = delete;
+        };
+
+        std::FILE* openBinaryOutput(const fs::path& path) {
+#ifdef _WIN32
+            return _wfopen(path.c_str(), L"wb");
+#else
+            return std::fopen(path.c_str(), "wb");
+#endif
+        }
+
+        struct JpegStreamPlan {
+            cv::Rect region;
+            cv::Size outputSize;
+            double scale = 1.0;
+            std::vector<std::uint8_t> iccProfile;
+        };
+
+        bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
+                                 JpegStreamPlan& plan, std::string& errorMessage) {
+            int fullWidth = 0;
+            int fullHeight = 0;
+            if (!reader.getLevelDimensions(0, fullWidth, fullHeight, errorMessage)) return false;
+
+            const cv::Rect fullCanvas(0, 0, fullWidth, fullHeight);
+            plan.region = requestedRegion.empty() ? fullCanvas : (requestedRegion & fullCanvas);
+            if (plan.region.empty()) {
+                errorMessage = "the export region is empty";
+                return false;
+            }
+            const int maxSide = std::max(plan.region.width, plan.region.height);
+            plan.scale = maxSide > JPEG_MAX_SIDE ? static_cast<double>(JPEG_MAX_SIDE) / maxSide : 1.0;
+            plan.outputSize = {std::max(1, static_cast<int>(std::round(plan.region.width * plan.scale))),
+                               std::max(1, static_cast<int>(std::round(plan.region.height * plan.scale)))};
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            return reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage);
+        }
+
+        bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
+            if (block.channels() != RGB_CHANNELS) {
+                errorMessage = "TIFF image must have 3 RGB channels for JPEG export";
+                return false;
+            }
+            if (block.depth() == CV_16U) {
+                block.convertTo(output, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+                return true;
+            }
+            if (block.depth() == CV_8U) {
+                output = block;
+                return true;
+            }
+            errorMessage = "TIFF image depth must be 8-bit or 16-bit for JPEG export";
+            return false;
+        }
+
+        struct StripTarget {
+            int sourceY = 0;
+            int sourceHeight = 0;
+            cv::Mat buffer;
+        };
+
+        bool fillStripBuffer(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+                             StripTarget& strip, std::string& errorMessage) {
+            for (int offsetX = 0; offsetX < plan.region.width; offsetX += DataNs::BLOCK_SIZE) {
+                const int blockWidth = std::min(DataNs::BLOCK_SIZE, plan.region.width - offsetX);
+                const cv::Rect sourceRect(plan.region.x + offsetX, plan.region.y + strip.sourceY, blockWidth,
+                                          strip.sourceHeight);
+                cv::Mat blockRaw;
+                cv::Mat block8;
+                if (!reader.readRegion(0, sourceRect, blockRaw, errorMessage) ||
+                    !convertBlockToRgb8(blockRaw, block8, errorMessage)) {
+                    return false;
+                }
+                const int destX0 = static_cast<int>(std::round(offsetX * plan.scale));
+                const int destX1 = (offsetX + blockWidth == plan.region.width)
+                                       ? plan.outputSize.width
+                                       : static_cast<int>(std::round((offsetX + blockWidth) * plan.scale));
+                if (destX1 <= destX0) continue;
+                const cv::Rect destRect(destX0, 0, destX1 - destX0, strip.buffer.rows);
+                if (destRect.size() == block8.size()) {
+                    block8.copyTo(strip.buffer(destRect));
+                } else {
+                    cv::resize(block8, strip.buffer(destRect), destRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                }
+            }
+            return true;
+        }
+
+        void writeStripScanlines(jpeg_compress_struct& cinfo, const cv::Mat& stripRgb8) {
+            for (int row = 0; row < stripRgb8.rows; ++row) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+                JSAMPROW rowPointer = const_cast<JSAMPROW>(stripRgb8.ptr<JSAMPLE>(row));
+                jpeg_write_scanlines(&cinfo, &rowPointer, 1);
+            }
+        }
+
+        bool encodeJpegStrips(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+                              JpegCompressor& compressor, std::string& errorMessage) {
+            for (int offsetY = 0; offsetY < plan.region.height; offsetY += DataNs::BLOCK_SIZE) {
+                const int sourceHeight = std::min(DataNs::BLOCK_SIZE, plan.region.height - offsetY);
+                const int destY0 = static_cast<int>(std::round(offsetY * plan.scale));
+                const int destY1 = (offsetY + sourceHeight == plan.region.height)
+                                       ? plan.outputSize.height
+                                       : static_cast<int>(std::round((offsetY + sourceHeight) * plan.scale));
+                const int destHeight = destY1 - destY0;
+                if (destHeight <= 0) continue;
+
+                StripTarget strip{offsetY, sourceHeight, cv::Mat(destHeight, plan.outputSize.width, CV_8UC3)};
+                if (!fillStripBuffer(reader, plan, strip, errorMessage)) return false;
+                if (!runJpegCall(compressor.errorContext, errorMessage,
+                                 [&]() { writeStripScanlines(compressor.cinfo, strip.buffer); }))
+                    return false;
+            }
+            return true;
+        }
+
+        void startBaselineJpeg(JpegCompressor& compressor, std::FILE* outputFile, const JpegStreamPlan& plan) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
+            jpeg_create_compress(&compressor.cinfo);
+            compressor.created = true;
+            jpeg_stdio_dest(&compressor.cinfo, outputFile);
+            compressor.cinfo.image_width = static_cast<JDIMENSION>(plan.outputSize.width);
+            compressor.cinfo.image_height = static_cast<JDIMENSION>(plan.outputSize.height);
+            compressor.cinfo.input_components = RGB_CHANNELS;
+            compressor.cinfo.in_color_space = JCS_RGB;
+            jpeg_set_defaults(&compressor.cinfo);
+            jpeg_set_quality(&compressor.cinfo, JPEG_BASELINE_QUALITY, TRUE);
+            jpeg_start_compress(&compressor.cinfo, TRUE);
+            if (!plan.iccProfile.empty()) {
+                jpeg_write_icc_profile(&compressor.cinfo, plan.iccProfile.data(),
+                                       static_cast<unsigned int>(plan.iccProfile.size()));
+            }
+        }
+
+        bool streamTiffToJpegFile(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+                                  const fs::path& temporaryPath, std::string& errorMessage) {
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> outputFile(openBinaryOutput(temporaryPath), &std::fclose);
+            if (!outputFile) {
+                errorMessage = "cannot open temporary JPEG file '" + IONs::pathToUtf8(temporaryPath) + "'";
+                return false;
+            }
+            {
+                JpegCompressor compressor;
+                if (!runJpegCall(compressor.errorContext, errorMessage,
+                                 [&]() { startBaselineJpeg(compressor, outputFile.get(), plan); })) {
+                    return false;
+                }
+                if (!encodeJpegStrips(reader, plan, compressor, errorMessage)) return false;
+                if (!runJpegCall(compressor.errorContext, errorMessage,
+                                 [&]() { jpeg_finish_compress(&compressor.cinfo); })) {
+                    return false;
+                }
+            }
+            if (std::fclose(outputFile.release()) != 0) {
+                errorMessage = "cannot close temporary JPEG file '" + IONs::pathToUtf8(temporaryPath) + "'";
+                return false;
+            }
+            return true;
+        }
+
+        struct JpegExportRequest {
+            fs::path tiffPath;
+            cv::Rect region;
+            fs::path outputPath;
+        };
+
+        bool ensureParentDirectory(const fs::path& outputPath, std::string& errorMessage) {
+            const fs::path parentDirectory = outputPath.parent_path();
+            if (parentDirectory.empty()) return true;
+            std::error_code directoryError;
+            fs::create_directories(parentDirectory, directoryError);
+            if (!directoryError) return true;
+            errorMessage = "cannot create output directory '" + IONs::pathToUtf8(parentDirectory) +
+                           "': " + directoryError.message();
+            return false;
+        }
+
+        bool runJpegExport(const JpegExportRequest& request, cv::Size& exportedSize, std::string& errorMessage) {
+            const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
+            JpegStreamPlan plan;
+            if (!buildJpegStreamPlan(reader, request.region, plan, errorMessage) ||
+                !ensureParentDirectory(request.outputPath, errorMessage)) {
+                return false;
+            }
+
+            const fs::path temporaryPath = IONs::makeTemporaryPath(request.outputPath);
+            try {
+                if (!streamTiffToJpegFile(reader, plan, temporaryPath, errorMessage) ||
+                    !IONs::replaceFile(temporaryPath, request.outputPath, errorMessage)) {
+                    std::error_code removeError;
+                    fs::remove(temporaryPath, removeError);
+                    return false;
+                }
+            } catch (...) {
+                std::error_code removeError;
+                fs::remove(temporaryPath, removeError);
+                throw;
+            }
+            exportedSize = plan.outputSize;
+            return true;
+        }
+
+        bool exportTiffRegionToBaselineJpegImpl(const JpegExportRequest& request, cv::Size& exportedSize,
+                                                std::string& errorMessage) {
+            try {
+                return runJpegExport(request, exportedSize, errorMessage);
+            } catch (const std::exception& exception) {
+                errorMessage = exception.what();
+                return false;
+            }
+        }
+
+        // Les trois TIFF du cache de la mosaïque, et leur dossier s'il ne reste rien dedans. Jamais le fichier
+        // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
+        // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
+        // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
+        // Un fichier n'est un cache que si `fusion` l'a dit : son dossier porte DataNs::MOSAIC_CACHE_MARKER, déposé
+        // par fusion là où il écrit. Le nom du dossier ne suffit pas : une mosaïque venue d'ailleurs (checkpoint
+        // d'une version qui écrivait dans un dossier choisi par l'utilisateur, même nommé « mosaic ») n'a pas ce
+        // marqueur, et elle n'est jamais supprimée.
+        bool isInMosaicCache(const fs::path& path) {
+            std::error_code errorCode;
+            return !path.empty() && fs::is_regular_file(path.parent_path() / DataNs::MOSAIC_CACHE_MARKER, errorCode);
+        }
+
+        std::size_t removeMosaicCacheFiles(const DataNs::Mosaic& mosaic, const fs::path& exportedPath) {
+            std::size_t removedCount = 0;
+            std::error_code errorCode;
+            for (const fs::path& path : {mosaic.imagePath, mosaic.provenancePath, mosaic.maskPath}) {
+                if (path.empty() || !isInMosaicCache(path) || fs::equivalent(path, exportedPath, errorCode))
+                    continue;
+                if (fs::remove(path, errorCode)) ++removedCount;
+            }
+            // Le marqueur ne part qu'une fois les trois fichiers partis (il doit continuer à les désigner sinon),
+            // puis le dossier, que fs::remove ne supprime que s'il est vide : il peut contenir autre chose.
+            const bool allGone = !fs::exists(mosaic.imagePath, errorCode) &&
+                                 !fs::exists(mosaic.provenancePath, errorCode) && !fs::exists(mosaic.maskPath, errorCode);
+            if (removedCount > 0 && allGone) {
+                const fs::path directory = mosaic.imagePath.parent_path();
+                fs::remove(directory / DataNs::MOSAIC_CACHE_MARKER, errorCode);
+                fs::remove(directory, errorCode);
+            }
+            return removedCount;
+        }
+
+        bool publishJpegMosaic(const fs::path& sourcePath, const fs::path& imagePath, ExportOutput& output,
+                               std::string& errorMessage) {
+            cv::Size exportedSize;
+            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath};
+            if (!exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage)) return false;
+            output = {imagePath, exportedSize, false};
+            return true;
+        }
+
+        bool exportMosaic(const DataNs::Mosaic& mosaic, const Json& config, ExportOutput& output, Json& result) {
+            TiffHeader header;
             std::string errorMessage;
-            if (!indexBlocks(blocks, blockByGridPosition, output.canvasSize, errorMessage)) {
+            if (!validateMosaicImage(mosaic, header, errorMessage)) {
                 result["error"] = errorMessage;
                 return false;
             }
             fs::path directory;
             if (!prepareOutputDirectory(config, directory, result)) return false;
-            const OutputPaths paths = makeOutputPaths(directory);
-            TiffWriteStatus writeStatus;
-            if (!writeOutputFile(blockByGridPosition, output.canvasSize, paths.image, writeStatus)) {
-                result["error"] = writeStatus.errorMessage;
+            const fs::path imagePath = nextExportPath(directory, configuredFilename(config));
+            const bool isJpeg = hasJpegExtension(imagePath);
+            const bool published = isJpeg ? publishJpegMosaic(mosaic.imagePath, imagePath, output, errorMessage)
+                                          : IONs::copyFileReplacing(mosaic.imagePath, imagePath, errorMessage);
+            if (!published) {
+                result["error"] = errorMessage;
                 return false;
             }
-            output.isBigTiff = writeStatus.isBigTiff;
-            recordExportSuccess(paths, blocks, output, result);
+            if (!isJpeg) output = {imagePath, mosaic.canvasSize, header.isBigTiff};
+            result["image"] = {{"path", IONs::pathToUtf8(imagePath)}, {"bigTiff", output.isBigTiff}};
+            result["canvasSize"] = {output.canvasSize.width, output.canvasSize.height};
+            // Après une copie TIFF seulement : un JPEG 8 bits avec perte ne remplace pas la mosaïque 16 bits.
+            if (!isJpeg && configuredRemoveMosaicCache(config))
+                result["removedMosaicCacheFiles"] = removeMosaicCacheFiles(mosaic, imagePath);
             return true;
         }
 
     }
 
+    bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage) {
+        cv::Size exportedSize;
+        const JpegExportRequest request{tiffPath, region, outputPath};
+        return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
+    }
+
+    bool pathsReferToSameFile(const fs::path& firstPath, const fs::path& secondPath) {
+        std::error_code resolvedError;
+        const fs::path resolvedFirst = fs::weakly_canonical(firstPath, resolvedError);
+        if (resolvedError) return false;
+
+        resolvedError.clear();
+        const fs::path resolvedSecond = fs::weakly_canonical(secondPath, resolvedError);
+        if (!resolvedError && resolvedFirst == resolvedSecond) return true;
+
+        resolvedError.clear();
+        const bool equivalent = fs::equivalent(firstPath, secondPath, resolvedError);
+        return !resolvedError && equivalent;
+    }
+
+    bool getEightBitExportRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
+                                 cv::Rect& exportRegion, std::string& errorMessage) {
+        int imageWidth = 0;
+        int imageHeight = 0;
+        if (!reader.getLevelDimensions(0, imageWidth, imageHeight, errorMessage)) return false;
+
+        const cv::Rect fullImage(0, 0, imageWidth, imageHeight);
+        exportRegion = requestedRegion.empty() ? fullImage : requestedRegion;
+        if (exportRegion.width <= 0 || exportRegion.height <= 0 || exportRegion.x < 0 ||
+            exportRegion.y < 0 || exportRegion.x > imageWidth - exportRegion.width ||
+            exportRegion.y > imageHeight - exportRegion.height) {
+            errorMessage = "region to export must be non-empty and inside the image";
+            return false;
+        }
+        return true;
+    }
+
+    bool readEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& sourceRegion,
+                               cv::Mat& outputBlock, std::string& errorMessage) {
+        cv::Mat sourceBlock;
+        if (!reader.readRegion(0, sourceRegion, sourceBlock, errorMessage)) return false;
+        if (sourceBlock.type() != CV_16UC3) {
+            errorMessage = "source image must contain 16-bit RGB pixels";
+            return false;
+        }
+
+        sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+        return true;
+    }
+
+    bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
+                                 IONs::TiledTiffWriterClass& writer, std::string& errorMessage) {
+        for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
+            for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockInExport(offsetX, offsetY,
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
+                cv::Mat outputBlock;
+                if (!readEightBitTiffBlock(reader, blockInExport + exportRegion.tl(), outputBlock, errorMessage) ||
+                    !writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage) {
+        errorMessage.clear();
+        try {
+            if (pathsReferToSameFile(tiffPath, outputPath)) {
+                errorMessage = "output TIFF must not be the source TIFF";
+                return false;
+            }
+
+            const IONs::PyramidalTiffReaderClass reader(tiffPath);
+            cv::Rect exportRegion;
+            if (!getEightBitExportRegion(reader, region, exportRegion, errorMessage)) return false;
+
+            std::vector<std::uint8_t> iccProfile;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
+
+            IONs::TiledTiffWriterClass writer;
+            writer.setIccProfile(std::move(iccProfile));
+            if (!writer.open(outputPath, exportRegion.size(), CV_8UC3, errorMessage)) return false;
+
+            if (!writeEightBitTiffRegion(reader, exportRegion, writer, errorMessage)) return false;
+            return writer.close(errorMessage);
+        } catch (const std::exception& exception) {
+            errorMessage = exception.what();
+            return false;
+        }
+    }
+
     ExportStepClass::ExportStepClass(const ExportInput& initialInput) {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "export";
-        stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory}};
-        stepConfig.inputs = {{"CompositeBlocks", "compositeBlocks"}};
+        stepConfig.parameters = {{"string", "outputDirectory", initialInput.outputDirectory},
+                                 {"string", "filename", initialInput.filename},
+                                 {"bool", "removeMosaicCache", initialInput.removeMosaicCache}};
+        stepConfig.inputs = {{"Mosaic", "mosaic"}};
         configJson = stepConfig;
     }
 
+    // Le checkpoint de l'export reste valable tant que le dernier fichier exporté (celui de rang maximal, voir
+    // nextExportPath) est là, inchangé. Après execute(), c'est le fichier qui vient d'être écrit ; avant (reprise d'un
+    // run), on le retrouve sur le disque d'après les paramètres. Les deux coïncident tant que personne ne touche au
+    // dossier : la reprise ne refait pas une copie de plus. Fichier supprimé ou modifié : l'export est refait.
     Json ExportStepClass::externalInputsFingerprint() const {
-        return outputFingerprint(makeOutputPaths(configuredOutputDirectory(configJson)));
+        try {
+            if (!output.imagePath.empty()) return IONs::computeFileFingerprint(output.imagePath);
+            const ExportName name = splitExportName(configuredOutputDirectory(configJson), configuredFilename(configJson));
+            const auto latest = latestExportRank(name);
+            return latest ? IONs::computeFileFingerprint(exportPath(name, *latest)) : Json();
+        } catch (const std::exception&) {
+            return Json();   // dossier introuvable ou illisible : checkpoint périmé, execute() dira pourquoi
+        }
     }
 
     bool ExportStepClass::execute() {
@@ -399,9 +713,8 @@ namespace StepsNs {
 
         try {
             if (!dataStore) throw std::runtime_error("data store is not available");
-            const DataNs::CompositeBlockList& blocks = dataStore->get<DataNs::CompositeBlockList>("compositeBlocks");
-            if (!exportBlocks(blocks, configJson, output, result)) return false;
-            return true;
+            const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
+            return exportMosaic(mosaic, configJson, output, result);
         } catch (const std::exception& exception) {
             result["error"] = exception.what();
             return false;

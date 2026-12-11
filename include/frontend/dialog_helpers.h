@@ -1,10 +1,13 @@
-#ifndef DIALOG_HELPERS_H
-#define DIALOG_HELPERS_H
+#pragma once
+
+#include "frontendutils.h"
 
 #include <QString>
+#include <cstdint>
+#include <vector>
 
 class QImage;
-class SimulationRunner;
+class PipelineRunnerClass;
 class QWidget;
 
 namespace DialogHelpers
@@ -12,8 +15,28 @@ namespace DialogHelpers
 void showReferenceComparisonDialog(QWidget *parent, const QString &referencePath,
                                    const QString &tilePath, const QImage &referenceImage,
                                    const QImage &tileImage);
-void showComparisonDialog(QWidget *parent, SimulationRunner *simulationRunner);
-bool confirmRunRestart(QWidget *parent, int firstStep);
-}
+void showComparisonDialog(QWidget *parent, PipelineRunnerClass *pipelineRunner);
+bool confirmRunRestart(QWidget *parent, int firstStep,
+                       const std::vector<FrontendUtils::PipelineStepInfo> &steps);
+// Demande confirmation avant une modification de la grille, qui efface les résultats existants du pipeline.
+bool confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription);
+void showCreditsDialog(QWidget *parent);
 
-#endif
+enum class PipelineErrorAction : std::uint8_t
+{
+    Close,
+    OpenLog,
+    OpenAlignment
+};
+
+struct PipelineErrorInfo
+{
+    int stepNumber = 0;
+    QString stepDisplayName;
+    QString explanation;
+    bool canOpenAlignment = false;
+};
+
+// Affiche une alerte d'échec du pipeline et renvoie l'action demandée par l'utilisateur.
+PipelineErrorAction showPipelineErrorDialog(QWidget *parent, const PipelineErrorInfo &info);
+}

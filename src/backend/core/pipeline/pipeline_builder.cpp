@@ -2,19 +2,26 @@
 #include "core/pipeline/pipeline_builder.h"
 
 #include "core/config/pipeline_config.h"
-#include "core/step/step.h"
+#include "core/io/unicode_path.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/run_state.h"
+#include "core/step/step.h"
+#include "steps/absolute_pos_step.h"
 #include "steps/dynamic_programming_dijkstra_step.h"
+#include "steps/export_step.h"
+#include "steps/final_verification_step.h"
+#include "steps/fusion_step.h"
 #include "steps/graph_cut_step.h"
 #include "steps/import_step.h"
 #include "steps/intensity_correction_step.h"
-#include "steps/sift_step.h"
-#include "steps/absolute_pos_step.h"
-#include "steps/export_step.h"
 #include "steps/lightglue_step.h"
+#include "steps/manual_matches_step.h"
 #include "steps/phase_correlation_step.h"
+#include "steps/overlap_estimation_step.h"
+#include "steps/sift_step.h"
+#include "steps/vote_2d_step.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -42,13 +49,21 @@ namespace PipelineNs {
                 {"lightglue", [] { return std::make_unique<StepsNs::LightGlueStepClass>(); }},
                 {"import", [] { return std::make_unique<StepsNs::ImportStepClass>(); }},
                 {"phase-correlation", [] { return std::make_unique<StepsNs::PhaseCorrelationStepClass>(); }},
+                {"overlap-estimation", [] { return std::make_unique<StepsNs::OverlapEstimationStepClass>(); }},
                 {"dynamic-programming-dijkstra", [] { return std::make_unique<StepsNs::DynamicProgrammingDijkstraStepClass>(); }},
                 {"graphcut", [] { return std::make_unique<StepsNs::GraphCutStepClass>(); }},
+                {"manual-matches", [] { return std::make_unique<StepsNs::ManualMatchesStepClass>(); }},
                 {"intensity-correction", [] { return std::make_unique<StepsNs::IntensityCorrectionStepClass>(); }},
+                {"fusion", [] { return std::make_unique<StepsNs::FusionStepClass>(); }},
+                // Cette vérification autonome s'ajoute à la fin quand les chemins des deux images sont disponibles.
+                {"final-verification", [] { return std::make_unique<StepsNs::FinalVerificationStepClass>(); }},
                 {"export", [] { return std::make_unique<StepsNs::ExportStepClass>(); }},
+                {"vote-2d", [] { return std::make_unique<StepsNs::Vote2DStepClass>(); }},
             };
             return registry;
         }
+
+        constexpr const char* CACHE_DIRECTORY_PARAMETER = "cacheDirectory";
 
         // Structure générale du script : un objet dont "pipeline.steps" est un tableau.
         void validateScriptStructure(const Json& scriptJson) {
@@ -126,20 +141,55 @@ namespace PipelineNs {
         return pipeline;
     }
 
+    // Un step déclare le paramètre s'il est dans sa configuration par défaut ; le nom n'est écrit nulle part ici,
+    // pour qu'un futur step qui écrit dans le cache en profite sans toucher à cette fonction.
+    void fillEmptyCacheDirectory(Json& scriptJson, const std::filesystem::path& cacheDirectory) {
+        if (cacheDirectory.empty() || !scriptJson.is_object() || !scriptJson.contains("pipeline") ||
+            !scriptJson.at("pipeline").is_object() || !scriptJson.at("pipeline").contains("steps") ||
+            !scriptJson.at("pipeline").at("steps").is_array())
+            return;   // buildPipeline signalera le script mal formé
+        const std::string cacheDirectoryText = IONs::pathToUtf8(cacheDirectory);
+        for (Json& stepJson : scriptJson.at("pipeline").at("steps")) {
+            if (!stepJson.is_object() || !stepJson.contains("name") || !stepJson.at("name").is_string()) continue;
+            const auto registryEntry = stepRegistry().find(stepJson.at("name").get<std::string>());
+            if (registryEntry == stepRegistry().end()) continue;
+            const ConfigNs::StepConfig defaultConfig = registryEntry->second()->getConfigJson().get<ConfigNs::StepConfig>();
+            const bool declaresCacheDirectory =
+                std::any_of(defaultConfig.parameters.begin(), defaultConfig.parameters.end(),
+                            [](const ConfigNs::StepParameter& parameter) { return parameter.name == CACHE_DIRECTORY_PARAMETER; });
+            if (!declaresCacheDirectory) continue;
+            // Un "parameters" présent mais mal formé est laissé tel quel : buildPipeline le refusera, au lieu que le
+            // step parte avec ses réglages par défaut.
+            if (!stepJson.contains("parameters")) stepJson["parameters"] = Json::array();
+            if (!stepJson.at("parameters").is_array()) continue;
+            Json& parameters = stepJson.at("parameters");
+            const auto parameter = std::find_if(parameters.begin(), parameters.end(), [](const Json& candidate) {
+                return candidate.is_object() && candidate.value("name", "") == CACHE_DIRECTORY_PARAMETER;
+            });
+            if (parameter == parameters.end())
+                parameters.push_back({{"valueType", "string"}, {"name", CACHE_DIRECTORY_PARAMETER}, {"value", cacheDirectoryText}});
+            else if (parameter->contains("value") && parameter->at("value") == "")
+                (*parameter)["value"] = cacheDirectoryText;
+        }
+    }
+
     // Trois étapes : ouvrir le fichier, l'analyser en JSON, construire le pipeline. Chaque erreur nomme le fichier.
-    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile) {
+    // Deux chemins de même type : le script, puis le dossier de cache par défaut (ordre de la déclaration).
+    PipelineClass buildPipelineFromFile(const std::filesystem::path& scriptFile,  // NOLINT(bugprone-easily-swappable-parameters)
+                                        const std::filesystem::path& defaultCacheDirectory) {
         std::ifstream input(scriptFile, std::ios::binary);
-        if (!input) throw std::runtime_error("cannot open " + scriptFile.string());
+        if (!input) throw std::runtime_error("cannot open " + IONs::pathToUtf8(scriptFile));
         Json scriptJson;
         try {
             scriptJson = Json::parse(input);
         } catch (const Json::parse_error& exception) {
-            throw std::runtime_error("invalid JSON in " + scriptFile.string() + ": " + exception.what());
+            throw std::runtime_error("invalid JSON in " + IONs::pathToUtf8(scriptFile) + ": " + exception.what());
         }
+        fillEmptyCacheDirectory(scriptJson, defaultCacheDirectory);
         try {
             return buildPipeline(scriptJson);
         } catch (const std::invalid_argument& exception) {
-            throw std::invalid_argument(scriptFile.string() + ": " + exception.what());   // indique quel fichier est en cause
+            throw std::invalid_argument(IONs::pathToUtf8(scriptFile) + ": " + exception.what());   // indique quel fichier est en cause
         }
     }
 

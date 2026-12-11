@@ -1,5 +1,4 @@
-#ifndef WORKSPACE_CENTER_H
-#define WORKSPACE_CENTER_H
+#pragma once
 
 #include <QWidget>
 #include "projectgrid.h"
@@ -20,6 +19,7 @@ public:
     QLabel *zoomLabel() const { return m_zoomLabel; }
 
     void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
+    void setProjectNameText(const QString &projectName);
 
 private:
     void createProjectMode();
@@ -30,9 +30,8 @@ private:
     QWidget *m_projectInfoPanel = nullptr;
 
     QLineEdit *m_projectNameEdit = nullptr;
+    QString m_lastSyncedProjectName;
     QLabel *m_projectFolderLabel = nullptr;
     QLabel *m_projectFormatLabel = nullptr;
     QLabel *m_zoomLabel = nullptr;
 };
-
-#endif // WORKSPACE_CENTER_H

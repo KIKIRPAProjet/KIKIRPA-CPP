@@ -15,17 +15,19 @@
 //  gere les pages et les controles de espace de travail
 #include "workspace_ui.h"
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 #include "homepage.h"
+#include "logpanel.h"
 #include "mainwindow.h"
 #include "projectgrid.h"
-#include "simulationrunner.h"
+#include "pipeline_runner.h"
 #include "grid_tab.h"
-#include "bottom_tabs.h"
 #include "workspace_status_bar.h"
 #include "workspace_center.h"
 #include "left_toolbar.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
+
 #include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QChar>
@@ -35,6 +37,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
@@ -55,33 +58,31 @@
 #include <QString>
 #include <QStackedWidget>
 #include <QStatusBar>
-#include <QString>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <Qt>
+
 #include <algorithm>
 
 namespace {
-constexpr int kSplitterHandleWidth = 5;
+constexpr int kSplitterHandleWidth = 3;
 constexpr int kLeftToolbarWidth = 42;
 constexpr int kCenterWidth = 760;
 constexpr int kRightPanelWidth = 280;
 constexpr int kBodyHeight = 560;
 constexpr int kBottomTabsHeight = 165;
-constexpr int kPaintToolFirst = 3;   // Pinceau
-constexpr int kPaintToolLast = 6;    // Rectangle
-constexpr int kMaskMode = 2;
+constexpr int RIGHT_PANEL_MAX_WIDTH_DIVISOR = 3;
 }
 
 WorkspaceUI::WorkspaceUI(MainWindow *mainWindow, HomePage *homePage,
-                         ProjectGrid *projectGrid, SimulationRunner *simulationRunner)
+                         ProjectGrid *projectGrid, PipelineRunnerClass *pipelineRunner)
     : QObject(mainWindow),
       m_mainWindow(mainWindow),
       m_projectGrid(projectGrid),
-      m_simulationRunner(simulationRunner),
+      m_pipelineRunner(pipelineRunner),
       m_homePage(homePage),
       m_pages(new QStackedWidget(mainWindow))
 {
@@ -107,24 +108,12 @@ QLabel *WorkspaceUI::zoomLabel() const
 
 QTabWidget *WorkspaceUI::rightTabs() const { return m_rightPanel; }
 
-QTabWidget *WorkspaceUI::bottomTabs() const { return m_bottomTabs; }
-
 GridTab *WorkspaceUI::gridtab() const
 {
     return m_rightPanel ? m_rightPanel->gridTab() : nullptr;
 }
 
 QWidget *WorkspaceUI::gridTabPage() const { return gridtab(); }
-
-QComboBox *WorkspaceUI::captureOrderCombo() const
-{
-    return gridtab() ? gridtab()->captureOrderCombo() : nullptr;
-}
-
-QComboBox *WorkspaceUI::arrangementCombo() const
-{
-    return m_topToolbars ? m_topToolbars->arrangementCombo() : nullptr;
-}
 
 QLabel *WorkspaceUI::statusLabel() const
 {
@@ -155,15 +144,24 @@ void WorkspaceUI::updateFromGridState(const QString &projectName,
         ArtworkCanvas *canvasView = m_centerArea->canvas();
         canvasView->setImagePaths(gridState.tilePaths);
         canvasView->setGridState(gridState.gridRows, gridState.gridColumns,
-                                 gridState.captureOrder, gridState.gridTiles,
-                                 gridState.selectedGridCell);
+            gridState.gridTiles, gridState.selectedGridCell);
     }
 
     if (m_rightPanel) {
         m_rightPanel->updateGridState(gridState);
+        // Le contenu des onglets vient de changer (résumé de la grille, nom de la référence, cases vides) :
+        // sans ce recalcul, la largeur restait celle de la construction et rognait jusqu'au prochain
+        // redimensionnement de la fenêtre.
+        refreshRightPanelWidthBounds();
     }
 
-    m_mainWindow->setWindowTitle(projectName + QStringLiteral(" — KIK-IRPA Assemblage"));
+    // Le titre de la fenêtre principale est géré par MainWindow (avec setWindowModified).
+}
+
+void WorkspaceUI::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
+{
+    if (m_rightPanel)
+        m_rightPanel->setImageLayers(layers, bounds);
 }
 
 /**
@@ -177,12 +175,8 @@ void WorkspaceUI::updateProjectInfo(const QString &projectName, const ProjectGri
         m_centerArea->updateProjectInfo(projectName, gridState);
     }
 
-    if (m_rightPanel) {
-        m_rightPanel->updateProjectInfo(projectName, gridState);
-    }
-
     if (m_topToolbars) {
-        m_topToolbars->updateTitle(projectName, gridState.modality);
+        m_topToolbars->updateTitle(projectName);
     }
 }
 
@@ -196,7 +190,7 @@ void WorkspaceUI::createWorkspace()
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    m_topToolbars = new TopToolbars(m_mainWindow, m_projectGrid, m_simulationRunner, m_workspace);
+    m_topToolbars = new TopToolbars(m_mainWindow, m_projectGrid, m_pipelineRunner, m_workspace);
     root->addWidget(m_topToolbars);
 
     auto *body = new QSplitter(Qt::Horizontal);
@@ -205,17 +199,27 @@ void WorkspaceUI::createWorkspace()
 
     m_centerArea = new WorkspaceCenter(m_mainWindow);
     m_leftToolbar = new LeftToolbar;
+    m_leftToolbar->setVisible(false);
     connect(m_leftToolbar, &LeftToolbar::toolSelected, this,
             [this](int index, const QString &name) {
         m_mainWindow->updateStatus(tr("Outil actif : %1").arg(name));
-        if (m_mainWindow->currentMode == kMaskMode
-                && index >= kPaintToolFirst && index <= kPaintToolLast) {
-            m_centerArea->canvas()->toggleMask();
+        if (m_centerArea && m_centerArea->canvas()) {
+            m_centerArea->canvas()->setActiveTool(index);
         }
     });
     m_rightPanel = new RightPanel(m_mainWindow, m_projectGrid, m_centerArea);
 
-    body->addWidget(m_leftToolbar);
+    // La barre d'outils défile (molette) quand la hauteur manque, au lieu d'imposer la hauteur de ses 9 boutons à toute
+    // la partie haute : sinon le panneau du bas ne peut pas être agrandi au-delà, sur un petit écran.
+    auto *leftToolbarArea = new QScrollArea;
+    leftToolbarArea->setWidget(m_leftToolbar);
+    leftToolbarArea->setWidgetResizable(true);
+    leftToolbarArea->setFrameShape(QFrame::NoFrame);
+    leftToolbarArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    leftToolbarArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    leftToolbarArea->setFixedWidth(kLeftToolbarWidth);
+
+    body->addWidget(leftToolbarArea);
     body->addWidget(m_centerArea);
     body->addWidget(m_rightPanel);
 
@@ -224,13 +228,14 @@ void WorkspaceUI::createWorkspace()
     body->setStretchFactor(2, 0);
     body->setSizes({kLeftToolbarWidth, kCenterWidth, kRightPanelWidth});
 
-    m_bottomTabs = new BottomTabs(m_mainWindow);
+    m_logPanel = new LogPanel(m_mainWindow);
+    m_logPanel->setVisible(false);
 
     auto *contentSplitter = new QSplitter(Qt::Vertical);
     contentSplitter->setHandleWidth(kSplitterHandleWidth);
     contentSplitter->setChildrenCollapsible(false);
     contentSplitter->addWidget(body);
-    contentSplitter->addWidget(m_bottomTabs);
+    contentSplitter->addWidget(m_logPanel);
 
     contentSplitter->setStretchFactor(0, 1);
     contentSplitter->setStretchFactor(1, 0);
@@ -238,17 +243,27 @@ void WorkspaceUI::createWorkspace()
 
     root->addWidget(contentSplitter, 1);
 
+    auto *bottomSeparator = new QFrame(m_workspace);
+    bottomSeparator->setFrameShape(QFrame::HLine);
+    bottomSeparator->setFrameShadow(QFrame::Plain);
+    bottomSeparator->setFixedHeight(3);
+    bottomSeparator->setStyleSheet(QStringLiteral("background-color:#202020; border:none;"));
+    root->addWidget(bottomSeparator);
+
     m_statusBar = new WorkspaceStatusBar(m_mainWindow);
     root->addWidget(m_statusBar);
 
     m_pages->addWidget(m_workspace);
+
+    m_workspace->installEventFilter(this);
+    refreshRightPanelWidthBounds();
 }
 
-void WorkspaceUI::appendLog(const QString &message)
+void WorkspaceUI::appendLog(const QString &message, const QString &level)
 {
-    if (m_bottomTabs) {
-        m_bottomTabs->appendLog(message);
-    }
+    if (!m_logPanel) return;
+    // Transmet le niveau tel quel afin que LogPanel applique la couleur et les filtres adaptés.
+    m_logPanel->appendLog(message, level);
 }
 
 void WorkspaceUI::setActiveStep(int stepNumber)
@@ -256,4 +271,32 @@ void WorkspaceUI::setActiveStep(int stepNumber)
     if (m_rightPanel) {
         m_rightPanel->setActiveStep(stepNumber);
     }
+}
+
+void WorkspaceUI::updateRightPanelMaxWidth()
+{
+    if (!m_workspace || !m_rightPanel)
+        return;
+    // Borne le panneau latéral à un tiers de la largeur utile (plafonné par RightPanel::kMaximumPanelWidthPx),
+    // sans jamais descendre sous sa largeur minimale sur petit écran.
+    const int thirdOfWorkspace = m_workspace->width() / RIGHT_PANEL_MAX_WIDTH_DIVISOR;
+    m_rightPanel->setMaximumWidth(FrontendUtils::boundedPanelWidth(
+        thirdOfWorkspace, m_rightPanel->minimumWidth(), RightPanel::kMaximumPanelWidthPx));
+}
+
+void WorkspaceUI::refreshRightPanelWidthBounds()
+{
+    if (!m_rightPanel)
+        return;
+    // Le minimum dépend du contenu des onglets : il ne se recalcule qu'ici, et pas à chaque redimensionnement,
+    // où minimumSizeHint() relancerait la mise en page des quatre onglets à chaque pixel glissé.
+    m_rightPanel->updateMinimumWidthFromContent();
+    updateRightPanelMaxWidth();
+}
+
+bool WorkspaceUI::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_workspace && event->type() == QEvent::Resize)
+        updateRightPanelMaxWidth();
+    return QObject::eventFilter(watched, event);
 }

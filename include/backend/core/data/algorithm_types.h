@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace DataNs {
@@ -45,6 +44,18 @@ namespace DataNs {
         double peakRatio = 0.0;        // rapport pic / second pic de la mesure : confiance
     };
 
+    // Estimation du recouvrement d'une paire voisine, produite par le step « recouvrement ».
+    // commonAreaInA et commonAreaInB sont en pixels de pleine résolution, dans les repères locaux de A et de B.
+    struct PairOverlapEstimate {
+        int tileIdA = 0;
+        int tileIdB = 0;
+        Direction direction = Direction::Right;
+        OverlapEstimate estimate;
+        cv::Rect commonAreaInA;
+        cv::Rect commonAreaInB;
+    };
+    using OverlapEstimates = std::vector<PairOverlapEstimate>;
+
     // Sortie d'un StitchingNs::FeatureMatcherClass : pointsInA[i] correspond à pointsInB[i].
     struct Matches {
         std::vector<cv::Point2f> pointsInA;
@@ -54,6 +65,12 @@ namespace DataNs {
         float translationY = 0.f;              // (pointsInA - pointsInB)
     };
 
+    // Origine des points d'une paire : un step d'appariement, ou une saisie de l'opérateur (manual-matches).
+    enum class MatchSource : std::uint8_t {
+        Automatic,
+        Manual,
+    };
+
     // Appariement d'une paire de tuiles voisines (type "PairMatches", clé "matches"),
     // produit par les steps d'appariement (corrélation de phase, SIFT, LightGlue...).
     struct PairMatches {
@@ -61,6 +78,8 @@ namespace DataNs {
         int tileIdB = 0;
         Direction direction = Direction::Right;   // position de B par rapport à A
         Matches featureMatches;
+        // Manual : points saisis à la main, posé par manual-matches ; absolute-pos fait alors confiance à la paire.
+        MatchSource source = MatchSource::Automatic;
     };
 
     // Sortie d'un RejectionNs::OutlierRejectorClass.
@@ -71,7 +90,7 @@ namespace DataNs {
 
     // Position finale d'une tuile, calculée par le placement global (PositioningNs::computeTilePositions).
     struct TilePositionData {
-        std::string tileId;     // nom de la tuile, de la forme "rLL_cCC" (ligne, colonne)
+        int tileId = 0;         // TileClass::getId() de la tuile, comme PairMatches
         cv::Point2d position;   // coin haut-gauche dans le repère absolu de la mosaïque
         double rotationRadians = 0.0;   // rotation absolue de la tuile, en radians
     };
@@ -92,23 +111,43 @@ namespace DataNs {
         int tileIndex = 0;   // indice de la tuile dans la liste des tuiles
         std::vector<std::vector<cv::Point>> polygons;
         std::vector<std::vector<std::vector<cv::Point>>> holes;
+        // Masque d'œuvre dans le repère local réduit de la tuile (255 = valide), indépendant de la couture.
+        // Vide dans les anciens checkpoints : la fusion le recalcule sans changer les territoires.
+        cv::Mat artworkMask;
     };
 
     // Correction d'intensité de chaque tuile (type "IntensityCorrection", clé "intensityCorrection"),
-    // produite par le step intensity-correction. Le gain d'une tuile est sa luminosité relative (la correction divise par le gain), de moyenne géométrique 1.
+    // produite par le step intensity-correction. La correction divise les pixels par le gain,
+    // qui inclut la conversion d'échelle lorsque les profondeurs utiles diffèrent.
     struct IntensityCorrection {
         std::vector<double> tileGains;           // un gain par tuile, dans l'ordre de la TileList
         double fieldStrength = 0.0;              // force c du champ d'éclairage exp(c · r²) ; 0 si seuls les gains sont utilisés
         std::vector<int> isolatedTileIndices;    // tuiles sans voisine exploitable : gain 1, non égalisées
+        std::vector<std::vector<int>> disconnectedComponents;   // groupes sans niveau relatif mesurable
     };
 
-    // Bloc calculé par l'assemblage ; les matrices ont la taille de blockRect.
+    // Un bloc de la mosaïque calculé par l'assemblage, en mémoire le temps de l'écrire sur disque
+    // (IONs::TiledTiffWriterClass) ; les matrices ont la taille de blockRect. Jamais rangé dans le DataStore.
     struct CompositeBlock {
         cv::Mat imageRgb;       // CV_16UC3, canaux RGB
-        cv::Mat provenance;     // CV_16UC1, identifiant de tuile
+        cv::Mat provenance;     // CV_16UC1, TileClass::getId() de la tuile source ; 0 là où mask vaut 0
         cv::Mat mask;           // CV_8UC1, 255 = pixel valide
         cv::Rect blockRect;     // rectangle du bloc sur la mosaïque, en pixels
     };
-    using CompositeBlockList = std::vector<CompositeBlock>;
+
+    // Mosaïque assemblée (type "Mosaic", clé "mosaic"). Les pixels sont sur disque, dans trois TIFF tuilés pleine
+    // résolution (blocs de BLOCK_SIZE, Deflate avec prédicteur horizontal) de canvasSize pixels, écrits bloc par
+    // bloc : le DataStore ne garde que les chemins, jamais l'image (6 octets par pixel).
+    struct Mosaic {
+        std::filesystem::path imagePath;        // CV_16UC3, canaux RGB
+        std::filesystem::path provenancePath;   // CV_16UC1, comme CompositeBlock::provenance
+        std::filesystem::path maskPath;         // CV_8UC1, 255 = pixel valide
+        cv::Size canvasSize;                    // dimensions de la mosaïque, en pixels pleine résolution
+    };
+
+    // Fichier vide que `fusion` dépose dans le dossier où il écrit ses trois TIFF : il dit que ce dossier est un
+    // cache qui lui appartient. `export` (removeMosaicCache) ne supprime une mosaïque qu'à côté de ce marqueur,
+    // jamais d'après le seul nom du dossier : une mosaïque venue d'ailleurs reste intacte.
+    inline constexpr const char* MOSAIC_CACHE_MARKER = ".fusion-cache";
 
 }

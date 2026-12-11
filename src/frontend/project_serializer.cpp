@@ -1,3 +1,4 @@
+// src/frontend/project_serializer.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : utiliser JSON rend les projets lisibles et transportables entre environnements ;
@@ -15,6 +16,9 @@
 //  charge et enregistre les projets au format JSON
 #include "project_serializer.h"
 
+#include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
+
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
@@ -24,7 +28,121 @@
 #include <QJsonParseError>
 #include <QSaveFile>
 
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <string>
 #include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int LAST_PROJECT_MODE = 4;   // 0 Projet, 1 Tuiles, 2 Alignement, 3 Ligne de couture, 4 Image finale
+// Anciens fichiers : la clé "mode" comptait aussi les pages Masques (2) et Assemblage (5), retirées depuis.
+constexpr std::array<int, 7> LEGACY_MODE_TO_PAGE = {0, 1, 1, 2, 3, 3, 4};
+
+// Les anciens projets n'ont pas de script ; ils restent consultables avec le mode par défaut.
+bool readResumeData(const QJsonObject &project, ProjectData &loaded, QString *errorMessage)
+{
+    const bool legacy = !project.contains(QStringLiteral("page"));
+    const QJsonValue mode = project.value(legacy ? QStringLiteral("mode") : QStringLiteral("page"));
+    const int lastMode = legacy ? static_cast<int>(LEGACY_MODE_TO_PAGE.size()) - 1 : LAST_PROJECT_MODE;
+    if (!mode.isUndefined() && (!mode.isDouble() || mode.toDouble() != mode.toInt(-1) ||
+                               mode.toInt(-1) < 0 || mode.toInt(-1) > lastMode)) {
+        if (errorMessage) *errorMessage = QStringLiteral("La page de travail enregistrée est invalide.");
+        return false;
+    }
+    loaded.mode = legacy ? LEGACY_MODE_TO_PAGE.at(static_cast<std::size_t>(mode.toInt(0))) : mode.toInt(0);
+    if (!project.contains(QStringLiteral("backendScript"))) return true;
+    const QJsonValue script = project.value(QStringLiteral("backendScript"));
+    if (!script.isObject()) {
+        if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
+        return false;
+    }
+    loaded.backendScript = nlohmann::json::parse(
+        QJsonDocument(script.toObject()).toJson().toStdString());
+    return true;
+}
+
+QJsonArray pointsToJson(const std::vector<std::array<double, 2>> &points)
+{
+    QJsonArray json;
+    for (const auto &point : points) json.append(QJsonArray{point[0], point[1]});
+    return json;
+}
+
+// Points [[x, y], ...] ; un point mal formé est ignoré.
+std::vector<std::array<double, 2>> pointsFromJson(const QJsonArray &json)
+{
+    std::vector<std::array<double, 2>> points;
+    for (const QJsonValue &value : json) {
+        const QJsonArray point = value.toArray();
+        if (point.size() == 2 && point.at(0).isDouble() && point.at(1).isDouble())
+            points.push_back({point.at(0).toDouble(), point.at(1).toDouble()});
+    }
+    return points;
+}
+
+QJsonArray correctionsToJson(const std::vector<FrontendNs::ManualCorrection> &corrections)
+{
+    QJsonArray json;
+    for (const FrontendNs::ManualCorrection &correction : corrections) {
+        json.append(QJsonObject{{QStringLiteral("tileIdA"), correction.tileIdA},
+                                {QStringLiteral("tileIdB"), correction.tileIdB},
+                                {QStringLiteral("pointsInA"), pointsToJson(correction.pointsInA)},
+                                {QStringLiteral("pointsInB"), pointsToJson(correction.pointsInB)}});
+    }
+    return json;
+}
+
+// Une correction sans point, ou aux listes de tailles différentes, est ignorée : manual-matches la refuserait.
+std::vector<FrontendNs::ManualCorrection> correctionsFromJson(const QJsonArray &json)
+{
+    std::vector<FrontendNs::ManualCorrection> corrections;
+    for (const QJsonValue &value : json) {
+        const QJsonObject object = value.toObject();
+        FrontendNs::ManualCorrection correction{object.value(QStringLiteral("tileIdA")).toInt(-1),
+                                                object.value(QStringLiteral("tileIdB")).toInt(-1),
+                                                pointsFromJson(object.value(QStringLiteral("pointsInA")).toArray()),
+                                                pointsFromJson(object.value(QStringLiteral("pointsInB")).toArray())};
+        const bool valid = correction.tileIdA >= 0 && correction.tileIdB >= 0 && !correction.pointsInA.empty() &&
+                           correction.pointsInA.size() == correction.pointsInB.size();
+        if (valid) corrections.push_back(std::move(correction));
+    }
+    return corrections;
+}
+
+// Méthodes de l'onglet Chaîne, enregistrées dans l'objet "pipeline" du projet.
+QJsonObject pipelineChoicesToJson(const FrontendNs::PipelineChoices &choices)
+{
+    QJsonObject json;
+    json.insert(QStringLiteral("estimateOverlap"), choices.estimateOverlap);
+    json.insert(QStringLiteral("matchingStep"), QString::fromStdString(choices.matchingStep));
+    json.insert(QStringLiteral("intensityMethod"), QString::fromStdString(choices.intensityMethod));
+    json.insert(QStringLiteral("seamStep"), QString::fromStdString(choices.seamStep));
+    json.insert(QStringLiteral("manualCorrections"), correctionsToJson(choices.manualCorrections));
+    json.insert(QStringLiteral("lightGlueMinConfidence"), choices.lightGlueMinConfidence);
+    return json;
+}
+
+// Une clé absente (projet enregistré avant cet ajout) ou une méthode inconnue garde la valeur par défaut.
+FrontendNs::PipelineChoices pipelineChoicesFromJson(const QJsonObject &json)
+{
+    FrontendNs::PipelineChoices choices;
+    const auto text = [&json](const char *key, const std::string &fallback) {
+        return json.value(QLatin1String(key)).toString(QString::fromStdString(fallback)).toStdString();
+    };
+    choices.estimateOverlap = json.value(QStringLiteral("estimateOverlap")).toBool(choices.estimateOverlap);
+    choices.matchingStep = text("matchingStep", choices.matchingStep);
+    choices.intensityMethod = text("intensityMethod", choices.intensityMethod);
+    choices.seamStep = text("seamStep", choices.seamStep);
+    choices.manualCorrections = correctionsFromJson(json.value(QStringLiteral("manualCorrections")).toArray());
+    choices.lightGlueMinConfidence =
+        json.value(QStringLiteral("lightGlueMinConfidence")).toDouble(choices.lightGlueMinConfidence);
+    return FrontendNs::validatedChoices(choices);
+}
+
+}
 
 bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectData,
                                      QString *errorMessage)
@@ -60,8 +178,17 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     loadedProject.projectName = valueFor(QStringLiteral("projectName"),
                                          QStringLiteral("project_name"))
                                     .toString(QFileInfo(path).completeBaseName());
-    loadedProject.outputDirectory =
-        valueFor(QStringLiteral("outputDirectory"), QStringLiteral("output_directory")).toString();
+    loadedProject.cacheKey = project.value(QStringLiteral("cacheKey")).toString();
+    loadedProject.lastExportDirectory = project.value(QStringLiteral("lastExportDirectory")).toString();
+    if (!readResumeData(project, loadedProject, errorMessage)) return false;
+    const auto results = project.value(QStringLiteral("resultsConfiguration")).toObject();
+    const auto resultsScript = results.value(QStringLiteral("script"));
+    const auto resultsChoices = results.value(QStringLiteral("pipeline"));
+    if (resultsScript.isObject() && resultsChoices.isObject()) {
+        loadedProject.resultsConfiguration.script = nlohmann::json::parse(
+            QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        loadedProject.resultsConfiguration.choices = pipelineChoicesFromJson(resultsChoices.toObject());
+    }
 
     ProjectGrid::State &gridState = loadedProject.gridState;
     gridState.tileDirectory =
@@ -82,11 +209,6 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         valueFor(QStringLiteral("overlapsLinked"), QStringLiteral("overlaps_linked")).toBool(true);
     if (gridState.overlapsLinked)
         gridState.verticalOverlap = gridState.horizontalOverlap;
-    gridState.modality = valueFor(QStringLiteral("modality"), QStringLiteral("modality"))
-                             .toString(QStringLiteral("Infrarouge"));
-    gridState.scaleMmPerPixel = qMax(
-        0.0, valueFor(QStringLiteral("scaleMmPerPixel"),
-                      QStringLiteral("scale_mm_per_pixel")).toDouble());
     gridState.uncertaintyMargin = qMax(
         0.0, valueFor(QStringLiteral("uncertaintyMargin"),
                       QStringLiteral("uncertainty_margin")).toDouble());
@@ -95,6 +217,7 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
                  QStringLiteral("automatic_uncertainty")).toBool(true);
     gridState.referenceImagePath =
         valueFor(QStringLiteral("referenceImage"), QStringLiteral("reference_image")).toString();
+    gridState.pipelineChoices = pipelineChoicesFromJson(project.value(QStringLiteral("pipeline")).toObject());
     for (const QJsonValue &tile : project.value(QStringLiteral("tiles")).toArray())
         gridState.tilePaths.append(tile.toString());
 
@@ -107,9 +230,6 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
             const QJsonObject cell = cellValue.toObject();
             GridTile tile;
             tile.path = cell.value(QStringLiteral("path")).toString();
-            const int savedRotation = cell.value(QStringLiteral("rotation")).toInt();
-            tile.rotation = ((savedRotation % 360) + 360) % 360;
-            tile.flipped = cell.value(QStringLiteral("flipped")).toBool();
             tile.empty = cell.value(QStringLiteral("empty")).toBool();
             gridState.gridTiles.append(tile);
         }
@@ -121,29 +241,88 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     return true;
 }
 
-bool ProjectSerializer::saveToFile(const QString &path, const QString &projectName,
-                                   const QString &outputDirectory, int mode,
-                                   const ProjectGrid::State &gridState,
-                                   QString *errorMessage)
+QString ProjectSerializer::readCacheKey(const QString &path)
 {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    if (!document.isObject())
+        return {};
+    const QString cacheKey = document.object().value(QStringLiteral("cacheKey")).toString();
+    // Le fichier peut avoir été modifié à la main : une clé « .. » ou un chemin ferait viser un autre dossier.
+    return IONs::isValidCacheKey(cacheKey.toStdString()) ? cacheKey : QString();
+}
+
+bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
+{
+    const std::string key = projectData.cacheKey.toStdString();
+    if (!IONs::isValidCacheKey(key)) {
+        projectData.cacheKey =
+            QString::fromStdString(IONs::newProjectCacheKey(projectData.projectName.toStdString()));
+        projectData.backendScript = nullptr;
+        projectData.resultsConfiguration = {};
+        return true;
+    }
+    const auto expectedCheckpoints =
+        (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
+    const auto usesProjectCache = [&expectedCheckpoints](const nlohmann::json &script) {
+        const auto run = script.find("run");
+        if (run == script.end() || !run->is_object())
+            return false;
+        const auto directory = run->find("checkpointDirectory");
+        if (directory == run->end() || !directory->is_string())
+            return false;
+        const auto &path = directory->get_ref<const std::string &>();
+        return !path.empty() && IONs::pathFromUtf8(path).lexically_normal() == expectedCheckpoints;
+    };
+    if (!usesProjectCache(projectData.backendScript))
+        projectData.backendScript = nullptr;
+    if (!usesProjectCache(projectData.resultsConfiguration.script))
+        projectData.resultsConfiguration = {};
+    return false;
+}
+
+bool ProjectSerializer::saveToFile(const QString &path, const QString &projectName,
+                                   const QString &cacheKey, const QString &lastExportDirectory, int mode,
+                                   const ProjectGrid::State &gridState,
+                                   QString *errorMessage,
+                                   const nlohmann::json &backendScript,
+                                   const ProjectResultsConfiguration &resultsConfiguration)
+{
+    if (mode < 0 || mode > LAST_PROJECT_MODE) {
+        if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
+        return false;
+    }
     QJsonObject project;
     project.insert(QStringLiteral("formatVersion"), QStringLiteral("1.0"));
     project.insert(QStringLiteral("projectName"), projectName);
     project.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODate));
-    project.insert(QStringLiteral("mode"), mode);
+    project.insert(QStringLiteral("page"), mode);
     project.insert(QStringLiteral("tileDirectory"), gridState.tileDirectory);
-    project.insert(QStringLiteral("outputDirectory"), outputDirectory);
+    project.insert(QStringLiteral("cacheKey"), cacheKey);
+    project.insert(QStringLiteral("lastExportDirectory"), lastExportDirectory);
     project.insert(QStringLiteral("gridRows"), gridState.gridRows);
     project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
     project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);
     project.insert(QStringLiteral("horizontalOverlap"), gridState.horizontalOverlap);
     project.insert(QStringLiteral("verticalOverlap"), gridState.verticalOverlap);
     project.insert(QStringLiteral("overlapsLinked"), gridState.overlapsLinked);
-    project.insert(QStringLiteral("modality"), gridState.modality);
-    project.insert(QStringLiteral("scaleMmPerPixel"), gridState.scaleMmPerPixel);
     project.insert(QStringLiteral("uncertaintyMargin"), gridState.uncertaintyMargin);
     project.insert(QStringLiteral("automaticUncertainty"), gridState.automaticUncertainty);
     project.insert(QStringLiteral("referenceImage"), gridState.referenceImagePath);
+    project.insert(QStringLiteral("pipeline"), pipelineChoicesToJson(gridState.pipelineChoices));
+    if (backendScript.is_object())
+        project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(
+            QByteArray::fromStdString(backendScript.dump())).object());
+
+    if (resultsConfiguration.script.is_object()) {
+        project.insert(QStringLiteral("resultsConfiguration"), QJsonObject{
+            {QStringLiteral("script"), QJsonDocument::fromJson(
+                QByteArray::fromStdString(resultsConfiguration.script.dump())).object()},
+            {QStringLiteral("pipeline"), pipelineChoicesToJson(resultsConfiguration.choices)}
+        });
+    }
 
     QJsonArray tiles;
     for (const QString &tile : gridState.tilePaths)
@@ -154,8 +333,6 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     for (const GridTile &tile : gridState.gridTiles) {
         QJsonObject cell;
         cell.insert(QStringLiteral("path"), tile.path);
-        cell.insert(QStringLiteral("rotation"), tile.rotation);
-        cell.insert(QStringLiteral("flipped"), tile.flipped);
         cell.insert(QStringLiteral("empty"), tile.empty);
         grid.append(cell);
     }

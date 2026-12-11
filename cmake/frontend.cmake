@@ -15,9 +15,13 @@ file(GLOB_RECURSE frontend_headers CONFIGURE_DEPENDS
 
 # Crée une bibliothèque statique regroupant les fonctionnalités du frontend.
 # Elle contient notamment les composants de l'interface graphique.
-add_library(kikirpa_frontend STATIC ${frontend_sources} ${frontend_headers})
+add_library(kikirpa_frontend STATIC
+    ${frontend_sources}
+    ${frontend_headers}
+    
+)
 
-set_target_properties(kikirpa_frontend PROPERTIES AUTOMOC ON)
+set_target_properties(kikirpa_frontend PROPERTIES AUTOMOC ON )
 
 # Impose la norme C++17 aux cibles qui utilisent cette bibliothèque.
 # PUBLIC permet également de transmettre cette exigence aux cibles dépendantes.
@@ -40,6 +44,7 @@ target_include_directories(kikirpa_frontend PUBLIC
 # - kikirpa_backend : fonctionnalités métier et traitements du backend.
 # - Qt6::Widgets : composants graphiques de l'interface utilisateur.
 # - Qt6::Concurrent : prise en charge des traitements concurrents et asynchrones.
+# - Qt6::Gui : lecture des images via QImageReader et les plugins Qt imageformats.
 #
 # PUBLIC signifie que ces dépendances sont également propagées aux cibles
 # qui utilisent kikirpa_frontend.
@@ -47,4 +52,8 @@ target_link_libraries(kikirpa_frontend PUBLIC
     kikirpa_backend
     Qt6::Widgets
     Qt6::Concurrent
+    Qt6::Gui
 )
+if(WIN32)
+    target_link_libraries(kikirpa_frontend PRIVATE dwmapi)
+endif()

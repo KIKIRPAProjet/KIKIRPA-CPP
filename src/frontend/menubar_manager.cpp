@@ -1,3 +1,4 @@
+// src/frontend/menubar_manager.cpp
 /*
  * .cpp : le POURQUOI
  * - choix de conception : isoler la barre de menus réduit le couplage avec la fenêtre principale ;
@@ -19,13 +20,32 @@
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
+#include <QSignalBlocker>
 
 MenuBarManager::MenuBarManager(QObject *parent)
     : QObject(parent)
 {
 }
 
-void MenuBarManager::setupMenus(QMenuBar *menuBar)
+void MenuBarManager::setLogVisible(bool visible)
+{
+    if (!logAction) return;
+    // Une mise à jour de l'affichage ne doit pas émettre une seconde demande de visibilité.
+    const QSignalBlocker blocker(logAction);
+    logAction->setChecked(visible);
+}
+
+void MenuBarManager::setParametersState(bool available, bool visible)
+{
+    if (!parametersAction)
+        return;
+
+    const QSignalBlocker blocker(parametersAction);
+    parametersAction->setEnabled(available);
+    parametersAction->setChecked(visible);
+}
+
+void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction *redoAction)
 {
     auto *fileMenu = menuBar->addMenu(tr("Fichier"));
     auto *newAction = fileMenu->addAction(tr("Nouveau projet…"));
@@ -34,7 +54,7 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     auto *openAction = fileMenu->addAction(tr("Ouvrir un projet…"));
     openAction->setShortcut(QKeySequence::Open);
     connect(openAction, &QAction::triggered, this, &MenuBarManager::openProjectRequested);
-    auto *importAction = fileMenu->addAction(tr("Importer un dossier de photos…"));
+    auto *importAction = fileMenu->addAction(tr("Importer un dossier de tuiles…"));
     importAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
     connect(importAction, &QAction::triggered, this, &MenuBarManager::importTilesRequested);
     auto *saveAction = fileMenu->addAction(tr("Enregistrer le projet"));
@@ -45,21 +65,36 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     exportAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
     connect(exportAction, &QAction::triggered, this, &MenuBarManager::exportRequested);
     fileMenu->addSeparator();
-    connect(fileMenu->addAction(tr("Retour à l’accueil")),
-            &QAction::triggered, this, &MenuBarManager::homeRequested);
+    auto *homeAction = fileMenu->addAction(tr("Retour à l’accueil"));
+    homeAction->setObjectName(QStringLiteral("homeAction"));
+    connect(homeAction, &QAction::triggered, this, &MenuBarManager::homeRequested);
     auto *quitAction = fileMenu->addAction(tr("Quitter"));
     quitAction->setShortcut(QKeySequence::Quit);
     connect(quitAction, &QAction::triggered, this, &MenuBarManager::quitRequested);
 
-    auto *editMenu = menuBar->addMenu(tr("Édition"));
-    connect(editMenu->addAction(tr("Annuler"), QKeySequence::Undo),
-            &QAction::triggered, this, &MenuBarManager::undoRequested);
-    connect(editMenu->addAction(tr("Rétablir"), QKeySequence::Redo),
-            &QAction::triggered, this, &MenuBarManager::redoRequested);
+    if (undoAction || redoAction) {
+        auto *editMenu = menuBar->addMenu(tr("Édition"));
+        if (undoAction)
+            editMenu->addAction(undoAction);
+        if (redoAction)
+            editMenu->addAction(redoAction);
+    }
 
     auto *viewMenu = menuBar->addMenu(tr("Affichage"));
-    connect(viewMenu->addAction(tr("Afficher / masquer les panneaux")),
-            &QAction::triggered, this, &MenuBarManager::togglePanelsRequested);
+    auto *pannelMenu = viewMenu->addMenu(tr("Panneaux"));
+    // « \tTab » affiche le raccourci dans la colonne dédiée du menu sans enregistrer de QShortcut actif
+    // qui intercepterait Tab dans les champs de saisie ou court-circuiterait toggleParametersWithTab().
+    parametersAction = pannelMenu->addAction(tr("Panneau latéral\tTab"));
+    parametersAction->setCheckable(true);
+    setParametersState(false, false);
+    connect(parametersAction, &QAction::toggled,
+        this, &MenuBarManager::toggleSideBar);
+    logAction = pannelMenu->addAction(tr("Journal"));
+    logAction->setObjectName(QStringLiteral("toggleLogAction"));
+    logAction->setCheckable(true);
+    logAction->setChecked(false);
+    connect(logAction, &QAction::toggled, this, &MenuBarManager::toggleLog);
+	viewMenu->addSeparator();
     auto *zoomIn = viewMenu->addAction(tr("Zoom avant"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);
     connect(zoomIn, &QAction::triggered, this, &MenuBarManager::zoomInRequested);
@@ -70,25 +105,17 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar)
     fit->setShortcut(QKeySequence(QStringLiteral("Ctrl+0")));
     connect(fit, &QAction::triggered, this, &MenuBarManager::fitToWindowRequested);
 
-    auto *tilesMenu = menuBar->addMenu(tr("Tuiles"));
-    connect(tilesMenu->addAction(tr("Importer un dossier de photos…")),
-            &QAction::triggered, this, &MenuBarManager::importTilesRequested);
-    connect(tilesMenu->addAction(tr("Organiser la grille")),
-            &QAction::triggered, this, [this]() { emit modeChangeRequested(1); });
-
-    auto *masksMenu = menuBar->addMenu(tr("Masques"));
-    connect(masksMenu->addAction(tr("Détecter les bords noirs")),
-            &QAction::triggered, this, [this]() { emit modeChangeRequested(2); });
-
     auto *assemblyMenu = menuBar->addMenu(tr("Assemblage"));
     connect(assemblyMenu->addAction(tr("Tout lancer"), QKeySequence(Qt::Key_F5)),
             &QAction::triggered, this, [this]() { emit runRequested(1); });
     connect(assemblyMenu->addAction(tr("Relancer à partir de…")),
-            &QAction::triggered, this, [this]() { emit runRequested(6); });
+            &QAction::triggered, this, [this]() { emit runRequested(0); });
     connect(assemblyMenu->addAction(tr("Comparer deux exécutions…")),
             &QAction::triggered, this, &MenuBarManager::comparisonRequested);
 
     auto *helpMenu = menuBar->addMenu(tr("Aide"));
     connect(helpMenu->addAction(tr("À propos")),
             &QAction::triggered, this, &MenuBarManager::aboutRequested);
+    connect(helpMenu->addAction(tr("Crédits…")),
+            &QAction::triggered, this, &MenuBarManager::creditsRequested);
 }

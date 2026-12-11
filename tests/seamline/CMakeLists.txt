@@ -7,10 +7,12 @@ add_executable(seam_tests
     test_dijkstra.cpp
     test_solver.cpp
     test_junctions.cpp
+    test_graph_cut.cpp
+    test_territory_builder.cpp
 )
 
 kikirpa_copy_onnxruntime_dlls(seam_tests)
 target_link_libraries(seam_tests PRIVATE kikirpa_backend GTest::gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(seam_tests PROPERTIES LABELS "unit")
+gtest_discover_tests(seam_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")

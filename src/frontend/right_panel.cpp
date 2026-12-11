@@ -1,4 +1,5 @@
 #include "right_panel.h"
+#include "frontendutils.h"
 #include "mainwindow.h"
 #include "workspace_center.h"
 #include "artworkcanvas.h"
@@ -7,8 +8,32 @@
 #include "assembly_tab.h"
 #include "alignment_tab.h"
 
+#include <QFrame>
+#include <QFontMetrics>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStyle>
+
 namespace {
-constexpr int kMinimumWidth = 218;
+
+// Place un onglet dans une zone de défilement, comme GridTab. Sans elle, la hauteur minimale d'un onglet chargé
+// (l'onglet Paire demande environ 420 px) devient celle de toute la partie haute de l'espace de travail : sur un
+// petit écran, le splitter vertical n'a plus de place pour le panneau du bas, qui ne peut plus être agrandi et
+// paraît disparaître quand on le redimensionne.
+constexpr int kMinimumPanelWidth = 300;
+constexpr int kMinimumPanelCharacterCount = 36;
+constexpr int TAB_FRAME_MARGIN_PX = 6;
+
+QScrollArea *makeScrollable(QWidget *page, QWidget *parent)
+{
+    auto *scrollArea = new QScrollArea(parent);
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollArea->setWidget(page);
+    FrontendUtils::installAutoHideScrollBars(scrollArea);
+    return scrollArea;
+}
 }
 
 RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
@@ -18,18 +43,40 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
       m_projectGrid(projectGrid),
       m_centerArea(centerArea)
 {
-    setMinimumWidth(kMinimumWidth);
+    // Garder les paramètres utilisables lorsqu'ils sont affichés.
+    // Le bouton Paramètres permet de masquer entièrement ce panneau.
+    const int readableWidth =
+        fontMetrics().horizontalAdvance(
+            QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
+
+    setMinimumWidth(qMax(kMinimumPanelWidth, readableWidth));
 
     ArtworkCanvas *canvas = m_centerArea->canvas();
 
-        m_gridTab = new GridTab(m_mainWindow, m_projectGrid, canvas, this);
+    m_gridTab = new GridTab(m_mainWindow, m_projectGrid, canvas, this);
     m_alignmentTab = new AlignmentTab(m_mainWindow, canvas, this);
-    m_assemblyTab = new AssemblyTab(m_mainWindow, this);
+    m_assemblyTab = new AssemblyTab(m_mainWindow, m_projectGrid, this);
+    m_masksTab = new MasksTab(m_mainWindow, canvas, this);
 
-    addTab(m_gridTab, tr("Grille"));
-    addTab(new MasksTab(m_mainWindow, canvas, this), tr("Calques"));
-    addTab(m_assemblyTab, tr("Chaîne"));
-    addTab(m_alignmentTab, tr("Infos"));
+    addTab(m_gridTab, tr("Grille"));   // GridTab est déjà une zone de défilement
+    addTab(makeScrollable(m_assemblyTab, this), tr("Chaîne"));
+    m_alignmentTabIndex = addTab(makeScrollable(m_alignmentTab, this), tr("Paire"));
+    addTab(makeScrollable(m_masksTab, this), tr("Calques"));
+}
+
+void RightPanel::showGridTab()
+{
+    if (m_gridTab) {
+        setCurrentWidget(m_gridTab);
+    }
+}
+
+//affichage de l'onglet pair
+void RightPanel::showPairTab()
+{
+    if (m_alignmentTabIndex >= 0) {
+        setCurrentIndex(m_alignmentTabIndex);   // la page de l'onglet est la zone de défilement qui contient m_alignmentTab
+    }
 }
 
 void RightPanel::updateGridState(const ProjectGrid::State &gridState)
@@ -37,13 +84,15 @@ void RightPanel::updateGridState(const ProjectGrid::State &gridState)
     if (m_gridTab) {
         m_gridTab->updateState(gridState);
     }
+    if (m_assemblyTab) {
+        m_assemblyTab->updateChoices(gridState.pipelineChoices);   // méthodes de l'onglet Chaîne (ex. projet rouvert)
+    }
 }
 
-void RightPanel::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
+void RightPanel::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
 {
-    if (m_alignmentTab) {
-        m_alignmentTab->updateInfo(projectName, gridState);
-    }
+    if (m_masksTab)
+        m_masksTab->setImageLayers(layers, bounds);
 }
 
 void RightPanel::setActiveStep(int stepNumber)
@@ -51,4 +100,43 @@ void RightPanel::setActiveStep(int stepNumber)
     if (m_assemblyTab) {
         m_assemblyTab->setActiveStep(stepNumber);
     }
+}
+
+void RightPanel::updateMinimumWidthFromContent()
+{
+    const int readableWidth =
+        fontMetrics().horizontalAdvance(
+            QString(kMinimumPanelCharacterCount, QLatin1Char('0')));
+    const int floorWidth = qMax(kMinimumPanelWidth, readableWidth);
+    int contentWidth = floorWidth;
+
+    // Réserve la largeur d'une éventuelle barre de défilement verticale et des bordures du QTabWidget.
+    // La largeur vient du QSS (sizeHint) et non de PM_ScrollBarExtent, plus large que la barre réellement peinte.
+    const int scrollMargin = verticalScrollBarWidth() + TAB_FRAME_MARGIN_PX;
+    for (QWidget *page : {m_gridTab ? m_gridTab->widget() : nullptr,
+                          static_cast<QWidget *>(m_assemblyTab),
+                          static_cast<QWidget *>(m_alignmentTab),
+                          static_cast<QWidget *>(m_masksTab)}) {
+        if (page) {
+            contentWidth = qMax(contentWidth, page->minimumSizeHint().width() + scrollMargin);
+        }
+    }
+
+    // Borné : sans cela, un libellé insécable (un nom de fichier n'a pas d'espaces, donc un QLabel en retour à
+    // la ligne lui réserve toute sa largeur) imposait une largeur minimale quelconque, et le plafond de
+    // WorkspaceUI, qui ne descend jamais sous ce minimum, sautait avec lui.
+    const int requiredWidth = FrontendUtils::boundedPanelWidth(contentWidth, floorWidth, kMaximumPanelWidthPx);
+    if (minimumWidth() != requiredWidth) {
+        setMinimumWidth(requiredWidth);
+    }
+}
+
+int RightPanel::verticalScrollBarWidth() const
+{
+    if (m_gridTab && m_gridTab->verticalScrollBar()) {
+        const int hintWidth = m_gridTab->verticalScrollBar()->sizeHint().width();
+        if (hintWidth > 0)
+            return hintWidth;
+    }
+    return style()->pixelMetric(QStyle::PM_ScrollBarExtent);
 }

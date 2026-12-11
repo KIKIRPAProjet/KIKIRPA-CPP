@@ -39,13 +39,17 @@ namespace CheckpointNs {
             // n'a pas pu être écrite (cause dans failureReason) : le checkpoint est alors marqué incomplet.
             bool save(size_t stepIndex, const StepNs::StepClass& step, const StepNs::DataStoreClass& dataStore, std::string& failureReason) const;
 
-            // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres et même
-            // empreinte des entrées externes (externalInputsFingerprint) qu'à la sauvegarde.
+            // Vrai si le manifest existe, est complet et correspond au step : même nom, mêmes paramètres, même
+            // empreinte des entrées externes (externalInputsFingerprint) et même version de format
+            // (checkpointFormatVersion, 0 si le manifest n'en a pas) qu'à la sauvegarde.
             bool valid(size_t stepIndex, const StepNs::StepClass& step) const;
 
             // Recharge dans le dataStore la sortie `key` de type `dataType` sauvegardée par le step `stepIndex`.
             // Lève std::runtime_error si le checkpoint est illisible.
             void load(size_t stepIndex, const StepNs::StepClass& step, const std::string& key, const std::string& dataType, StepNs::DataStoreClass& dataStore) const;
+
+            // Recharge le compte rendu JSON sauvegardé avec le step. Les anciens checkpoints sans résultat restent acceptés.
+            void loadResult(size_t stepIndex, StepNs::StepClass& step) const;
 
             // Supprime les checkpoints des steps d'index >= firstStepIndex (devenus périmés).
             void removeFrom(size_t firstStepIndex) const;
