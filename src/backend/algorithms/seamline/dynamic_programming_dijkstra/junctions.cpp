@@ -3,18 +3,26 @@
 
 #include "algorithms/seamline/dynamic_programming_dijkstra/dijkstra.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/dynamic_programming.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/solver.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace DynamicProgrammingDijkstraNs {
 
     namespace {
-
-        // (clé, side) → carte de distances
-        using DistanceCache = std::map<std::pair<std::string, std::string>, cv::Mat>;
 
         double computeSecondsSince(std::chrono::steady_clock::time_point startTime) {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
@@ -46,15 +54,6 @@ namespace DynamicProgrammingDijkstraNs {
             return values.at<double>(roundedRow, roundedColumn);
         }
 
-        const cv::Mat& getCachedDistance(const SeamGrid& grid, const std::string& key, const std::string& side,
-                                         SolverMethod method, DistanceCache& cache) {
-            const auto cacheKey = std::make_pair(key, side);
-            auto cachedDistance = cache.find(cacheKey);
-            if (cachedDistance == cache.end())
-                cachedDistance = cache.emplace(cacheKey, computeDirectionalDistance(getEdge(grid, key).cost, side, method)).first;
-            return cachedDistance->second;
-        }
-
         // Équivalent de _block_overlap_px : (hauteur, largeur) physiques du rectangle commun du bloc.
         std::pair<double, double> computeBlockOverlapPixels(const SeamGrid& grid, int row, int column) {
             const double horizontalOverlap = (getEdge(grid, buildEdgeKey('H', row, column)).overlapPixels +
@@ -68,8 +67,20 @@ namespace DynamicProgrammingDijkstraNs {
             return std::max(2, std::min(edge.cost.rows, roundLikePython(depthPixels * edge.scale)));
         }
 
-        Junction chooseJunctionWithCache(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution,
-                                         DistanceCache& cache, const cv::Rect& commonOverlap = {}) {
+        struct JunctionSearch {
+            cv::Point cell;
+            SolverMethod method;
+            int gridResolution;
+            cv::Rect commonOverlap;
+        };
+
+        // Les quatre distances et leurs deux projections sont conservées ensemble pour la comparaison des candidats.
+        // NOLINTNEXTLINE(readability-function-size)
+        Junction chooseJunction(const SeamGrid& grid, const JunctionSearch& search) {
+            const int row = search.cell.y;
+            const int column = search.cell.x;
+            const int gridResolution = search.gridResolution;
+            const cv::Rect& commonOverlap = search.commonOverlap;
             if (gridResolution < 1) throw std::invalid_argument("gridResolution must be >= 1");
             const auto startTime = std::chrono::steady_clock::now();
 
@@ -77,10 +88,10 @@ namespace DynamicProgrammingDijkstraNs {
             const std::string keyAC = buildEdgeKey('V', row, column), keyBD = buildEdgeKey('V', row, column + 1);
             const EdgeCost &edgeAB = getEdge(grid, keyAB), &edgeCD = getEdge(grid, keyCD);
             const EdgeCost &edgeAC = getEdge(grid, keyAC), &edgeBD = getEdge(grid, keyBD);
-            const cv::Mat& distanceAB = getCachedDistance(grid, keyAB, "top", method, cache);
-            const cv::Mat& distanceCD = getCachedDistance(grid, keyCD, "bottom", method, cache);
-            const cv::Mat& distanceAC = getCachedDistance(grid, keyAC, "top", method, cache);
-            const cv::Mat& distanceBD = getCachedDistance(grid, keyBD, "bottom", method, cache);
+            const cv::Mat distanceAB = computeDirectionalDistance(edgeAB.cost, "top", search.method);
+            const cv::Mat distanceCD = computeDirectionalDistance(edgeCD.cost, "bottom", search.method);
+            const cv::Mat distanceAC = computeDirectionalDistance(edgeAC.cost, "top", search.method);
+            const cv::Mat distanceBD = computeDirectionalDistance(edgeBD.cost, "bottom", search.method);
 
             // Une carte de distances par seamline, depuis son bord ÉLOIGNÉ de J : AB et AC partent du
             // haut de leur carte (J est en bas / à droite), CD et BD du bas (J est en haut / à gauche).
@@ -141,26 +152,37 @@ namespace DynamicProgrammingDijkstraNs {
             return junction;
         }
 
+        struct EdgeLocation {
+            char direction;
+            int row;
+            int column;
+        };
+
         // "H_2_0" → ('H', 2, 0).
-        void parseEdgeKey(const std::string& key, char& direction, int& row, int& column) {
-            const size_t firstSeparator = key.find('_'), secondSeparator = key.find('_', firstSeparator + 1);
-            if (key.size() < 5 || (key[0] != 'H' && key[0] != 'V') || firstSeparator != 1 || secondSeparator == std::string::npos)
+        EdgeLocation parseEdgeKey(const std::string& key) {
+            constexpr std::size_t MINIMUM_EDGE_KEY_LENGTH = 5;
+            const auto firstSeparator = key.find('_');
+            const auto secondSeparator = key.find('_', firstSeparator + 1);
+            if (key.size() < MINIMUM_EDGE_KEY_LENGTH || (key[0] != 'H' && key[0] != 'V') ||
+                firstSeparator != 1 || secondSeparator == std::string::npos)
                 throw std::invalid_argument("Invalid adjacency key: " + key);
-            direction = key[0];
-            row = std::stoi(key.substr(firstSeparator + 1, secondSeparator - firstSeparator - 1));
-            column = std::stoi(key.substr(secondSeparator + 1));
+            return {key[0], std::stoi(key.substr(firstSeparator + 1, secondSeparator - firstSeparator - 1)),
+                    std::stoi(key.substr(secondSeparator + 1))};
         }
 
         // Équivalent de _edge_depth_px : profondeur (px d'origine) de l'overlap perpendiculaire à l'adjacence.
-        double computeEdgeDepthPixels(const SeamGrid& grid, char direction, int row, int column, bool isStartSide) {
-            if (direction == 'H') {
-                const int neighbourRow = isStartSide ? row - 1 : row;
-                return (getEdge(grid, buildEdgeKey('V', neighbourRow, column)).overlapPixels +
-                        getEdge(grid, buildEdgeKey('V', neighbourRow, column + 1)).overlapPixels) / 2.0;
+        double computeEdgeDepthPixels(const SeamGrid& grid, const EdgeLocation& edge, bool isStartSide) {
+            constexpr double ADJACENT_OVERLAP_COUNT = 2.0;
+            if (edge.direction == 'H') {
+                const int neighbourRow = isStartSide ? edge.row - 1 : edge.row;
+                return (getEdge(grid, buildEdgeKey('V', neighbourRow, edge.column)).overlapPixels +
+                        getEdge(grid, buildEdgeKey('V', neighbourRow, edge.column + 1)).overlapPixels) /
+                       ADJACENT_OVERLAP_COUNT;
             }
-            const int neighbourColumn = isStartSide ? column - 1 : column;
-            return (getEdge(grid, buildEdgeKey('H', row, neighbourColumn)).overlapPixels +
-                    getEdge(grid, buildEdgeKey('H', row + 1, neighbourColumn)).overlapPixels) / 2.0;
+            const int neighbourColumn = isStartSide ? edge.column - 1 : edge.column;
+            return (getEdge(grid, buildEdgeKey('H', edge.row, neighbourColumn)).overlapPixels +
+                    getEdge(grid, buildEdgeKey('H', edge.row + 1, neighbourColumn)).overlapPixels) /
+                   ADJACENT_OVERLAP_COUNT;
         }
 
     }
@@ -182,15 +204,15 @@ namespace DynamicProgrammingDijkstraNs {
         return distances;
     }
 
+    // Conserve la signature publique utilisée par les appels sans géométrie de mosaïque.
+    // NOLINTNEXTLINE(readability-function-size)
     Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution) {
-        DistanceCache cache;
-        return chooseJunctionWithCache(grid, row, column, method, gridResolution, cache);
+        return chooseJunction(grid, {{column, row}, method, gridResolution, {}});
     }
 
-    Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method,
-                                 const cv::Rect& commonOverlap, int gridResolution) {
-        DistanceCache cache;
-        return chooseJunctionWithCache(grid, row, column, method, gridResolution, cache, commonOverlap);
+    Junction chooseJunctionPoint(const SeamGrid& grid, cv::Point cell, SolverMethod method,
+                                 const MosaicJunctionSearch& search) {
+        return chooseJunction(grid, {cell, method, search.gridResolution, search.commonOverlap});
     }
 
     cv::Point junctionPointInMosaic(const cv::Rect& commonOverlap, cv::Point2d normalized) {
@@ -208,56 +230,37 @@ namespace DynamicProgrammingDijkstraNs {
         const auto startTime = std::chrono::steady_clock::now();
         JunctionSet junctions;
         junctions.method = method;
-        // Une carte (arête, côté) n'est utilisée que par un seul bloc (H_k sert en "top" au bloc k et en
-        // "bottom" au bloc k−1) : le cache est donc vidé à chaque bloc, sinon toutes les cartes restent en mémoire.
+        // Les quatre cartes de distances sont libérées à la fin de chaque bloc.
         for (int row = 0; row < grid.rowCount - 1; ++row)
-            for (int column = 0; column < grid.columnCount - 1; ++column) {
-                DistanceCache cache;
-                junctions.points[{row, column}] = chooseJunctionWithCache(grid, row, column, method, gridResolution, cache);
-            }
+            for (int column = 0; column < grid.columnCount - 1; ++column)
+                junctions.points[{row, column}] = chooseJunctionPoint(grid, row, column, method, gridResolution);
         junctions.totalTimeSeconds = computeSecondsSince(startTime);
         return junctions;
     }
 
     Endpoints computeEdgeEndpoints(const SeamGrid& grid, const std::string& key, const JunctionSet& junctions) {
-        char direction = 'H';
-        int row = 0, column = 0;
-        parseEdgeKey(key, direction, row, column);
+        const EdgeLocation location = parseEdgeKey(key);
         const EdgeCost& edge = getEdge(grid, key);
-        const int height = edge.cost.rows, width = edge.cost.cols;
-        auto depthOf = [&](bool isStartSide) {
-            return computeDepthInSolver(edge, computeEdgeDepthPixels(grid, direction, row, column, isStartSide));
+        const bool horizontal = location.direction == 'H';
+        const auto endpointAt = [&](const Junction& junction, bool isStart) {
+            const int depth = computeDepthInSolver(edge, computeEdgeDepthPixels(grid, location, isStart));
+            const double across = horizontal ? junction.normalizedColumn : junction.normalizedRow;
+            const double along = horizontal ? junction.normalizedRow : junction.normalizedColumn;
+            const int rowOffset = isStart ? 0 : edge.cost.rows - depth;
+            return cv::Point(roundLikePython(across * (edge.cost.cols - 1)),
+                             roundLikePython(rowOffset + along * (depth - 1)));
         };
 
-        // J normalisé → pixel de CETTE carte : v (ou u pour V) le long de la largeur, u (ou v) dans
-        // la bande de profondeur d située en haut (départ) ou en bas (arrivée) de la carte.
         Endpoints endpoints;
-        if (direction == 'H') {
-            if (row > 0) {
-                const Junction& junction = getJunction(junctions, row - 1, column);
-                endpoints.start = cv::Point(roundLikePython(junction.normalizedColumn * (width - 1)),
-                                            roundLikePython(junction.normalizedRow * (depthOf(true) - 1)));
-            }
-            if (row < grid.rowCount - 1) {
-                const Junction& junction = getJunction(junctions, row, column);
-                const int depth = depthOf(false);
-                endpoints.goal = cv::Point(roundLikePython(junction.normalizedColumn * (width - 1)),
-                                           roundLikePython(double(height - depth) + junction.normalizedRow * (depth - 1)));
-            }
-        } else {
-            // Solveur transposé : y = x original ; x = y original dans l'overlap vertical.
-            if (column > 0) {
-                const Junction& junction = getJunction(junctions, row, column - 1);
-                endpoints.start = cv::Point(roundLikePython(junction.normalizedRow * (width - 1)),
-                                            roundLikePython(junction.normalizedColumn * (depthOf(true) - 1)));
-            }
-            if (column < grid.columnCount - 1) {
-                const Junction& junction = getJunction(junctions, row, column);
-                const int depth = depthOf(false);
-                endpoints.goal = cv::Point(roundLikePython(junction.normalizedRow * (width - 1)),
-                                           roundLikePython(double(height - depth) + junction.normalizedColumn * (depth - 1)));
-            }
+        const int index = horizontal ? location.row : location.column;
+        const int count = horizontal ? grid.rowCount : grid.columnCount;
+        if (index > 0) {
+            const int startRow = horizontal ? location.row - 1 : location.row;
+            const int startColumn = horizontal ? location.column : location.column - 1;
+            endpoints.start = endpointAt(getJunction(junctions, startRow, startColumn), true);
         }
+        if (index < count - 1)
+            endpoints.goal = endpointAt(getJunction(junctions, location.row, location.column), false);
         return endpoints;
     }
 

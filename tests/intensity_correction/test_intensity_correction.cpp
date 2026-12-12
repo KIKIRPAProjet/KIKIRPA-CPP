@@ -334,13 +334,13 @@ TEST(DynamicProgrammingDijkstraStepTest, DisjointJunctionOverlapsKeepIndependent
     const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_disjoint_junction";
     DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
     ASSERT_EQ(tiles.size(), 4u);
-    constexpr double horizontalOffset = 320.0;
-    constexpr double verticalOffset = 240.0;
-    constexpr double bottomRowShift = 100.0;
+    constexpr double HORIZONTAL_OFFSET = 320.0;
+    constexpr double VERTICAL_OFFSET = 240.0;
+    constexpr double BOTTOM_ROW_SHIFT = 100.0;
     const std::vector<DataNs::TilePositionData> positions = {
-        {0, {0.0, 0.0}, 0.0}, {1, {horizontalOffset, 0.0}, 0.0},
-        {2, {bottomRowShift, verticalOffset}, 0.0},
-        {3, {horizontalOffset + bottomRowShift, verticalOffset}, 0.0}
+        {0, {0.0, 0.0}, 0.0}, {1, {HORIZONTAL_OFFSET, 0.0}, 0.0},
+        {2, {BOTTOM_ROW_SHIFT, VERTICAL_OFFSET}, 0.0},
+        {3, {HORIZONTAL_OFFSET + BOTTOM_ROW_SHIFT, VERTICAL_OFFSET}, 0.0}
     };
 
     StepsNs::DynamicProgrammingDijkstraStepClass step;

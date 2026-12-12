@@ -456,7 +456,7 @@ namespace StepsNs {
                     return;
                 }
                 work.junctions.points[{row, column}] =
-                    DP::chooseJunctionPoint(junctionGrid, row, column, work.junctions.method, commonOverlap);
+                    DP::chooseJunctionPoint(junctionGrid, {column, row}, work.junctions.method, {commonOverlap});
                 work.junctionOverlaps[{row, column}] = commonOverlap;
             } catch (const std::exception& exception) {
                 const std::string error = std::string("junction computation failed: ") + exception.what();

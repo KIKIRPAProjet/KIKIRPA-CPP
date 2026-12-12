@@ -285,14 +285,20 @@ TEST(Junctions, ScoresCandidatesAtTheirSharedMosaicCoordinates) {
     grid.columnCount = 2;
     const cv::Mat horizontalCost(9, 4, CV_32F, cv::Scalar(1));
     const cv::Mat verticalCost(8, 4, CV_32F, cv::Scalar(2));
-    grid.edges["H_0_0"] = {horizontalCost, 4.0, 1.0, {6, 1}};
-    grid.edges["H_1_0"] = {horizontalCost, 4.0, 1.0, {8, 7}};
-    grid.edges["V_0_0"] = {verticalCost, 4.0, 1.0, {2, 6}};
-    grid.edges["V_0_1"] = {verticalCost, 4.0, 1.0, {8, 7}};
-    const cv::Rect commonOverlap(8, 7, 2, 3);
+    constexpr double OVERLAP_PIXELS = 4.0;
+    constexpr int TOP_OVERLAP_LEFT = 6;
+    constexpr int LEFT_OVERLAP_TOP = 6;
+    constexpr int COMMON_LEFT = 8;
+    constexpr int COMMON_TOP = 7;
+    const cv::Point commonOrigin(COMMON_LEFT, COMMON_TOP);
+    grid.edges["H_0_0"] = {horizontalCost, OVERLAP_PIXELS, 1.0, {TOP_OVERLAP_LEFT, 1}};
+    grid.edges["H_1_0"] = {horizontalCost, OVERLAP_PIXELS, 1.0, commonOrigin};
+    grid.edges["V_0_0"] = {verticalCost, OVERLAP_PIXELS, 1.0, {2, LEFT_OVERLAP_TOP}};
+    grid.edges["V_0_1"] = {verticalCost, OVERLAP_PIXELS, 1.0, commonOrigin};
+    const cv::Rect commonOverlap(commonOrigin, cv::Size(2, 3));
 
     const auto method = SolverMethod::DynamicProgramming;
-    const auto junction = chooseJunctionPoint(grid, 0, 0, method, commonOverlap, 2);
+    const auto junction = chooseJunctionPoint(grid, {0, 0}, method, {commonOverlap, 2});
     const cv::Mat horizontalTop = computeDirectionalDistance(horizontalCost, "top", method);
     const cv::Mat horizontalBottom = computeDirectionalDistance(horizontalCost, "bottom", method);
     const cv::Mat verticalTop = computeDirectionalDistance(verticalCost, "top", method);
