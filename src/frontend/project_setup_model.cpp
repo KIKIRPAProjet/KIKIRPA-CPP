@@ -159,6 +159,10 @@ void validateSettings(const ProjectSetup &setup,
   if (setup.pyramidLevel < 0 || setup.pyramidLevel > MAX_PYRAMID_LEVEL)
     errors.emplace_back(
         "Le niveau de pyramide doit être compris entre 0 et 5.");
+  const double minConfidence = setup.pipelineChoices.lightGlueMinConfidence;
+  if (!std::isfinite(minConfidence) || minConfidence < 0.0 || minConfidence > 1.0)
+    errors.emplace_back(
+        "Le seuil de confiance LightGlue doit être compris entre 0 et 1.");
 }
 
 // La case de chaque tuile vient de la grille, et non de son nom de fichier : les noms sont libres.
@@ -255,6 +259,7 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
     replaceParameter(stepJson, "railMargin", setup.railMargin);
     replaceParameter(stepJson, "modelPath", IONs::pathToUtf8(setup.lightGlueModelPath));
+    replaceParameter(stepJson, "minConfidence", setup.pipelineChoices.lightGlueMinConfidence);
   } else if (stepName == "manual-matches") {
     replaceParameter(stepJson, "corrections", createCorrectionsJson(setup.pipelineChoices.manualCorrections));
   } else if (stepName == "intensity-correction") {
@@ -314,6 +319,10 @@ PipelineChoices validatedChoices(const PipelineChoices &choices) {
   valid.matchingStep = oneOf(choices.matchingStep, {"phase-correlation", "sift", "lightglue"}, defaults.matchingStep);
   valid.intensityMethod = oneOf(choices.intensityMethod, {"gain-and-field", "gain"}, defaults.intensityMethod);
   valid.seamStep = oneOf(choices.seamStep, {"graphcut", "dynamic-programming-dijkstra"}, defaults.seamStep);
+  if (!std::isfinite(choices.lightGlueMinConfidence) ||
+      choices.lightGlueMinConfidence < 0.0 || choices.lightGlueMinConfidence > 1.0) {
+    valid.lightGlueMinConfidence = defaults.lightGlueMinConfidence;
+  }
   return valid;
 }
 

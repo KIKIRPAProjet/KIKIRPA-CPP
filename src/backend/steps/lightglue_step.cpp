@@ -115,7 +115,7 @@ namespace StepsNs {
         stepConfig.name = "lightglue";
         stepConfig.parameters = {{"string", "modelPath", input.modelPath}, {"int", "minMatches", input.minMatches},
                                  {"float", "overlap", input.overlap}, {"float", "verticalOverlap", input.verticalOverlap},
-                                 {"float", "railMargin", input.railMargin}};
+                                 {"float", "railMargin", input.railMargin}, {"float", "minConfidence", input.minConfidence}};
         stepConfig.inputs = {{"Tiles", "tiles"}};
         stepConfig.outputs = {{output.type, output.key}};
         configJson = stepConfig;
@@ -132,19 +132,23 @@ namespace StepsNs {
         input.overlap = getParameter("overlap").get<float>();
         input.verticalOverlap = getParameter("verticalOverlap").get<float>();
         input.railMargin = getParameter("railMargin").get<double>();
+        input.minConfidence = getParameter("minConfidence").get<float>();
         const std::string overlapError = checkOverlaps(input.overlap, input.verticalOverlap);
         if (!overlapError.empty()) throw std::invalid_argument(overlapError);
         if (!std::isfinite(input.railMargin) || input.railMargin < 0.0)
             throw std::invalid_argument("railMargin must be finite and nonnegative");
+        if (!std::isfinite(input.minConfidence) || input.minConfidence < 0.f || input.minConfidence > 1.f)
+            throw std::invalid_argument("minConfidence must be finite and in [0, 1]");
         return input;
     }
 
-    void LightGlueStepClass::loadMatcher(const std::string& modelPath) {
-        if (matcher && loadedModel == modelPath) return;
-        auto nextMatcher = factory(nlohmann::json{{"model_path", modelPath}});
+    void LightGlueStepClass::loadMatcher(const std::string& modelPath, float minConfidence) {
+        if (matcher && loadedModel == modelPath && loadedMinConfidence == minConfidence) return;
+        auto nextMatcher = factory(nlohmann::json{{"model_path", modelPath}, {"min_confidence", minConfidence}});
         if (!nextMatcher) throw std::runtime_error("matcher factory returned null");
         matcher = std::move(nextMatcher);
         loadedModel = modelPath;
+        loadedMinConfidence = minConfidence;
     }
 
     bool LightGlueStepClass::execute() {
@@ -155,7 +159,7 @@ namespace StepsNs {
             dataStore->replace(output.key, std::vector<DataNs::PairMatches>{});
             const auto input = readInput();
             const auto pairs = collectPairs(dataStore->get<DataNs::TileList>("tiles"));
-            loadMatcher(input.modelPath);
+            loadMatcher(input.modelPath, input.minConfidence);
             PhaseCorrelationNs::Parameters firstPassParameters;
             firstPassParameters.railMargin = input.railMargin;
             OverlapEstimationNs::OverlapEstimatorClass estimator(firstPassParameters);
