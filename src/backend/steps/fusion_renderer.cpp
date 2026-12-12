@@ -77,7 +77,8 @@ namespace StepsNs {
 
         // Pixels réduits hors œuvre, au bord de la tuile, ou voisins de l'un d'eux (255). Un pixel réduit est la
         // moyenne d'un carré : à cheval sur le contour de l'œuvre il n'est pas nul, donc compté comme valide alors
-        // qu'il couvre encore du fond. Dans cette zone, la pleine résolution tranche (voir copyPixels).
+        // qu'il couvre encore du fond. Dans cette zone, la pleine résolution tranche (voir copyPixels). Elle retire
+        // seulement des pixels : en ajouter ferait passer le bruit presque noir du fond devant la tuile voisine.
         cv::Mat computeOutlineMask(const cv::Mat& reducedArtworkMask) {
             if (reducedArtworkMask.empty()) return {};
             cv::Mat outlineMask;

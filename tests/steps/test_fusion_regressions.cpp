@@ -423,6 +423,24 @@ namespace {
         }
     }
 
+    TEST_F(FusionRegressionTestClass, NoiseInTheBlackBackgroundDoesNotReplaceTheNeighbor) {
+        constexpr int SIDE = 64, BACKGROUND_WIDTH = 32, NOISE_ROW = 20;
+        cv::Mat pixels(SIDE, SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        pixels.colRange(0, BACKGROUND_WIDTH).setTo(0);
+        // Presque noirs, loin du contour puis juste à côté : leur moyenne réduite vaut 0, ils restent du fond.
+        for (const int column : {10, BACKGROUND_WIDTH - 2}) pixels.at<cv::Vec3w>(NOISE_ROW, column) = {1, 1, 1};
+        auto owner = place(*makeTile(directory, OWNER_ID, pixels));
+        owner.artworkMask = quarterArtworkMask(pixels);
+        auto neighbor = place(*makeTile(directory, NEIGHBOR_ID, cv::Mat(SIDE, SIDE, CV_16UC3, cv::Scalar::all(NEIGHBOR_VALUE))));
+        neighbor.territory.clear();
+        StepsNs::FusionContext context;
+        context.canvasSize = pixels.size();
+        context.tiles = {owner, neighbor};
+        const auto block = StepsNs::renderBlock({0, 0, SIDE, SIDE}, context);
+        EXPECT_EQ(cv::countNonZero(block.provenance.colRange(0, BACKGROUND_WIDTH) != NEIGHBOR_ID), 0);
+        EXPECT_EQ(cv::countNonZero(block.provenance.colRange(BACKGROUND_WIDTH, SIDE) != OWNER_ID), 0);
+    }
+
     TEST_F(FusionRegressionTestClass, AnOpaqueBlackBackgroundIsOutsideTheArtwork) {
         constexpr int OPAQUE_ALPHA = 65535;
         cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC4, cv::Scalar(OWNER_VALUE, OWNER_VALUE, OWNER_VALUE, OPAQUE_ALPHA));

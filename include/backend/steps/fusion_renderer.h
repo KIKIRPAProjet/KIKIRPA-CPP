@@ -12,7 +12,7 @@
 
 namespace StepsNs {
 
-    // Pixels décodés gardés par lecteur. Dépassé seulement pour une source compressée en bandes très larges : le
+    // Pixels décodés gardés par lecteur. Dépassé seulement pour une source aux bandes décodées et très larges : le
     // lecteur garde alors les bandes d'une rangée de blocs (CachedTiffReaderClass::reserveForRows).
     inline constexpr std::size_t FUSION_READER_CACHE_BYTES = 64ULL * 1024 * 1024;
 
