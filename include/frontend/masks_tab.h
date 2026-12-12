@@ -22,7 +22,6 @@ public:
     // Un nouvel import explicite peut remplacer le fichier sans changer son chemin.
     void reloadReferenceImage(const QString &path);
     void setExcludedMaskOverlay(const QImage &overlay);
-    void setLayerVisibility(bool seamVisible, bool alignmentErrorVisible);
 
 private:
     void syncSelectedLayerControls();
@@ -34,9 +33,7 @@ private:
     QCheckBox *m_referenceCheck = nullptr;
     QCheckBox *m_tileOutlinesCheck = nullptr;
     QCheckBox *m_maskCheck = nullptr;
-    QCheckBox *m_controlPointsCheck = nullptr;
     QCheckBox *m_seamCheck = nullptr;
-    QCheckBox *m_alignmentErrorCheck = nullptr;
     QCheckBox *m_provenanceCheck = nullptr;
     QCheckBox *m_brightnessCorrectionCheck = nullptr;
     QGroupBox *imageLayerControls = nullptr;

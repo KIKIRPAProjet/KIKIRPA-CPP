@@ -34,10 +34,6 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     m_tileOutlinesCheck->setObjectName(QStringLiteral("tileOutlinesCheck"));
     m_maskCheck = new QCheckBox(tr("Masques"), this);
     m_maskCheck->setObjectName(QStringLiteral("excludedMaskCheck"));
-    m_controlPointsCheck = new QCheckBox(tr("Points de contrôle"), this);
-    m_controlPointsCheck->setObjectName(QStringLiteral("controlPointsCheck"));
-    m_alignmentErrorCheck = new QCheckBox(tr("Erreur d'alignement"), this);
-    m_alignmentErrorCheck->setObjectName(QStringLiteral("alignmentErrorCheck"));
     m_seamCheck = new QCheckBox(tr("Lignes de couture"), this);
     m_seamCheck->setObjectName(QStringLiteral("seamLinesCheck"));
     m_provenanceCheck = new QCheckBox(tr("Provenance"), this);
@@ -45,8 +41,8 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     m_brightnessCorrectionCheck = new QCheckBox(tr("Corrections de luminosité"), this);
     m_brightnessCorrectionCheck->setObjectName(QStringLiteral("brightnessCorrectionCheck"));
 
-    for (QCheckBox *check : {m_referenceCheck, m_tileOutlinesCheck, m_maskCheck, m_controlPointsCheck,
-                             m_alignmentErrorCheck, m_seamCheck, m_provenanceCheck, m_brightnessCorrectionCheck}) {
+    for (QCheckBox *check : {m_referenceCheck, m_tileOutlinesCheck, m_maskCheck,
+                             m_seamCheck, m_provenanceCheck, m_brightnessCorrectionCheck}) {
         // Conserve l'espacement corrigé sur main, pour tous les nouveaux calques aussi.
         check->setAttribute(Qt::WA_LayoutUsesWidgetRect);
         layersLayout->addWidget(check);
@@ -66,11 +62,6 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         m_canvas->setExcludedMaskVisible(visible);
         m_mainWindow->updateStatus(visible ? tr("Zones exclues affichées.") : tr("Zones exclues masquées."));
     });
-    connect(m_controlPointsCheck, &QCheckBox::toggled, this, [this](bool visible) {
-        m_canvas->setControlPointsVisible(visible);
-        m_mainWindow->updateStatus(visible ? tr("Points de contrôle affichés.")
-                                           : tr("Points de contrôle masqués."));
-    });
     connect(m_provenanceCheck, &QCheckBox::toggled, this, [this](bool visible) {
         m_canvas->setTileProvenanceVisible(visible);
         m_mainWindow->updateStatus(visible ? tr("Provenance des tuiles affichée.")
@@ -87,11 +78,6 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         const QString label = checked ? tr("Afficher le calque « Lignes de couture »")
                                       : tr("Masquer le calque « Lignes de couture »");
         m_mainWindow->applyLayerVisibilityChange(label, checked, m_canvas->isAlignmentErrorVisible());
-    });
-    connect(m_alignmentErrorCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        const QString label = checked ? tr("Afficher le calque « Erreur d'alignement »")
-                                      : tr("Masquer le calque « Erreur d'alignement »");
-        m_mainWindow->applyLayerVisibilityChange(label, m_canvas->isSeamVisible(), checked);
     });
     connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, &MasksTab::syncLayerVisibilityControls);
 
@@ -229,26 +215,11 @@ void MasksTab::syncSelectedLayerControls()
     layerOpacitySlider->setValue(qRound(opacity * MAX_OPACITY_PERCENT));
 }
 
-void MasksTab::setLayerVisibility(bool seamVisible, bool alignmentErrorVisible)
-{
-    if (m_seamCheck) {
-        const QSignalBlocker blocker(m_seamCheck);
-        m_seamCheck->setChecked(seamVisible);
-    }
-    if (m_alignmentErrorCheck) {
-        const QSignalBlocker blocker(m_alignmentErrorCheck);
-        m_alignmentErrorCheck->setChecked(alignmentErrorVisible);
-    }
-    syncLayerVisibilityControls();
-}
-
 void MasksTab::syncLayerVisibilityControls()
 {
     const QSignalBlocker referenceBlocker(m_referenceCheck);
     const QSignalBlocker tileBlocker(m_tileOutlinesCheck);
     const QSignalBlocker maskBlocker(m_maskCheck);
-    const QSignalBlocker pointBlocker(m_controlPointsCheck);
-    const QSignalBlocker errorBlocker(m_alignmentErrorCheck);
     const QSignalBlocker seamBlocker(m_seamCheck);
     const QSignalBlocker provenanceBlocker(m_provenanceCheck);
     const QSignalBlocker brightnessBlocker(m_brightnessCorrectionCheck);
@@ -274,8 +245,6 @@ void MasksTab::syncLayerVisibilityControls()
     m_referenceCheck->setChecked(m_canvas->isReferenceVisible());
     m_tileOutlinesCheck->setChecked(m_canvas->areTileOutlinesVisible());
     m_maskCheck->setChecked(m_canvas->isExcludedMaskVisible());
-    m_controlPointsCheck->setChecked(m_canvas->areControlPointsVisible());
-    m_alignmentErrorCheck->setChecked(m_canvas->isAlignmentErrorVisible());
     m_seamCheck->setChecked(m_canvas->isSeamVisible());
     m_provenanceCheck->setChecked(m_canvas->isTileProvenanceVisible());
     m_brightnessCorrectionCheck->setChecked(m_canvas->isBrightnessCorrectionVisible());

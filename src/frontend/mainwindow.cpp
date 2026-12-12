@@ -2656,11 +2656,6 @@ void MainWindow::applyLayerVisibilityChange(const QString &description,
     const auto applyLayers = [this, canvasView](bool seam, bool alignError, const QString &status) {
         canvasView->setSeamVisible(seam);
         canvasView->setAlignmentErrorVisible(alignError);
-        if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
-            if (MasksTab *masks = right->masksTab()) {
-                masks->setLayerVisibility(seam, alignError);
-            }
-        }
         updateStatus(status);
     };
 

@@ -619,7 +619,7 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
 {
     QCheckBox *seamCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("seamLinesCheck"));
-    QCheckBox *alignCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("alignmentErrorCheck"));
+    QCheckBox *alignCheck = alignmentTab()->findChild<QCheckBox *>(QStringLiteral("alignmentErrorCheck"));
     ASSERT_NE(seamCheck, nullptr);
     ASSERT_NE(alignCheck, nullptr);
 

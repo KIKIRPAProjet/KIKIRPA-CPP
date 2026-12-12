@@ -2611,6 +2611,9 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     window.show();
     QApplication::processEvents();
 
+    EXPECT_FALSE(controlPoints->isVisible());
+    EXPECT_FALSE(alignmentErrors->isVisible());
+
     const QImage mosaicWithoutTileOutlines = canvas->grab().toImage();
     ASSERT_TRUE(tileOutlines->isEnabled());
     tileOutlines->setChecked(true);
@@ -2715,22 +2718,29 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     pairWithRejectedPoint.pointsInA = {QPointF(100, 100), QPointF(200, 150)};
     pairWithRejectedPoint.pointsInB = {QPointF(100, 100), QPointF(200, 150)};
     pairWithRejectedPoint.isInlier = {true, false};
+    auto *pairMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(pairMode, nullptr);
+    ASSERT_TRUE(pairMode->isEnabled());
+    pairMode->click();
     canvas->setAlignmentOverview(results.tiles, {pairWithRejectedPoint});
-    canvas->setMode(FrontendUtils::kModePair);
     canvas->fitToWindow();
     QApplication::processEvents();
+    ASSERT_TRUE(controlPoints->isVisible());
+    ASSERT_TRUE(alignmentErrors->isVisible());
+    ASSERT_TRUE(controlPoints->isEnabled());
+    ASSERT_TRUE(alignmentErrors->isEnabled());
     ASSERT_TRUE(controlPoints->isChecked());
     ASSERT_TRUE(canvas->areControlPointsVisible());
     const QImage alignmentWithPoints = canvas->grab().toImage();
-    controlPoints->setChecked(false);
+    controlPoints->click();
     ASSERT_FALSE(canvas->areControlPointsVisible());
     EXPECT_NE(canvas->grab().toImage(), alignmentWithPoints);
-    controlPoints->setChecked(true);
+    controlPoints->click();
     const QImage alignmentWithError = canvas->grab().toImage();
-    alignmentErrors->setChecked(false);
+    alignmentErrors->click();
     EXPECT_NE(canvas->grab().toImage(), alignmentWithError);
     EXPECT_FALSE(canvas->isAlignmentErrorVisible());
-    alignmentErrors->setChecked(true);
+    alignmentErrors->click();
     grid->swapGridTiles(0, 1);
     assembly->click();
     QApplication::processEvents();
