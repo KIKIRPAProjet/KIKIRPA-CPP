@@ -17,7 +17,7 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 - **Écrit** dans `tiles` une fiche par image, dans l'ordre ligne puis colonne. Une fiche ne contient aucun pixel : seulement l'identifiant, la case, les chemins de la source et du TIFF pyramidal, les dimensions, le type OpenCV et les voisines (voir « Ce que contient une fiche »).
 - **Écrit aussi sur le disque**, hors du DataStore, un TIFF pyramidal par image : `<cacheDirectory>/pyramids/<nom>_<empreinte>_pyramid.tif` — jamais dans le dossier des photos (issue #204), où l'empreinte (8 chiffres hexadécimaux) est calculée sur le chemin complet de l'image. Le nom est donc unique même pour deux images de même nom (`a.tif` et `a.tiff`, ou deux dossiers différents dans la liste), et ne dépend pas de la case : une grille réorganisée réutilise ses pyramides. À côté, `<pyramide>.source.json` garde la provenance (chemin, taille, date de la source). Les règles sont dans `core/io/pyramid_cache.h`, partagé avec l'interface, qui prépare les mêmes fichiers en arrière-plan dès l'import des tuiles.
 
-`getResult()` : `tiles` (nombre de tuiles créées), `placement` (d'où viennent les cases : `list`, `fileName` ou `nameOrder`) et `removedCachedFiles` (fichiers retirés du cache par le ménage de fin), ou `error`.
+`getResult()` : `tiles` (nombre de tuiles créées), `placement` (d'où viennent les cases : `list`, `fileName` ou `nameOrder`), `warnings` (voir « Validation des tuiles »), `workerCount` (pyramides générées en même temps au plus ; `0` si tout vient du cache) et `removedCachedFiles` (fichiers retirés du cache par le ménage de fin), ou `error`.
 
 ## Paramètres
 
@@ -29,6 +29,9 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 | `format` | string | `img_C(\d+)_R(\d+)\.tif` | utilisé seulement si `tiles` est vide : expression régulière sur le **nom complet** du fichier, insensible à la casse, **groupe 1 = colonne, groupe 2 = ligne** |
 | `columns` | int | `0` | utilisé seulement si `tiles` est vide **et** qu'aucun nom ne correspond à `format` : nombre de colonnes de la grille, que les images remplissent dans l'ordre de leurs noms. `0` = non donné |
 | `cacheMaxAgeDays` | int | `15` | âge maximal, en jours, des pyramides gardées dans le cache après un import réussi. `0` ou négatif : ne rien supprimer sur l'âge |
+| `effectiveBitDepth` | int | `0` | profondeur utile des pixels (8, 10, 12, 14 ou 16), pour toutes les tuiles ; le champ du même nom dans `tiles` la remplace pour une tuile. `0` = inconnue |
+| `maximumWorkers` | int | `0` | nombre maximal de pyramides générées en même temps. `0` = nombre de cœurs |
+| `memoryBudgetMiB` | int | `0` | mémoire maximale estimée pour la génération, en Mio. `0` = la moitié de la RAM disponible. Une tuile qui dépasse un budget donné explicitement fait échouer l'import |
 
 ### Trois façons de placer les tuiles
 
@@ -67,10 +70,8 @@ Avec `1_….tif`, `2_….tif`, `3_….tif` et `4_….tif`, on obtient `1` et `2`
 
 1. Liste les images et leur case : celles de `tiles`, sinon les fichiers du dossier qui correspondent à `format`, sinon toutes les images TIFF du dossier, rangées dans l'ordre de leurs noms sur `columns` colonnes.
 2. Les trie **ligne par ligne, puis colonne par colonne**. L'identifiant d'une tuile (`TileClass::getId()`) est sa place dans cet ordre : 0, 1, 2… C'est cet identifiant que les autres steps utilisent (`tileIdA`, `tileIdB`, `tileId` des positions…). Deux tuiles dans la même case font échouer le step.
-3. Pour chaque image : si sa pyramide existe et que sa provenance est **identique** à l'empreinte actuelle de la source (même chemin, même taille, même date), la réutilise sans lire l'image (dimensions et type lus dans la pyramide). Sinon, lit l'image en entier (`cv::imread`, `IMREAD_UNCHANGED`, ce qui garde les 16 bits), écrit la pyramide (fichier temporaire puis renommage) et sa provenance, puis libère l'image. Une source remplacée, même par un fichier plus ancien, refait donc sa pyramide. Crée ensuite la fiche avec sa case (`setGridPosition`). **Une seule image est en mémoire à la fois.**
+3. Pour chaque image : si sa pyramide existe et que sa provenance est **identique** à l'empreinte actuelle de la source (même chemin, même taille, même date), la réutilise sans lire l'image (dimensions et type lus dans la pyramide). Sinon, lit l'image en entier (`cv::imread`, `IMREAD_UNCHANGED`, ce qui garde les 16 bits), écrit la pyramide (fichier temporaire puis renommage) et sa provenance, puis libère l'image. Une source remplacée, même par un fichier plus ancien, refait donc sa pyramide. Crée ensuite la fiche avec sa case (`setGridPosition`). Plusieurs images peuvent être en mémoire à la fois, dans la limite de `maximumWorkers` et de `memoryBudgetMiB` (voir « Génération des pyramides »).
 4. Relie les voisines (gauche, droite, haut, bas) d'après les cases. Une case vide de la grille donne une voisine nulle.
-
-Le TIFF pyramidal est **réécrit à chaque exécution** du step, même s'il existe déjà. Seule la reprise par checkpoint évite de refaire l'import.
 
 ## Ce que contient une fiche
 
@@ -92,10 +93,12 @@ Le TIFF pyramidal est **réécrit à chaque exécution** du step, même s'il exi
 [
   { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
     "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
-    "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2 },
+    "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2,
+    "observedMaximum": 4095.0, "effectiveBitDepth": 12 },
   { "id": 1, "source": "D:/oeuvre/tuiles/3_no filter.tif", "row": 0, "column": 1,
     "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
-    "width": 9000, "height": 7000, "type": 18, "left": 0, "right": -1, "top": -1, "bottom": 3 }
+    "width": 9000, "height": 7000, "type": 18, "left": 0, "right": -1, "top": -1, "bottom": 3,
+    "observedMaximum": 4012.0, "effectiveBitDepth": 12 }
 ]
 ```
 
@@ -148,8 +151,10 @@ L’import valide tous les en-têtes avant de commencer la génération des
 pyramides. Les coordonnées invalides, les TIFF illisibles et les formats
 non pris en charge sont signalés avec le chemin du fichier.
 
-Les différences de dimensions ou de type entre tuiles sont remontées dans
-`warnings`. Elles ne sont pas automatiquement considérées comme des erreurs.
+Les tuiles dont les dimensions ou le type diffèrent de ceux de la majorité sont
+remontées dans `warnings` : `{ file, reason, found, expected }`. Elles ne sont
+pas automatiquement considérées comme des erreurs. L'interface affiche ces
+avertissements dans son journal.
 
 ## Dynamique des pixels
 
@@ -173,12 +178,16 @@ checkpoints. Une réutilisation du cache ne rescane pas les pixels.
 ## Génération des pyramides
 
 `maximumWorkers` borne la concurrence ; zéro utilise la limite matérielle.
-`memoryBudgetMiB` borne le budget mémoire estimé, avec une valeur par défaut
-de 4096 MiB.
+`memoryBudgetMiB` borne la mémoire estimée ; zéro utilise la moitié de la
+mémoire physique disponible, qui reste la limite même avec un budget plus grand.
+Une tuile compte pour deux fois sa taille décodée, plus 64 Mio.
 
-Sur Windows et Linux, le budget est également limité à la moitié de la
-mémoire physique disponible. Sans mesure disponible, la génération reste
-séquentielle.
+Si une seule tuile dépasse la moitié de la mémoire disponible, les pyramides
+sont générées une par une, avec un avertissement. L'import n'est refusé que si
+une tuile dépasse un `memoryBudgetMiB` donné explicitement. Sans mesure de la
+mémoire disponible (macOS), la génération reste séquentielle.
+
+Les tuiles déjà en cache n'occupent pas de place dans les lots.
 
 Les identifiants et l’ordre des tuiles restent déterministes. Les résultats
 ne sont publiés qu’après la réussite de tout l’import.
@@ -188,8 +197,7 @@ ne sont publiés qu’après la réussite de tout l’import.
 Le helper `effectiveMaximumOf(tile)` utilise une profondeur déclarée,
 ou le maximum du type de stockage lorsqu’elle est inconnue.
 
-Le raccordement à la corrélation de phase et à l’égalisation doit être
-réalisé sur les versions fusionnées des PR #336 et #358.
+Aucun step ne l'utilise encore.
 
 ## Tests
 

@@ -7,23 +7,30 @@
 
 namespace MemoryNs {
 
-    inline constexpr int DEFAULT_IMPORT_MEMORY_BUDGET_MIB = 4096;
-
     struct ImportMemoryLimits {
         int maximumWorkers = 0;   // 0 : limite matérielle
-        int memoryBudgetMiB = DEFAULT_IMPORT_MEMORY_BUDGET_MIB;
+        int memoryBudgetMiB = 0;  // 0 : automatique, la moitié de la RAM disponible
+    };
+
+    struct ImportWorkerPlan {
+        std::size_t workerCount = 0;
+        // Une seule tuile dépasse déjà la moitié de la RAM disponible : génération séquentielle, sans refus.
+        bool memoryIsLow = false;
     };
 
     std::optional<std::uint64_t> availableMemoryBytes();
 
-    // Estimation prudente incluant décodage, conversions et pyramide.
+    // Estimation du pic d'une tâche : l'image décodée, sa copie pendant la conversion des canaux, et une marge fixe.
     std::uint64_t estimatePyramidMemory(
         int width, int height, int imageType);
 
-    // Refuse une tâche dont l'estimation dépasse le budget.
-    std::size_t chooseImportWorkerCount(
+    // `availableBytes` : RAM disponible (availableMemoryBytes()), vide si elle n'est pas mesurable.
+    // Lève std::runtime_error si une tâche dépasse un budget donné explicitement. Une RAM disponible trop faible
+    // ne fait que ramener la génération à une tâche à la fois.
+    ImportWorkerPlan chooseImportWorkerCount(
         std::uint64_t largestTaskBytes,
         std::size_t taskCount,
-        const ImportMemoryLimits& limits);
+        const ImportMemoryLimits& limits,
+        std::optional<std::uint64_t> availableBytes);
 
 }

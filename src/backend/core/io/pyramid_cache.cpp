@@ -8,26 +8,22 @@
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
-#include <opencv2/core/hal/interface.h>
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
-#include <opencv2/core.hpp>
-
 #include <tiff.h>
 #include <tiffio.h>
 
 #include <algorithm>
-#include <cmath>
-#include <mutex>
-#include <stdexcept>
-
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +32,8 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 

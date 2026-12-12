@@ -28,7 +28,9 @@ namespace MemoryNs {
         constexpr std::uint64_t BYTES_PER_KIB = 1024;
         constexpr std::uint64_t BYTES_PER_MIB =
             BYTES_PER_KIB * BYTES_PER_KIB;
-        constexpr std::uint64_t WORKING_COPY_FACTOR = 4;
+        // Image décodée + copie faite par la conversion BGR -> RGB. Mesuré sur une tuile Philadelphia (577 Mio) :
+        // pic de 1 165 Mio.
+        constexpr std::uint64_t WORKING_COPY_FACTOR = 2;
         constexpr std::uint64_t TASK_OVERHEAD_MIB = 64;
         constexpr std::uint64_t AVAILABLE_MEMORY_DIVISOR = 2;
 
@@ -83,25 +85,34 @@ namespace MemoryNs {
     }
 
     // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Regroupe les limites CPU/RAM ; ordre contractuel : octets, nombre de tâches, limites.
-    std::size_t chooseImportWorkerCount(std::uint64_t largestTaskBytes, std::size_t taskCount, const ImportMemoryLimits& limits) {
-        if (limits.maximumWorkers < 0 || limits.memoryBudgetMiB <= 0)
+    ImportWorkerPlan chooseImportWorkerCount(std::uint64_t largestTaskBytes, std::size_t taskCount, const ImportMemoryLimits& limits,
+                                             std::optional<std::uint64_t> availableBytes) {
+        if (limits.maximumWorkers < 0 || limits.memoryBudgetMiB < 0)
             throw std::invalid_argument("invalid import memory limits");
         if (taskCount == 0)
-            return 0;
+            return {};
         if (largestTaskBytes == 0)
             throw std::invalid_argument("invalid import task memory estimate");
 
-        std::uint64_t budget =
+        const std::uint64_t explicitBudget =
             static_cast<std::uint64_t>(limits.memoryBudgetMiB) *
             BYTES_PER_MIB;
-        const auto available = availableMemoryBytes();
-        if (available)
-            budget = std::min(
-                budget, available.value() / AVAILABLE_MEMORY_DIVISOR);
-
-        if (largestTaskBytes > budget)
+        if (explicitBudget > 0 && largestTaskBytes > explicitBudget)
             throw std::runtime_error(
-                "estimated pyramid memory exceeds the import budget");
+                "estimated pyramid memory (" +
+                std::to_string(largestTaskBytes / BYTES_PER_MIB) +
+                " MiB) exceeds memoryBudgetMiB (" +
+                std::to_string(limits.memoryBudgetMiB) + ")");
+
+        // Sans mesure de RAM disponible, reste séquentiel.
+        if (!availableBytes)
+            return {1, false};
+
+        std::uint64_t budget = availableBytes.value() / AVAILABLE_MEMORY_DIVISOR;
+        if (largestTaskBytes > budget)
+            return {1, true};
+        if (explicitBudget > 0)
+            budget = std::min(budget, explicitBudget);
 
         std::size_t workers = std::max(
             1U, std::thread::hardware_concurrency());
@@ -109,13 +120,10 @@ namespace MemoryNs {
             workers = std::min(
                 workers, static_cast<std::size_t>(limits.maximumWorkers));
 
-        // Sans mesure de RAM disponible, reste séquentiel.
-        if (!available)
-            workers = 1;
-
         workers = std::min(workers, taskCount);
-        return static_cast<std::size_t>(
-            std::min<std::uint64_t>(workers, budget / largestTaskBytes));
+        return {static_cast<std::size_t>(
+                    std::min<std::uint64_t>(workers, budget / largestTaskBytes)),
+                false};
     }
 
 }

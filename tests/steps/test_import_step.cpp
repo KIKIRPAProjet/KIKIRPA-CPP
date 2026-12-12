@@ -20,6 +20,7 @@
 
 #include <fstream>
 #include <ios>
+#include <optional>
 #include <stdexcept>
 #include <array>
 #include <tiff.h>
@@ -541,6 +542,32 @@ TEST(ImportStepTest, WarnsAboutDifferentDimensionsAndTypes) {
     EXPECT_EQ(step.getResult().at("warnings").size(), 2U);
 }
 
+TEST(ImportStepTest, WarnsAboutTheOddTileEvenWhenItIsTheFirst) {
+    const TestDirectory directory;
+    ASSERT_TRUE(IONs::writeImage(
+        directory.path / "img_C0_R0.tif",
+        cv::Mat(24, 16, CV_8UC1, cv::Scalar(100))));
+    writeImage(directory.path / "img_C1_R0.tif");
+    writeImage(directory.path / "img_C2_R0.tif");
+    auto reference = makeImportStep(directory.path, Json::array({ listedTile("img_C1_R0.tif", 0, 0) }));
+    ASSERT_TRUE(reference.execute()) << reference.getResult().dump();
+    const auto& level = reference.getOutput().tiles.front()->getLevel(0);
+
+    auto step = makeImportStep(directory.path, Json::array());
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const Json warnings = step.getResult().at("warnings");
+    int dimensionWarningCount = 0;
+    for (const Json& warning : warnings) {
+        EXPECT_NE(warning.at("file").get<std::string>().find("img_C0_R0.tif"), std::string::npos);
+        if (warning.at("reason") != "dimensions differ from most tiles") continue;
+        ++dimensionWarningCount;
+        EXPECT_EQ(warning.at("found"), "16x24");
+        EXPECT_EQ(warning.at("expected"), std::to_string(level.width) + "x" + std::to_string(level.height));
+    }
+    EXPECT_EQ(dimensionWarningCount, 1);
+}
+
 TEST(ImportStepTest, RecordsMaximumWithoutClaimingSensorDepth) {
     const TestDirectory directory;
     ASSERT_TRUE(IONs::writeImage(
@@ -636,7 +663,21 @@ TEST(ImportStepTest, WorkerCountRespectsExplicitLimit) {
     limits.memoryBudgetMiB = 256;
 
     EXPECT_EQ(
-        MemoryNs::chooseImportWorkerCount(1, 4, limits), 1U);
+        MemoryNs::chooseImportWorkerCount(1, 4, limits, 1ULL << 40U).workerCount, 1U);
+}
+
+TEST(ImportStepTest, LowAvailableMemoryFallsBackToOneWorkerWithoutRefusing) {
+    const std::uint64_t required = MemoryNs::estimatePyramidMemory(11600, 8700, CV_16UC3);
+
+    const auto low = MemoryNs::chooseImportWorkerCount(required, 6, {}, required);
+    EXPECT_EQ(low.workerCount, 1U);
+    EXPECT_TRUE(low.memoryIsLow);
+
+    MemoryNs::ImportMemoryLimits limits;
+    limits.maximumWorkers = 1;
+    const auto enough = MemoryNs::chooseImportWorkerCount(required, 6, limits, required * 2);
+    EXPECT_EQ(enough.workerCount, 1U);
+    EXPECT_FALSE(enough.memoryIsLow);
 }
 
 TEST(ImportStepTest, RejectsATaskLargerThanTheMemoryBudget) {
@@ -647,7 +688,7 @@ TEST(ImportStepTest, RejectsATaskLargerThanTheMemoryBudget) {
         MemoryNs::estimatePyramidMemory(16, 16, CV_16UC3);
 
     EXPECT_THROW(
-        MemoryNs::chooseImportWorkerCount(required, 1, limits),
+        MemoryNs::chooseImportWorkerCount(required, 1, limits, std::nullopt),
         std::runtime_error);
 }
 namespace {
@@ -840,7 +881,7 @@ TEST(ImportStepTest, MissingCacheStillRequiresGenerationBudget) {
     EXPECT_TRUE(second.getOutput().tiles.empty());
     EXPECT_NE(
         second.getResult().at("error").get<std::string>().find(
-            "memory exceeds"),
+            "tile.tif: estimated pyramid memory"),
         std::string::npos);
 }
 

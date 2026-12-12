@@ -4,28 +4,28 @@
 #include "core/config/pipeline_config.h"
 #include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
-#include "core/step/step.h"
-#include "core/io/pyramidal_tiff_reader.h"
 #include "core/memory/import_memory.h"
-
-#include <charconv>
-#include <future>
-#include <limits>
+#include "core/step/step.h"
 
 #include <nlohmann/json.hpp>
+#include <opencv2/core/check.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <future>
+#include <limits>
 #include <map>
 #include <memory>
-#include <regex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -309,11 +309,15 @@ namespace StepsNs {
             return outputDirectory;
         }
 
+        // Repère les pyramides réutilisables et choisit la concurrence pour générer les autres. Une RAM disponible trop
+        // faible ajoute un avertissement ; un budget explicite trop petit lève une erreur qui nomme la tuile.
         std::size_t planPyramidWork(
             std::vector<ImageFile>& imageFiles,
             const fs::path& outputDirectory,
-            const MemoryNs::ImportMemoryLimits& limits) {
+            const MemoryNs::ImportMemoryLimits& limits,
+            Json& warnings) {
             std::uint64_t largestTaskBytes = 0;
+            std::string largestFileName;
             std::size_t rebuildCount = 0;
 
             for (ImageFile& imageFile : imageFiles) {
@@ -327,16 +331,29 @@ namespace StepsNs {
 
                 imageFile.cachedPyramid.reset();
                 ++rebuildCount;
-                largestTaskBytes = std::max(
-                    largestTaskBytes,
-                    MemoryNs::estimatePyramidMemory(
-                        imageFile.header.width,
-                        imageFile.header.height,
-                        imageFile.header.type));
+                const std::uint64_t taskBytes = MemoryNs::estimatePyramidMemory(
+                    imageFile.header.width,
+                    imageFile.header.height,
+                    imageFile.header.type);
+                if (taskBytes > largestTaskBytes) {
+                    largestTaskBytes = taskBytes;
+                    largestFileName = IONs::pathToUtf8(imageFile.filePath);
+                }
             }
 
-            return MemoryNs::chooseImportWorkerCount(
-                largestTaskBytes, rebuildCount, limits);
+            try {
+                const MemoryNs::ImportWorkerPlan plan = MemoryNs::chooseImportWorkerCount(
+                    largestTaskBytes, rebuildCount, limits, MemoryNs::availableMemoryBytes());
+                if (plan.memoryIsLow)
+                    warnings.push_back({
+                        {"file", largestFileName},
+                        {"reason", "low available memory: pyramids are generated one at a time"}
+                        });
+                return plan.workerCount;
+            }
+            catch (const std::runtime_error& exception) {
+                throw std::runtime_error(largestFileName + ": " + exception.what());
+            }
         }
 
         // NOLINTNEXTLINE(readability-function-size) -- Assemble et valide une fiche depuis un cache réutilisé ou une génération autorisée.
@@ -381,7 +398,8 @@ namespace StepsNs {
             return tile;
         }
 
-        // Construit les fiches de toutes les tuiles et remonte l'avancement après chacune.
+        // Construit les fiches de toutes les tuiles et remonte l'avancement après chacune. Les tuiles déjà en cache sont
+        // traitées d'abord, sur le thread appelant : les lots ne contiennent que des pyramides à générer.
         template <typename ProgressReporter>
         // NOLINTNEXTLINE(readability-function-size) -- Lots bornés, collecte déterministe et progression sur le thread appelant.
         DataNs::TileList createTiles(
@@ -393,17 +411,29 @@ namespace StepsNs {
             report({ 0, totalTiles, PYRAMID_PROGRESS_PHASE });
 
             DataNs::TileList tiles(imageFiles.size());
+            std::vector<std::size_t> pendingIndices;
+            int completedCount = 0;
 
-            for (std::size_t first = 0; first < imageFiles.size();
+            for (std::size_t index = 0; index < imageFiles.size(); ++index) {
+                if (!imageFiles[index].cachedPyramid) {
+                    pendingIndices.push_back(index);
+                    continue;
+                }
+                tiles[index] = createTile(
+                    imageFiles[index], static_cast<int>(index), outputDirectory);
+                report({ ++completedCount, totalTiles, PYRAMID_PROGRESS_PHASE });
+            }
+
+            for (std::size_t first = 0; first < pendingIndices.size();
                 first += workerCount) {
                 const std::size_t count =
-                    std::min(workerCount, imageFiles.size() - first);
+                    std::min(workerCount, pendingIndices.size() - first);
 
                 std::vector<std::future<std::shared_ptr<DataNs::TileClass>>> tasks;
                 tasks.reserve(count);
 
                 for (std::size_t offset = 0; offset < count; ++offset) {
-                    const std::size_t index = first + offset;
+                    const std::size_t index = pendingIndices[first + offset];
                     tasks.push_back(std::async(
                         std::launch::async,
                         [&imageFiles, &outputDirectory, index]() {
@@ -417,13 +447,8 @@ namespace StepsNs {
                 // Les résultats et la progression sont publiés par le thread appelant.
                 // L'ordre des identifiants reste indépendant de l'ordre de fin.
                 for (std::size_t offset = 0; offset < count; ++offset) {
-                    const std::size_t index = first + offset;
-                    tiles[index] = tasks[offset].get();
-                    report({
-                        static_cast<int>(index + 1),
-                        totalTiles,
-                        PYRAMID_PROGRESS_PHASE
-                        });
+                    tiles[pendingIndices[first + offset]] = tasks[offset].get();
+                    report({ ++completedCount, totalTiles, PYRAMID_PROGRESS_PHASE });
                 }
             }
 
@@ -482,7 +507,52 @@ namespace StepsNs {
             }
         }
 
-        // NOLINTNEXTLINE(readability-function-size) -- Validation du lot et collecte des différences entre tuiles.
+        // Valeur la plus fréquente de la table (valeur -> nombre de tuiles), supposée non vide.
+        template <typename Value>
+        Value mostFrequentValue(const std::map<Value, int>& countByValue) {
+            return std::max_element(
+                countByValue.begin(), countByValue.end(),
+                [](const auto& first, const auto& second) { return first.second < second.second; })->first;
+        }
+
+        std::string describeDimensions(const std::pair<int, int>& dimensions) {
+            return std::to_string(dimensions.first) + "x" + std::to_string(dimensions.second);
+        }
+
+        // Tuiles dont le type ou les dimensions s'écartent de ceux de la majorité, avec la valeur trouvée et l'attendue.
+        Json collectTileDifferences(const std::vector<ImageFile>& imageFiles) {
+            std::map<int, int> countByType;
+            std::map<std::pair<int, int>, int> countByDimensions;
+            for (const ImageFile& imageFile : imageFiles) {
+                ++countByType[imageFile.header.type];
+                ++countByDimensions[{imageFile.header.width, imageFile.header.height}];
+            }
+            const int expectedType = mostFrequentValue(countByType);
+            const std::pair<int, int> expectedDimensions = mostFrequentValue(countByDimensions);
+
+            Json warnings = Json::array();
+            for (const ImageFile& imageFile : imageFiles) {
+                const std::string fileName = IONs::pathToUtf8(imageFile.filePath);
+                const std::pair<int, int> dimensions{imageFile.header.width, imageFile.header.height};
+                if (imageFile.header.type != expectedType)
+                    warnings.push_back({
+                        {"file", fileName},
+                        {"reason", "pixel type differs from most tiles"},
+                        {"found", cv::typeToString(imageFile.header.type)},
+                        {"expected", cv::typeToString(expectedType)}
+                        });
+                if (dimensions != expectedDimensions)
+                    warnings.push_back({
+                        {"file", fileName},
+                        {"reason", "dimensions differ from most tiles"},
+                        {"found", describeDimensions(dimensions)},
+                        {"expected", describeDimensions(expectedDimensions)}
+                        });
+            }
+            return warnings;
+        }
+
+        // Lève std::invalid_argument à la première tuile refusée ; renvoie les différences entre tuiles acceptées.
         Json validateImageFiles(
             std::vector<ImageFile>& imageFiles,
             int defaultBitDepth) {
@@ -492,7 +562,6 @@ namespace StepsNs {
                 static_cast<std::size_t>(std::numeric_limits<int>::max()))
                 throw std::invalid_argument("too many tiles");
 
-            Json warnings = Json::array();
             std::set<fs::path> canonicalPaths;
             for (ImageFile& imageFile : imageFiles) {
                 const std::string fileName = IONs::pathToUtf8(imageFile.filePath);
@@ -502,21 +571,8 @@ namespace StepsNs {
 
                 validateImageHeader(imageFile);
                 validateDeclaredDepth(imageFile, defaultBitDepth);
-
-                const IONs::TileHeader& reference = imageFiles.front().header;
-                if (imageFile.header.type != reference.type)
-                    warnings.push_back({
-                        {"file", fileName},
-                        {"reason", "pixel type differs from the first tile"}
-                        });
-                if (imageFile.header.width != reference.width ||
-                    imageFile.header.height != reference.height)
-                    warnings.push_back({
-                        {"file", fileName},
-                        {"reason", "dimensions differ from the first tile"}
-                        });
             }
-            return warnings;
+            return collectTileDifferences(imageFiles);
         }
 
     }
@@ -589,7 +645,7 @@ namespace StepsNs {
 
             const fs::path outputDirectory = pyramidDirectory(parameters);
             const std::size_t workerCount =
-                planPyramidWork(imageFiles, outputDirectory, parameters.memoryLimits);
+                planPyramidWork(imageFiles, outputDirectory, parameters.memoryLimits, result["warnings"]);
 
             result["workerCount"] = workerCount;
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
