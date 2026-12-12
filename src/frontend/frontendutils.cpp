@@ -403,7 +403,12 @@ std::size_t clearProjectCache(const std::filesystem::path &cacheDirectory, bool 
     // Les pyramides d'abord, par la fonction du cache, qui retire chaque pyramide avec sa provenance.
     const std::filesystem::path pyramids = IONs::pyramidCacheDirectory(cacheDirectory);
     bool anyFailure = false;
-    std::size_t removed = IONs::removeAllPyramids(pyramids, &anyFailure);
+    // Un lien ou une jonction à la place de pyramids/ n'est pas suivi : removeAllPyramids viderait le dossier visé,
+    // hors du cache. Le lien lui-même part plus bas avec le reste (remove_all ne suit pas les liens).
+    std::error_code statusError;
+    const bool pyramidsIsDirectory =
+        std::filesystem::symlink_status(pyramids, statusError).type() == std::filesystem::file_type::directory;
+    std::size_t removed = pyramidsIsDirectory ? IONs::removeAllPyramids(pyramids, &anyFailure) : 0;
 
     // Puis tout le reste : mosaïque intermédiaire, mosaic.tif, checkpoints, script. Les entrées sont d'abord listées :
     // supprimer pendant le parcours invaliderait l'itérateur.

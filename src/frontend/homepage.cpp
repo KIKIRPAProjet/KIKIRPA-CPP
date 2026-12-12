@@ -43,7 +43,9 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QStackedLayout>
+#include <QStyle>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <memory>
@@ -200,22 +202,33 @@ void HomePage::refreshRecentProjects()
             "QPushButton { text-align:left; background:#252525; border:1px solid #383838; border-radius:5px; }"
             "QPushButton:hover { background:#2c2c2c; border-color:#4a4a4a; }"
             "QLabel { border:none; background:transparent; padding:0px; }"));
-        auto *cardLayout = new QVBoxLayout(card);
+        auto *cardLayout = new QGridLayout(card);
         cardLayout->setContentsMargins(14, 12, 14, 12);
         cardLayout->setSpacing(6);
         auto *name = new QLabel(recentName, card);
         name->setStyleSheet(QStringLiteral("font-size:14px;font-weight:600;"));
         name->setWordWrap(true);
         name->setAttribute(Qt::WA_TransparentForMouseEvents);
+        cardLayout->addWidget(name, 0, 0);
+        auto *deleteButton = new QToolButton(card);
+        deleteButton->setObjectName(QStringLiteral("deleteRecentProjectButton"));
+        deleteButton->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+        deleteButton->setToolTip(tr("Supprimer ce projet"));
+        deleteButton->setAccessibleName(tr("Supprimer le projet %1").arg(recentName));
+        deleteButton->setAutoRaise(true);
+        deleteButton->setFixedSize(32, 32);
+        cardLayout->addWidget(deleteButton, 0, 1, Qt::AlignTop | Qt::AlignRight);
         auto *details = new QLabel(tr("%1 tuile(s)\nModifié le %2")
                                        .arg(recentTileCount)
                                        .arg(formatModifiedDate(QFileInfo(path).lastModified())), card);
         details->setProperty("muted", true);
         details->setWordWrap(true);
         details->setAttribute(Qt::WA_TransparentForMouseEvents);
-        cardLayout->addWidget(name);
-        cardLayout->addWidget(details);
+        cardLayout->addWidget(details, 1, 0, 1, 2);
         recentCardsLayout->addWidget(card, cardCount, 0);
+        connect(deleteButton, &QToolButton::clicked, this, [this, path, recentName]() {
+            confirmRecentProjectDeletion(path, recentName);
+        });
         connect(card, &QPushButton::clicked, this, [this, path]() {
             loadProjectFromPath(path);
         });
@@ -276,6 +289,35 @@ void HomePage::openProject()
 void HomePage::loadProjectFromPath(const QString &path)
 {
     emit projectLoaded(path);
+}
+
+void HomePage::confirmRecentProjectDeletion(const QString &path, const QString &projectName)
+{
+    // Le projet ouvert derrière l'accueil sera fermé : l'utilisateur doit le savoir avant de répondre.
+    const bool isOpenProject = currentProjectCreated && !currentProjectPath.isEmpty()
+                               && canonicalProjectPath(currentProjectPath) == path;
+    QString question = tr("Supprimer le projet « %1 » ?\n\n"
+                          "Le fichier du projet et son cache de calcul (pyramides, mosaïque intermédiaire, "
+                          "points de reprise) seront supprimés définitivement.\n"
+                          "Les photos des tuiles et les images exportées ne sont jamais supprimées.")
+                           .arg(projectName);
+    if (isOpenProject)
+        question += tr("\n\nCe projet est ouvert : il sera fermé, et ses modifications non enregistrées seront perdues.");
+    const auto answer = QMessageBox::question(this, tr("Supprimer le projet"), question,
+                                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer == QMessageBox::Yes)
+        emit recentProjectDeletionRequested(path);
+}
+
+void HomePage::forgetRecentProject(const QString &path)
+{
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+    // readRecentProjectPaths écarte déjà les fichiers disparus ; le chemin est retiré même s'il existe encore.
+    QStringList recentPaths = readRecentProjectPaths(settings);
+    recentPaths.removeAll(path);
+    settings.setValue(QStringLiteral("recentProjects"), recentPaths);
+    refreshRecentProjects();
 }
 
 QWidget* HomePage::createRecentProjectsArea()

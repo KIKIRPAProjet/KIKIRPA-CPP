@@ -83,6 +83,13 @@ target_link_libraries(test_frontend_homepage PRIVATE kikirpa_frontend GTest::gte
 target_compile_features(test_frontend_homepage PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_homepage PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
+add_executable(test_frontend_project_deletion test_project_deletion.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_project_deletion)
+# GTest::gtest et non gtest_main : le main du fichier crée la QApplication offscreen (MainWindow, boîtes modales).
+target_link_libraries(test_frontend_project_deletion PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_project_deletion PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_project_deletion PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
 add_executable(test_frontend_right_panel test_right_panel.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_right_panel)
 target_link_libraries(test_frontend_right_panel PRIVATE kikirpa_frontend GTest::gtest)
