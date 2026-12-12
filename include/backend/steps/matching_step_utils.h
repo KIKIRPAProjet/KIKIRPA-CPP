@@ -1,6 +1,8 @@
 // include/backend/steps/matching_step_utils.h
 #pragma once
 
+#include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
 #include "core/step/data_store.h"
@@ -9,6 +11,8 @@
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,12 +35,53 @@ namespace StepsNs {
     // une image 2D non signée 8/16 bits à 1, 3 ou 4 canaux.
     cv::Mat readImage(const DataNs::TileClass& tile);
 
-    // Vérifie les tailles, bornes, scores et translations ; lève std::runtime_error si invalides.
-    void validateMatches(const DataNs::Matches& matches, cv::Size imageSizeA,
-                         cv::Size imageSizeB, int minimumMatchCount);
+    // Lit uniquement la région `region` de la pleine résolution (niveau 0), **en RGB**, par lecture ciblée quand le
+    // cache pyramidal ou la source TIFF le permet. Repli sur readImage() + découpe sinon (ex. tuiles de test sans
+    // cache ou source non lisible par région). Contrôle le même format que readImage(). Si `usedDirectRead` est non
+    // nul, reçoit true lorsque la lecture ciblée a abouti sans décoder toute la tuile.
+    cv::Mat readTileRegion(const DataNs::TileClass& tile, const cv::Rect& region, bool* usedDirectRead = nullptr);
+
+    // Retire les correspondances dont un point est non fini ou hors de [0, size[ ou dont le score est non fini ou
+    // hors de [0, 1], et renvoie le nombre de correspondances retirées. Recalcule translationX/translationY (médiane)
+    // si au moins une correspondance a été retirée et qu'il en reste. Lève std::runtime_error si les vecteurs ont des
+    // tailles incohérentes.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : tailles de A puis de B, ordre fixé par l'API des paires
+    std::size_t filterInvalidMatches(DataNs::Matches& matches, cv::Size imageSizeA, cv::Size imageSizeB);
 
     // Ajoute les origines des bandes aux points et leur différence à la translation (pixels).
     void restoreCoordinates(DataNs::Matches& matches, const cv::Rect& regionA, const cv::Rect& regionB);
+
+    // Paramètres communs aux steps d'appariement travaillant sur la zone commune (SIFT, LightGlue).
+    struct PairMatchingConfig {
+        float overlap = 0.f;
+        float verticalOverlap = 0.f;
+        int minMatches = 1;
+        const char* matchFailureMessage = "matcher could not find correspondences";
+    };
+
+    // Contexte d'exécution partagé pour mesurer des paires voisines sur leur zone commune.
+    struct PairMatchingContext {
+        PairMatchingConfig config;
+        StitchingNs::FeatureMatcherClass& matcher;
+        OverlapEstimationNs::OverlapEstimatorClass& estimator;
+        const DataNs::OverlapEstimates* overlapEstimates = nullptr;   // sortie de overlap-estimation, si présente
+    };
+
+    // Résultat de la mesure d'une paire voisine.
+    struct PairMeasurement {
+        std::optional<DataNs::PairMatches> value;
+        std::string error;
+        std::size_t removedMatches = 0;
+        bool usedDirectRegionRead = false;
+    };
+
+    // Mesure une paire voisine sur sa zone commune (lecture par région quand la translation est déjà estimée).
+    PairMeasurement measurePair(const NeighborPair& pair, const PairMatchingContext& context);
+
+    // Mesure toutes les paires, ajoute les paires valides à `output`, enregistre les échecs dans result["failures"]
+    // et écrit le total des correspondances invalides retirées dans result["removedMatches"].
+    void measurePairs(const std::vector<NeighborPair>& pairs, const PairMatchingContext& context,
+                      std::vector<DataNs::PairMatches>& output, nlohmann::json& result);
 
     // Mesures de la première passe publiées par le step overlap-estimation (clé "overlapEstimates"), ou nullptr si le
     // pipeline n'en contient pas. Les steps d'appariement s'en servent quand elles existent, sans l'exiger.

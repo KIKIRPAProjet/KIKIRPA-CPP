@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -400,9 +401,20 @@ namespace LightGlueNs {
         void computeTranslation(DataNs::Matches& matches) {
             std::vector<float> translationsX;
             std::vector<float> translationsY;
+            translationsX.reserve(matches.pointsInA.size());
+            translationsY.reserve(matches.pointsInA.size());
             for (std::size_t pointIndex = 0; pointIndex < matches.pointsInA.size(); ++pointIndex) {
-                translationsX.push_back(matches.pointsInA[pointIndex].x - matches.pointsInB[pointIndex].x);
-                translationsY.push_back(matches.pointsInA[pointIndex].y - matches.pointsInB[pointIndex].y);
+                const float deltaX = matches.pointsInA[pointIndex].x - matches.pointsInB[pointIndex].x;
+                const float deltaY = matches.pointsInA[pointIndex].y - matches.pointsInB[pointIndex].y;
+                if (std::isfinite(deltaX) && std::isfinite(deltaY)) {
+                    translationsX.push_back(deltaX);
+                    translationsY.push_back(deltaY);
+                }
+            }
+            if (translationsX.empty()) {
+                matches.translationX = std::numeric_limits<float>::quiet_NaN();
+                matches.translationY = std::numeric_limits<float>::quiet_NaN();
+                return;
             }
             matches.translationX = computeMedian(translationsX);
             matches.translationY = computeMedian(translationsY);
