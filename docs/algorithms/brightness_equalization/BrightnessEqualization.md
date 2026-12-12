@@ -96,6 +96,7 @@ struct EqualizationResult {
     std::vector<double> gainsA, gainsB;   // gain de chaque tuile, méthode A et méthode B
     double fieldStrength;                  // champ B : V(x, y) = exp(c · r²), c = fieldStrength
     std::vector<int> isolatedTiles;        // tuiles sans paire exploitable : gain 1, non égalisées
+    std::vector<std::vector<int>> disconnectedComponents; // groupes sans niveau relatif mesurable
     std::vector<int> emptyPairs;           // paires sans échantillon (pas de recouvrement exploitable)
     std::size_t sampleCount;
     QualityReport before, afterA, afterB;  // qualité dans les recouvrements, en %

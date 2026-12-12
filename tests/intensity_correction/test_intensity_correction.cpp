@@ -20,6 +20,7 @@
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -53,7 +54,7 @@ namespace {
 
     // Deux tuiles 16 bits img_C00_R00.tif et img_C01_R00.tif découpées dans la même texture : dans le recouvrement,
     // B vaut exactement TILE_B_GAIN fois A.
-    void createTiles(const fs::path& directory) {
+    void createTiles(const fs::path& directory, double tileBStorageScale = 1.0) {
         fs::remove_all(directory);
         fs::create_directories(directory);
         cv::Mat texture(TILE_HEIGHT, TILE_OFFSET_X + TILE_WIDTH, CV_32F);
@@ -64,7 +65,7 @@ namespace {
 
         cv::Mat tileA, tileB;
         texture(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileA, CV_16U);
-        texture(cv::Rect(TILE_OFFSET_X, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileB, CV_16U, TILE_B_GAIN);
+        texture(cv::Rect(TILE_OFFSET_X, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileB, CV_16U, TILE_B_GAIN * tileBStorageScale);
         cv::imwrite((directory / "img_C00_R00.tif").string(), tileA);
         cv::imwrite((directory / "img_C01_R00.tif").string(), tileB);
     }
@@ -119,6 +120,7 @@ namespace {
         const std::vector<Json> steps = {
             {{"name", "import"}, {"parameters", std::vector<Json>{parameter("string", "path", directory.string())}}},
             {{"name", "phase-correlation"}, {"parameters", std::vector<Json>{parameter("float", "overlap", OVERLAP_FRACTION)}}},
+            {{"name", "absolute-pos"}, {"parameters", std::vector<Json>{}}},
             {{"name", "intensity-correction"}, {"parameters", std::vector<Json>{parameter("string", "method", method)}}} };
         return { {"pipeline", {{"steps", steps}}} };
     }
@@ -172,6 +174,81 @@ TEST(IntensityCorrectionStepTest, RecoversKnownTileGain) {
     EXPECT_TRUE(correction.isolatedTileIndices.empty());
 }
 
+TEST(IntensityCorrectionStepTest, ReadsSourceWhenPyramidCacheIsInvalid) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_intensity_invalid_tile_cache";
+    createTiles(directory);
+    // Un TIFF avec un seul niveau ne constitue pas un cache pyramidal valide.
+    const fs::path invalidCache = directory / "single_level_cache.tif";
+    fs::copy_file(directory / "img_C00_R00.tif", invalidCache);
+    const DataNs::TileList tiles{
+        std::make_shared<DataNs::TileClass>(0, directory / "img_C00_R00.tif",
+            invalidCache, TILE_WIDTH, TILE_HEIGHT, CV_16UC1),
+        std::make_shared<DataNs::TileClass>(1, directory / "img_C01_R00.tif",
+            invalidCache, TILE_WIDTH, TILE_HEIGHT, CV_16UC1)
+    };
+
+    StepNs::DataStoreClass store;
+    store.add("tiles", tiles);
+    store.add("matches", std::vector<DataNs::PairMatches>{{0, 1, DataNs::Direction::Right, {}}});
+    store.add("positions", std::vector<DataNs::TilePositionData>{
+        {0, {0.0, 0.0}, 0.0}, {1, {TILE_OFFSET_X, 0.0}, 0.0}
+    });
+    StepsNs::IntensityCorrectionStepClass step;
+    const bool succeeded = executeStep(step, store, {parameter("string", "method", "gain")});
+    fs::remove_all(directory);
+
+    ASSERT_TRUE(succeeded) << errorOf(step);
+    const auto& correction = store.get<DataNs::IntensityCorrection>("intensityCorrection");
+    ASSERT_EQ(correction.tileGains.size(), 2u);
+    EXPECT_NEAR(correction.tileGains[1] / correction.tileGains[0] / TILE_B_GAIN, 1.0, GAIN_TOLERANCE);
+    EXPECT_TRUE(correction.isolatedTileIndices.empty());
+}
+
+TEST(IntensityCorrectionStepTest, FusesTilesUsingTheirImportedDepths) {
+    constexpr int EFFECTIVE_DEPTH = 12;
+    constexpr double MAXIMUM_12_BIT = 4095.0;
+    constexpr double MAXIMUM_16_BIT = 65535.0;
+    const auto directory = fs::temp_directory_path() / "kikirpa_test_intensity_imported_depth";
+    createTiles(directory, MAXIMUM_12_BIT / MAXIMUM_16_BIT);
+
+    auto script = buildScript(directory, "gain");
+    const Json tiles = Json::array({
+        {{"file", "img_C00_R00.tif"}, {"row", 0}, {"column", 0}},
+        {{"file", "img_C01_R00.tif"}, {"row", 0}, {"column", 1}, {"effectiveBitDepth", EFFECTIVE_DEPTH}}
+    });
+    auto& steps = script["pipeline"]["steps"];
+    steps[0]["parameters"].push_back(parameter("json", "tiles", tiles));
+    steps.push_back({{"name", "dynamic-programming-dijkstra"}, {"parameters", Json::array()}});
+    steps.push_back({{"name", "fusion"}, {"parameters", Json::array({
+        parameter("string", "cacheDirectory", (directory / "fusion").string())})}});
+    auto pipeline = PipelineNs::buildPipeline(script);
+    std::string journal;
+    const bool succeeded = pipeline.run([&](const std::string& message) { journal += message + '\n'; });
+    const auto& store = pipeline.getDataStore();
+    const cv::Mat source = cv::imread((directory / "img_C01_R00.tif").string(), cv::IMREAD_UNCHANGED);
+    cv::Mat mosaic;
+    if (succeeded)
+        mosaic = cv::imread(store.get<DataNs::Mosaic>("mosaic").imagePath.string(), cv::IMREAD_UNCHANGED);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << journal;
+    ASSERT_FALSE(source.empty());
+    ASSERT_FALSE(mosaic.empty());
+
+    const auto& importedTiles = store.get<DataNs::TileList>("tiles");
+    ASSERT_EQ(importedTiles.size(), 2u);
+    EXPECT_EQ(importedTiles[0]->getEffectiveBitDepth(), 0);
+    EXPECT_EQ(importedTiles[1]->getEffectiveBitDepth(), EFFECTIVE_DEPTH);
+    EXPECT_EQ(mosaic.size(), cv::Size(TILE_WIDTH + TILE_OFFSET_X, TILE_HEIGHT));
+    // À droite du bord de A, la mosaïque ne contient que des pixels de B.
+    const cv::Point probeInB(TILE_OFFSET_X + TILE_OFFSET_X / 2, TILE_HEIGHT / 2);
+    const cv::Point probeInMosaic = probeInB + cv::Point(TILE_OFFSET_X, 0);
+    ASSERT_TRUE(cv::Rect(cv::Point(), mosaic.size()).contains(probeInMosaic));
+    const double input = cv::mean(source(cv::Rect(probeInB, cv::Size(1, 1))))[0];
+    const double expected = input * MAXIMUM_16_BIT / MAXIMUM_12_BIT / std::sqrt(TILE_B_GAIN);
+    const double actual = cv::mean(mosaic(cv::Rect(probeInMosaic, cv::Size(1, 1))))[0];
+    EXPECT_NEAR(actual / expected, 1.0, GAIN_TOLERANCE);
+}
+
 TEST(IntensityCorrectionStepTest, KeepsGainsCenteredOnOne) {
     const DataNs::IntensityCorrection correction = runPipeline("gain-and-field");
 
@@ -185,6 +262,7 @@ TEST(IntensityCorrectionStepTest, RejectsUnknownMethod) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});
     dataStore.add("matches", std::vector<DataNs::PairMatches>{});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore, { parameter("string", "method", "foo") }));
     EXPECT_NE(errorOf(step).find("foo"), std::string::npos);
@@ -204,6 +282,7 @@ TEST(IntensityCorrectionStepTest, FailsOnUnknownTileId) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});   // aucune tuile : tout identifiant des matches est inconnu
     dataStore.add("matches", std::vector<DataNs::PairMatches>{{UNKNOWN_TILE_ID_A, UNKNOWN_TILE_ID_B, DataNs::Direction::Right, {}}});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore));
     EXPECT_NE(errorOf(step).find("unknown tile id " + std::to_string(UNKNOWN_TILE_ID_A)), std::string::npos);
@@ -214,6 +293,7 @@ TEST(IntensityCorrectionStepTest, RejectsInvalidAlgorithmParameter) {
     StepNs::DataStoreClass dataStore;
     dataStore.add("tiles", DataNs::TileList{});
     dataStore.add("matches", std::vector<DataNs::PairMatches>{});
+    dataStore.add("positions", std::vector<DataNs::TilePositionData>{});
 
     EXPECT_FALSE(executeStep(step, dataStore, { parameter("int", "iterationCount", 0) }));
     EXPECT_NE(errorOf(step).find("invalid parameters"), std::string::npos);

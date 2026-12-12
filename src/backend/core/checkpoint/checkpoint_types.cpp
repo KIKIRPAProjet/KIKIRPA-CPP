@@ -288,11 +288,13 @@ namespace CheckpointNs {
             dataStore.replace(key, std::move(estimates));
         }
 
-        // Sauvegarde du type "IntensityCorrection" : { tileGains, fieldStrength, isolatedTileIndices }.
+        // Sauvegarde du type "IntensityCorrection" : { tileGains, fieldStrength, isolatedTileIndices,
+        // disconnectedComponents }.
         void saveIntensityCorrection(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             const auto& correction = dataStore.get<DataNs::IntensityCorrection>(key);
             writeJson(directory, key, { {"tileGains", correction.tileGains}, {"fieldStrength", correction.fieldStrength},
-                                       {"isolatedTileIndices", correction.isolatedTileIndices} });
+                                       {"isolatedTileIndices", correction.isolatedTileIndices},
+                                       {"disconnectedComponents", correction.disconnectedComponents} });
         }
 
         // Chargement du type "IntensityCorrection" : relit les champs écrits par saveIntensityCorrection.
@@ -302,6 +304,8 @@ namespace CheckpointNs {
             correction.tileGains = correctionJson.at("tileGains").get<std::vector<double>>();
             correction.fieldStrength = correctionJson.at("fieldStrength").get<double>();
             correction.isolatedTileIndices = correctionJson.at("isolatedTileIndices").get<std::vector<int>>();
+            if (correctionJson.contains("disconnectedComponents"))
+                correction.disconnectedComponents = correctionJson.at("disconnectedComponents").get<std::vector<std::vector<int>>>();
             dataStore.replace(key, std::move(correction));
         }
 
