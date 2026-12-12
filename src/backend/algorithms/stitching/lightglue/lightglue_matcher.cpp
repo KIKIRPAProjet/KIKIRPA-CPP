@@ -4,6 +4,7 @@
 #include "algorithms/stitching/match_refinement.h"
 #include "algorithms/stitching/robust_normalization.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>   // IWYU pragma: keep (méthodes .value(), .is_null(), Json::object())
@@ -139,7 +140,7 @@ namespace LightGlueNs {
 
             // Normalisation robuste par percentiles [0,5 % ; 99,5 %] hors fond noir (partagée avec SIFT),
             // puis conversion en float [0, 1] et passage au format NCHW.
-            const cv::Mat artworkMask = StitchingNs::computeArtworkMask(resizedImage);
+            const cv::Mat artworkMask = DataNs::computeArtworkMask(resizedImage);
             const cv::Mat normalizedImage = StitchingNs::robustTo8Bit(
                 convertChannels(resizedImage, isGreyscale), artworkMask);
             cv::Mat finalImage;

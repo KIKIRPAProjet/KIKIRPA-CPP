@@ -4,6 +4,7 @@
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -38,7 +39,6 @@ namespace PhaseCorrelationNs {
         constexpr double SECOND_PASS_MARGIN = 4.0;    // px : écart maximal permis à la translation de la première passe
         constexpr int MINIMUM_PATCH_SIZE = 8;         // px : plus petit côté de patch accepté par validateParameters
         constexpr int MASK_ON = 255;                  // pixel retenu dans un masque 8 bits OpenCV
-        constexpr int BORDER_CONNECTED = 128;         // computeOutsideMask : pixel vide relié au bord (marque provisoire)
 
         // Côté opposé (Top ↔ Bottom, Left ↔ Right).
         Direction oppositeDirection(Direction direction) {
@@ -74,27 +74,9 @@ namespace PhaseCorrelationNs {
             return std::max(parameters.automaticRailMarginFraction * tileLength, MINIMUM_RAIL_MARGIN);
         }
 
-        // Masque des pixels à 0 (tous les canaux) reliés au bord de la tuile : la zone hors de l'œuvre.
-        cv::Mat computeOutsideMask(const cv::Mat& tile) {
-            // Un pixel noir à l'intérieur de la peinture (ombre bouchée à 0) qui ne touche pas le bord reste une donnée.
-            // Calculé sur la tuile entière : une zone extérieure peut entrer dans une bande par l'intérieur de la tuile.
-            // Limite : les quatre bords servent de départ, y compris ceux partagés avec une tuile voisine (voir la doc).
-            cv::Mat emptyMask;
-            cv::inRange(tile, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
-            const int height = emptyMask.rows, width = emptyMask.cols;
-
-            // Remplissage (connexité 4) depuis chaque pixel vide du bord : les zones reliées au bord passent à
-            // BORDER_CONNECTED
-            for (int column = 0; column < width; ++column)
-                for (int row : {0, height - 1})
-                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            for (int row = 0; row < height; ++row)
-                for (int column : {0, width - 1})
-                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            return emptyMask == BORDER_CONNECTED;
-        }
+        // Zone hors de l'œuvre de la tuile entière (255 = hors œuvre) : l'inverse du masque partagé.
+        // Limite : les quatre bords servent de départ, y compris ceux partagés avec une tuile voisine (voir la doc).
+        cv::Mat computeOutsideMask(const cv::Mat& tile) { return DataNs::computeArtworkMask(tile) == 0; }
 
         // Plafond d'écrêtage de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1 pour une
         // tuile flottante) au moins égale à sa valeur la plus claire, tous canaux ; 0 si aucune (rien n'est retiré).
