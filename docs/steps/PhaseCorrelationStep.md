@@ -11,15 +11,17 @@ Mesure par corrélation de phase la position de chaque tuile par rapport à ses 
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
 | Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `absolute-pos`, `intensity-correction` |
 
-- **Lit** dans chaque fiche de `tiles` : l'identifiant, les voisines de droite et du dessous, et le chemin de l'image source, relue en entier puis réduite au niveau `niveau` (voir « Lecture des pixels »).
-- **Lit aussi**, si le pipeline en contient (step `overlap-estimation` placé avant), `overlapEstimates` : la translation mesurée de chaque paire, ramenée au niveau `niveau`, sert de point de départ à la mesure au lieu du recouvrement nominal `overlap`. Ce n'est pas une entrée déclarée : sans elle, le step fonctionne comme avant ([OverlapEstimationStep.md](OverlapEstimationStep.md#qui-lit-cette-sortie)).
-- **Écrit** dans `matches` une entrée par paire réussie (une tuile A et sa voisine de droite ou du dessous, B) : `tileIdA`, `tileIdB`, `direction`, les points locaux `pointsInA` ↔ `pointsInB` (au plus `nbPoints` ; aucun si la zone commune est trop petite ou si `nbPoints = 0`) avec la NCC de chacun dans `confidenceScores`, et la translation de B dans A (`translationX`, `translationY`). Les coordonnées sont en pixels de pleine résolution, dans le repère de chaque tuile entière. Une paire en échec n'y figure pas : elle est dans `failures`.
+- **Lit** dans chaque fiche de `tiles` : l'identifiant, les voisines de droite et du dessous, et le chemin de l'image source, relue en entier puis réduite au niveau `level` (voir « Lecture des pixels »).
+- **Lit aussi**, si le pipeline en contient (step `overlap-estimation` placé avant), `overlapEstimates` : la translation mesurée de chaque paire, ramenée au niveau `level`, sert de point de départ à la mesure au lieu du recouvrement nominal `overlap`. Ce n'est pas une entrée déclarée : sans elle, le step fonctionne comme avant ([OverlapEstimationStep.md](OverlapEstimationStep.md#qui-lit-cette-sortie)).
+- **Écrit** dans `matches` une entrée par paire réussie (une tuile A et sa voisine de droite ou du dessous, B) : `tileIdA`, `tileIdB`, `direction`, les points locaux `pointsInA` ↔ `pointsInB` (au plus `maximumPointCount` ; aucun si la zone commune est trop petite ou si `maximumPointCount = 0`) avec la NCC de chacun dans `confidenceScores`, et la translation de B dans A (`translationX`, `translationY`). Les coordonnées sont en pixels de pleine résolution, dans le repère de chaque tuile entière. Une paire en échec n'y figure pas : elle est dans `failures`.
 
 Les signes et les axes sont détaillés dans « Conventions ».
 
-`getResult()` : `pairs`, `niveau`, `failures` (`{idA, idB, reason}`), `confidence` (une entrée par paire, voir § Confiance), `overlapCalibration` (si un recouvrement a été recalé, voir § Recalage), `error`.
+`getResult()` : `pairs`, `level`, `failures` (`{idA, idB, reason}`), `confidence` (une entrée par paire, voir § Confiance), `overlapCalibration` (si un recouvrement a été recalé, voir § Recalage), `error`.
 
-**Paramètres** : `overlap` (0.2 ; seulement les paires horizontales si `verticalOverlap` > 0), `verticalOverlap` (0 = comme `overlap`), `overlapCalibration` (`bool`, `true` : § Recalage), `niveau` (0 = pleine résolution, n = 1/2ⁿ, de 0 à 3), et les paramètres de la corrélation de phase : `lissage`, `seuilRapport`, `lissageLocal`, `ecartMax`, `espacementMin`, `marge`, `fractionValideMin`, `nbPoints`, `fenetre`, `facteurDft`, et les contrôles de confiance (§ Confiance). Ces noms n'ont pas changé avec la migration des algorithmes ; le champ de `PhaseCorrelationNs::Parameters` qui correspond à chacun est donné dans [PhaseCorrelation.md §5](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#5-paramètres). Un paramètre absent du JSON prend sa valeur par défaut. Les longueurs en px sont en pixels **du niveau analysé** : à un niveau réduit, réduire `fenetre`, par exemple à `max(16, 64 / 2ⁿ)`, sinon aucun point local n'est trouvé.
+**Paramètres** : `overlap` (0.2 ; seulement les paires horizontales si `verticalOverlap` > 0), `verticalOverlap` (0 = comme `overlap`), `overlapCalibration` (`bool`, `true` : § Recalage), `level` (0 = pleine résolution, n = 1/2ⁿ, de 0 à 3), et les paramètres de la corrélation de phase, sous le nom du champ de `PhaseCorrelationNs::Parameters` ([PhaseCorrelation.md §5](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#5-paramètres)) : `smoothingSigma`, `minimumPeakRatio`, `localSmoothingSigma`, `maximumLocalDeviation`, `minimumPointSpacing`, `railMargin`, `minimumValidFraction`, `maximumPointCount`, `patchSize`, `upsamplingFactor` (10 : grille au 0,1 px, affinée par une parabole), et les contrôles de confiance (§ Confiance). Ce sont les mêmes noms qu'`overlap-estimation`. Un paramètre absent du JSON prend sa valeur par défaut. Les longueurs en px sont en pixels **du niveau analysé** : à un niveau réduit, réduire `patchSize`, par exemple à `max(16, 64 / 2ⁿ)`, sinon aucun point local n'est trouvé.
+
+**Anciens noms** (avant l'issue #321) : `niveau`, `lissage`, `seuilRapport`, `lissageLocal`, `ecartMax`, `espacementMin`, `marge`, `fractionValideMin`, `nbPoints`, `fenetre`, `facteurDft`. Un script ou un projet enregistré qui les emploie s'ouvre encore : `PhaseCorrelationStepClass::importConfig` les renomme avant la lecture (correspondance dans [MIGRATION_REORGANISATION.md §16](../MIGRATION_REORGANISATION.md#16-corrélation-de-phase--coût-et-cas-limites-issue-321)). `facteurDft` = 100, l'ancien défaut écrit dans chaque projet, est relu comme le nouveau défaut (10). Le script réécrit porte les nouveaux noms ; le checkpoint du step, enregistré avec les anciens, est jugé périmé une fois et refait.
 
 ## Conventions
 
@@ -48,11 +50,13 @@ Chaque paire mesurée passe les contrôles actifs : NCC et auto-similarité par 
 |---|---|---|---|---|
 | `nccMin` | 0.3 | NCC médiane des points < seuil | fond sombre, bruit | `0` |
 | `dispersionMax` | 0 (désactivé) | écart médian points / translation > seuil (px du niveau analysé) | fond sombre sur une partie de la bande | `0` |
-| `autosimMax` | 0.6 | auto-similarité de la bande de A ≥ seuil | motif répété (mesure ambiguë) | `1` |
+| `autosimMax` | 0.6 | auto-similarité de la zone commune de A ≥ seuil | motif répété (mesure ambiguë) | `1` |
 
 Sans point local, deux cas :
 - la zone commune est **assez grande** pour un patch, mais aucun point n'a été jugé fiable : la paire est **rejetée** (bruit) ;
-- elle est **trop petite** pour un patch (moins de `2·fenetre + 2·⌈ecartMax⌉ + 2` px), ou `nbPoints = 0` : la paire est **gardée** avec l'état `non_verifie`.
+- elle est **trop petite** pour un patch (moins de `2·patchSize + 2·⌈maximumLocalDeviation⌉ + 2` px), ou `maximumPointCount = 0` : la paire est **gardée** avec l'état `non_verifie`.
+
+L'**auto-similarité** est mesurée sur la zone commune de A à la translation mesurée (B supposée de la taille de A), réduite de moitié comme le niveau suivant de la pyramide (4 fois moins de pixels) ; le passe-haut, la marge et le voisinage exclu (±10 px) sont réduits avec elle. Jusqu'à l'issue #321, elle l'était sur la bande de recouvrement nominal, en pleine résolution.
 
 ### Indicateurs exportés
 
@@ -69,8 +73,9 @@ Chaque paire, gardée ou rejetée, a une entrée `PairConfidence` dans `getOutpu
 | `etat` | `fiable`, `non_verifie` (gardées) ; `ambigu`, `rejete` (rejetées, raison dans `failures`) |
 | `ncc` | Score de la paire : NCC médiane des points (0 à 1). `null` sans point |
 | `dispersion` | Écart médian (px pleine résolution) entre `a − b` et la translation. `null` sans point |
-| `autosim` | Auto-similarité de la bande de A (0 à 1). `null` si la bande est trop vide ou trop étroite |
+| `autosim` | Auto-similarité de la zone commune de A (0 à 1). `null` si la zone est trop vide ou trop étroite |
 | `points` | Paires de points `a` (tuile A) ↔ `b` (tuile B), px pleine résolution, avec la NCC de chacune |
+| `ambiguityTestSkipped` | Présent (`true`) seulement si le second pic n'a pas pu être contrôlé : rayon du voisinage exclu trop petit, min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`) (marge du rail `railMargin`, px du niveau analysé), soit une marge sous 6 px par défaut, et toujours si `smoothingSigma` > 10, le rayon ne dépassant jamais 10 px ([PhaseCorrelation.md](../algorithms/stitching/phase_correlation/PhaseCorrelation.md#étape-1--la-translation-globale-en-deux-passes), « Contrôle de fiabilité »). La paire est gardée, mais rien ne dit qu'elle n'est pas fausse d'une période ; l'interface l'ajoute à l'état de la paire (« test du second pic non fait ») |
 
 Pour une paire que l'algorithme n'a pas pu mesurer, tous les indicateurs sont `null` et `points` est vide.
 

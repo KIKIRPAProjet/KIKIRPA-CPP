@@ -1,7 +1,7 @@
 // include/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_map.h
 #pragma once
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
 #include <string>
 
@@ -14,7 +14,7 @@
 // cv::cvtColor(image, image, cv::COLOR_BGR2RGB) avant d'appeler ces fonctions.
 namespace DynamicProgrammingDijkstraNs {
 
-    // Sortie de computeGradients() : équivalent du triplet Python (Gx, Gy, √(Gx² + Gy²)), tout en CV_64F.
+    // Sortie de computeGradients() : équivalent du triplet Python (Gx, Gy, √(Gx² + Gy²)), tout en CV_32F.
     struct Gradients {
         cv::Mat gradientX;
         cv::Mat gradientY;
@@ -55,7 +55,7 @@ namespace DynamicProgrammingDijkstraNs {
 
     // Sortie de computeCostMaps. Types identiques au Python :
     //   colorTerm    CV_32F   (e_color)
-    //   gradientTerm CV_64F   (e_gradient)
+    //   gradientTerm CV_32F   (e_gradient)
     //   treated      CV_32F   (seule carte utilisée par les solveurs)
     struct CostMaps {
         cv::Mat colorTerm;

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -97,7 +98,8 @@ namespace CheckpointNs {
                                     {"row", tile->getGridRow()}, {"column", tile->getGridColumn()}, {"tiff", tile->getTiff().u8string()},
                                     {"width", fullResolutionLevel.width}, {"height", fullResolutionLevel.height}, {"type", tile->getType()},
                                     {"left", neighbourId(tile->getLeft())}, {"right", neighbourId(tile->getRight())},
-                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())}});
+                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())},{"observedMaximum", tile->getObservedMaximum()},
+                                    {"effectiveBitDepth", tile->getEffectiveBitDepth()}});
             }
             writeJson(directory, key, tilesJson);
         }
@@ -116,6 +118,9 @@ namespace CheckpointNs {
                                                                     tiffPath, tileJson.at("width").get<int>(), tileJson.at("height").get<int>(),
                                                                     tileJson.at("type").get<int>()));
                 tiles.back()->setGridPosition(tileJson.at("row").get<int>(), tileJson.at("column").get<int>());
+                tiles.back()->setIntensityMetadata(
+                    tileJson.value("observedMaximum", -1.0),
+                    tileJson.value("effectiveBitDepth", 0));
                 tileById[tiles.back()->getId()] = tiles.back().get();
             }
             // Deuxième passe : identifiant JSON -> pointeur vers la tuile (-1 ou inconnu -> pas de voisine).
@@ -268,7 +273,10 @@ namespace CheckpointNs {
                 entry.estimate.translationBInA = {entryJson.at("translationX").get<double>(),
                                                   entryJson.at("translationY").get<double>()};
                 entry.estimate.overlapFraction = entryJson.at("overlapFraction").get<float>();
-                entry.estimate.peakRatio = entryJson.at("peakRatio").get<double>();
+                // Rapport infini (test du second pic non fait) : nlohmann::json l'écrit null
+                const Json& peakRatio = entryJson.at("peakRatio");
+                entry.estimate.peakRatio =
+                    peakRatio.is_null() ? std::numeric_limits<double>::infinity() : peakRatio.get<double>();
                 const auto& areaA = entryJson.at("commonAreaInA");
                 entry.commonAreaInA = {areaA.at(0).get<int>(), areaA.at(1).get<int>(),
                                        areaA.at(2).get<int>(), areaA.at(3).get<int>()};

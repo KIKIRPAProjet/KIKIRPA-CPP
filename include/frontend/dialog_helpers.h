@@ -18,6 +18,8 @@ void showReferenceComparisonDialog(QWidget *parent, const QString &referencePath
 void showComparisonDialog(QWidget *parent, PipelineRunnerClass *pipelineRunner);
 bool confirmRunRestart(QWidget *parent, int firstStep,
                        const std::vector<FrontendUtils::PipelineStepInfo> &steps);
+// Demande confirmation avant une modification de la grille, qui efface les résultats existants du pipeline.
+bool confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription);
 void showCreditsDialog(QWidget *parent);
 
 enum class PipelineErrorAction : std::uint8_t

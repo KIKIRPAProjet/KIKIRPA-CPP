@@ -36,8 +36,12 @@ namespace {
     constexpr int COLOR_MINIMUM = 50;
     constexpr int COLOR_LIMIT = 256;
     constexpr double DEPTH_SCALE = 257.0;
+    constexpr double TWELVE_BIT_SCALE = 4095.0 / 255.0;   // 16 bits plafonné à 4095 (capteur 12 bits)
     constexpr float POSITION_TOLERANCE = 3.f;
+    constexpr float REFINED_TRANSLATION_TOLERANCE = 0.5f;
     constexpr double MINIMUM_INLIER_RATIO = 0.8;
+    constexpr double MINIMUM_12BIT_MATCH_RATIO = 0.5;
+    constexpr float RELAXED_MIN_CONFIDENCE = 0.5f;
 
     class DirectoryClass {
         public:
@@ -63,9 +67,9 @@ namespace {
         return canvas;
     }
 
-    DataNs::TileList createTiles(const cv::Mat& canvas, int depth, const std::filesystem::path& directory) {
+    DataNs::TileList createTiles(const cv::Mat& canvas, int depth, double scale, const std::filesystem::path& directory) {
         cv::Mat source;
-        canvas.convertTo(source, depth, depth == CV_16U ? DEPTH_SCALE : 1.0);
+        canvas.convertTo(source, depth, scale);
         const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT));
         const cv::Mat imageB = source(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH, TILE_HEIGHT));
         const auto pathA = directory / "a.tif", pathB = directory / "b.tif";
@@ -77,33 +81,57 @@ namespace {
         return {tileA, tileB};
     }
 
-    bool hasExpectedGeometry(const DataNs::Matches& matches) {
+    bool hasExpectedGeometry(const DataNs::Matches& matches, float minConfidence) {
         if (matches.pointsInA.size() < 4) return false;
         std::size_t correct = 0;
         for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
+            if (matches.confidenceScores[index] < minConfidence) return false;
             const auto delta = matches.pointsInA[index] - matches.pointsInB[index];
             if (std::abs(delta.x - static_cast<float>(TILE_SHIFT)) <= POSITION_TOLERANCE &&
                 std::abs(delta.y) <= POSITION_TOLERANCE) ++correct;
         }
-        return std::abs(matches.translationX - static_cast<float>(TILE_SHIFT)) <= POSITION_TOLERANCE &&
-               std::abs(matches.translationY) <= POSITION_TOLERANCE &&
+        return std::abs(matches.translationX - static_cast<float>(TILE_SHIFT)) < REFINED_TRANSLATION_TOLERANCE &&
+               std::abs(matches.translationY) < REFINED_TRANSLATION_TOLERANCE &&
                static_cast<double>(correct) / static_cast<double>(matches.pointsInA.size()) >= MINIMUM_INLIER_RATIO;
+    }
+
+    std::size_t runCase(StepsNs::LightGlueStepClass& step, StepNs::DataStoreClass& data,
+                        const DataNs::TileList& tiles, float minConfidence) {
+        data.replace("tiles", tiles);
+        if (!step.execute() || !hasExpectedGeometry(step.getOutput().value.at(0).featureMatches, minConfidence)) {
+            std::cerr << "Model geometry test failed: " << step.getResult().dump() << '\n';
+            return 0;
+        }
+        return step.getOutput().value.at(0).featureMatches.pointsInA.size();
     }
 
     bool runModelTest(const std::string& modelPath) {
         const cv::Mat canvas = createCanvas();
         const DirectoryClass directory;
         StepNs::DataStoreClass data;
-        StepsNs::LightGlueStepClass step({modelPath, 4, static_cast<float>(TILE_WIDTH - TILE_SHIFT) / TILE_WIDTH});
+        const float nominalOverlap = static_cast<float>(TILE_WIDTH - TILE_SHIFT) / TILE_WIDTH;
+        StepsNs::LightGlueStepClass step({modelPath, 4, nominalOverlap});
         step.setDataStore(data);
-        for (int depth : {CV_8U, CV_16U}) {
-            data.replace("tiles", createTiles(canvas, depth, directory.path));
-            if (!step.execute() || !hasExpectedGeometry(step.getOutput().value.at(0).featureMatches)) {
-                std::cerr << "Model geometry test failed: " << step.getResult().dump() << '\n';
-                return false;
-            }
+
+        const std::size_t count8Bit = runCase(step, data, createTiles(canvas, CV_8U, 1.0, directory.path),
+                                              StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE);
+        const std::size_t count16Bit = runCase(step, data, createTiles(canvas, CV_16U, DEPTH_SCALE, directory.path),
+                                               StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE);
+        const std::size_t count12Bit = runCase(step, data, createTiles(canvas, CV_16U, TWELVE_BIT_SCALE, directory.path),
+                                               StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE);
+        if (count8Bit == 0 || count16Bit == 0 || count12Bit == 0) return false;
+        if (static_cast<double>(count12Bit) < MINIMUM_12BIT_MATCH_RATIO * static_cast<double>(count8Bit)) {
+            std::cerr << "12-bit match count too low: " << count12Bit << " vs 8-bit " << count8Bit << '\n';
+            return false;
         }
-        return true;
+
+        StepsNs::LightGlueInput relaxedInput{modelPath, 4, nominalOverlap};
+        relaxedInput.minConfidence = RELAXED_MIN_CONFIDENCE;
+        StepsNs::LightGlueStepClass relaxedStep(relaxedInput);
+        relaxedStep.setDataStore(data);
+        const std::size_t countRelaxed = runCase(relaxedStep, data, createTiles(canvas, CV_8U, 1.0, directory.path),
+                                                 RELAXED_MIN_CONFIDENCE);
+        return countRelaxed >= count8Bit;
     }
 
 }
