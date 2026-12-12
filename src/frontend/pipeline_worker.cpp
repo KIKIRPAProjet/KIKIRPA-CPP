@@ -240,6 +240,30 @@ namespace {
         return QString::fromStdString(result.at("error").get<std::string>());
     }
 
+    // Avertissements d'un step réussi, une ligne par tuile concernée. Seuls les objets { file, reason } sont lus (import).
+    QStringList extractStepWarnings(const StepNs::StepClass& step) {
+        QStringList messages;
+        const auto result = step.getResult();
+        if (!result.is_object() || !result.contains("warnings") || !result.at("warnings").is_array()) {
+            return messages;
+        }
+        for (const auto& warning : result.at("warnings")) {
+            if (!warning.is_object() || !warning.contains("file") || !warning.contains("reason")) {
+                continue;
+            }
+            QString message = QObject::tr("Avertissement %1 : %2")
+                .arg(QString::fromStdString(warning.value("file", std::string())),
+                     QString::fromStdString(warning.value("reason", std::string())));
+            if (warning.contains("found") && warning.contains("expected")) {
+                message += QObject::tr(" (trouvé : %1, attendu : %2)")
+                    .arg(QString::fromStdString(warning.value("found", std::string())),
+                         QString::fromStdString(warning.value("expected", std::string())));
+            }
+            messages.append(message);
+        }
+        return messages;
+    }
+
     // Traduit une cause technique backend en explication compréhensible sans exposer le JSON ni la trace brute.
     QString translateFailureReason(const QString& stepTechnicalName, const QString& rawError) {
         if (rawError.contains(QLatin1String("cannot restore checkpoint"), Qt::CaseInsensitive) ||
@@ -314,6 +338,8 @@ bool PipelineWorkerClass::initializePipeline(const QString& scriptJsonText, cons
         {
             QMutexLocker locker(&pipelineMutex);
             pipeline = std::move(builtPipeline);
+            if (pauseRequested.load() || cancelRequested.load())
+                pipeline->requestPause();
         }
     } catch (const std::exception& exception) {
         emit pipelineFailed(0, QString(), tr("La configuration du pipeline est invalide ou incomplète."));
@@ -403,6 +429,12 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
 
     emit progressChanged((stepIndex * 100) / qMax(1, stepCount));
     if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
+        const auto& steps = pipeline->getSteps();
+        if (stepIndex >= 1 && static_cast<std::size_t>(stepIndex) <= steps.size()) {
+            for (const QString& warning : extractStepWarnings(*steps[static_cast<std::size_t>(stepIndex - 1)])) {
+                emit logMessageReceived(warning, QStringLiteral("warning"));
+            }
+        }
         const auto& dataStore = pipeline->getDataStore();
         const bool hasPreviewSource = dataStore.has("territories") || dataStore.has("mosaic");
         const QImage preview = hasPreviewSource ? generatePreviewImage() : QImage();
@@ -431,7 +463,7 @@ void PipelineWorkerClass::emitPipelineFailure(const std::string& executionError)
     }
 
     const auto& steps = pipeline->getSteps();
-    const std::size_t failedIndex = pipeline->getRunState().completedSteps.size();
+    const std::size_t failedIndex = pipeline->getFailedStepIndex();
     if (failedIndex >= steps.size()) {
         emit pipelineFailed(0, QString(), translateFailureReason(QString(), lastErrorLog));
         return;
@@ -455,11 +487,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
     // Si une pause a été demandée, le pipeline s'arrête proprement avec le statut Paused.
     if (pipeline->getRunState().status == PipelineNs::RunStatus::Paused) {
-        const auto& completed = pipeline->getRunState().completedSteps;
+        const auto& runState = pipeline->getRunState();
+        const auto& completed = runState.completedSteps;
         const int count = static_cast<int>(completed.size());
         const QString name = count > 0 ? QString::fromStdString(completed.back()) : QString();
         emit resultsReady(collectResults(QSize()));   // les paires déjà mesurées restent consultables pendant la pause
-        emit pipelinePaused(count, name);
+        emit pipelinePaused(count, name, !runState.startFromStep.empty());
         return;
     }
 
@@ -467,6 +500,12 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
         const QImage preview = generatePreviewImage();
         QRectF layerBounds;
         const QVector<ImageLayer> layers = collectImageLayers(layerBounds);
+        if (cancelRequested.load()) {
+            emit pipelineCancelled();
+            return;
+        }
+
+        const PipelineResults results = collectResults(preview.size());
         if (cancelRequested.load()) {
             emit pipelineCancelled();
             return;
@@ -483,7 +522,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             }
         }
         emit progressChanged(100);
-        emit resultsReady(collectResults(preview.size()));
+        emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
         return;
@@ -500,9 +539,6 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
     lastErrorLog.clear();
-
-    pauseRequested.store(false);
-    cancelRequested.store(false);
 
     if (!initializePipeline(scriptJsonText, startFromStep, skipCompletedSteps, isResume)) return;
 
@@ -523,15 +559,13 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     bool success = false;
     std::string executionError;
     try {
+        std::size_t restorableStepCount = std::numeric_limits<std::size_t>::max();
         if (isResume) {
             // Vérification seule : l'aperçu et les calques ont été publiés au chargement, run() les republiera.
-            const std::size_t restoredCount = pipeline->restoreCompletedCheckpoints(logger);
-            auto state = pipeline->getRunState();
             // Un fichier supprimé après le dernier run doit faire recalculer son step, pas bloquer la reprise.
-            state.completedSteps.resize(restoredCount);
-            pipeline->setRunState(state);
+            restorableStepCount = pipeline->restoreCompletedCheckpoints(logger);
         }
-        success = pipeline->run(logger, stepProgress);
+        success = pipeline->run(logger, stepProgress, restorableStepCount);
     } catch (const std::exception& exception) {
         executionError = exception.what();
     }

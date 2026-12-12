@@ -4,7 +4,8 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <optional>
 #include <string>
@@ -22,7 +23,7 @@ namespace PhaseCorrelationNs {
             static DataNs::Matches buildMatches(const OrientedPair& pair, const Measurement& measurement, cv::Point originInA,
                                                 std::vector<Correspondence> points, int maximumPointCount);
 
-            // Échec de PreparationClass::orientPair : tuile vide, tailles différentes ou recouvrement hors de ]0, 1].
+            // Échec de PreparationClass::orientPair : tuile vide ou recouvrement hors de ]0, 1].
             static std::string describePairFailure(const cv::Mat& imageA, const cv::Mat& imageB,
                                                    const DataNs::PairContext& context);
 
@@ -44,6 +45,9 @@ namespace PhaseCorrelationNs {
             // Échec de PreparationClass::extractCommonArea : pas de zone commune exploitable à la translation de la
             // première passe (coin de B dans A, repère des tuiles d'origine).
             static std::string describeCommonAreaFailure(cv::Point2d translation, const Parameters& parameters);
+
+            // Deuxième passe refusée sur le rapport pic / second pic (Measurement::peakRatio < minimumPeakRatio).
+            static std::string describeAmbiguousRefinement(double peakRatio, const Parameters& parameters);
 
             // Échec de AlgorithmClass::refineGlobalTranslation : le pic de la deuxième passe touche le bord de sa marge.
             static std::string describeRefinementFailure(cv::Point2d translation, const Strips& commonArea);

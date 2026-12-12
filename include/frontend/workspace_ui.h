@@ -8,9 +8,9 @@
 #include <QVector>
 
 class QComboBox;
+class QEvent;
 class QLabel;
 class QProgressBar;
-class QPushButton;
 class QStackedWidget;
 class QTabWidget;
 class QWidget;
@@ -59,16 +59,20 @@ public:
     QLabel *currentStepLabel() const;
     QProgressBar *progressBar() const;
 
-    QPushButton *cancelRunButton() const { return m_cancelRunButton; }
-    void setCancelRunButton(QPushButton *button) { m_cancelRunButton = button; }
     // Transmet un message horodaté et son niveau de gravité ("info", "success", "warning", "error") au journal.
     void appendLog(const QString &message, const QString &level = QStringLiteral("info"));
     void setActiveStep(int stepNumber);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     void updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState);
     void createWorkspace();
-
+    // Plafond du panneau droit : dépend de la largeur disponible, donc recalculé à chaque redimensionnement.
+    void updateRightPanelMaxWidth();
+    // Plancher et plafond : le plancher relit le contenu des onglets, à n'appeler que lorsqu'il a changé.
+    void refreshRightPanelWidthBounds();
 
     MainWindow *m_mainWindow = nullptr;
     ProjectGrid *m_projectGrid = nullptr;
@@ -82,5 +86,4 @@ private:
     LeftToolbar *m_leftToolbar = nullptr;
     RightPanel *m_rightPanel = nullptr;
     TopToolbars *m_topToolbars = nullptr;
-    QPushButton *m_cancelRunButton = nullptr;
 };

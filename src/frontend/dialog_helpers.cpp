@@ -33,6 +33,8 @@ QString translate(const char *text)
 
 constexpr int ERROR_ICON_SIZE_PX = 32;
 constexpr int ERROR_DIALOG_MIN_WIDTH_PX = 460;
+constexpr int INVALIDATION_DIALOG_MIN_WIDTH_PX = 540;
+constexpr int DIALOG_BUTTON_SPACING_PX = 8;
 
 QString formatPipelineErrorHeading(int stepNumber, const QString &stepDisplayName)
 {
@@ -381,7 +383,82 @@ bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep,
     return confirmation.exec() == QDialog::Accepted;
 }
 
+bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(translate("Annulation des résultats du pipeline"));
+    dialog.setMinimumWidth(INVALIDATION_DIALOG_MIN_WIDTH_PX);
 
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18, 18, 18, 16);
+    layout->setSpacing(16);
+
+    auto *bodyRow = new QHBoxLayout;
+    bodyRow->setSpacing(14);
+
+    auto *iconLabel = new QLabel(&dialog);
+    iconLabel->setPixmap(dialog.style()->standardIcon(QStyle::SP_MessageBoxWarning)
+                             .pixmap(ERROR_ICON_SIZE_PX, ERROR_ICON_SIZE_PX));
+    iconLabel->setAlignment(Qt::AlignTop);
+    bodyRow->addWidget(iconLabel);
+
+    auto *textColumn = new QVBoxLayout;
+    textColumn->setSpacing(10);
+
+    const QString headlineText = actionDescription.isEmpty()
+        ? translate("Êtes-vous sûr de vouloir appliquer cette modification ?")
+        : translate("Êtes-vous sûr de vouloir effectuer l'action suivante : « %1 » ?")
+              .arg(actionDescription);
+    auto *headline = new QLabel(headlineText, &dialog);
+    QFont headlineFont = headline->font();
+    headlineFont.setBold(true);
+    headline->setFont(headlineFont);
+    headline->setWordWrap(true);
+
+    auto *details = new QLabel(
+        translate("Attention : cette modification annulera la validation de la grille ainsi que "
+                  "tous les résultats du pipeline (alignement, lignes de couture et mosaïque finale).\n\n"
+                  "La navigation vers les étapes suivantes sera verrouillée jusqu'à ce que vous "
+                  "relanciez le pipeline."),
+        &dialog);
+    details->setWordWrap(true);
+
+    textColumn->addWidget(headline);
+    textColumn->addWidget(details);
+    bodyRow->addLayout(textColumn, 1);
+    layout->addLayout(bodyRow);
+
+    // Boutons groupés à droite sans espace superflu : « Annuler » à gauche de « Appliquer et invalider ».
+    auto *buttonsRow = new QHBoxLayout;
+    buttonsRow->setSpacing(DIALOG_BUTTON_SPACING_PX);
+    buttonsRow->addStretch(1);
+
+    auto *cancelButton = new QPushButton(translate("Annuler"), &dialog);
+    // Annuler par défaut évite une perte de résultats sur un appui involontaire sur Entrée.
+    cancelButton->setDefault(true);
+    cancelButton->setCursor(Qt::PointingHandCursor);
+    cancelButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background:transparent; border:1px solid #484848; color:#9e9e9e;"
+        " padding:5px 14px; border-radius:4px; }"
+        "QPushButton:hover { background:#333333; color:#d5d5d5; border-color:#5a5a5a; }"));
+
+    auto *confirmButton = new QPushButton(translate("Appliquer et invalider"), &dialog);
+    confirmButton->setCursor(Qt::PointingHandCursor);
+    confirmButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#a83838; border:1px solid #c94c4c; color:#ffffff;"
+        " padding:5px 14px; border-radius:4px; }"
+        "QPushButton:hover { background:#bf4242; }"
+        "QPushButton:pressed { background:#8f2e2e; }"));
+
+    buttonsRow->addWidget(cancelButton);
+    buttonsRow->addWidget(confirmButton);
+    layout->addLayout(buttonsRow);
+
+    QObject::connect(cancelButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(confirmButton, &QPushButton::clicked, &dialog, &QDialog::accept);
+
+    return dialog.exec() == QDialog::Accepted;
+}
 
 void DialogHelpers::showCreditsDialog(QWidget *parent)
 {

@@ -8,13 +8,15 @@
 #include "core/data/tile.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
-#include "steps/phase_correlation_step.h"
+#include "algorithms/brightness_equalization/preparation.h"
+#include "core/io/tile_pixel_reader.h"
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <map>
@@ -38,6 +40,7 @@ namespace StepsNs {
         // Niveau de pyramide lu pour l'estimation : 1/8 de la résolution. Le modèle n'a que (tuiles + 1) inconnues,
         // une image réduite suffit, et une seule image pleine résolution est en mémoire à la fois.
         constexpr int ANALYSIS_LEVEL = 3;
+        constexpr int DEFAULT_EFFECTIVE_BIT_DEPTH = 16;
 
         // Valeurs possibles du paramètre "method".
         constexpr const char* GAIN_METHOD = "gain";
@@ -50,32 +53,75 @@ namespace StepsNs {
             return std::nullopt;
         }
 
-        // Lit puis réduit chaque tuile, dans l'ordre de la liste. Une tuile illisible est une erreur de données :
-        // la cause est écrite dans errorMessage (qui reste vide si tout s'est bien passé).
-        std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles, const BrightnessEqualizerClass& equalizer, std::string& errorMessage) {
+        ReducedTile reduceFromSource(const DataNs::TileClass& tile,
+                                     const BrightnessEqualizationNs::Parameters& parameters) {
+            const cv::Mat pixels = IONs::readTileLevel(tile.getSource(), {}, 0);
+            if (pixels.empty())
+                throw std::runtime_error("cannot read source image");
+            return BrightnessEqualizationNs::PreparationClass::reduceTile(pixels, parameters);
+        }
+
+        ReducedTile reduceFromCache(const DataNs::TileClass& tile,
+                                    const BrightnessEqualizationNs::Parameters& parameters) {
+            const DataNs::Level& fullResolution = tile.getLevel(0);
+            const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
+            const BrightnessEqualizationNs::RegionReader readRegion = [&reader](const cv::Rect& region) -> cv::Mat {
+                cv::Mat pixels;
+                std::string readError;
+                if (!reader.readRegion(0, region, pixels, readError))
+                    throw std::runtime_error(readError);
+                return pixels;
+            };
+            return BrightnessEqualizationNs::PreparationClass::reduceTile(
+                cv::Size(fullResolution.width, fullResolution.height), readRegion, parameters);
+        }
+
+        ReducedTile reduceTile(const DataNs::TileClass& tile,
+                               BrightnessEqualizationNs::Parameters parameters) {
+            const int importedDepth = tile.getEffectiveBitDepth();
+            parameters.effectiveBitDepth = importedDepth == 0 ? DEFAULT_EFFECTIVE_BIT_DEPTH : importedDepth;
+            if (!tile.getTiff().empty()) {
+                try {
+                    return reduceFromCache(tile, parameters);
+                } catch (const std::runtime_error&) {
+                    // Repartir de la source pour toute la tuile : la réduction partielle du cache est abandonnée.
+                    return reduceFromSource(tile, parameters);
+                }
+            }
+            return reduceFromSource(tile, parameters);
+        }
+
+        std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles,
+                                            const BrightnessEqualizationNs::Parameters& parameters,
+                                            std::string& errorMessage) {
             std::vector<ReducedTile> reducedTiles;
             reducedTiles.reserve(tiles.size());
             for (const auto& tile : tiles) {
-                const cv::Mat pixels = PhaseCorrelationStepClass::readPixels(*tile, ANALYSIS_LEVEL);
-                if (pixels.empty()) {
-                    errorMessage = "cannot read " + IONs::pathToUtf8(tile->getSource());
+                try {
+                    reducedTiles.push_back(reduceTile(*tile, parameters));
+                } catch (const std::exception& exception) {
+                    errorMessage =
+                        "cannot prepare " + IONs::pathToUtf8(tile->getSource()) +
+                        ": " + exception.what();
                     return {};
                 }
-                // L'algorithme a besoin de la taille pleine résolution pour ramener les translations à l'échelle réduite.
-                const DataNs::Level& fullResolution = tile->getLevel(0);
-                reducedTiles.push_back(equalizer.reduceTile(pixels, cv::Size(fullResolution.width, fullResolution.height)));
             }
             return reducedTiles;
         }
 
         // Convertit les appariements en paires de tuiles voisines : les identifiants de tuiles deviennent des indices
-        // dans la liste des tuiles. La translation est déjà en pleine résolution, dans le repère de A.
+        // dans la liste des tuiles. La translation est calculée depuis les positions globales ajustées.
         // Un identifiant inconnu est une erreur de données : la cause est écrite dans errorMessage.
-        std::vector<NeighbourPair> buildNeighbourPairs(const DataNs::TileList& tiles, const std::vector<DataNs::PairMatches>& pairMatches,
-            std::string& errorMessage) {
+        std::vector<NeighbourPair> buildNeighbourPairs(const DataNs::TileList& tiles,
+                                                        const std::vector<DataNs::PairMatches>& pairMatches,
+                                                        const std::vector<DataNs::TilePositionData>& positions,
+                                                        std::string& errorMessage) {
             std::map<int, int> tileIndexById;
             for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
                 tileIndexById[tiles[tileIndex]->getId()] = static_cast<int>(tileIndex);
+            std::map<int, cv::Point2d> positionByTileId;
+            for (const DataNs::TilePositionData& position : positions)
+                positionByTileId[position.tileId] = position.position;
 
             std::vector<NeighbourPair> neighbourPairs;
             for (const DataNs::PairMatches& pair : pairMatches) {
@@ -86,18 +132,45 @@ namespace StepsNs {
                     errorMessage = "matches refer to unknown tile id " + std::to_string(unknownId);
                     return {};
                 }
-                const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
+                const auto positionA = positionByTileId.find(pair.tileIdA);
+                const auto positionB = positionByTileId.find(pair.tileIdB);
+                if (positionA == positionByTileId.end() || positionB == positionByTileId.end()) {
+                    errorMessage = "positions are missing for matched tiles " + std::to_string(pair.tileIdA) + " and " +
+                                   std::to_string(pair.tileIdB);
+                    return {};
+                }
+                const cv::Point2d translation = positionB->second - positionA->second;
                 neighbourPairs.push_back({ tileA->second, tileB->second, translation });
             }
             return neighbourPairs;
         }
 
-        // Garde, du résultat de l'algorithme, les gains de la méthode choisie.
-        DataNs::IntensityCorrection toCorrection(const EqualizationResult& estimation, CorrectionMethod method) {
+        double usefulFractionOfStorage(const DataNs::TileClass& tile) {
+            if (tile.getEffectiveBitDepth() == 0) return 1.0;
+            return DataNs::effectiveMaximumOf(tile) / DataNs::storageMaximumOf(tile.getType());
+        }
+
+        // L'estimation divise chaque tuile par son maximum utile, mais les consommateurs divisent
+        // les pixels bruts par le gain. Ramener tous les gains à l'échelle utile la plus large
+        // préserve la luminosité de sortie lorsque toutes les tuiles ont la même échelle.
+        void convertGainsToStorageScale(DataNs::IntensityCorrection& correction, const DataNs::TileList& tiles) {
+            double referenceFraction = 0.0;
+            for (const auto& tile : tiles)
+                referenceFraction = std::max(referenceFraction, usefulFractionOfStorage(*tile));
+            for (std::size_t index = 0; index < tiles.size(); ++index)
+                correction.tileGains[index] *= usefulFractionOfStorage(*tiles[index]) / referenceFraction;
+            for (const int index : correction.isolatedTileIndices)
+                correction.tileGains[static_cast<std::size_t>(index)] = 1.0;
+        }
+
+        DataNs::IntensityCorrection toCorrection(const EqualizationResult& estimation, CorrectionMethod method,
+                                                  const DataNs::TileList& tiles) {
             DataNs::IntensityCorrection correction;
             correction.tileGains = method == CorrectionMethod::GlobalGain ? estimation.gainsA : estimation.gainsB;
             correction.fieldStrength = estimation.getFieldStrength(method);
             correction.isolatedTileIndices = estimation.isolatedTiles;
+            correction.disconnectedComponents = estimation.disconnectedComponents;
+            convertGainsToStorageScale(correction, tiles);
             return correction;
         }
 
@@ -105,13 +178,14 @@ namespace StepsNs {
         std::string checkInputs(const std::string& methodName, StepNs::DataStoreClass* dataStore) {
             if (!parseMethod(methodName))
                 return "method must be '" + std::string(GAIN_METHOD) + "' or '" + GAIN_AND_FIELD_METHOD + "', got '" + methodName + "'";
-            if (dataStore == nullptr || !dataStore->has("tiles") || !dataStore->has("matches"))
-                return "no tiles or matches: run the import and phase-correlation steps first";
+            if (dataStore == nullptr || !dataStore->has("tiles") || !dataStore->has("matches") || !dataStore->has("positions"))
+                return "no tiles, matches or positions: run the import, matching and absolute-pos steps first";
             return {};
         }
 
         // Étapes : 1. créer l'algorithme ; 2. lire et réduire les tuiles ; 3. convertir les appariements en paires ;
         // 4. estimer. Vide, avec la cause dans errorMessage, au premier échec.
+        // NOLINTNEXTLINE(readability-function-size) -- the step keeps its ordered pipeline stages together.
         std::optional<DataNs::IntensityCorrection> estimateCorrection(IntensityCorrectionInput input, StepNs::DataStoreClass& dataStore,
             std::string& errorMessage) {
             const std::optional<CorrectionMethod> method = parseMethod(input.method);
@@ -119,7 +193,8 @@ namespace StepsNs {
                 errorMessage = "unknown method '" + input.method + "'";
                 return std::nullopt;
             }
-            // reduction suit le niveau de pyramide lu : la même valeur ne doit pas être écrite à deux endroits.
+            // L'estimation reste à l'échelle 1/8 ; la source est lue par bandes
+// au niveau 0 pour détecter les saturations avant réduction.
             input.parameters.reductionFactor = 1 << ANALYSIS_LEVEL;
             // L'algorithme valide ses réglages à la construction (std::invalid_argument si l'un est incohérent).
             std::optional<BrightnessEqualizerClass> equalizer;
@@ -131,10 +206,12 @@ namespace StepsNs {
                 return std::nullopt;
             }
             const auto& tiles = dataStore.get<DataNs::TileList>("tiles");
-            const std::vector<ReducedTile> reducedTiles = reduceTiles(tiles, *equalizer, errorMessage);
+            const std::vector<ReducedTile> reducedTiles =
+                reduceTiles(tiles, input.parameters, errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
             const std::vector<NeighbourPair> neighbourPairs =
-                buildNeighbourPairs(tiles, dataStore.get<std::vector<DataNs::PairMatches>>("matches"), errorMessage);
+                buildNeighbourPairs(tiles, dataStore.get<std::vector<DataNs::PairMatches>>("matches"),
+                                    dataStore.get<std::vector<DataNs::TilePositionData>>("positions"), errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
 
             const std::optional<EqualizationResult> estimation = equalizer->estimate(reducedTiles, neighbourPairs);
@@ -142,7 +219,7 @@ namespace StepsNs {
                 errorMessage = equalizer->getFailureReason();
                 return std::nullopt;
             }
-            return toCorrection(*estimation, *method);
+            return toCorrection(*estimation, *method, tiles);
         }
 
     }
@@ -162,7 +239,7 @@ namespace StepsNs {
                          {"int", "iterationCount", algorithmParameters.iterationCount},
                          {"float", "huberThreshold", algorithmParameters.huberThreshold},
                          {"float", "gaugeWeight", algorithmParameters.gaugeWeight} };
-        stepConfig.inputs = { {"Tiles", "tiles"}, {"PairMatches", "matches"} };
+        stepConfig.inputs = { {"Tiles", "tiles"}, {"PairMatches", "matches"}, {"Positions", "positions"} };
         stepConfig.outputs = { {"IntensityCorrection", "intensityCorrection"} };
         configJson = stepConfig;
     }
@@ -216,6 +293,7 @@ namespace StepsNs {
         result["tileCount"] = dataStore->get<DataNs::TileList>("tiles").size();
         result["pairCount"] = dataStore->get<std::vector<DataNs::PairMatches>>("matches").size();
         result["isolatedTiles"] = output.correction.isolatedTileIndices;
+        result["disconnectedComponents"] = output.correction.disconnectedComponents;
         dataStore->replace("intensityCorrection", output.correction);   // pour l'assemblage final
         return true;
     }

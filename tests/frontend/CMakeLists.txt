@@ -26,9 +26,10 @@ gtest_discover_tests(test_frontend_pipeline_worker PROPERTIES LABELS "integratio
 
 add_executable(test_frontend_preview_benchmark test_preview_benchmark.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_preview_benchmark)
-target_link_libraries(test_frontend_preview_benchmark PRIVATE kikirpa_frontend GTest::gtest_main)
+# GTest::gtest et non gtest_main : le fichier définit son propre main(), qui crée la QApplication offscreen
+# avant les tests et la détruit avant les objets statiques de la plateforme Qt.
+target_link_libraries(test_frontend_preview_benchmark PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_preview_benchmark PRIVATE cxx_std_17)
-# Les tests du canevas créent eux-mêmes une QApplication offscreen (ensureQApplication).
 gtest_discover_tests(test_frontend_preview_benchmark PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(test_frontend_pipeline_results test_pipeline_results.cpp)
@@ -39,7 +40,9 @@ gtest_discover_tests(test_frontend_pipeline_results PROPERTIES LABELS "unit" ENV
 
 add_executable(test_frontend_utils test_frontend_utils.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_utils)
-target_link_libraries(test_frontend_utils PRIVATE kikirpa_frontend GTest::gtest_main)
+# GTest::gtest et non gtest_main : le fichier définit son propre main(), qui crée la QApplication offscreen
+# dont les tests des widgets utilitaires ont besoin.
+target_link_libraries(test_frontend_utils PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_utils PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_utils PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
@@ -73,3 +76,36 @@ kikirpa_copy_onnxruntime_dlls(test_frontend_undo_redo)
 target_link_libraries(test_frontend_undo_redo PRIVATE kikirpa_frontend GTest::gtest)
 target_compile_features(test_frontend_undo_redo PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_undo_redo PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_frontend_homepage test_homepage.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_homepage)
+target_link_libraries(test_frontend_homepage PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_homepage PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_homepage PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_frontend_project_deletion test_project_deletion.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_project_deletion)
+# GTest::gtest et non gtest_main : le main du fichier crée la QApplication offscreen (MainWindow, boîtes modales).
+target_link_libraries(test_frontend_project_deletion PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_project_deletion PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_project_deletion PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_frontend_right_panel test_right_panel.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_right_panel)
+target_link_libraries(test_frontend_right_panel PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_right_panel PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_right_panel PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+# Même stockage temporaire pour tous les tests frontend, y compris ceux qui utilisent le main de GoogleTest.
+# Une bibliothèque objet garantit l'enregistrement de l'environnement sans le recompiler pour chaque binaire.
+# La boucle ci-dessous ne voit que les cibles déjà déclarées : tout nouvel exécutable de test va au-dessus.
+add_library(kikirpa_frontend_test_settings OBJECT test_settings.cpp)
+target_link_libraries(kikirpa_frontend_test_settings PRIVATE Qt6::Core GTest::gtest)
+target_compile_features(kikirpa_frontend_test_settings PRIVATE cxx_std_17)
+get_property(frontend_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(frontend_test_target IN LISTS frontend_test_targets)
+    get_target_property(frontend_test_target_type ${frontend_test_target} TYPE)
+    if(frontend_test_target_type STREQUAL "EXECUTABLE")
+        target_sources(${frontend_test_target} PRIVATE $<TARGET_OBJECTS:kikirpa_frontend_test_settings>)
+    endif()
+endforeach()
