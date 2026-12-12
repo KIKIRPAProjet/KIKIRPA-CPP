@@ -101,7 +101,7 @@ private:
     void showReferenceComparison(const QString &referencePath, const QString &tilePath,
                                  const QImage &referenceImage, const QImage &tileImage);
     void setMode(int mode);
-    void refreshProjectInfo();
+    void refreshProjectInfo(bool reloadReference = false);
     void refreshResultNavigation();
     void invalidatePipelineResults();
     void markPipelineResultsStale();
@@ -119,6 +119,8 @@ private:
         QVector<ResultTile> resultTiles;
         ArtworkCanvas::MosaicCropState cropState;
         QImage originalMosaicPreview;
+        QImage excludedMaskOverlay;
+        bool excludedMaskVisible = false;
         QString mosaicFilePath;
         bool pipelineResultsStale = false;
         bool exportVisible = false;

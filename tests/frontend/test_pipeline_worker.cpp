@@ -10,6 +10,7 @@
 #include "image_layer_loader.h"
 #include "left_toolbar.h"
 #include "mainwindow.h"
+#include "masks_tab.h"
 #include "menubar_manager.h"
 #include "pipeline_results.h"
 #include "pipeline_worker.h"
@@ -2587,9 +2588,27 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_EQ(results.tiles.size(), 2);
     ASSERT_EQ(layers.size(), 2);
     ASSERT_FALSE(results.seams.isEmpty());
+    ASSERT_FALSE(results.excludedMaskOverlay.isNull());
+    ASSERT_EQ(results.excludedMaskOverlay.size(), results.seams.frame);
     constexpr double pyramidScale = 8.0;
     EXPECT_NEAR((layers[1].worldRect.left() - layers[0].worldRect.left()) * pyramidScale, TILE_SHIFT, 2.0);
     EXPECT_NEAR((layers[1].worldRect.top() - layers[0].worldRect.top()) * pyramidScale, 0.0, 2.0);
+
+    const auto firstPyramid = IONs::pyramidCachePath(IONs::pyramidCacheDirectory(cacheFor(tilesDirectory)), firstPath);
+    ASSERT_TRUE(fs::exists(firstPyramid));
+    auto correctionTile = std::make_shared<DataNs::TileClass>(0, firstPath, firstPyramid,
+                                                              TILE_WIDTH, TILE_HEIGHT, CV_16UC1);
+    const DataNs::TileList correctionTiles{correctionTile};
+    const std::vector<DataNs::TilePositionData> correctionPositions{{0, cv::Point2d(0.0, 0.0), 0.0}};
+    DataNs::IntensityCorrection correction;
+    correction.tileGains = {2.0};
+    const QVector<ImageLayer> correctedPreview = buildImageLayers(
+        correctionTiles, correctionPositions, 3, nullptr, {}, &correction);
+    ASSERT_EQ(correctedPreview.size(), 1);
+    ASSERT_FALSE(correctedPreview.front().correctedImage.isNull());
+    EXPECT_NE(correctedPreview.front().image.pixelColor(correctedPreview.front().image.rect().center()),
+              correctedPreview.front().correctedImage.pixelColor(
+                  correctedPreview.front().correctedImage.rect().center()));
 
     auto *assembly = window.findChild<QPushButton *>(QStringLiteral("mode4"));   // Image finale
     auto *fused = window.findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
@@ -2597,22 +2616,79 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
     auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
     auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
+    auto *referenceLayer = window.findChild<QCheckBox *>(QStringLiteral("referenceLayerCheck"));
+    auto *tileOutlines = window.findChild<QCheckBox *>(QStringLiteral("tileOutlinesCheck"));
+    auto *excludedMask = window.findChild<QCheckBox *>(QStringLiteral("excludedMaskCheck"));
+    auto *controlPoints = window.findChild<QCheckBox *>(QStringLiteral("controlPointsCheck"));
+    auto *alignmentErrors = window.findChild<QCheckBox *>(QStringLiteral("alignmentErrorCheck"));
+    auto *seamLines = window.findChild<QCheckBox *>(QStringLiteral("seamLinesCheck"));
+    auto *provenance = window.findChild<QCheckBox *>(QStringLiteral("tileProvenanceCheck"));
+    auto *brightnessCorrection = window.findChild<QCheckBox *>(QStringLiteral("brightnessCorrectionCheck"));
+    auto *masks = window.findChild<MasksTab *>();
     ASSERT_NE(assembly, nullptr);
     ASSERT_NE(fused, nullptr);
     ASSERT_NE(global, nullptr);
     ASSERT_NE(individual, nullptr);
     ASSERT_NE(selector, nullptr);
     ASSERT_NE(visible, nullptr);
+    ASSERT_NE(referenceLayer, nullptr);
+    ASSERT_NE(tileOutlines, nullptr);
+    ASSERT_NE(excludedMask, nullptr);
+    ASSERT_NE(controlPoints, nullptr);
+    ASSERT_NE(alignmentErrors, nullptr);
+    ASSERT_NE(seamLines, nullptr);
+    ASSERT_NE(provenance, nullptr);
+    ASSERT_NE(brightnessCorrection, nullptr);
+    ASSERT_NE(masks, nullptr);
+    for (QCheckBox *check : {referenceLayer, tileOutlines, excludedMask, controlPoints,
+                            alignmentErrors, seamLines, provenance, brightnessCorrection})
+        EXPECT_TRUE(check->testAttribute(Qt::WA_LayoutUsesWidgetRect));
 
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
     ASSERT_TRUE(fused->isChecked());
-    fused->click();   // passe aux calques superposés pour tester leurs contrôles d'opacité/visibilité
     canvas->setFixedSize(768, 400);
     canvas->fitToWindow();
     window.show();
     QApplication::processEvents();
 
+    EXPECT_FALSE(controlPoints->isVisible());
+    EXPECT_FALSE(alignmentErrors->isVisible());
+
+    const QImage mosaicWithoutTileOutlines = canvas->grab().toImage();
+    ASSERT_TRUE(tileOutlines->isEnabled());
+    tileOutlines->setChecked(true);
+    EXPECT_NE(canvas->grab().toImage(), mosaicWithoutTileOutlines);
+    tileOutlines->setChecked(false);
+
+    QImage reference(32, 32, QImage::Format_RGB32);
+    reference.fill(QColor(220, 20, 20));
+    const fs::path referencePath = rootDirectory / "reference.png";
+    ASSERT_TRUE(reference.save(QString::fromStdString(IONs::pathToUtf8(referencePath))));
+    grid->importReferenceImage(QString::fromStdString(IONs::pathToUtf8(referencePath)));
+    ASSERT_TRUE(referenceLayer->isEnabled());
+    const QImage mosaicWithoutReference = canvas->grab().toImage();
+    referenceLayer->setChecked(true);
+    EXPECT_NE(canvas->grab().toImage(), mosaicWithoutReference);
+    const QImage redReference = canvas->grab().toImage();
+    reference.fill(Qt::blue);
+    ASSERT_TRUE(reference.save(QString::fromStdString(IONs::pathToUtf8(referencePath))));
+    grid->importReferenceImage(QString::fromStdString(IONs::pathToUtf8(referencePath)));
+    EXPECT_NE(canvas->grab().toImage(), redReference);
+    referenceLayer->setChecked(false);
+
+    QImage maskOverlay(canvas->mosaicPreview().size(), QImage::Format_ARGB32);
+    maskOverlay.fill(Qt::transparent);
+    maskOverlay.setPixelColor(maskOverlay.rect().center(), QColor(255, 0, 0, 180));
+    masks->setExcludedMaskOverlay(maskOverlay);
+    ASSERT_TRUE(excludedMask->isEnabled());
+    const QImage mosaicWithoutMask = canvas->grab().toImage();
+    excludedMask->setChecked(true);
+    EXPECT_NE(canvas->grab().toImage(), mosaicWithoutMask);
+    excludedMask->setChecked(false);
+    masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+
+    fused->click();   // passe aux calques superposés pour tester leurs contrôles d'opacité/visibilité
     const QPoint firstPixel(canvas->width() / 4, canvas->height() / 2);
     const QPoint secondPixel(canvas->width() * 3 / 4, firstPixel.y());
     const QImage opaque = canvas->grab().toImage();
@@ -2636,6 +2712,28 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_EQ(grayAt(hidden, firstPixel), grayAt(globalHalf, firstPixel));
 
     global->setValue(global->maximum());
+    QVector<ImageLayer> layersWithCorrection = layers;
+    layersWithCorrection[0].correctedImage = layersWithCorrection[0].image.convertToFormat(QImage::Format_RGB32);
+    layersWithCorrection[0].correctedImage.fill(Qt::red);
+    const QRectF layerBounds = layers[0].worldRect.united(layers[1].worldRect);
+    masks->setImageLayers(layersWithCorrection, layerBounds);
+    ASSERT_TRUE(brightnessCorrection->isEnabled());
+    fused->setChecked(true);
+    brightnessCorrection->setChecked(true);
+    EXPECT_FALSE(fused->isChecked());
+    const QImage correctedTiles = canvas->grab().toImage();
+    EXPECT_NE(correctedTiles.pixelColor(firstPixel), opaque.pixelColor(firstPixel));
+    masks->setExcludedMaskOverlay(maskOverlay);
+    // Les calques restent indépendants de la correction et de la branche de rendu choisie.
+    for (QCheckBox *overlay : {referenceLayer, excludedMask, tileOutlines, provenance}) {
+        overlay->setChecked(true);
+        EXPECT_NE(canvas->grab().toImage(), correctedTiles) << overlay->objectName().toStdString();
+        overlay->setChecked(false);
+        EXPECT_EQ(canvas->grab().toImage(), correctedTiles) << overlay->objectName().toStdString();
+    }
+    masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+    brightnessCorrection->setChecked(false);
+
     canvas->setZoom(DOUBLE_ZOOM);
     const QPoint zoomedProbe(canvas->width() / 8, firstPixel.y());
     EXPECT_NE(grayAt(opaque, zoomedProbe), FIRST_TIFF_GRAY);
@@ -2646,7 +2744,44 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     EXPECT_EQ(grayAt(beforeGridChange, firstPixel), FIRST_TIFF_GRAY);
     auto *alignment = window.findChild<QPushButton *>(QStringLiteral("mode2"));
     ASSERT_NE(alignment, nullptr);
-    alignment->click();
+    auto *seamMode = window.findChild<QPushButton *>(QStringLiteral("mode3"));
+    ASSERT_NE(seamMode, nullptr);
+    fused->setChecked(true);
+    seamMode->click();
+    const QImage mosaicWithoutProvenance = canvas->grab().toImage();
+    provenance->setChecked(true);
+    EXPECT_NE(canvas->grab().toImage(), mosaicWithoutProvenance);
+    provenance->setChecked(false);
+
+    ASSERT_FALSE(results.pairs.isEmpty());
+    FrontendUtils::PairAlignmentInfo pairWithRejectedPoint = results.pairs.front();
+    pairWithRejectedPoint.totalMatches = 2;
+    pairWithRejectedPoint.pointsInA = {QPointF(100, 100), QPointF(200, 150)};
+    pairWithRejectedPoint.pointsInB = {QPointF(100, 100), QPointF(200, 150)};
+    pairWithRejectedPoint.isInlier = {true, false};
+    auto *pairMode = window.findChild<QPushButton *>(QStringLiteral("mode2"));
+    ASSERT_NE(pairMode, nullptr);
+    ASSERT_TRUE(pairMode->isEnabled());
+    pairMode->click();
+    canvas->setAlignmentOverview(results.tiles, {pairWithRejectedPoint});
+    canvas->fitToWindow();
+    QApplication::processEvents();
+    ASSERT_TRUE(controlPoints->isVisible());
+    ASSERT_TRUE(alignmentErrors->isVisible());
+    ASSERT_TRUE(controlPoints->isEnabled());
+    ASSERT_TRUE(alignmentErrors->isEnabled());
+    ASSERT_TRUE(controlPoints->isChecked());
+    ASSERT_TRUE(canvas->areControlPointsVisible());
+    const QImage alignmentWithPoints = canvas->grab().toImage();
+    controlPoints->click();
+    ASSERT_FALSE(canvas->areControlPointsVisible());
+    EXPECT_NE(canvas->grab().toImage(), alignmentWithPoints);
+    controlPoints->click();
+    const QImage alignmentWithError = canvas->grab().toImage();
+    alignmentErrors->click();
+    EXPECT_NE(canvas->grab().toImage(), alignmentWithError);
+    EXPECT_FALSE(canvas->isAlignmentErrorVisible());
+    alignmentErrors->click();
     grid->swapGridTiles(0, 1);
     assembly->click();
     QApplication::processEvents();
@@ -2741,8 +2876,24 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 }
 
-// Chargeur des calques d'Image finale : il s'arrête entre deux tuiles dès que l'annulation est demandée, et réduit les
-// pixels lus avant de les convertir, sans changer la place de la tuile dans la mosaïque.
+// Une référence initialement absente reste rechargeable depuis le même chemin Unicode.
+TEST_F(PipelineWorkerTestClass, ReferenceLoadFailureCanBeRetriedAtTheSamePath) {
+    ArtworkCanvas canvas;
+    MasksTab masks(nullptr, &canvas);
+    const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "référence_作品.png"));
+    masks.setReferenceImagePath(path);
+    EXPECT_FALSE(canvas.hasReferenceImage());
+
+    QImage reference(32, 32, QImage::Format_RGB32);
+    reference.fill(Qt::red);
+    ASSERT_TRUE(reference.save(path));
+    masks.setReferenceImagePath(path);
+    EXPECT_TRUE(canvas.hasReferenceImage());
+    masks.reloadReferenceImage(QString());
+    EXPECT_FALSE(canvas.hasReferenceImage());
+}
+
+// Le chargeur s'arrête entre deux tuiles et réduit les pixels avant la conversion, sans déplacer les calques.
 TEST_F(PipelineWorkerTestClass, ImageLayersStopBetweenTilesAndShrinkBeforeConversion) {
     const fs::path cacheDirectory = rootDirectory / "layer_cache";
     DataNs::TileList tiles;

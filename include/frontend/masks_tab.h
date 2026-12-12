@@ -18,16 +18,24 @@ class MasksTab : public QWidget
 public:
     explicit MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent = nullptr);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
-
-    void setLayerVisibility(bool seamVisible, bool alignmentErrorVisible);
+    void setReferenceImagePath(const QString &path);
+    // Un nouvel import explicite peut remplacer le fichier sans changer son chemin.
+    void reloadReferenceImage(const QString &path);
+    void setExcludedMaskOverlay(const QImage &overlay);
 
 private:
     void syncSelectedLayerControls();
+    void syncLayerVisibilityControls();
 
     MainWindow *m_mainWindow;
     ArtworkCanvas *m_canvas;
+    QString m_referenceImagePath;
+    QCheckBox *m_referenceCheck = nullptr;
+    QCheckBox *m_tileOutlinesCheck = nullptr;
+    QCheckBox *m_maskCheck = nullptr;
     QCheckBox *m_seamCheck = nullptr;
-    QCheckBox *m_alignmentErrorCheck = nullptr;
+    QCheckBox *m_provenanceCheck = nullptr;
+    QCheckBox *m_brightnessCorrectionCheck = nullptr;
     QGroupBox *imageLayerControls = nullptr;
     QSlider *globalOpacitySlider = nullptr;
     QComboBox *layerSelector = nullptr;

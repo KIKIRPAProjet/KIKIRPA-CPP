@@ -866,6 +866,7 @@ void ArtworkCanvas::setSeamVisible(bool visible)
     if (seamVisible != visible) {
         seamVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -882,6 +883,7 @@ void ArtworkCanvas::setTileProvenanceVisible(bool visible)
     if (tileProvenanceVisible != visible) {
         tileProvenanceVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -890,6 +892,58 @@ void ArtworkCanvas::setAlignmentErrorVisible(bool visible)
     if (alignmentErrorVisible != visible) {
         alignmentErrorVisible = visible;
         update();
+        emit layerVisibilityChanged();
+    }
+}
+
+bool ArtworkCanvas::hasBrightnessCorrection() const
+{
+    return std::any_of(imageLayers.cbegin(), imageLayers.cend(),
+                       [](const ImageLayer &layer) { return !layer.correctedImage.isNull(); });
+}
+
+void ArtworkCanvas::setReferenceVisible(bool visible)
+{
+    if (referenceVisible != visible) {
+        referenceVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setExcludedMaskVisible(bool visible)
+{
+    if (excludedMaskVisible != visible) {
+        excludedMaskVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setTileOutlinesVisible(bool visible)
+{
+    if (tileOutlinesVisible != visible) {
+        tileOutlinesVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setControlPointsVisible(bool visible)
+{
+    if (controlPointsVisible != visible) {
+        controlPointsVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setBrightnessCorrectionVisible(bool visible)
+{
+    if (brightnessCorrectionVisible != visible) {
+        brightnessCorrectionVisible = visible;
+        update();
+        emit layerVisibilityChanged();
     }
 }
 

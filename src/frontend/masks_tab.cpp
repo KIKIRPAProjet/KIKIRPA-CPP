@@ -8,10 +8,13 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
+#include <QFileInfo>
 #include <QGroupBox>
+#include <QImageReader>
 #include <QSignalBlocker>
 #include <QSlider>
-#include <QStringList>
+
+#include <algorithm>
 
 namespace {
 constexpr int MAX_OPACITY_PERCENT = 100;
@@ -25,28 +28,59 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     auto *layersLayout = new QVBoxLayout(this);
     layersLayout->setSpacing(LAYERS_LAYOUT_SPACING_PX);
     layersLayout->addWidget(new QLabel(tr("Calques")));
-    const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement")};
-    for (const QString &name : layerNames) {
-        auto *check = new QCheckBox(name);
-        // Sous macOS, QMacStyle retire une marge de focus Aqua autour des QCheckBox, ce qui écrase l'espacement entre deux cases consécutives.
+    m_referenceCheck = new QCheckBox(tr("Image de référence"), this);
+    m_referenceCheck->setObjectName(QStringLiteral("referenceLayerCheck"));
+    m_tileOutlinesCheck = new QCheckBox(tr("Tuiles"), this);
+    m_tileOutlinesCheck->setObjectName(QStringLiteral("tileOutlinesCheck"));
+    m_maskCheck = new QCheckBox(tr("Masques"), this);
+    m_maskCheck->setObjectName(QStringLiteral("excludedMaskCheck"));
+    m_seamCheck = new QCheckBox(tr("Lignes de couture"), this);
+    m_seamCheck->setObjectName(QStringLiteral("seamLinesCheck"));
+    m_provenanceCheck = new QCheckBox(tr("Provenance"), this);
+    m_provenanceCheck->setObjectName(QStringLiteral("tileProvenanceCheck"));
+    m_brightnessCorrectionCheck = new QCheckBox(tr("Corrections de luminosité"), this);
+    m_brightnessCorrectionCheck->setObjectName(QStringLiteral("brightnessCorrectionCheck"));
+
+    for (QCheckBox *check : {m_referenceCheck, m_tileOutlinesCheck, m_maskCheck,
+                             m_seamCheck, m_provenanceCheck, m_brightnessCorrectionCheck}) {
+        // Conserve l'espacement corrigé sur main, pour tous les nouveaux calques aussi.
         check->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-        if (name == tr("Lignes de couture")) {
-            m_seamCheck = check;
-            check->setChecked(m_canvas ? m_canvas->isSeamVisible() : false);
-        } else if (name == tr("Erreur d'alignement")) {
-            m_alignmentErrorCheck = check;
-            check->setChecked(m_canvas ? m_canvas->isAlignmentErrorVisible() : true);
-        }
         layersLayout->addWidget(check);
-        connect(check, &QCheckBox::toggled, this, [this, name](bool checked) {
-            const bool seam = (name == tr("Lignes de couture")) ? checked : m_canvas->isSeamVisible();
-            const bool alignError = (name == tr("Erreur d'alignement")) ? checked : m_canvas->isAlignmentErrorVisible();
-            const QString actionLabel = checked
-                ? tr("Afficher le calque « %1 »").arg(name)
-                : tr("Masquer le calque « %1 »").arg(name);
-            m_mainWindow->applyLayerVisibilityChange(actionLabel, seam, alignError);
-        });
     }
+
+    connect(m_referenceCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        m_canvas->setReferenceVisible(visible);
+        m_mainWindow->updateStatus(visible ? tr("Image de référence affichée.")
+                                           : tr("Image de référence masquée."));
+    });
+    connect(m_tileOutlinesCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        m_canvas->setTileOutlinesVisible(visible);
+        m_mainWindow->updateStatus(visible ? tr("Contours et numéros des tuiles affichés.")
+                                           : tr("Contours et numéros des tuiles masqués."));
+    });
+    connect(m_maskCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        m_canvas->setExcludedMaskVisible(visible);
+        m_mainWindow->updateStatus(visible ? tr("Zones exclues affichées.") : tr("Zones exclues masquées."));
+    });
+    connect(m_provenanceCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        m_canvas->setTileProvenanceVisible(visible);
+        m_mainWindow->updateStatus(visible ? tr("Provenance des tuiles affichée.")
+                                           : tr("Provenance des tuiles masquée."));
+    });
+    connect(m_brightnessCorrectionCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        m_canvas->setBrightnessCorrectionVisible(visible);
+        if (visible && fusedMosaicCheck->isChecked())
+            fusedMosaicCheck->setChecked(false);
+        m_mainWindow->updateStatus(visible ? tr("Corrections de luminosité affichées.")
+                                           : tr("Corrections de luminosité masquées."));
+    });
+    connect(m_seamCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        const QString label = checked ? tr("Afficher le calque « Lignes de couture »")
+                                      : tr("Masquer le calque « Lignes de couture »");
+        m_mainWindow->applyLayerVisibilityChange(label, checked, m_canvas->isAlignmentErrorVisible());
+    });
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, &MasksTab::syncLayerVisibilityControls);
+
     imageLayerControls = new QGroupBox(tr("Images superposées"), this);
     auto *opacityForm = FrontendUtils::makePanelFormLayout(imageLayerControls);
     opacityForm->setVerticalSpacing(LAYER_FORM_VERTICAL_SPACING_PX);
@@ -78,6 +112,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     layersLayout->addStretch();
     imageLayerControls->setEnabled(false);
     syncSelectedLayerControls();
+    syncLayerVisibilityControls();
 
     connect(fusedMosaicCheck, &QCheckBox::toggled, this, [this](bool fused) {
         m_canvas->setFusedMosaicVisible(fused);
@@ -116,6 +151,50 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
     layerSelector->setCurrentIndex(layers.isEmpty() ? -1 : 0);
     imageLayerControls->setEnabled(!layers.isEmpty());
     syncSelectedLayerControls();
+    syncLayerVisibilityControls();
+}
+
+void MasksTab::setReferenceImagePath(const QString &path)
+{
+    if (m_referenceImagePath == path && (path.isEmpty() || m_canvas->hasReferenceImage()))
+        return;
+    reloadReferenceImage(path);
+}
+
+void MasksTab::reloadReferenceImage(const QString &path)
+{
+    QImage image;
+    if (!path.isEmpty()) {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        const QSize sourceSize = reader.size();
+        if (sourceSize.isValid()) {
+            const QSize previewSize = sourceSize.scaled(QSize(1600, 1600), Qt::KeepAspectRatio);
+            if (previewSize != sourceSize)
+                reader.setScaledSize(previewSize);
+        }
+        image = reader.read();
+        if (image.isNull() && m_mainWindow) {
+            // Un rafraîchissement automatique ne doit pas ouvrir une boîte modale pour une ancienne référence.
+            m_mainWindow->updateStatus(
+                tr("L'image de référence « %1 » n'a pas pu être chargée : %2")
+                    .arg(QFileInfo(path).fileName(), reader.errorString()));
+        }
+    }
+    // Une lecture échouée n'est pas mise en cache ; un prochain import doit pouvoir réessayer.
+    m_referenceImagePath = image.isNull() ? QString() : path;
+    m_canvas->setReferenceImage(image);
+    if (image.isNull())
+        m_canvas->setReferenceVisible(false);
+    syncLayerVisibilityControls();
+}
+
+void MasksTab::setExcludedMaskOverlay(const QImage &overlay)
+{
+    m_canvas->setExcludedMaskOverlay(overlay);
+    if (overlay.isNull())
+        m_canvas->setExcludedMaskVisible(false);
+    syncLayerVisibilityControls();
 }
 
 void MasksTab::syncSelectedLayerControls()
@@ -136,14 +215,37 @@ void MasksTab::syncSelectedLayerControls()
     layerOpacitySlider->setValue(qRound(opacity * MAX_OPACITY_PERCENT));
 }
 
-void MasksTab::setLayerVisibility(bool seamVisible, bool alignmentErrorVisible)
+void MasksTab::syncLayerVisibilityControls()
 {
-    if (m_seamCheck) {
-        const QSignalBlocker blocker(m_seamCheck);
-        m_seamCheck->setChecked(seamVisible);
+    const QSignalBlocker referenceBlocker(m_referenceCheck);
+    const QSignalBlocker tileBlocker(m_tileOutlinesCheck);
+    const QSignalBlocker maskBlocker(m_maskCheck);
+    const QSignalBlocker seamBlocker(m_seamCheck);
+    const QSignalBlocker provenanceBlocker(m_provenanceCheck);
+    const QSignalBlocker brightnessBlocker(m_brightnessCorrectionCheck);
+
+    const bool hasPositionedTiles = std::any_of(
+        m_canvas->resultTiles().cbegin(), m_canvas->resultTiles().cend(),
+        [](const ResultTile &tile) { return !tile.mosaicRect.isEmpty(); });
+    if (!hasPositionedTiles) {
+        m_canvas->setTileOutlinesVisible(false);
+        m_canvas->setTileProvenanceVisible(false);
     }
-    if (m_alignmentErrorCheck) {
-        const QSignalBlocker blocker(m_alignmentErrorCheck);
-        m_alignmentErrorCheck->setChecked(alignmentErrorVisible);
-    }
+    if (!m_canvas->hasExcludedMaskOverlay())
+        m_canvas->setExcludedMaskVisible(false);
+    if (!m_canvas->hasBrightnessCorrection())
+        m_canvas->setBrightnessCorrectionVisible(false);
+
+    m_referenceCheck->setEnabled(m_canvas->hasReferenceImage());
+    m_tileOutlinesCheck->setEnabled(hasPositionedTiles);
+    m_maskCheck->setEnabled(m_canvas->hasExcludedMaskOverlay());
+    m_provenanceCheck->setEnabled(hasPositionedTiles);
+    m_brightnessCorrectionCheck->setEnabled(m_canvas->hasBrightnessCorrection());
+
+    m_referenceCheck->setChecked(m_canvas->isReferenceVisible());
+    m_tileOutlinesCheck->setChecked(m_canvas->areTileOutlinesVisible());
+    m_maskCheck->setChecked(m_canvas->isExcludedMaskVisible());
+    m_seamCheck->setChecked(m_canvas->isSeamVisible());
+    m_provenanceCheck->setChecked(m_canvas->isTileProvenanceVisible());
+    m_brightnessCorrectionCheck->setChecked(m_canvas->isBrightnessCorrectionVisible());
 }
