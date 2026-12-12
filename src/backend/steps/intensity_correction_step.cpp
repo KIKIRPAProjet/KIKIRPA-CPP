@@ -16,6 +16,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <map>
@@ -144,13 +145,32 @@ namespace StepsNs {
             return neighbourPairs;
         }
 
-        // Garde, du résultat de l'algorithme, les gains de la méthode choisie.
-        DataNs::IntensityCorrection toCorrection(const EqualizationResult& estimation, CorrectionMethod method) {
+        double usefulFractionOfStorage(const DataNs::TileClass& tile) {
+            if (tile.getEffectiveBitDepth() == 0) return 1.0;
+            return DataNs::effectiveMaximumOf(tile) / DataNs::storageMaximumOf(tile.getType());
+        }
+
+        // L'estimation divise chaque tuile par son maximum utile, mais les consommateurs divisent
+        // les pixels bruts par le gain. Ramener tous les gains à l'échelle utile la plus large
+        // préserve la luminosité de sortie lorsque toutes les tuiles ont la même échelle.
+        void convertGainsToStorageScale(DataNs::IntensityCorrection& correction, const DataNs::TileList& tiles) {
+            double referenceFraction = 0.0;
+            for (const auto& tile : tiles)
+                referenceFraction = std::max(referenceFraction, usefulFractionOfStorage(*tile));
+            for (std::size_t index = 0; index < tiles.size(); ++index)
+                correction.tileGains[index] *= usefulFractionOfStorage(*tiles[index]) / referenceFraction;
+            for (const int index : correction.isolatedTileIndices)
+                correction.tileGains[static_cast<std::size_t>(index)] = 1.0;
+        }
+
+        DataNs::IntensityCorrection toCorrection(const EqualizationResult& estimation, CorrectionMethod method,
+                                                  const DataNs::TileList& tiles) {
             DataNs::IntensityCorrection correction;
             correction.tileGains = method == CorrectionMethod::GlobalGain ? estimation.gainsA : estimation.gainsB;
             correction.fieldStrength = estimation.getFieldStrength(method);
             correction.isolatedTileIndices = estimation.isolatedTiles;
             correction.disconnectedComponents = estimation.disconnectedComponents;
+            convertGainsToStorageScale(correction, tiles);
             return correction;
         }
 
@@ -199,7 +219,7 @@ namespace StepsNs {
                 errorMessage = equalizer->getFailureReason();
                 return std::nullopt;
             }
-            return toCorrection(*estimation, *method);
+            return toCorrection(*estimation, *method, tiles);
         }
 
     }

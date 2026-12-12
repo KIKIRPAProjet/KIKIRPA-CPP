@@ -203,7 +203,7 @@ TEST(IntensityCorrectionStepTest, ReadsSourceWhenPyramidCacheIsInvalid) {
     EXPECT_TRUE(correction.isolatedTileIndices.empty());
 }
 
-TEST(IntensityCorrectionStepTest, UsesTheDepthDeclaredForEachImportedTile) {
+TEST(IntensityCorrectionStepTest, FusesTilesUsingTheirImportedDepths) {
     constexpr int EFFECTIVE_DEPTH = 12;
     constexpr double MAXIMUM_12_BIT = 4095.0;
     constexpr double MAXIMUM_16_BIT = 65535.0;
@@ -215,22 +215,37 @@ TEST(IntensityCorrectionStepTest, UsesTheDepthDeclaredForEachImportedTile) {
         {{"file", "img_C00_R00.tif"}, {"row", 0}, {"column", 0}},
         {{"file", "img_C01_R00.tif"}, {"row", 0}, {"column", 1}, {"effectiveBitDepth", EFFECTIVE_DEPTH}}
     });
-    script["pipeline"]["steps"][0]["parameters"].push_back(parameter("json", "tiles", tiles));
+    auto& steps = script["pipeline"]["steps"];
+    steps[0]["parameters"].push_back(parameter("json", "tiles", tiles));
+    steps.push_back({{"name", "dynamic-programming-dijkstra"}, {"parameters", Json::array()}});
+    steps.push_back({{"name", "fusion"}, {"parameters", Json::array({
+        parameter("string", "cacheDirectory", (directory / "fusion").string())})}});
     auto pipeline = PipelineNs::buildPipeline(script);
     std::string journal;
     const bool succeeded = pipeline.run([&](const std::string& message) { journal += message + '\n'; });
+    const auto& store = pipeline.getDataStore();
+    const cv::Mat source = cv::imread((directory / "img_C01_R00.tif").string(), cv::IMREAD_UNCHANGED);
+    cv::Mat mosaic;
+    if (succeeded)
+        mosaic = cv::imread(store.get<DataNs::Mosaic>("mosaic").imagePath.string(), cv::IMREAD_UNCHANGED);
     fs::remove_all(directory);
     ASSERT_TRUE(succeeded) << journal;
+    ASSERT_FALSE(source.empty());
+    ASSERT_FALSE(mosaic.empty());
 
-    const auto& store = pipeline.getDataStore();
     const auto& importedTiles = store.get<DataNs::TileList>("tiles");
     ASSERT_EQ(importedTiles.size(), 2u);
     EXPECT_EQ(importedTiles[0]->getEffectiveBitDepth(), 0);
     EXPECT_EQ(importedTiles[1]->getEffectiveBitDepth(), EFFECTIVE_DEPTH);
-    const auto& correction = store.get<DataNs::IntensityCorrection>("intensityCorrection");
-    ASSERT_EQ(correction.tileGains.size(), 2u);
-    EXPECT_NEAR(correction.tileGains[1] / correction.tileGains[0] / TILE_B_GAIN, 1.0, GAIN_TOLERANCE);
-    EXPECT_TRUE(correction.isolatedTileIndices.empty());
+    EXPECT_EQ(mosaic.size(), cv::Size(TILE_WIDTH + TILE_OFFSET_X, TILE_HEIGHT));
+    // À droite du bord de A, la mosaïque ne contient que des pixels de B.
+    const cv::Point probeInB(TILE_OFFSET_X + TILE_OFFSET_X / 2, TILE_HEIGHT / 2);
+    const cv::Point probeInMosaic = probeInB + cv::Point(TILE_OFFSET_X, 0);
+    ASSERT_TRUE(cv::Rect(cv::Point(), mosaic.size()).contains(probeInMosaic));
+    const double input = cv::mean(source(cv::Rect(probeInB, cv::Size(1, 1))))[0];
+    const double expected = input * MAXIMUM_16_BIT / MAXIMUM_12_BIT / std::sqrt(TILE_B_GAIN);
+    const double actual = cv::mean(mosaic(cv::Rect(probeInMosaic, cv::Size(1, 1))))[0];
+    EXPECT_NEAR(actual / expected, 1.0, GAIN_TOLERANCE);
 }
 
 TEST(IntensityCorrectionStepTest, KeepsGainsCenteredOnOne) {
