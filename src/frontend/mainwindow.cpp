@@ -2691,8 +2691,10 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
 
 bool MainWindow::hasResultsToInvalidate() const
 {
+    // Résultats d'un projet rouvert encore en lecture : une grille modifiée avant la fin les ferait ignorer.
+    const bool savedResultsLoading = savedLoad.expectedSteps > 0 && !pipelineResultsStale;
     return hasResultTiles || !m_pairs.isEmpty() || hasSeamResults || hasFinalMosaic ||
-           !pendingResumeScriptJson.isEmpty() || savedLoad.resume;
+           !pendingResumeScriptJson.isEmpty() || savedLoad.resume || savedResultsLoading;
 }
 
 bool MainWindow::finalMosaicMatchesChoices() const
