@@ -55,15 +55,17 @@ namespace StepsNs {
         std::vector<std::uint8_t> iccProfile;
     };
 
-    // Calcule le bloc `blockRect` de la mosaïque : chaque pixel prend la valeur de la tuile dont le territoire le
-    // contient, corrigée en intensité et convertie en RGB 16 bits. Ne lit, dans le TIFF de chaque tuile, que
-    // l'intersection tuile / bloc, et seulement si le territoire de la tuile touche le bloc. Pixel sans territoire :
-    // image et provenance à 0, masque à 0. Lève std::runtime_error si un TIFF ne peut pas être lu.
+    // Calcule le bloc `blockRect` de la mosaïque : chaque pixel prend les détails de la tuile dont le territoire le
+    // contient, corrigée en intensité et convertie en RGB 16 bits. Dans une bande de 24 pixels de chaque côté des
+    // contacts entre territoires, seule la basse fréquence de luminance est fondue. Ne lit, dans le TIFF de chaque
+    // tuile, que les régions utiles au bloc et à son halo. Pixel sans territoire : image et provenance à 0, masque à
+    // 0. Lève std::runtime_error si un TIFF ne peut pas être lu.
     DataNs::CompositeBlock renderBlock(const cv::Rect& blockRect, const FusionContext& context);
 
     // Assemblage : écrit la mosaïque pleine résolution bloc par bloc (DataNs::BLOCK_SIZE), sans jamais la garder en
-    // mémoire. Chaque bloc est calculé par renderBlock puis écrit aussitôt dans trois TIFF tuilés (image RGB 16 bits,
-    // provenance 16 bits, masque 8 bits) avec IONs::TiledTiffWriterClass. Le DataStore ne reçoit que leurs chemins.
+    // mémoire. Chaque bloc est calculé par renderBlock (avec un halo pour le fondu local) puis écrit aussitôt dans
+    // trois TIFF tuilés (image RGB 16 bits, provenance 16 bits, masque 8 bits) avec IONs::TiledTiffWriterClass. Le
+    // DataStore ne reçoit que leurs chemins.
     //
     // Nom : "fusion". Paramètre : cacheDirectory (string ; les TIFF vont dans <cacheDirectory>/mosaic,
     // vide = <travail>/.cache/_default/mosaic).

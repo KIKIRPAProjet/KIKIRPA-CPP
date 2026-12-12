@@ -2,7 +2,7 @@
 
 Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step.cpp](../../src/backend/steps/fusion_step.cpp), namespace `StepsNs`. S'appuie sur `IONs::TiledTiffWriterClass` ([core/TiledTiffWriter.md](../core/TiledTiffWriter.md)), `IONs::PyramidalTiffReaderClass` ([core/PyramidalTiff.md](../core/PyramidalTiff.md)) et `BrightnessEqualizationNs::OutputClass::correctRegion` ([BrightnessEqualization.md](../algorithms/brightness_equalization/BrightnessEqualization.md)).
 
-**Assemblage** : fabrique l'image finale de la mosaïque, en pleine résolution, **bloc par bloc**. Chaque pixel est pris dans la tuile dont le territoire (calculé par `graphcut`) le contient, corrigé en intensité. Chaque bloc de 512 × 512 est écrit sur disque dès qu'il est calculé : la mosaïque entière n'est jamais en mémoire.
+**Assemblage** : fabrique l'image finale de la mosaïque, en pleine résolution, **bloc par bloc**. Chaque pixel garde les détails de la tuile dont le territoire (calculé par `graphcut`) le contient, corrigé en intensité. Dans une bande de 24 pixels autour du contact entre deux territoires, la basse fréquence de luminance est fondue progressivement ; les détails haute fréquence restent ceux de la tuile propriétaire. Chaque bloc de 512 × 512 est écrit sur disque dès qu'il est calculé : la mosaïque entière n'est jamais en mémoire.
 
 ## Entrées et sorties
 
@@ -40,10 +40,11 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 
 1. **Placement** : les coins des tuiles sont calculés par `DataNs::computeMosaicCorners` ([mosaic_corners.h](../../include/backend/core/data/mosaic_corners.h)), **la même fonction que `graphcut`** : le minimum des positions est soustrait sans être arrondi, puis chaque coin est arrondi au pixel (`cvRound`). Les territoires sont dans ce repère. La tuile la plus à gauche est en x = 0, la plus haute en y = 0, et la mosaïque mesure `max(coin + taille)` des tuiles : aucune ligne ni colonne vide sur les bords haut et gauche.
 2. **Grille** : des blocs de `DataNs::BLOCK_SIZE` (512) depuis (0, 0), ligne par ligne ; ceux des bords droit et bas sont plus petits.
-3. **Un bloc** (`renderBlock`, fonction pure) : pour chaque tuile qui chevauche le bloc,
+3. **Un bloc** (`renderBlock`) : pour chaque tuile qui chevauche le bloc,
    - le territoire est dessiné sur l'intersection, polygone par polygone (`cv::drawContours`, avec la règle de `GraphCutSeamFinderClass::verifyTiling` : un trou est vidé mais son contour appartient au territoire) ;
    - s'il touche l'intersection, la région est lue par `IONs::TilePixelReaderClass` — dans l'image de l'œuvre si elle sait servir une région de sa pleine résolution, sinon dans le TIFF du cache ([TilePixelReader.md](../core/TilePixelReader.md)) —, divisée par `tileGains[i] · exp(fieldStrength · r²)` avec `OutputClass::correctRegion` (r² calculé dans le repère de la tuile entière ; tuile isolée : non corrigée), puis copiée sous le masque. Depuis le 24/11/2026 il n'y a plus d'échange de canaux ici : le TIFF pyramidal contient déjà du RGB (un niveau de gris est étalé sur trois canaux, un canal alpha est laissé de côté) ;
    - provenance et masque sont remplis au même endroit.
+   - après composition, les pixels valides de provenance de deux tuiles en contact délimitent la couture. La luminance corrigée de chaque tuile est filtrée séparément (gaussienne, σ = 8), puis ses basses fréquences sont mélangées selon la distance au contact, sur 24 pixels de chaque côté. Le fondu s'atténue aussi jusqu'à zéro aux limites du chevauchement disponible ; si plusieurs coutures influencent un pixel, leurs corrections sont normalisées par la somme continue de leurs poids, avec un dénominateur minimal de 1. La correction de luminance est ajoutée aux trois canaux du pixel propriétaire : ses détails et sa provenance restent inchangés, et les pixels sans territoire restent à zéro. Un halo de 48 pixels autour du bloc garantit le même résultat de part et d'autre des limites de blocs ; seul le centre du bloc est écrit.
 4. **Écriture** : le bloc est écrit aussitôt dans les trois fichiers, puis oublié. Les fichiers sont sous un nom temporaire jusqu'à la fin ; en cas d'échec, les temporaires sont supprimés.
 
 **Tuiles acceptées** : 8 ou 16 bits par canal, 1, 3 ou 4 canaux (le niveau de gris est recopié sur les trois canaux, l'alpha est abandonné). Les tuiles 8 bits sont multipliées par 257 (255 → 65535) : la mosaïque est toujours en 16 bits.
@@ -80,11 +81,11 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 
 ## Mémoire
 
-Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue d'une tuile et sa copie corrigée (au plus un bloc chacune), le masque de territoire, et un bloc de tampon par writer. La mémoire ne dépend ni de la taille de la mosaïque ni de celle des tuiles. Le TIFF d'une tuile est rouvert à chaque lecture (`readRegion` ouvre et ferme le fichier).
+Par bloc : la zone de travail (au plus 608 × 608 pixels, avec le halo), les régions corrigées lues pour les tuiles en contact, leurs luminances basse fréquence, les distances aux coutures et les accumulateurs de correction, ainsi qu'un bloc de tampon par writer. La mémoire ne dépend ni de la taille de la mosaïque ni de celle des tuiles. Le TIFF d'une tuile est rouvert à chaque lecture (`readRegion` ouvre et ferme le fichier).
 
 ## Limites
 
-- Pas de fondu le long de la couture : chaque pixel vient d'une seule tuile.
+- La fondue concerne uniquement la basse fréquence de luminance ; la chrominance et les détails haute fréquence proviennent toujours de la tuile propriétaire.
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
 - Deux pipelines lancés en même temps **sur le même dossier d'images** avec le dossier par défaut écriraient au même endroit.
@@ -95,8 +96,10 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 `tests/steps/test_fusion_step.cpp` (images synthétiques 16 bits, TIFF pyramidaux dans un dossier temporaire) :
 
 - pixels, provenance et masque des deux côtés d'une couture connue, canaux en RGB ;
+- transition de luminance adoucie dans la bande de couture, détails fins conservés, pixels hors bande inchangés ;
+- fondu nul aux bords d'un chevauchement étroit, normalisation continue aux intersections de coutures, pixels non couverts inchangés ;
 - positions négatives : même mosaïque après une translation commune ;
-- mosaïque de 700 × 600 (2 × 2 blocs, blocs de bord) comparée pixel par pixel ;
+- mosaïque de 700 × 600 (2 × 2 blocs, blocs de bord), provenance comparée pixel par pixel et pixels hors bande vérifiés ;
 - contour d'un trou attribué au territoire qui l'entoure ;
 - division par le gain, tuile isolée non corrigée, tuiles 8 bits passées en 16 bits ;
 - échecs : position manquante (aucune mosaïque publiée, aucun fichier) ; un nom de fichier libre est accepté ;

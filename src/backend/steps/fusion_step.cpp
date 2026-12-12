@@ -15,9 +15,12 @@
 #include "core/step/data_store.h"
 
 #include <nlohmann/json.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
+#include <opencv2/core/saturate.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -48,6 +51,11 @@ namespace StepsNs {
         constexpr int CHANNEL_COUNT_GRAY = 1;
         constexpr int CHANNEL_COUNT_COLOR = 3;
         constexpr int CHANNEL_COUNT_COLOR_ALPHA = 4;
+        constexpr int SEAM_BLEND_RADIUS = 24;
+        constexpr double SEAM_LUMINANCE_SIGMA = 8.0;
+        constexpr int SEAM_BLUR_RADIUS = 24;
+        constexpr int SEAM_WORKING_MARGIN = SEAM_BLEND_RADIUS + SEAM_BLUR_RADIUS;
+        constexpr float SEAM_BLEND_HALF = 0.5F;
 
         // Les trois fichiers de la mosaïque, écrits en parallèle bloc par bloc.
         struct MosaicWriters {
@@ -62,6 +70,30 @@ namespace StepsNs {
             const std::vector<DataNs::TilePositionData>& positions;
             const std::vector<DataNs::TileTerritory>& territories;
             const DataNs::IntensityCorrection* intensityCorrection = nullptr;   // nul : pas de correction
+        };
+
+        struct SeamPairBuffers {
+            int tileIdA = 0;
+            int tileIdB = 0;
+            cv::Rect overlap;
+            cv::Rect area;
+            cv::Point localOrigin;
+            cv::Mat labels;
+            cv::Mat validityMask;
+            cv::Mat distanceA;
+            cv::Mat distanceB;
+            cv::Mat lowFrequencyA;
+            cv::Mat lowFrequencyB;
+        };
+
+        struct SeamBlendAccumulator {
+            cv::Mat correctionSum;
+            cv::Mat normalizationWeightSum;
+        };
+
+        struct SeamMaskPair {
+            const cv::Mat& own;
+            const cv::Mat& adjacent;
         };
 
         // Dossier des trois TIFF : <cacheDirectory>/mosaic, à côté des pyramides du même cache. Sans cacheDirectory :
@@ -261,6 +293,157 @@ namespace StepsNs {
             block.mask(target).setTo(cv::Scalar(VALID_PIXEL), territoryMask);
         }
 
+        cv::Mat readLowFrequencyLuminance(const PlacedTile& tile, const cv::Rect& area) {
+            const cv::Rect expandedArea(area.x - SEAM_BLUR_RADIUS, area.y - SEAM_BLUR_RADIUS,
+                                        area.width + 2 * SEAM_BLUR_RADIUS, area.height + 2 * SEAM_BLUR_RADIUS);
+            const cv::Rect readArea = expandedArea & tile.mosaicRect;
+            cv::Mat rgbFloat;
+            readCorrectedRgb(tile, readArea).convertTo(rgbFloat, CV_32FC3);
+            cv::Mat luminance;
+            cv::cvtColor(rgbFloat, luminance, cv::COLOR_RGB2GRAY);
+            cv::GaussianBlur(luminance, luminance, cv::Size(), SEAM_LUMINANCE_SIGMA, SEAM_LUMINANCE_SIGMA,
+                             cv::BORDER_REFLECT_101);
+            const cv::Rect crop(area.tl() - readArea.tl(), area.size());
+            return luminance(crop).clone();
+        }
+
+        bool computeSeamDistance(const SeamMaskPair& masks, cv::Mat& distance) {
+            static const cv::Mat neighbors = cv::getStructuringElement(cv::MORPH_CROSS, cv::Size(3, 3));
+            cv::Mat adjacentPixels;
+            cv::dilate(masks.adjacent, adjacentPixels, neighbors);
+            cv::Mat seamPixels;
+            cv::bitwise_and(masks.own, adjacentPixels, seamPixels);
+            if (cv::countNonZero(seamPixels) == 0) return false;
+
+            cv::Mat distanceInput(masks.own.size(), CV_8UC1, cv::Scalar(VALID_PIXEL));
+            distanceInput.setTo(cv::Scalar(0), seamPixels);
+            cv::distanceTransform(distanceInput, distance, cv::DIST_L2, cv::DIST_MASK_PRECISE);
+            return true;
+        }
+
+        bool prepareSeamPair(const DataNs::CompositeBlock& block, const PlacedTile& tileA, const PlacedTile& tileB,
+                            SeamPairBuffers& pair) {
+            pair.overlap = tileA.mosaicRect & tileB.mosaicRect;
+            pair.area = block.blockRect & pair.overlap;
+            if (pair.area.empty()) return false;
+
+            pair.tileIdA = tileA.tileId;
+            pair.tileIdB = tileB.tileId;
+            const cv::Rect localArea(pair.area.tl() - block.blockRect.tl(), pair.area.size());
+            pair.localOrigin = localArea.tl();
+            pair.labels = block.provenance(localArea);
+            pair.validityMask = block.mask(localArea);
+            cv::Mat maskA;
+            cv::Mat maskB;
+            cv::compare(pair.labels, cv::Scalar(tileA.tileId), maskA, cv::CMP_EQ);
+            cv::compare(pair.labels, cv::Scalar(tileB.tileId), maskB, cv::CMP_EQ);
+            cv::bitwise_and(maskA, pair.validityMask, maskA);
+            cv::bitwise_and(maskB, pair.validityMask, maskB);
+            if (!computeSeamDistance({maskA, maskB}, pair.distanceA) ||
+                !computeSeamDistance({maskB, maskA}, pair.distanceB))
+                return false;
+
+            pair.lowFrequencyA = readLowFrequencyLuminance(tileA, pair.area);
+            pair.lowFrequencyB = readLowFrequencyLuminance(tileB, pair.area);
+            return true;
+        }
+
+        float availableOverlapWeight(const SeamPairBuffers& pair, cv::Point localPosition) {
+            const int x = pair.area.x + localPosition.x;
+            const int y = pair.area.y + localPosition.y;
+            const int distanceToBoundary =
+                std::min({x - pair.overlap.x, pair.overlap.x + pair.overlap.width - 1 - x, y - pair.overlap.y,
+                          pair.overlap.y + pair.overlap.height - 1 - y});
+            return std::min(1.0F, static_cast<float>(distanceToBoundary) / static_cast<float>(SEAM_BLEND_RADIUS));
+        }
+
+        void accumulateSeamRow(const SeamPairBuffers& pair, int row, SeamBlendAccumulator& accumulator) {
+            const auto* labels = pair.labels.ptr<std::uint16_t>(row);
+            const auto* validityMask = pair.validityMask.ptr<std::uint8_t>(row);
+            const auto* distanceA = pair.distanceA.ptr<float>(row);
+            const auto* distanceB = pair.distanceB.ptr<float>(row);
+            const auto* lowFrequencyA = pair.lowFrequencyA.ptr<float>(row);
+            const auto* lowFrequencyB = pair.lowFrequencyB.ptr<float>(row);
+            auto* correctionSum = accumulator.correctionSum.ptr<float>(pair.localOrigin.y + row);
+            auto* normalizationWeightSum =
+                accumulator.normalizationWeightSum.ptr<float>(pair.localOrigin.y + row);
+            for (int column = 0; column < pair.area.width; ++column) {
+                if (validityMask[column] == 0) continue;
+                float seamWeight = 0.0F;
+                float luminanceDifference = 0.0F;
+                if (labels[column] == pair.tileIdA && distanceA[column] <= SEAM_BLEND_RADIUS) {
+                    seamWeight =
+                        SEAM_BLEND_HALF * (1.0F - distanceA[column] / static_cast<float>(SEAM_BLEND_RADIUS));
+                    luminanceDifference = lowFrequencyB[column] - lowFrequencyA[column];
+                } else if (labels[column] == pair.tileIdB && distanceB[column] <= SEAM_BLEND_RADIUS) {
+                    seamWeight =
+                        SEAM_BLEND_HALF * (1.0F - distanceB[column] / static_cast<float>(SEAM_BLEND_RADIUS));
+                    luminanceDifference = lowFrequencyA[column] - lowFrequencyB[column];
+                } else {
+                    continue;
+                }
+                const float normalizationWeight = seamWeight * availableOverlapWeight(pair, {column, row});
+                if (normalizationWeight <= 0.0F) continue;
+                correctionSum[pair.localOrigin.x + column] += normalizationWeight * luminanceDifference;
+                normalizationWeightSum[pair.localOrigin.x + column] += normalizationWeight;
+            }
+        }
+
+        void accumulateSeamPair(const SeamPairBuffers& pair, SeamBlendAccumulator& accumulator) {
+            for (int row = 0; row < pair.area.height; ++row) accumulateSeamRow(pair, row, accumulator);
+        }
+
+        void applySeamCorrections(DataNs::CompositeBlock& block, const SeamBlendAccumulator& accumulator) {
+            for (int row = 0; row < block.blockRect.height; ++row) {
+                auto* pixels = block.imageRgb.ptr<cv::Vec<std::uint16_t, 3>>(row);
+                const auto* correctionSum = accumulator.correctionSum.ptr<float>(row);
+                const auto* normalizationWeightSum = accumulator.normalizationWeightSum.ptr<float>(row);
+                for (int column = 0; column < block.blockRect.width; ++column) {
+                    if (normalizationWeightSum[column] == 0.0F) continue;
+                    const float normalizationWeight = std::max(normalizationWeightSum[column], 1.0F);
+                    const float correction = correctionSum[column] / normalizationWeight;
+                    for (int channel = 0; channel < CHANNEL_COUNT_COLOR; ++channel)
+                        pixels[column][channel] =
+                            cv::saturate_cast<std::uint16_t>(static_cast<float>(pixels[column][channel]) + correction);
+                }
+            }
+        }
+
+        void blendSeamLuminance(DataNs::CompositeBlock& block, const FusionContext& context) {
+            SeamBlendAccumulator accumulator{
+                cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
+                cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
+            };
+            for (std::size_t indexA = 0; indexA < context.tiles.size(); ++indexA)
+                for (std::size_t indexB = indexA + 1; indexB < context.tiles.size(); ++indexB) {
+                    SeamPairBuffers pair;
+                    if (prepareSeamPair(block, context.tiles[indexA], context.tiles[indexB], pair))
+                        accumulateSeamPair(pair, accumulator);
+                }
+            applySeamCorrections(block, accumulator);
+        }
+
+        DataNs::CompositeBlock renderBaseBlock(const cv::Rect& blockRect, const FusionContext& context) {
+            DataNs::CompositeBlock block{cv::Mat::zeros(blockRect.size(), CV_16UC3),
+                                         cv::Mat::zeros(blockRect.size(), CV_16UC1),
+                                         cv::Mat::zeros(blockRect.size(), CV_8UC1), blockRect};
+            for (const PlacedTile& tile : context.tiles) renderTileInBlock(tile, block);
+            return block;
+        }
+
+        cv::Rect expandBlockRect(const cv::Rect& blockRect, cv::Size canvasSize) {
+            const cv::Rect expanded(blockRect.x - SEAM_WORKING_MARGIN, blockRect.y - SEAM_WORKING_MARGIN,
+                                    blockRect.width + 2 * SEAM_WORKING_MARGIN,
+                                    blockRect.height + 2 * SEAM_WORKING_MARGIN);
+            return expanded & cv::Rect({0, 0}, canvasSize);
+        }
+
+        DataNs::CompositeBlock cropCompositeBlock(const DataNs::CompositeBlock& block, const cv::Rect& cropRect) {
+            const cv::Rect localCrop(cropRect.tl() - block.blockRect.tl(), cropRect.size());
+            return {block.imageRgb(localCrop).clone(), block.provenance(localCrop).clone(), block.mask(localCrop).clone(),
+                    cropRect};
+        }
+
         // Grille des blocs, ligne par ligne, depuis (0, 0) ; les blocs du bord droit et du bas sont plus petits.
         std::vector<cv::Rect> blockRectangles(cv::Size canvasSize) {
             std::vector<cv::Rect> rectangles;
@@ -316,11 +499,10 @@ namespace StepsNs {
     }
 
     DataNs::CompositeBlock renderBlock(const cv::Rect& blockRect, const FusionContext& context) {
-        DataNs::CompositeBlock block{cv::Mat::zeros(blockRect.size(), CV_16UC3),
-                                     cv::Mat::zeros(blockRect.size(), CV_16UC1),
-                                     cv::Mat::zeros(blockRect.size(), CV_8UC1), blockRect};
-        for (const PlacedTile& tile : context.tiles) renderTileInBlock(tile, block);
-        return block;
+        const cv::Rect workingRect = expandBlockRect(blockRect, context.canvasSize);
+        DataNs::CompositeBlock block = renderBaseBlock(workingRect, context);
+        blendSeamLuminance(block, context);
+        return workingRect == blockRect ? std::move(block) : cropCompositeBlock(block, blockRect);
     }
 
     FusionStepClass::FusionStepClass(const FusionInput& initialInput) {
