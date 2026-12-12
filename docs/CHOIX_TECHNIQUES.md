@@ -15,8 +15,7 @@ CMake du backend et du frontend.
 
 ## Bibliothèques
 
-> [!WARNING]
-> Les choix techniques concernant les bibliothèques doivent encore être complétés voir #117
+
 
 ### OpenCV 4
 
@@ -27,6 +26,53 @@ OpenCV 4 est utilisé pour le traitement d'image et le calcul matriciel (`core`,
 - **`dnn`** : utilisé uniquement pour préparer les tenseurs d'entrée de LightGlue (`cv::dnn::blobFromImage`), tandis que l'inférence du modèle est confiée à **ONNX Runtime 1.20.1**.
 
 OpenCV 4 a été choisie car c'est une bibliothèque qui a déjà prouvé son efficacité dans le traitement d'image, ce qui nous permet de ne pas avoir à réimplémenter des algorithmes qui ont déjà été optimisés par le passé.
+
+### Qt 6 (Widgets, Concurrent, Gui et plugin imageformats)
+
+Qt 6 est utilisé uniquement dans la bibliothèque `kikirpa_frontend` (`cmake/frontend.cmake`) pour l'interface graphique de bureau. CMake exige trois modules (`Widgets`, `Concurrent`, `Gui`) ainsi que le plugin `qtimageformats` (`qtiff`), vérifié explicitement à la configuration dans `cmake/dependencies_manager.cmake`.
+
+- **`Qt6::Widgets`** : fournit tous les composants de l'interface (fenêtre principale, page d'accueil, grille de tuiles, onglets, boîtes de dialogue, canevas de prévisualisation).
+- **`Qt6::Gui` et plugin `qtimageformats`** : utilisés via `QImageReader` (avec `setAllocationLimit(0)` dans `src/main.cpp`) pour charger les miniatures, les images de référence et lire des fichiers TIFF côté interface.
+- **`Qt6::Concurrent` et `QThread`** : servent à ne pas bloquer l'interface pendant les opérations longues. Le pipeline tourne dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), tandis que les aperçus du canevas et l'export JPEG côté UI passent par `QtConcurrent::run` et `QFutureWatcher`.
+
+Qt 6 permet de développer une application de bureau native en C++17 directement liée au backend, compatible Windows, Linux et macOS avec un seul code source et des outils intégrés pour le multithreading (`QThread`, signaux/slots, `QtConcurrent`).
+
+**Alternatives écartées :**
+
+- **GTK / wxWidgets** : intégration moins fluide sous Windows et macOS (notamment pour les vues interactives, les thèmes et le multithreading).
+- **Dear ImGui** : adapté aux outils techniques légers, mais moins adapté à une application métier complète (gestion de fichiers, formulaires, dialogues natifs, accessibilité).
+- **Interface web (Electron / Tauri)** : ajouterait une seconde pile technique (JavaScript/TypeScript + pont IPC) et alourdirait la distribution ainsi que le transfert d'aperçus d'images volumineuses.
+
+### libtiff
+
+`libtiff` gère toute la lecture et l'écriture des fichiers TIFF volumineux dans `core/io/` et dans le step `export`.
+
+- **TIFF pyramidaux et lecture partielle** : `PyramidalTiffWriterClass` génère des pyramides multi-résolution (niveaux `1`, `1/2`, `1/4`, `1/8`) découpées en tuiles de `512 × 512` pixels, et `PyramidalTiffReaderClass::readRegion` permet de lire uniquement un rectangle donné à un niveau donné sans charger toute l'image.
+- **Écriture bloc par bloc et BigTIFF** : `TiledTiffWriterClass` écrit la mosaïque finale bloc par bloc (`512 × 512`) avec une mémoire constante, et bascule automatiquement en **BigTIFF** (`"w8"`) dès que la taille estimée risque de dépasser la limite des 4 Gio du TIFF classique.
+- **Compression, métadonnées et portabilité** : compression sans perte Deflate avec prédicteur horizontal (`COMPRESSION_ADOBE_DEFLATE` + `PREDICTOR_HORIZONTAL`, nettement plus efficace que LZW sur du 16 bits), préservation du profil couleur ICC (`TIFFTAG_ICCPROFILE`), et prise en charge des chemins Unicode sous Windows via `TIFFOpenW` (`core/io/unicode_path.cpp`).
+
+Les tuiles 16 bits et la mosaïque finale peuvent dépasser plusieurs gigaoctets. `libtiff` est la bibliothèque de référence pour manipuler directement les tuiles internes d'un TIFF, le BigTIFF et les tags ICC sans charger toute l'image en mémoire.
+
+**Alternatives écartées :**
+
+- **`cv::imread` / `cv::imwrite` (OpenCV)** : charge ou écrit l'image complète en RAM, sans accès par région sur des TIFF pyramidaux ni contrôle direct du tuilage, du BigTIFF ou des profils ICC.
+- **`QImageReader` / `QImageWriter` (Qt)** : interdit côté backend et inadapté à l'écriture bloc par bloc de mosaïques de plusieurs gigaoctets en 16 bits.
+
+### libjpeg
+
+`libjpeg` est utilisée dans `src/backend/steps/export_step.cpp` (`<jpeglib.h>`) pour exporter la mosaïque finale au format JPEG.
+
+- **Écriture en streaming** : l'image est lue par blocs depuis le TIFF tuilé (`PyramidalTiffReaderClass::readRegion`), convertie de 16 bits vers 8 bits (`÷ 257`) puis encodée ligne par ligne avec `jpeg_write_scanlines`, sans jamais charger toute la mosaïque en RAM.
+- **Gestion du format et des couleurs** : encodage baseline à qualité `85`, redimensionnement automatique (`cv::INTER_AREA`) si un côté dépasse `65 500` pixels, et conservation du profil ICC d'origine (`jpeg_write_icc_profile`).
+- **Sécurité C/C++** : le compresseur est encapsulé en RAII (`JpegCompressor`) et les appels susceptibles de déclencher un `longjmp` sont isolés sous `setjmp`.
+
+Sur de grandes œuvres, la mosaïque complète ne tient pas en mémoire. `libjpeg` permet d'écrire le JPEG bande par bande avec une empreinte mémoire bornée tout en gardant le profil ICC.
+
+**Alternatives écartées :**
+
+- **`cv::imwrite` (OpenCV)** : oblige à garder toute l'image dans un `cv::Mat` en mémoire avant d'écrire le fichier, et ne permet pas d'injecter directement le profil ICC.
+- **`QImage::save` (Qt)** : imposerait une dépendance du backend envers Qt et chargerait aussi l'image entière en RAM.
+- **`stb_image_write`** : simple à intégrer, mais ne gère ni l'encodage en streaming par scanlines ni l'écriture native du profil ICC.
 
 ### ONNX Runtime 1.20.1
 
