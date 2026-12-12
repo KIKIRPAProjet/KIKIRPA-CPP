@@ -175,12 +175,7 @@ namespace PositioningNs {
             }
         }
 
-        // Moindres carrés pondérés par la matrice normale, la même pour x et y (un poids par paire) : symétrique définie
-        // positive tant que chaque inconnue est reliée à une ancre, donc résolue par Cholesky. Les composantes sont
-        // indépendantes : un seul système suffit.
-        std::vector<cv::Point2d> solveWeighted(const MeasurementGraph& graph, const std::vector<double>& weights, const Unknowns& unknowns) {
-            std::vector<cv::Point2d> positions(unknowns.variableIndices.size());
-            if (unknowns.variableCount == 0) return positions;
+        NormalEquations buildEquations(const MeasurementGraph& graph, const std::vector<double>& weights, const Unknowns& unknowns) {
             NormalEquations equations{cv::Mat::zeros(unknowns.variableCount, unknowns.variableCount, CV_64F),
                                       cv::Mat::zeros(unknowns.variableCount, 2, CV_64F)};
             for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
@@ -189,6 +184,16 @@ namespace PositioningNs {
                 addEquation(equations, {unknowns.variableIndices[offset.tileIndexA], unknowns.variableIndices[offset.tileIndexB]},
                             offset.translation, weights[offsetIndex]);
             }
+            return equations;
+        }
+
+        // Moindres carrés pondérés par la matrice normale, la même pour x et y (un poids par paire) : symétrique définie
+        // positive tant que chaque inconnue est reliée à une ancre, donc résolue par Cholesky. Les composantes sont
+        // indépendantes : un seul système suffit.
+        std::vector<cv::Point2d> solveWeighted(const MeasurementGraph& graph, const std::vector<double>& weights, const Unknowns& unknowns) {
+            std::vector<cv::Point2d> positions(unknowns.variableIndices.size());
+            if (unknowns.variableCount == 0) return positions;
+            const NormalEquations equations = buildEquations(graph, weights, unknowns);
             cv::Mat values;
             if (!cv::solve(equations.normalMatrix, equations.rightHandSide, values, cv::DECOMP_CHOLESKY) || !cv::checkRange(values))
                 throw std::runtime_error("position solver: least-squares solution failed");
@@ -211,54 +216,97 @@ namespace PositioningNs {
             return move;
         }
 
+        // Positions ajustées, et les poids (Huber compris) de la résolution qui les a données.
+        struct RobustFit {
+            std::vector<cv::Point2d> positions;
+            std::vector<double> weights;
+        };
+
         // IRLS de Huber : poids de la paire × min(1, seuil / résidu), recalculé après chaque résolution. Une paire
         // aberrante perd son influence au lieu d'être répartie sur toute la mosaïque. Une paire non rejetable (saisie à
         // la main) garde son poids : c'est elle qui fait foi.
-        std::vector<cv::Point2d> solveRobust(const MeasurementGraph& graph, const Unknowns& unknowns, const RobustSolverSettings& settings) {
-            std::vector<double> weights(graph.offsets.size());
-            for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) weights[offsetIndex] = graph.offsets[offsetIndex].weight;
-            std::vector<cv::Point2d> positions = solveWeighted(graph, weights, unknowns);
+        RobustFit solveRobust(const MeasurementGraph& graph, const Unknowns& unknowns, const RobustSolverSettings& settings) {
+            RobustFit fit;
+            fit.weights.resize(graph.offsets.size());
+            for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) fit.weights[offsetIndex] = graph.offsets[offsetIndex].weight;
+            fit.positions = solveWeighted(graph, fit.weights, unknowns);
             for (int iteration = 0; iteration < settings.huberIterations; ++iteration) {
                 for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
-                    const double residual = residualNorm(graph.offsets[offsetIndex], positions);
+                    const double residual = residualNorm(graph.offsets[offsetIndex], fit.positions);
                     const bool isDownweighted = graph.offsets[offsetIndex].isRejectable && residual > settings.huberThresholdPixels;
                     const double huberFactor = isDownweighted ? settings.huberThresholdPixels / residual : 1.0;
-                    weights[offsetIndex] = graph.offsets[offsetIndex].weight * huberFactor;
+                    fit.weights[offsetIndex] = graph.offsets[offsetIndex].weight * huberFactor;
                 }
-                std::vector<cv::Point2d> reweighted = solveWeighted(graph, weights, unknowns);
-                const double move = largestMove(positions, reweighted);
-                positions = std::move(reweighted);
+                std::vector<cv::Point2d> reweighted = solveWeighted(graph, fit.weights, unknowns);
+                const double move = largestMove(fit.positions, reweighted);
+                fit.positions = std::move(reweighted);
                 if (move < CONVERGENCE_PIXELS) break;
             }
-            return positions;
+            return fit;
         }
 
-        // Paires gardées et rejetables dont le résidu dépasse le seuil, de la plus forte à la plus faible (à égalité,
-        // ordre d'entrée).
-        std::vector<std::size_t> findRejectionCandidates(const MeasurementGraph& graph, const std::vector<cv::Point2d>& positions,
-                                                         double thresholdPixels) {
-            std::vector<std::size_t> candidates;
-            std::vector<double> residuals(graph.offsets.size(), 0.0);
-            for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
-                if (!graph.isKept[offsetIndex] || !graph.offsets[offsetIndex].isRejectable) continue;
-                residuals[offsetIndex] = residualNorm(graph.offsets[offsetIndex], positions);
-                if (residuals[offsetIndex] > thresholdPixels) candidates.push_back(offsetIndex);
-            }
-            std::stable_sort(candidates.begin(), candidates.end(),
-                             [&residuals](std::size_t first, std::size_t second) { return residuals[first] > residuals[second]; });
-            return candidates;
-        }
-
-        // Retire une seule paire, la première candidate que son écart désigne (isIdentifiable) : les résidus des autres
-        // changent sans elle, ils sont recalculés avant d'en choisir une autre. Faux si aucune ne peut l'être.
-        bool rejectWorstCandidate(MeasurementGraph& graph, const std::vector<std::size_t>& candidates, std::vector<bool>& rejected) {
-            for (const std::size_t offsetIndex : candidates) {
-                if (!isIdentifiable(graph, offsetIndex)) continue;
-                graph.isKept[offsetIndex] = false;
-                rejected[offsetIndex] = true;
-                return true;
-            }
+        bool hasRejectableResidualAbove(const MeasurementGraph& graph, const std::vector<cv::Point2d>& positions, double thresholdPixels) {
+            for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex)
+                if (graph.isKept[offsetIndex] && graph.offsets[offsetIndex].isRejectable &&
+                    residualNorm(graph.offsets[offsetIndex], positions) > thresholdPixels)
+                    return true;
             return false;
+        }
+
+        // Variance de positionB − positionA dans l'ajustement, lue dans l'inverse de la matrice normale (variable −1 :
+        // ancre, de variance nulle).
+        double differenceVariance(const cv::Mat& covariance, int variableA, int variableB) {
+            double variance = 0.0;
+            if (variableA >= 0) variance += covariance.at<double>(variableA, variableA);
+            if (variableB >= 0) variance += covariance.at<double>(variableB, variableB);
+            if (variableA >= 0 && variableB >= 0) variance -= 2.0 * covariance.at<double>(variableA, variableB);
+            return variance;
+        }
+
+        // La mesure rejetable qui explique le mieux l'écart : celle dont le retrait fait le plus baisser l'erreur totale
+        // (Σ poids × résidu²). À poids fixés, cette baisse vaut poids × résidu² / redondance, avec
+        // redondance = 1 − poids × variance(positionB − positionA), et résidu / redondance est l'écart de la mesure à ce
+        // que prédisent les autres sans elle : il doit lui aussi dépasser le seuil. Le résidu seul tromperait : une paire
+        // juste mais faible cède plus que la paire fausse, et prend le plus fort résidu. graph.offsets.size() si aucune
+        // mesure ne convient.
+        std::size_t findWorstMeasurement(MeasurementGraph& graph, const Unknowns& unknowns, const RobustFit& fit, double thresholdPixels) {
+            cv::Mat covariance;
+            if (cv::invert(buildEquations(graph, fit.weights, unknowns).normalMatrix, covariance, cv::DECOMP_CHOLESKY) == 0.0)
+                throw std::runtime_error("position solver: normal matrix inversion failed");
+            std::size_t worstIndex = graph.offsets.size();
+            double largestDecrease = 0.0;
+            for (std::size_t offsetIndex = 0; offsetIndex < graph.offsets.size(); ++offsetIndex) {
+                const RelativeTilePosition& offset = graph.offsets[offsetIndex];
+                // Une mesure indispensable a une redondance et un résidu nuls : rien ne la vérifie.
+                if (!graph.isKept[offsetIndex] || !offset.isRejectable || !isRedundant(graph, offsetIndex)) continue;
+                const double variance = differenceVariance(covariance, unknowns.variableIndices[offset.tileIndexA],
+                                                           unknowns.variableIndices[offset.tileIndexB]);
+                const double redundancy = std::max(1.0 - fit.weights[offsetIndex] * variance, std::numeric_limits<double>::epsilon());
+                const double residual = residualNorm(offset, fit.positions);
+                const double decrease = fit.weights[offsetIndex] * residual * residual / redundancy;
+                if (residual / redundancy <= thresholdPixels || decrease <= largestDecrease) continue;
+                largestDecrease = decrease;
+                worstIndex = offsetIndex;
+            }
+            return worstIndex;
+        }
+
+        // Cherche les paires à retirer, une par tour : les résidus des autres changent sans elle, ils sont recalculés
+        // avant d'en choisir une autre. Si la paire qui explique le mieux l'écart n'est pas la seule possible
+        // (isIdentifiable), son conflit est ambigu : elle est mise de côté sans être retirée, ce qui ouvre ses boucles, et
+        // la recherche continue sur les autres. Passer simplement à la paire suivante en retirerait une juste, décalée par
+        // ce même conflit. graph est une copie : l'appelant garde les paires mises de côté.
+        std::vector<bool> findRejectedMeasurements(MeasurementGraph graph, const Unknowns& unknowns, const RobustSolverSettings& settings) {
+            std::vector<bool> rejected(graph.offsets.size(), false);
+            for (std::size_t round = 0; round < graph.offsets.size(); ++round) {
+                const RobustFit fit = solveRobust(graph, unknowns, settings);
+                if (!hasRejectableResidualAbove(graph, fit.positions, settings.rejectionThresholdPixels)) break;
+                const std::size_t worstIndex = findWorstMeasurement(graph, unknowns, fit, settings.rejectionThresholdPixels);
+                if (worstIndex == graph.offsets.size()) break;
+                rejected[worstIndex] = isIdentifiable(graph, worstIndex);
+                graph.isKept[worstIndex] = false;
+            }
+            return rejected;
         }
 
         // Voisines de grille appartenant à une autre composante, vues depuis chaque composante : (tuile dedans, tuile
@@ -361,14 +409,11 @@ namespace PositioningNs {
         for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) solution.connected[tileIndex] = solution.components[tileIndex] == 0;
         const Unknowns unknowns = numberUnknowns(isAnchor);
 
-        // Chaque tour retire une paire, ou s'arrête : au plus offsets.size() tours. Une paire seule à relier
-        // deux parties a un résidu nul ; une paire que son écart ne désigne pas seule (boucle unique, tuile de coin,
-        // deux mesures contradictoires seules à relier une tuile) est gardée : son écart reste réparti.
-        solution.rejected.assign(offsets.size(), false);
-        do {
-            solution.positions = solveRobust(graph, unknowns, settings);
-        } while (rejectWorstCandidate(graph, findRejectionCandidates(graph, solution.positions, settings.rejectionThresholdPixels),
-                                      solution.rejected));
+        // Une paire que son écart ne désigne pas seule (boucle unique, tuile de coin, deux mesures contradictoires seules
+        // à relier une tuile) est gardée : son écart reste réparti dans la solution finale.
+        solution.rejected = findRejectedMeasurements(graph, unknowns, settings);
+        for (std::size_t offsetIndex = 0; offsetIndex < offsets.size(); ++offsetIndex) graph.isKept[offsetIndex] = !solution.rejected[offsetIndex];
+        solution.positions = solveRobust(graph, unknowns, settings).positions;
         return solution;
     }
 

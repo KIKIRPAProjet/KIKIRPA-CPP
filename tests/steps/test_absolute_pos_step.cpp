@@ -133,6 +133,19 @@ namespace {
         return pair;
     }
 
+    // Grille 3 × 2 (tuiles 0 1 2 / 3 4 5) aux mesures exactes : deux boucles qui partagent la paire 1-4.
+    constexpr std::size_t TWO_LOOP_TILE_COUNT = 6;
+    constexpr double TWO_LOOP_STEP = 100.0;
+    constexpr std::size_t CORNER_PAIR = 0;   // 0-1
+    constexpr std::size_t MIDDLE_PAIR = 5;   // 1-4
+    constexpr double WRONG_SHIFT = 200.0;    // erreur ajoutée à une mesure
+
+    std::vector<PositioningNs::RelativeTilePosition> makeTwoLoopOffsets() {
+        constexpr double STEP = TWO_LOOP_STEP;
+        return {{0, 1, {STEP, 0.0}}, {1, 2, {STEP, 0.0}}, {3, 4, {STEP, 0.0}}, {4, 5, {STEP, 0.0}},
+                {0, 3, {0.0, STEP}}, {1, 4, {0.0, STEP}}, {2, 5, {0.0, STEP}}};
+    }
+
     nlohmann::json overlapParameters(double overlap, double verticalOverlap) {
         return {{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", overlap}},
                                 {{"valueType", "float"}, {"name", "verticalOverlap"}, {"value", verticalOverlap}}}}};
@@ -568,25 +581,58 @@ namespace {
     // elle est retirée ; la même erreur sur 0-1, que seule la boucle de gauche vérifie avec 0-3 (tuile de coin), ne
     // désigne aucune paire : rien n'est retiré.
     TEST(PositionSolver, RejectsOnlyAPairThatTwoLoopsContradict) {
-        constexpr double STEP = 100.0;
-        constexpr double WRONG = 200.0;
-        constexpr std::size_t TILE_COUNT = 6;
-        const std::vector<PositioningNs::RelativeTilePosition> correct = {
-            {0, 1, {STEP, 0.0}}, {1, 2, {STEP, 0.0}}, {3, 4, {STEP, 0.0}}, {4, 5, {STEP, 0.0}},
-            {0, 3, {0.0, STEP}}, {1, 4, {0.0, STEP}}, {2, 5, {0.0, STEP}}};
-        constexpr std::size_t MIDDLE_PAIR = 5;   // 1-4
-        constexpr std::size_t CORNER_PAIR = 0;   // 0-1
-        auto offsets = correct;
-        offsets[MIDDLE_PAIR].translation.x += WRONG;
-        auto solution = PositioningNs::solveRelativePositions(TILE_COUNT, offsets);
-        std::vector<bool> expected(correct.size(), false);
+        auto offsets = makeTwoLoopOffsets();
+        offsets[MIDDLE_PAIR].translation.x += WRONG_SHIFT;
+        auto solution = PositioningNs::solveRelativePositions(TWO_LOOP_TILE_COUNT, offsets);
+        std::vector<bool> expected(offsets.size(), false);
         expected[MIDDLE_PAIR] = true;
         EXPECT_EQ(solution.rejected, expected);
-        EXPECT_NEAR(solution.positions[4].x, STEP, TOLERANCE);
-        offsets = correct;
-        offsets[CORNER_PAIR].translation.x += WRONG;
-        solution = PositioningNs::solveRelativePositions(TILE_COUNT, offsets);
-        EXPECT_EQ(solution.rejected, (std::vector<bool>(correct.size(), false)));
+        EXPECT_NEAR(solution.positions[4].x, TWO_LOOP_STEP, TOLERANCE);
+        offsets = makeTwoLoopOffsets();
+        offsets[CORNER_PAIR].translation.x += WRONG_SHIFT;
+        solution = PositioningNs::solveRelativePositions(TWO_LOOP_TILE_COUNT, offsets);
+        EXPECT_EQ(solution.rejected, (std::vector<bool>(offsets.size(), false)));
+    }
+
+    // Même grille 3 × 2, erreur de 200 px sur 0-1, sans Huber : rien ne dit laquelle des trois paires 0-1, 0-3 et 3-4
+    // est fausse. La paire 1-4, juste, est la seule que deux boucles vérifient, et faible (poids 0,1) elle prend un fort
+    // résidu : 32 px si 0-1 est faible aussi, 87 px (le plus fort de tous) si 0-1 pèse autant que les autres. Son retrait
+    // ne ferait pas disparaître l'écart : ce n'est pas elle qu'il désigne, et aucune paire n'est retirée.
+    TEST(PositionSolver, KeepsACorrectPairNextToAnAmbiguousConflict) {
+        constexpr double WEAK_WEIGHT = 0.1;
+        PositioningNs::RobustSolverSettings settings;
+        settings.huberIterations = 0;
+        for (const double wrongPairWeight : {WEAK_WEIGHT, 1.0}) {
+            auto offsets = makeTwoLoopOffsets();
+            offsets[CORNER_PAIR].translation.x += WRONG_SHIFT;
+            offsets[CORNER_PAIR].weight = wrongPairWeight;
+            offsets[MIDDLE_PAIR].weight = WEAK_WEIGHT;
+            const auto solution = PositioningNs::solveRelativePositions(TWO_LOOP_TILE_COUNT, offsets, 0, settings);
+            EXPECT_EQ(solution.rejected, (std::vector<bool>(offsets.size(), false))) << "poids de 0-1 : " << wrongPairWeight;
+        }
+    }
+
+    // Un conflit ambigu ne cache pas une paire fausse ailleurs. Grille 4 × 4 : 200 px d'erreur sur 0-1 (tuile de coin 0,
+    // rien ne la départage de 0-4) et 60 px sur 10-11, que plusieurs boucles vérifient. Seule 10-11 est retirée.
+    TEST(PositionSolver, RejectsAnIdentifiedPairDespiteAnAmbiguousConflictElsewhere) {
+        constexpr std::size_t GRID_SIZE = 4;
+        constexpr double STEP = 100.0;
+        constexpr double SMALLER_ERROR = 60.0;
+        std::vector<PositioningNs::RelativeTilePosition> offsets;
+        std::vector<bool> expected;
+        for (std::size_t tileIndex = 0; tileIndex < GRID_SIZE * GRID_SIZE; ++tileIndex) {
+            if (tileIndex % GRID_SIZE + 1 < GRID_SIZE) {
+                const double error = tileIndex == 0 ? WRONG_SHIFT : (tileIndex == 10 ? SMALLER_ERROR : 0.0);
+                offsets.push_back({tileIndex, tileIndex + 1, {STEP + error, 0.0}});
+                expected.push_back(tileIndex == 10);
+            }
+            if (tileIndex + GRID_SIZE < GRID_SIZE * GRID_SIZE) {
+                offsets.push_back({tileIndex, tileIndex + GRID_SIZE, {0.0, STEP}});
+                expected.push_back(false);
+            }
+        }
+        const auto solution = PositioningNs::solveRelativePositions(GRID_SIZE * GRID_SIZE, offsets);
+        EXPECT_EQ(solution.rejected, expected);
     }
 
     // Une paire retirée par tour : sans Huber, 10, 12 et 200 px donnent d'abord 74 px. Retirer 200 puis 10 d'après ces

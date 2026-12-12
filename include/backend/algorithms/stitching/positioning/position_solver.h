@@ -34,7 +34,7 @@ namespace PositioningNs {
         int huberIterations = DEFAULT_HUBER_ITERATIONS;
         // Au-delà de ce résidu, le poids d'une paire est multiplié par seuil / résidu (Huber) ; en deçà, il est gardé.
         double huberThresholdPixels = DEFAULT_HUBER_THRESHOLD_PIXELS;
-        // Résidu final au-delà duquel une paire est retirée, puis tout est recalculé sans elle.
+        // Résidu au-delà duquel une paire fausse est cherchée et retirée, puis tout est recalculé sans elle.
         double rejectionThresholdPixels = DEFAULT_REJECTION_THRESHOLD_PIXELS;
     };
 
@@ -50,12 +50,12 @@ namespace PositioningNs {
     };
 
     // Ajuste toutes les contraintes B − A simultanément, par moindres carrés pondérés (matrice normale, Cholesky),
-    // rendus robustes par une IRLS de Huber. Les paires dont le résidu final dépasse settings.rejectionThresholdPixels
-    // sont retirées une à une, la plus forte d'abord, le calcul étant refait après chaque retrait, jusqu'à ce qu'il
-    // n'en reste plus.
+    // rendus robustes par une IRLS de Huber. Tant qu'un résidu dépasse settings.rejectionThresholdPixels, la paire dont
+    // le retrait ferait le plus baisser l'erreur totale est retirée, et le calcul est refait sans elle.
     // Une paire n'est retirée que si son écart la désigne : jamais si elle n'est pas isRejectable, ni si cela sépare une
     // composante en deux, ni si une autre paire rejetable ferme exactement les mêmes boucles qu'elle (boucle unique,
-    // tuile de coin : l'écart ne dit pas laquelle est fausse, il reste réparti). Les composantes de
+    // tuile de coin : l'écart ne dit pas laquelle est fausse). Ce conflit est alors mis de côté pendant la recherche, pour
+    // ne pas accuser une paire juste à sa place, et son écart reste réparti dans la solution. Les composantes de
     // solution.components sont celles du graphe complet des mesures.
     // Lève std::invalid_argument si les indices, les mesures, les poids ou les réglages sont invalides, et
     // std::runtime_error si la résolution échoue.
