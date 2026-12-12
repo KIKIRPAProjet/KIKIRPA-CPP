@@ -20,7 +20,9 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <nlohmann/json.hpp>
 
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QApplication>
 #include <QByteArray>
@@ -32,8 +34,12 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMouseEvent>
+#include <QPointF>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStyle>
+#include <QStyleOptionSpinBox>
 #include <QThreadPool>
 #include <QTimer>
 #include <QUndoGroup>
@@ -82,7 +88,7 @@ protected:
         m_tilePaths = tilePaths;
 
         m_window = std::make_unique<MainWindow>();
-        m_window->m_invalidationConfirmer = [](DialogHelpers::PipelineInvalidationScope, const QString &) {
+        m_window->m_invalidationConfirmer = [](const QString &) {
             return true;
         };
         m_window->resize(1000, 700);
@@ -117,13 +123,19 @@ protected:
     {
         QObject::disconnect(runner, &PipelineRunnerClass::runFailed, m_window.get(), &MainWindow::showPipelineError);
     }
-    void setInvalidationConfirmer(
-        std::function<bool(DialogHelpers::PipelineInvalidationScope, const QString &)> confirmer)
+    void setInvalidationConfirmer(std::function<bool(const QString &)> confirmer)
     {
         m_window->m_invalidationConfirmer = std::move(confirmer);
     }
     bool hasResultTiles() const { return m_window->hasResultTiles; }
     bool hasFinalMosaic() const { return m_window->hasFinalMosaic; }
+    bool resultsNeedRecalculation() const { return m_window->resultsNeedRecalculation; }
+    // Comme après un calcul réussi : les résultats affichés viennent des choix actuels.
+    void recordResultsConfiguration()
+    {
+        m_window->resultsConfiguration = {nlohmann::json::object(), grid()->state().pipelineChoices};
+        m_window->resultsNeedRecalculation = false;
+    }
     void applyGridChange(const QString &label, const std::function<void()> &op)
     {
         m_window->applyGridChange(label, op);
@@ -716,10 +728,8 @@ TEST_F(UndoRedoTestFixture, CancellingGridParameterChangePreservesPipelineResult
     const int initialOverlap = grid()->state().horizontalOverlap;
 
     int promptCount = 0;
-    DialogHelpers::PipelineInvalidationScope receivedScope = DialogHelpers::PipelineInvalidationScope::DownstreamChoices;
-    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope scope, const QString &) {
+    setInvalidationConfirmer([&](const QString &) {
         ++promptCount;
-        receivedScope = scope;
         return false;
     });
 
@@ -730,7 +740,6 @@ TEST_F(UndoRedoTestFixture, CancellingGridParameterChangePreservesPipelineResult
     QApplication::processEvents();
 
     EXPECT_EQ(promptCount, 1);
-    EXPECT_EQ(receivedScope, DialogHelpers::PipelineInvalidationScope::FullGrid);
     EXPECT_EQ(grid()->state().horizontalOverlap, initialOverlap);
     EXPECT_EQ(horizontalOverlapSpin->value(), initialOverlap);
     EXPECT_TRUE(hasResultTiles());
@@ -746,7 +755,7 @@ TEST_F(UndoRedoTestFixture, ConfirmingGridParameterChangeInvalidatesPipelineResu
     const int initialOverlap = grid()->state().horizontalOverlap;
 
     int promptCount = 0;
-    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope, const QString &) {
+    setInvalidationConfirmer([&](const QString &) {
         ++promptCount;
         return true;
     });
@@ -764,16 +773,50 @@ TEST_F(UndoRedoTestFixture, ConfirmingGridParameterChangeInvalidatesPipelineResu
     EXPECT_TRUE(pairs().isEmpty());
 }
 
-TEST_F(UndoRedoTestFixture, CancellingAssemblyChoiceChangePreservesDownstreamResults)
+// Un clic sur une flèche ouvre la confirmation avant le relâchement de la souris, que le champ ne reçoit donc pas :
+// il ne doit pas continuer à défiler (ni redemander) une fois la question fermée.
+TEST_F(UndoRedoTestFixture, SpinBoxArrowStopsRepeatingAfterInvalidationPrompt)
+{
+    setMode(1);
+    setupSampleResults();
+    const int initialOverlap = grid()->state().horizontalOverlap;
+    int promptCount = 0;
+    setInvalidationConfirmer([&promptCount](const QString &) {
+        ++promptCount;
+        return false;
+    });
+
+    QSpinBox *overlapSpin = gridTab()->findChildren<QSpinBox *>().at(2);
+    QStyleOptionSpinBox option;
+    option.initFrom(overlapSpin);
+    option.subControls = QStyle::SC_All;
+    option.stepEnabled = QAbstractSpinBox::StepUpEnabled | QAbstractSpinBox::StepDownEnabled;
+    const QPointF arrow = overlapSpin->style()
+        ->subControlRect(QStyle::CC_SpinBox, &option, QStyle::SC_SpinBoxUp, overlapSpin).center();
+    QMouseEvent press(QEvent::MouseButtonPress, arrow, overlapSpin->mapToGlobal(arrow), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(overlapSpin, &press);
+    ASSERT_EQ(promptCount, 1);
+
+    QEventLoop loop;
+    QTimer::singleShot(2 * overlapSpin->style()->styleHint(QStyle::SH_SpinBox_ClickAutoRepeatThreshold),
+                       &loop, &QEventLoop::quit);
+    loop.exec();
+
+    EXPECT_EQ(promptCount, 1);
+    EXPECT_EQ(grid()->state().horizontalOverlap, initialOverlap);
+    EXPECT_TRUE(hasFinalMosaic());
+}
+
+// Un changement de méthode garde les résultats (#404) : pas de confirmation. Revenir à la méthode de l'image affichée
+// ne laisse rien à recalculer (#289).
+TEST_F(UndoRedoTestFixture, ReturningToTheMethodOfTheFinalMosaicLeavesNothingToRecalculate)
 {
     setupSampleResults();
-    ASSERT_TRUE(hasFinalMosaic());
-
+    recordResultsConfiguration();
     int promptCount = 0;
-    DialogHelpers::PipelineInvalidationScope receivedScope = DialogHelpers::PipelineInvalidationScope::FullGrid;
-    setInvalidationConfirmer([&](DialogHelpers::PipelineInvalidationScope scope, const QString &) {
+    setInvalidationConfirmer([&promptCount](const QString &) {
         ++promptCount;
-        receivedScope = scope;
         return false;
     });
 
@@ -781,19 +824,38 @@ TEST_F(UndoRedoTestFixture, CancellingAssemblyChoiceChangePreservesDownstreamRes
     ASSERT_NE(assemblyTab, nullptr);
     const auto combos = assemblyTab->findChildren<QComboBox *>();
     ASSERT_GE(combos.size(), 4);
-    QComboBox *seamCombo = combos.at(3);
-    const int initialIndex = seamCombo->currentIndex();
-    const std::string initialSeamStep = grid()->state().pipelineChoices.seamStep;
+    QComboBox *overlapCombo = combos.at(0);
+    const int initialIndex = overlapCombo->currentIndex();
+    const bool initialEstimate = grid()->state().pipelineChoices.estimateOverlap;
 
-    seamCombo->setCurrentIndex(initialIndex == 0 ? 1 : 0);
+    overlapCombo->setCurrentIndex(initialIndex == 0 ? 1 : 0);
     QApplication::processEvents();
-
-    EXPECT_EQ(promptCount, 1);
-    EXPECT_EQ(receivedScope, DialogHelpers::PipelineInvalidationScope::DownstreamChoices);
-    EXPECT_EQ(seamCombo->currentIndex(), initialIndex);
-    EXPECT_EQ(grid()->state().pipelineChoices.seamStep, initialSeamStep);
+    EXPECT_NE(grid()->state().pipelineChoices.estimateOverlap, initialEstimate);
+    EXPECT_TRUE(resultsNeedRecalculation());
     EXPECT_TRUE(hasFinalMosaic());
-    EXPECT_EQ(projectUndoStack()->count(), 0);
+
+    overlapCombo->setCurrentIndex(initialIndex);
+    QApplication::processEvents();
+    EXPECT_EQ(grid()->state().pipelineChoices.estimateOverlap, initialEstimate);
+    EXPECT_FALSE(resultsNeedRecalculation());
+    EXPECT_TRUE(hasFinalMosaic());
+    EXPECT_FALSE(canvas()->mosaicPreview().isNull());
+    EXPECT_EQ(promptCount, 0);
+}
+
+// Sans image finale (aucun calcul terminé), des choix identiques ne prouvent rien : le calcul reste à faire.
+TEST_F(UndoRedoTestFixture, MethodChangeWithoutFinalMosaicStillNeedsACalculation)
+{
+    recordResultsConfiguration();
+    ASSERT_FALSE(hasFinalMosaic());
+    auto *assemblyTab = ui()->rightPanel()->findChild<AssemblyTab *>();
+    ASSERT_NE(assemblyTab, nullptr);
+    QComboBox *overlapCombo = assemblyTab->findChildren<QComboBox *>().at(0);
+    const int initialIndex = overlapCombo->currentIndex();
+
+    overlapCombo->setCurrentIndex(initialIndex == 0 ? 1 : 0);
+    overlapCombo->setCurrentIndex(initialIndex);
+    EXPECT_TRUE(resultsNeedRecalculation());
 }
 
 int main(int argc, char **argv)

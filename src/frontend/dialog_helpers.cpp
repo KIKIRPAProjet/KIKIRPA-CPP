@@ -383,9 +383,7 @@ bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep,
     return confirmation.exec() == QDialog::Accepted;
 }
 
-bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent,
-                                                PipelineInvalidationScope scope,
-                                                const QString &actionDescription)
+bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(translate("Annulation des résultats du pipeline"));
@@ -417,16 +415,12 @@ bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent,
     headline->setFont(headlineFont);
     headline->setWordWrap(true);
 
-    const QString detailsText = (scope == PipelineInvalidationScope::FullGrid)
-        ? translate("Attention : cette modification annulera la validation de la grille ainsi que "
-                    "tous les résultats du pipeline (alignement, lignes de couture et mosaïque finale).\n\n"
-                    "La navigation vers les étapes suivantes sera verrouillée jusqu'à ce que vous "
-                    "relanciez le pipeline.")
-        : translate("Attention : cette modification rendra obsolètes les résultats en aval "
-                    "(lignes de couture, mosaïque finale et export).\n\n"
-                    "Vous devrez relancer le pipeline à partir des étapes concernées pour "
-                    "obtenir un nouveau résultat final.");
-    auto *details = new QLabel(detailsText, &dialog);
+    auto *details = new QLabel(
+        translate("Attention : cette modification annulera la validation de la grille ainsi que "
+                  "tous les résultats du pipeline (alignement, lignes de couture et mosaïque finale).\n\n"
+                  "La navigation vers les étapes suivantes sera verrouillée jusqu'à ce que vous "
+                  "relanciez le pipeline."),
+        &dialog);
     details->setWordWrap(true);
 
     textColumn->addWidget(headline);

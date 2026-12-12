@@ -11,7 +11,6 @@
 #include <optional>
 
 #include "artworkcanvas.h"
-#include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
 #include "project_serializer.h"
@@ -132,14 +131,15 @@ private:
     void restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                 const PipelineViewSnapshot &results,
                                 const QString &statusMessage);
-    // Indique si des résultats existants seraient perdus pour la portée d'invalidation donnée.
-    bool hasResultsToInvalidate(DialogHelpers::PipelineInvalidationScope scope) const;
-    // Applique une modification de projet avec historique undo/redo et confirmation si destructive.
-    bool applyGridChange(
-        const QString &description,
-        const std::function<void()> &operation,
-        std::optional<DialogHelpers::PipelineInvalidationScope> invalidationScope =
-            DialogHelpers::PipelineInvalidationScope::FullGrid);
+    // Vrai si une modification de la grille effacerait des résultats ou une reprise en attente.
+    bool hasResultsToInvalidate() const;
+    // Vrai si l'image finale affichée a été calculée avec les choix actuels du pipeline.
+    bool finalMosaicMatchesChoices() const;
+    // Applique une modification du projet et l'ajoute à l'historique undo/redo. invalidatesResults : la modification
+    // efface les résultats (grille, tuiles), une confirmation est donc demandée s'il y en a. Faux pour un choix du
+    // pipeline ou l'image de référence, qui les gardent.
+    void applyGridChange(const QString &description, const std::function<void()> &operation,
+                         bool invalidatesResults = true);
     void renameProject(const QString &newName);
     void applyLayerVisibilityChange(const QString &description, bool seamVisible,
                                     bool alignmentErrorVisible);
@@ -159,7 +159,7 @@ private:
 
     bool m_restoringUndoState = false;
     // Permet aux tests unitaires de simuler la réponse sans ouvrir de boîte modale.
-    std::function<bool(DialogHelpers::PipelineInvalidationScope, const QString &)> m_invalidationConfirmer;
+    std::function<bool(const QString &)> m_invalidationConfirmer;
     bool projectModified = false;
     // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
     bool unsavedChangesDiscarded = false;

@@ -194,15 +194,13 @@ void AssemblyTab::applyChoices()
     choices.seamStep = selectedData(m_seamCombo);
     if (choices == m_projectGrid->state().pipelineChoices)
         return;
-    if (m_mainWindow->applyGridChange(
-            tr("Modifier les méthodes de la chaîne"),
-            [this, choices]() {
-                m_projectGrid->setPipelineChoices(choices); // le projet prévient l'interface, qui rappelle updateChoices
-            },
-            DialogHelpers::PipelineInvalidationScope::DownstreamChoices)) {
-        m_mainWindow->updateStatus(
-            tr("Méthodes modifiées : les résultats précédents sont périmés. Relancez les étapes concernées."));
-    }
+    // Les résultats sont gardés, à recalculer (#404) : pas de confirmation. Avec une image finale, la fenêtre indique
+    // déjà si elle correspond aux nouveaux choix (pipelineChoicesChanged).
+    m_mainWindow->applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, choices]() {
+        m_projectGrid->setPipelineChoices(choices);   // le projet prévient l'interface, qui rappelle updateChoices
+    }, false);
+    if (!m_mainWindow->hasFinalMosaic)
+        m_mainWindow->updateStatus(tr("Méthodes modifiées : elles seront appliquées au prochain calcul."));
 }
 
 void AssemblyTab::updateChoices(const FrontendNs::PipelineChoices &requestedChoices)
