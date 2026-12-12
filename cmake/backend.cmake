@@ -41,7 +41,6 @@ target_link_libraries(kikirpa_backend PUBLIC
     nlohmann_json::nlohmann_json
     TIFF::TIFF
     JPEG::JPEG
-    LCMS2::LCMS2
 )
 
 if(WIN32)
@@ -80,9 +79,6 @@ target_compile_definitions(kikirpa_backend PRIVATE
 # l'exécutable plante au premier appel. Les DLL copiées à côté de lui ont priorité.
 get_filename_component(onnxruntime_library_directory "${ONNXRUNTIME_LIB}" DIRECTORY)
 file(GLOB onnxruntime_dlls CONFIGURE_DEPENDS "${onnxruntime_library_directory}/onnxruntime*.dll")
-get_filename_component(lcms2_library_directory "${LCMS2_LIBRARY}" DIRECTORY)
-file(GLOB lcms2_dlls CONFIGURE_DEPENDS "${lcms2_library_directory}/../bin/lcms2*.dll")
-list(APPEND onnxruntime_dlls ${lcms2_dlls})
 
 # Copie les DLL d'ONNX Runtime à côté d'un exécutable lié au backend, une seule fois par dossier :
 # deux copies simultanées vers le même fichier échouent. Sans effet hors de Windows.

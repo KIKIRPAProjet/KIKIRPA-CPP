@@ -55,8 +55,8 @@ namespace StepsNs {
     struct FusionContext {
         std::vector<PlacedTile> tiles;
         cv::Size canvasSize;
-        std::vector<std::uint8_t> iccProfile;
-        std::vector<std::string> warnings;
+        std::vector<std::uint8_t> iccProfile;    // profil de la mosaïque ; vide : mosaïque non étiquetée
+        Json warnings = Json::array();           // { file, reason }, comme import : lus par l'interface
         std::filesystem::path metadataSource;    // résolution physique de la première tuile
     };
 

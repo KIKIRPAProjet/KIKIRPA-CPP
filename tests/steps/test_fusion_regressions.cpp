@@ -5,7 +5,6 @@
 #include "core/data/artwork_mask.h"
 #include "core/data/tile.h"
 #include "core/io/cached_tiff_reader.h"
-#include "core/io/icc_transform.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -15,13 +14,13 @@
 #include "steps/fusion_step.h"
 
 #include <gtest/gtest.h>
-#include <lcms2.h>
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
@@ -41,8 +40,6 @@ namespace {
 
     namespace fs = std::filesystem;
     constexpr int BITS_PER_BYTE = 8;
-    constexpr int D65_TEMPERATURE = 6504;
-    constexpr double GRAY_GAMMA = 2.2;
     constexpr int GRID_WIDTH = 1024;
     constexpr int TILE_SPACING = 128;
     constexpr int TINY_CACHE_BYTES = 64;
@@ -54,7 +51,6 @@ namespace {
     constexpr int NEIGHBOR_ID = 20;
     constexpr int GAIN_ID_FACTOR = 10;
     constexpr unsigned char VALID_PIXEL = 255;
-    constexpr int EXPECTED_SRGB_TOLERANCE = 300;
     constexpr int HORIZONTAL_DPI = 300;
     constexpr int VERTICAL_DPI = 240;
 
@@ -118,24 +114,30 @@ namespace {
         return placed;
     }
 
-    std::vector<std::uint8_t> profileBytes(cmsHPROFILE profile) {
-        cmsUInt32Number size = 0;
-        cmsSaveProfileToMem(profile, nullptr, &size);
-        std::vector<std::uint8_t> bytes(size);
-        cmsSaveProfileToMem(profile, bytes.data(), &size);
-        cmsCloseProfile(profile);
-        return bytes;
+    // Un en-tête ICC réduit à ce que fusion en lit : l'espace de couleur (octets 16 à 19). `marker` distingue deux
+    // profils du même espace.
+    std::vector<std::uint8_t> makeProfile(const std::string& colorSpace, std::uint8_t marker) {
+        constexpr std::size_t HEADER_BYTES = 128;
+        constexpr std::size_t COLOR_SPACE_OFFSET = 16;
+        std::vector<std::uint8_t> profile(HEADER_BYTES, marker);
+        std::copy(colorSpace.begin(), colorSpace.end(), profile.begin() + COLOR_SPACE_OFFSET);
+        return profile;
     }
 
-    std::vector<std::uint8_t> linearRgbProfile() {
-        cmsCIExyY white;
-        cmsWhitePointFromTemp(&white, D65_TEMPERATURE);
-        const cmsCIExyYTRIPLE primaries{{0.64, 0.33, 1}, {0.30, 0.60, 1}, {0.15, 0.06, 1}};
-        cmsToneCurve* curve = cmsBuildGamma(nullptr, 1.0);
-        cmsToneCurve* curves[]{curve, curve, curve};
-        const auto profile = cmsCreateRGBProfile(&white, &primaries, curves);
-        cmsFreeToneCurve(curve);
-        return profileBytes(profile);
+    std::vector<std::uint8_t> readEmbeddedProfile(const fs::path& path) {
+        std::vector<std::uint8_t> profile;
+        double horizontal = 0, vertical = 0;
+        std::string error;
+        EXPECT_TRUE(IONs::PyramidalTiffReaderClass(path).readMetadata(profile, horizontal, vertical, error)) << error;
+        return profile;
+    }
+
+    // Masque d'œuvre tel que graphcut le calcule : sur la tuile réduite au quart par moyenne (INTER_AREA).
+    cv::Mat quarterArtworkMask(const cv::Mat& pixels) {
+        constexpr double QUARTER = 0.25;
+        cv::Mat reduced;
+        cv::resize(pixels, reduced, cv::Size(), QUARTER, QUARTER, cv::INTER_AREA);
+        return DataNs::computeArtworkMask(reduced);
     }
 
     void fillStore(StepNs::DataStoreClass& store, const DataNs::TileList& tiles) {
@@ -329,70 +331,126 @@ namespace {
         EXPECT_THROW(StepsNs::renderBlock({0, 0, REGION_SIDE, REGION_SIDE}, context), std::runtime_error);
     }
 
-    TEST_F(FusionRegressionTestClass, DifferentIccProfilesAreConvertedAndReferenceIsEmbedded) {
-        const auto reference = IONs::makeSrgbProfile();
-        const auto linear = linearRgbProfile();
+    TEST_F(FusionRegressionTestClass, ATileWithAnotherIccProfileIsReportedAndItsPixelsAreNotConverted) {
+        const auto rare = makeProfile("RGB ", 1);
+        const auto common = makeProfile("RGB ", 2);
         const cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC3, cv::Scalar::all(16384));
         StepNs::DataStoreClass store;
-        fillStore(store, {makeTile(directory, 0, pixels, reference), makeTile(directory, 1, pixels, linear)});
+        fillStore(store, {makeTile(directory, 0, pixels, rare), makeTile(directory, 1, pixels, common),
+                          makeTile(directory, 2, pixels, common)});
         StepsNs::FusionStepClass fusion({IONs::pathToUtf8(directory / "cache")});
         fusion.setDataStore(store);
         ASSERT_TRUE(fusion.execute()) << fusion.getResult();
-        const auto mosaic = fusion.getOutput().value;
+        const auto mosaicPath = fusion.getOutput().value.imagePath;
+        EXPECT_EQ(readEmbeddedProfile(mosaicPath), common);
         cv::Mat result;
         std::string error;
-        IONs::PyramidalTiffReaderClass reader(mosaic.imagePath);
-        ASSERT_TRUE(reader.readRegion(0, {0, 0, REGION_SIDE, SMALL_SIDE}, result, error)) << error;
-        EXPECT_EQ(result.at<cv::Vec3w>(0, 0)[0], 16384);
-        EXPECT_NEAR(result.at<cv::Vec3w>(0, SMALL_SIDE)[0], 35200, EXPECTED_SRGB_TOLERANCE);
-        EXPECT_FALSE(fusion.getResult().at("warnings").empty());
-        std::vector<std::uint8_t> embedded;
-        double horizontal = 0, vertical = 0;
-        ASSERT_TRUE(reader.readMetadata(embedded, horizontal, vertical, error));
-        EXPECT_EQ(embedded, reference);
+        ASSERT_TRUE(IONs::PyramidalTiffReaderClass(mosaicPath).readRegion(0, {0, 0, 3 * SMALL_SIDE, SMALL_SIDE}, result, error)) << error;
+        EXPECT_EQ(cv::countNonZero(result.reshape(1) != 16384), 0);
+        const auto warnings = fusion.getResult().at("warnings");
+        ASSERT_EQ(warnings.size(), 1U);
+        // Le format lu par l'interface (extractStepWarnings) : un objet { file, reason }, pas une chaîne.
+        EXPECT_NE(warnings[0].at("file").get<std::string>().find("tile_0"), std::string::npos);
+        EXPECT_NE(warnings[0].at("reason").get<std::string>().find("not converted"), std::string::npos);
     }
 
-    TEST_F(FusionRegressionTestClass, MissingInvalidAndIncompatibleIccProfilesNeverMislabelAMosaic) {
-        const cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC3, cv::Scalar::all(10000));
-        const auto reference = IONs::makeSrgbProfile();
-        for (const auto& other : std::vector<std::vector<std::uint8_t>>{{}, {1, 2, 3}}) {
+    TEST_F(FusionRegressionTestClass, ATileWithoutIccProfileIsReportedWithoutStoppingTheFusion) {
+        const cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        const auto profile = makeProfile("RGB ", 1);
+        StepNs::DataStoreClass store;
+        fillStore(store, {makeTile(directory, 0, pixels), makeTile(directory, 1, pixels, profile)});
+        StepsNs::FusionStepClass fusion({IONs::pathToUtf8(directory / "cache")});
+        fusion.setDataStore(store);
+        ASSERT_TRUE(fusion.execute()) << fusion.getResult();
+        EXPECT_EQ(readEmbeddedProfile(fusion.getOutput().value.imagePath), profile);
+        const auto warnings = fusion.getResult().at("warnings");
+        ASSERT_EQ(warnings.size(), 1U);
+        EXPECT_NE(warnings[0].at("file").get<std::string>().find("tile_0"), std::string::npos);
+    }
+
+    TEST_F(FusionRegressionTestClass, OnlyAnRgbIccProfileLabelsTheRgbMosaic) {
+        const cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC1, cv::Scalar(OWNER_VALUE));
+        const std::vector<std::vector<std::uint8_t>> profiles{{}, makeProfile("GRAY", 1)};
+        for (const auto& profile : profiles) {
             StepNs::DataStoreClass store;
-            fillStore(store, {makeTile(directory, 0, pixels, reference), makeTile(directory, 1, pixels, other)});
+            fillStore(store, {makeTile(directory, 0, pixels, profile), makeTile(directory, 1, pixels, profile)});
             StepsNs::FusionStepClass fusion({IONs::pathToUtf8(directory / "cache")});
             fusion.setDataStore(store);
-            EXPECT_FALSE(fusion.execute());
-            EXPECT_TRUE(store.get<DataNs::Mosaic>("mosaic").imagePath.empty());
+            ASSERT_TRUE(fusion.execute()) << fusion.getResult();
+            EXPECT_TRUE(readEmbeddedProfile(fusion.getOutput().value.imagePath).empty());
+            EXPECT_EQ(fusion.getResult().at("warnings").size(), profile.empty() ? 0U : 1U);
         }
-        IONs::IccTransformClass transform;
-        std::string error;
-        ASSERT_TRUE(transform.initialize(linearRgbProfile(), reference, error));
-        cv::Mat output;
-        EXPECT_FALSE(transform.apply(cv::Mat(1, 1, CV_16UC1), output, error));
     }
 
-    TEST_F(FusionRegressionTestClass, GrayIccConversionKeepsSixteenBitPrecision) {
-        auto* curve = cmsBuildGamma(nullptr, GRAY_GAMMA);
-        const auto gray = profileBytes(cmsCreateGrayProfile(cmsD50_xyY(), curve));
-        cmsFreeToneCurve(curve);
-        IONs::IccTransformClass transform;
-        std::string error;
-        ASSERT_TRUE(transform.initialize(gray, IONs::makeSrgbProfile(), error)) << error;
-        cv::Mat output;
-        ASSERT_TRUE(transform.apply(cv::Mat(1, 1, CV_16UC1, cv::Scalar(16384)), output, error));
-        EXPECT_EQ(output.type(), CV_16UC3);
-        EXPECT_NE(output.at<cv::Vec3w>(0, 0)[0] % 257, 0);
+    TEST_F(FusionRegressionTestClass, ClippedHighlightsAreReportedInTheFormatOfTheInterface) {
+        const cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC3, cv::Scalar::all(40000));
+        StepNs::DataStoreClass store;
+        fillStore(store, {makeTile(directory, 0, pixels), makeTile(directory, 1, pixels)});
+        DataNs::IntensityCorrection correction;
+        constexpr double CLIPPING_GAIN = 0.5, SAFE_GAIN = 2.0;   // la correction divise par le gain
+        correction.tileGains = {CLIPPING_GAIN, SAFE_GAIN};
+        store.replace("intensityCorrection", correction);
+        StepsNs::FusionStepClass fusion({IONs::pathToUtf8(directory / "cache")});
+        fusion.setDataStore(store);
+        ASSERT_TRUE(fusion.execute()) << fusion.getResult();
+        EXPECT_EQ(fusion.getResult().at("rendering").at("intensityClippedPixelRate").get<double>(), 0.5);
+        const auto warnings = fusion.getResult().at("warnings");
+        ASSERT_EQ(warnings.size(), 1U);
+        EXPECT_NE(warnings[0].at("file").get<std::string>().find("mosaic_image.tif"), std::string::npos);
+        EXPECT_NE(warnings[0].at("reason").get<std::string>().find("64 of 128 pixels"), std::string::npos);
     }
 
-    TEST_F(FusionRegressionTestClass, AnRgbHeaderWithoutConversionTagsIsRejected) {
-        auto* profile = cmsCreateProfilePlaceholder(nullptr);
-        ASSERT_NE(profile, nullptr);
-        cmsSetDeviceClass(profile, cmsSigDisplayClass);
-        cmsSetColorSpace(profile, cmsSigRgbData);
-        cmsSetPCS(profile, cmsSigXYZData);
-        const auto bytes = profileBytes(profile);
-        ASSERT_FALSE(bytes.empty());
-        std::string error;
-        EXPECT_EQ(IONs::getIccChannelCount(bytes, error), 0);
+    TEST_F(FusionRegressionTestClass, TheOutlineOfTheArtworkLeavesNoBlackFringe) {
+        constexpr int SIDE = 64;
+        constexpr int INTERIOR_BLACK = 40;
+        // 30 et 3 ne sont pas multiples de 4 : le dernier pixel réduit couvre à la fois du fond et de l'œuvre. Avec 3,
+        // aucun pixel réduit n'est entièrement noir.
+        for (const int backgroundWidth : {30, 3}) {
+            cv::Mat pixels(SIDE, SIDE, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+            pixels.colRange(0, backgroundWidth).setTo(0);
+            pixels.at<cv::Vec3w>(INTERIOR_BLACK, INTERIOR_BLACK) = {0, 0, 0};
+            auto owner = place(*makeTile(directory, OWNER_ID, pixels));
+            owner.artworkMask = quarterArtworkMask(pixels);
+            auto neighbor = place(*makeTile(directory, NEIGHBOR_ID, cv::Mat(SIDE, SIDE, CV_16UC3, cv::Scalar::all(NEIGHBOR_VALUE))));
+            neighbor.territory.clear();
+            StepsNs::FusionContext context;
+            context.canvasSize = pixels.size();
+            context.tiles = {owner, neighbor};
+            const auto block = StepsNs::renderBlock({0, 0, SIDE, SIDE}, context);
+            EXPECT_EQ(cv::countNonZero(block.provenance.colRange(0, backgroundWidth) != NEIGHBOR_ID), 0) << backgroundWidth;
+            EXPECT_EQ(cv::countNonZero(block.provenance.colRange(backgroundWidth, SIDE) != OWNER_ID), 0) << backgroundWidth;
+            EXPECT_EQ(block.imageRgb.at<cv::Vec3w>(INTERIOR_BLACK, INTERIOR_BLACK), cv::Vec3w(0, 0, 0));
+        }
+    }
+
+    TEST_F(FusionRegressionTestClass, AnOpaqueBlackBackgroundIsOutsideTheArtwork) {
+        constexpr int OPAQUE_ALPHA = 65535;
+        cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC4, cv::Scalar(OWNER_VALUE, OWNER_VALUE, OWNER_VALUE, OPAQUE_ALPHA));
+        pixels.row(0).setTo(cv::Scalar(0, 0, 0, OPAQUE_ALPHA));
+        pixels.at<cv::Vec4w>(3, 3) = {0, 0, 0, OPAQUE_ALPHA};
+        const cv::Mat mask = DataNs::computeArtworkMask(pixels);
+        EXPECT_EQ(cv::countNonZero(mask.row(0)), 0);
+        EXPECT_EQ(cv::countNonZero(mask.rowRange(1, SMALL_SIDE)), (SMALL_SIDE - 1) * SMALL_SIDE);
+    }
+
+    TEST_F(FusionRegressionTestClass, WideCompressedStripsAreDecodedOnceEvenWhenTheCacheIsTooSmall) {
+        constexpr int WIDTH = 2048, HEIGHT = 1024, STRIP_ROWS = 256, STRIP_COUNT = 4, TOP = 100;
+        const auto source = directory / "wide.tif";
+        writeStrips(source, cv::Mat(HEIGHT, WIDTH, CV_8UC1, cv::Scalar(1)), {COMPRESSION_ADOBE_DEFLATE, STRIP_ROWS});
+        StepsNs::PlacedTile tile;
+        tile.sourcePath = source;
+        tile.levelZeroInSource = true;
+        tile.mosaicRect = {0, TOP, WIDTH, HEIGHT};   // décalée : une rangée de blocs touche trois bandes
+        tile.territory.push_back(polygon(tile.mosaicRect));
+        StepsNs::FusionContext context;
+        context.canvasSize = {WIDTH, TOP + HEIGHT};
+        context.tiles = {tile};
+        StepsNs::FusionRendererClass renderer(context, {1, std::size_t{2} * WIDTH * STRIP_ROWS});   // deux bandes
+        for (int top = 0; top < context.canvasSize.height; top += DataNs::BLOCK_SIZE)
+            for (int left = 0; left < WIDTH; left += DataNs::BLOCK_SIZE)
+                renderer.render(cv::Rect(left, top, DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE) & cv::Rect({0, 0}, context.canvasSize));
+        EXPECT_EQ(renderer.getStatistics().stripDecodeCount, STRIP_COUNT);
+        EXPECT_LE(renderer.getStatistics().peakCacheBytes, std::size_t{3} * WIDTH * STRIP_ROWS);
     }
 
     TEST_F(FusionRegressionTestClass, ArtworkMaskSurvivesCheckpointAndOldFilesRemainReadable) {
@@ -416,7 +474,7 @@ namespace {
         const auto source = directory / "mosaic.tif";
         const auto output = directory / "crop.tif";
         IONs::TiledTiffWriterClass writer;
-        const auto profile = IONs::makeSrgbProfile();
+        const auto profile = makeProfile("RGB ", 1);
         writer.setIccProfile(profile);
         writer.setResolution({HORIZONTAL_DPI, VERTICAL_DPI, RESUNIT_INCH});
         std::string error;

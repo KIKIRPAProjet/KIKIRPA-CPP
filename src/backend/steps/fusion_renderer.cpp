@@ -3,14 +3,14 @@
 
 #include "algorithms/brightness_equalization/output.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/data/tile.h"
 #include "core/io/cached_tiff_reader.h"
-#include "core/io/icc_transform.h"
 #include "steps/fusion_step.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
-#include <opencv2/core/cvdef.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
@@ -54,10 +54,9 @@ namespace StepsNs {
             return mask;
         }
 
-        cv::Mat artworkMask(const PlacedTile& tile, const cv::Rect& area) {
-            cv::Mat mask(area.size(), CV_8UC1, cv::Scalar(VALID_PIXEL));
-            if (tile.artworkMask.empty()) return mask;
-            const auto& reduced = tile.artworkMask;
+        // Agrandit un masque réduit de la tuile (plus proche voisin) sur la zone `area` de la mosaïque.
+        cv::Mat projectMask(const cv::Mat& reduced, const PlacedTile& tile, const cv::Rect& area) {
+            cv::Mat mask(area.size(), CV_8UC1);
             for (int row = 0; row < area.height; ++row) {
                 const int sourceY = static_cast<int>(static_cast<std::int64_t>(area.y + row - tile.mosaicRect.y) *
                                                      reduced.rows / tile.mosaicRect.height);
@@ -69,6 +68,22 @@ namespace StepsNs {
                 }
             }
             return mask;
+        }
+
+        cv::Mat artworkMask(const PlacedTile& tile, const cv::Rect& area) {
+            if (tile.artworkMask.empty()) return {area.size(), CV_8UC1, cv::Scalar(VALID_PIXEL)};
+            return projectMask(tile.artworkMask, tile, area);
+        }
+
+        // Pixels réduits hors œuvre, au bord de la tuile, ou voisins de l'un d'eux (255). Un pixel réduit est la
+        // moyenne d'un carré : à cheval sur le contour de l'œuvre il n'est pas nul, donc compté comme valide alors
+        // qu'il couvre encore du fond. Dans cette zone, la pleine résolution tranche (voir copyPixels).
+        cv::Mat computeOutlineMask(const cv::Mat& reducedArtworkMask) {
+            if (reducedArtworkMask.empty()) return {};
+            cv::Mat outlineMask;
+            cv::dilate(reducedArtworkMask == 0, outlineMask, cv::Mat(), cv::Point(-1, -1), 1, cv::BORDER_CONSTANT,
+                       cv::Scalar(VALID_PIXEL));
+            return outlineMask;
         }
 
         cv::Mat rgbChannels(const cv::Mat& pixels) {
@@ -89,8 +104,12 @@ namespace StepsNs {
 
         struct ReaderEntry {
             std::unique_ptr<IONs::CachedTiffReaderClass> reader;
-            std::unique_ptr<IONs::IccTransformClass> transform;
             std::list<std::size_t>::iterator recency;
+        };
+
+        struct TileRegion {
+            BrightnessEqualizationNs::CorrectedRegion corrected;   // RGB 16 bits, intensité corrigée
+            cv::Mat blackMask;                                     // 255 = pixel noir dans le fichier
         };
 
         struct RenderedBlock {
@@ -106,6 +125,7 @@ namespace StepsNs {
         FusionReaderOptions options;
         int blockColumns = 0;
         std::vector<std::vector<std::size_t>> tilesPerBlock;
+        std::vector<cv::Mat> outlineMasks;   // computeOutlineMask de chaque tuile ; vide sans masque d'œuvre
         std::list<std::size_t> recency;
         std::map<std::size_t, ReaderEntry> readers;
         FusionRenderStatistics statistics;
@@ -118,7 +138,10 @@ namespace StepsNs {
             blockColumns = (context.canvasSize.width - 1) / DataNs::BLOCK_SIZE + 1;
             const auto rows = (static_cast<std::size_t>(context.canvasSize.height) - 1) / DataNs::BLOCK_SIZE + 1;
             tilesPerBlock.resize(rows * static_cast<std::size_t>(blockColumns));
-            for (std::size_t index = 0; index < context.tiles.size(); ++index) indexTile(index);
+            for (std::size_t index = 0; index < context.tiles.size(); ++index) {
+                indexTile(index);
+                outlineMasks.push_back(computeOutlineMask(context.tiles[index].artworkMask));
+            }
         }
 
         void indexTile(std::size_t index) {
@@ -171,20 +194,11 @@ namespace StepsNs {
             if (!entry.reader->open(error) || entry.reader->getSize() != tile.mosaicRect.size() ||
                 (!tile.levelZeroInSource && entry.reader->getLevelCount() != DataNs::LEVEL_COUNT))
                 throw std::runtime_error("fusion: invalid full-resolution reader for tile " + std::to_string(tile.tileId) + ": " + error);
-            const int imageChannels = CV_MAT_CN(entry.reader->getType());
-            if (!tile.iccProfile.empty() && IONs::getIccChannelCount(tile.iccProfile, error) !=
-                                           (imageChannels == 4 ? 3 : imageChannels))
-                throw std::runtime_error("fusion: ICC channel count differs from tile " + std::to_string(tile.tileId));
-            if (!tile.iccProfile.empty() && (tile.iccProfile != context.iccProfile ||
-                                            IONs::getIccChannelCount(tile.iccProfile, error) == 1)) {
-                entry.transform = std::make_unique<IONs::IccTransformClass>();
-                if (!entry.transform->initialize(tile.iccProfile, context.iccProfile, error))
-                    throw std::runtime_error("fusion: tile " + std::to_string(tile.tileId) + ": " + error);
-            }
+            entry.reader->reserveForRows(DataNs::BLOCK_SIZE);
             return entry;
         }
 
-        BrightnessEqualizationNs::CorrectedRegion readPixels(std::size_t index, const cv::Rect& area) {
+        TileRegion readPixels(std::size_t index, const cv::Rect& area) {
             const auto& tile = context.tiles[index];
             auto& entry = getReader(index);
             const cv::Rect local(area.tl() - tile.mosaicRect.tl(), area.size());
@@ -192,28 +206,29 @@ namespace StepsNs {
             std::string error;
             if (!entry.reader->readRegion(local, pixels, error))
                 throw std::runtime_error("fusion: cannot read tile " + std::to_string(tile.tileId) + ": " + error);
-            auto corrected = BrightnessEqualizationNs::OutputClass::correctRegionWithClipping(
+            TileRegion region;
+            region.blackMask = DataNs::computeBlackMask(pixels);
+            region.corrected = BrightnessEqualizationNs::OutputClass::correctRegionWithClipping(
                 pixels, {local.tl(), tile.mosaicRect.size()}, tile.gain, tile.fieldStrength);
-            if (entry.transform) {
-                if (corrected.pixels.channels() == 4) corrected.pixels = rgbChannels(corrected.pixels);
-                cv::Mat converted;
-                if (!entry.transform->apply(corrected.pixels, converted, error)) throw std::runtime_error("fusion: " + error);
-                corrected.pixels = std::move(converted);
-            } else corrected.pixels = rgbChannels(corrected.pixels);
+            region.corrected.pixels = rgbChannels(region.corrected.pixels);
             std::size_t currentBytes = 0;
             for (const auto& live : readers) currentBytes += live.second.reader->getStatistics().cacheBytes;
             statistics.peakCacheBytes = std::max(statistics.peakCacheBytes, currentBytes);
-            return corrected;
+            return region;
         }
 
         void copyPixels(std::size_t index, const cv::Rect& area, const cv::Mat& selected, RenderedBlock& rendered) {
             if (!cv::countNonZero(selected)) return;
-            const auto corrected = readPixels(index, area);
+            const TileRegion region = readPixels(index, area);
+            cv::Mat kept = selected;
+            // Au contour de l'œuvre, un pixel noir en pleine résolution est du fond : une voisine peut le fournir.
+            if (!outlineMasks[index].empty())
+                kept = selected & ~(region.blackMask & projectMask(outlineMasks[index], context.tiles[index], area));
             const cv::Rect target(area.tl() - rendered.block.blockRect.tl(), area.size());
-            corrected.pixels.copyTo(rendered.block.imageRgb(target), selected);
-            corrected.clippedMask.copyTo(rendered.clipped(target), selected);
-            rendered.block.provenance(target).setTo(cv::Scalar(context.tiles[index].tileId), selected);
-            rendered.block.mask(target).setTo(VALID_PIXEL, selected);
+            region.corrected.pixels.copyTo(rendered.block.imageRgb(target), kept);
+            region.corrected.clippedMask.copyTo(rendered.clipped(target), kept);
+            rendered.block.provenance(target).setTo(cv::Scalar(context.tiles[index].tileId), kept);
+            rendered.block.mask(target).setTo(VALID_PIXEL, kept);
         }
 
         void renderOwner(std::size_t index, RenderedBlock& rendered) {

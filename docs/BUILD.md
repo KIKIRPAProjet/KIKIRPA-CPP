@@ -26,7 +26,7 @@ Les binaires officiels d'OpenCV pour Windows ne se lient **qu'avec MSVC**, pas a
    ```bat
    git clone https://github.com/microsoft/vcpkg C:\vcpkg
    C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
-   C:\vcpkg\vcpkg install tiff gtest lcms --triplet x64-windows
+   C:\vcpkg\vcpkg install tiff gtest --triplet x64-windows
    ```
    Si vcpkg est déjà installé, ne relancez pas `git clone` ni le bootstrap ; exécutez seulement la dernière commande.
 4. **Qt 6 binaire avec aqt**. Installer Python si nécessaire, puis exécuter :
@@ -58,7 +58,7 @@ Les binaires officiels d'OpenCV pour Windows ne se lient **qu'avec MSVC**, pas a
 Installer les dépendances une seule fois :
 
 ```bash
-brew install cmake opencv@4 libtiff little-cms2 qtbase qtimageformats googletest
+brew install cmake opencv@4 libtiff qtbase qtimageformats googletest
 ```
 
 La formule `opencv` de Homebrew installe désormais OpenCV 5, qui n'est pas encore
@@ -83,7 +83,7 @@ Pour l'exécution locale de l'application ou en cas de problème lié aux plugin
 ## Linux (Ubuntu 24.04)
 
 ```bash
-sudo apt-get install build-essential cmake ninja-build libopencv-dev libtiff-dev liblcms2-dev nlohmann-json3-dev \
+sudo apt-get install build-essential cmake ninja-build libopencv-dev libtiff-dev nlohmann-json3-dev \
     qt6-base-dev qt6-image-formats-plugins libgtest-dev
 cmake --preset linux
 cmake --build --preset linux

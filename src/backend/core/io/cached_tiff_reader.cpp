@@ -258,6 +258,18 @@ namespace IONs {
         return false;
     }
 
+    void CachedTiffReaderClass::reserveForRows(int rowCount) {
+        if (!implementation->file || implementation->tiled || implementation->directRows || rowCount <= 0) return;
+        const tmsize_t stripBytes = TIFFStripSize(implementation->file.get());
+        if (stripBytes <= 0 || static_cast<std::uint64_t>(stripBytes) > implementation->limit) return;
+        const int rowsPerStrip = implementation->chunkSize.height;
+        // Pire alignement : la première ligne demandée est la dernière d'une bande.
+        const int touchedStrips = (rowCount - 1 + rowsPerStrip - 1) / rowsPerStrip + 1;
+        const int stripCount = std::min(touchedStrips, (implementation->size.height - 1) / rowsPerStrip + 1);
+        implementation->limit = std::max(implementation->limit,
+                                         static_cast<std::size_t>(stripCount) * static_cast<std::size_t>(stripBytes));
+    }
+
     cv::Size CachedTiffReaderClass::getSize() const { return implementation->size; }
     int CachedTiffReaderClass::getType() const { return implementation->type; }
     int CachedTiffReaderClass::getLevelCount() const { return implementation->levelCount; }

@@ -7,7 +7,6 @@
 #include "core/data/mosaic_corners.h"
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
-#include "core/io/icc_transform.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -23,6 +22,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +45,9 @@ namespace StepsNs {
     namespace {
 
         constexpr int MAXIMUM_PROVENANCE_ID = std::numeric_limits<std::uint16_t>::max();
-        constexpr int CHANNEL_COUNT_COLOR = 3;
+        // En-tête d'un profil ICC : l'espace de couleur des pixels occupe les octets 16 à 19.
+        constexpr std::size_t ICC_COLOR_SPACE_OFFSET = 16;
+        constexpr std::array<std::uint8_t, 4> ICC_RGB_SIGNATURE{'R', 'G', 'B', ' '};
 
         // Les trois fichiers de la mosaïque, écrits en parallèle bloc par bloc.
         struct MosaicWriters {
@@ -152,7 +154,7 @@ namespace StepsNs {
             placedTile.tileId = tile.getId();
             placedTile.sourcePath = tile.getSource();
             placedTile.tiffPath = tile.getTiff();
-            // Décidé une fois par tuile : readCorrectedRgb est appelé à chaque bloc de la mosaïque.
+            // Décidé une fois par tuile, pas à chaque bloc de la mosaïque.
             placedTile.levelZeroInSource =
                 IONs::TilePixelReaderClass(placedTile.sourcePath, placedTile.tiffPath).readsLevelZeroFromSource();
             placedTile.mosaicRect = cv::Rect(corner, cv::Size(fullResolution.width, fullResolution.height));
@@ -194,25 +196,48 @@ namespace StepsNs {
             return profile;
         }
 
-        void initializeProfiles(FusionContext& context) {
-            std::size_t tagged = 0;
-            for (const auto& tile : context.tiles) {
-                if (tile.iccProfile.empty()) continue;
-                ++tagged;
-                std::string error;
-                const int channels = IONs::getIccChannelCount(tile.iccProfile, error);
-                if (!channels) throw std::runtime_error("fusion: tile " + std::to_string(tile.tileId) + ": " + error);
-                if (context.iccProfile.empty() && channels == CHANNEL_COUNT_COLOR) context.iccProfile = tile.iccProfile;
+        // La mosaïque est en RGB : un profil gris ne peut pas l'étiqueter.
+        bool describesRgb(const std::vector<std::uint8_t>& profile) {
+            return profile.size() >= ICC_COLOR_SPACE_OFFSET + ICC_RGB_SIGNATURE.size() &&
+                   std::equal(ICC_RGB_SIGNATURE.begin(), ICC_RGB_SIGNATURE.end(),
+                              profile.begin() + static_cast<std::ptrdiff_t>(ICC_COLOR_SPACE_OFFSET));
+        }
+
+        // Le profil RGB le plus fréquent (à égalité, celui de la première tuile) ; vide si aucune tuile n'en a.
+        std::vector<std::uint8_t> chooseMosaicProfile(const std::vector<PlacedTile>& tiles) {
+            std::map<std::vector<std::uint8_t>, int> tileCountByProfile;
+            for (const PlacedTile& tile : tiles)
+                if (describesRgb(tile.iccProfile)) ++tileCountByProfile[tile.iccProfile];
+            std::vector<std::uint8_t> mosaicProfile;
+            int highestCount = 0;
+            for (const PlacedTile& tile : tiles) {
+                const auto entry = tileCountByProfile.find(tile.iccProfile);
+                if (entry == tileCountByProfile.end() || entry->second <= highestCount) continue;
+                highestCount = entry->second;
+                mosaicProfile = entry->first;
             }
-            if (!tagged) return;   // toutes non étiquetées : conserver le comportement et ne pas inventer de profil
-            if (tagged != context.tiles.size())
-                throw std::runtime_error("fusion: cannot mix tagged and untagged tiles without an explicit source profile");
-            if (context.iccProfile.empty()) context.iccProfile = IONs::makeSrgbProfile();
-            const auto converted = std::count_if(context.tiles.begin(), context.tiles.end(), [&](const PlacedTile& tile) {
-                return tile.iccProfile != context.iccProfile;
-            });
-            if (converted) context.warnings.push_back("Different ICC profiles: " + std::to_string(converted) +
-                                                     " tiles are converted to the RGB reference profile");
+            return mosaicProfile;
+        }
+
+        void addWarning(Json& warnings, const fs::path& file, const std::string& reason) {
+            warnings.push_back({{"file", IONs::pathToUtf8(file)}, {"reason", reason}});
+        }
+
+        // Étiquette la mosaïque et signale les tuiles dont les couleurs seront mal interprétées : les pixels ne sont
+        // pas convertis. Aucune tuile étiquetée : la mosaïque ne l'est pas non plus, sans avertissement.
+        void assignMosaicProfile(FusionContext& context) {
+            context.iccProfile = chooseMosaicProfile(context.tiles);
+            for (const PlacedTile& tile : context.tiles) {
+                if (tile.iccProfile == context.iccProfile) continue;
+                const fs::path& file = tile.sourcePath.empty() ? tile.tiffPath : tile.sourcePath;
+                if (context.iccProfile.empty()) {
+                    addWarning(context.warnings, file, "ICC profile is not RGB: the mosaic has no ICC profile");
+                    return;   // vaut pour toute la mosaïque : une seule ligne suffit
+                }
+                addWarning(context.warnings, file, tile.iccProfile.empty()
+                    ? "no ICC profile: colors are read with the mosaic profile and may be wrong"
+                    : "ICC profile differs from the mosaic profile: colors are not converted and may be wrong");
+            }
         }
 
         FusionContext buildFusionContext(const FusionInputs& inputs) {
@@ -234,12 +259,9 @@ namespace StepsNs {
                 context.canvasSize.height = std::max(context.canvasSize.height, placedTile.mosaicRect.br().y);
                 context.tiles.push_back(std::move(placedTile));
             }
-
-
-            initializeProfiles(context);
+            assignMosaicProfile(context);
             return context;
         }
-
 
         // Grille des blocs, ligne par ligne, depuis (0, 0) ; les blocs du bord droit et du bas sont plus petits.
         std::vector<cv::Rect> blockRectangles(cv::Size canvasSize) {
@@ -347,7 +369,9 @@ namespace StepsNs {
             result["rendering"] = renderReport(statistics);
             result["warnings"] = context.warnings;
             if (statistics.clippedPixelCount)
-                result["warnings"].push_back("Intensity correction clips highlights; see intensityClippedPixelRate");
+                addWarning(result["warnings"], output.value.imagePath,
+                           "intensity correction clips highlights: " + std::to_string(statistics.clippedPixelCount) +
+                           " of " + std::to_string(statistics.validPixelCount) + " pixels");
             return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();

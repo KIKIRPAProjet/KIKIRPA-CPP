@@ -35,7 +35,10 @@ namespace StepsNs {
             const int level = std::clamp(static_cast<int>(std::floor(-std::log2(input.scale))), 0, DataNs::LEVEL_COUNT - 1);
             for (auto& territory : territories) {
                 const auto index = static_cast<std::size_t>(territory.tileIndex);
-                if (index >= input.tilePaths.size()) return false;
+                if (index >= input.tilePaths.size()) {
+                    result["error"] = "territory of an unknown tile index " + std::to_string(territory.tileIndex);
+                    return false;
+                }
                 const auto cache = sourceTiles ? sourceTiles->at(index)->getTiff() : std::filesystem::path{};
                 const cv::Mat reduced = IONs::readTileLevel(IONs::pathFromUtf8(input.tilePaths[index]), cache, level);
                 if (reduced.empty()) {

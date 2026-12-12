@@ -83,7 +83,6 @@ jobs:
             libgtest-dev \
             libopencv-dev \
             libtiff-dev \
-            liblcms2-dev \
             ninja-build \
             nlohmann-json3-dev \
             qt6-base-dev \

@@ -12,6 +12,8 @@
 
 namespace StepsNs {
 
+    // Pixels décodés gardés par lecteur. Dépassé seulement pour une source compressée en bandes très larges : le
+    // lecteur garde alors les bandes d'une rangée de blocs (CachedTiffReaderClass::reserveForRows).
     inline constexpr std::size_t FUSION_READER_CACHE_BYTES = 64ULL * 1024 * 1024;
 
     struct FusionReaderOptions {
@@ -31,8 +33,8 @@ namespace StepsNs {
         std::size_t peakOpenReaders = 0;
     };
 
-    // Rendu séquentiel : index spatial pré-calculé, lecteurs/transformations ICC réutilisés et LRU borné.
-    // Le contexte doit vivre aussi longtemps que le renderer. Aucun fil ne partage ses handles TIFF ou lcms.
+    // Rendu séquentiel : index spatial pré-calculé, lecteurs réutilisés et LRU borné.
+    // Le contexte doit vivre aussi longtemps que le renderer. Aucun fil ne partage ses handles TIFF.
     class FusionRendererClass {
 
         public:

@@ -31,6 +31,10 @@ namespace IONs {
             CachedTiffReaderClass(const CachedTiffReaderClass&) = delete;
             CachedTiffReaderClass& operator=(const CachedTiffReaderClass&) = delete;
             bool open(std::string& errorMessage);
+            // Après open() : agrandit si besoin le cache pour garder toutes les bandes que touchent `rowCount` lignes
+            // consécutives. Sans cela, une rangée de blocs lue de gauche à droite sur une tuile large redécoderait
+            // ses bandes à chaque bloc. Sans effet sur un fichier tuilé, ou si une seule bande dépasse déjà la limite.
+            void reserveForRows(int rowCount);
             bool readRegion(const cv::Rect& region, cv::Mat& output, std::string& errorMessage);
             cv::Size getSize() const;
             int getType() const;

@@ -28,20 +28,13 @@
 #include <system_error>
 #include <vector>
 
-// Compteurs du banc : une instrumentation temporaire des appels TIFF peut les alimenter sur les deux révisions.
-// Aucun hook de mesure n'est nécessaire dans la bibliothèque livrée.
-namespace IONs {
-    std::uint64_t fusionBenchmarkOpens = 0;
-    std::uint64_t fusionBenchmarkTiles = 0;
-    std::uint64_t fusionBenchmarkStrips = 0;
-}
-
 namespace {
 
     namespace fs = std::filesystem;
     constexpr int WIDTH = 8192;
     constexpr int HEIGHT = 1024;
     constexpr int STRIP_HEIGHT = 256;
+    constexpr int TILE_COUNT = 2;
     constexpr int REPEATS = 3;
     constexpr int BITS_PER_SAMPLE = 16;
     constexpr int MINIMUM_VALUE = 10000;
@@ -72,13 +65,13 @@ namespace {
     }
 
     cv::Mat makeSourcePixels(int channels, int index) {
-    cv::Mat pixels(HEIGHT, WIDTH, CV_MAKETYPE(CV_16U, channels));
-    for (int row = 0; row < pixels.rows; ++row)
-        for (int column = 0; column < pixels.cols; ++column)
-            for (int channel = 0; channel < channels; ++channel)
-                pixels.ptr<std::uint16_t>(row)[column * channels + channel] =
-                    static_cast<std::uint16_t>(MINIMUM_VALUE + index * TILE_VALUE_OFFSET + channel * CHANNEL_VALUE_OFFSET +
-                                              column % COLUMN_PERIOD + row % ROW_PERIOD);
+        cv::Mat pixels(HEIGHT, WIDTH, CV_MAKETYPE(CV_16U, channels));
+        for (int row = 0; row < pixels.rows; ++row)
+            for (int column = 0; column < pixels.cols; ++column)
+                for (int channel = 0; channel < channels; ++channel)
+                    pixels.ptr<std::uint16_t>(row)[column * channels + channel] =
+                        static_cast<std::uint16_t>(MINIMUM_VALUE + index * TILE_VALUE_OFFSET + channel * CHANNEL_VALUE_OFFSET +
+                                                  column % COLUMN_PERIOD + row % ROW_PERIOD);
         return pixels;
     }
 
@@ -86,7 +79,7 @@ namespace {
         DataNs::TileList tiles;
         std::vector<DataNs::TilePositionData> positions;
         std::vector<DataNs::TileTerritory> territories;
-        for (int index = 0; index < 2; ++index) {
+        for (int index = 0; index < TILE_COUNT; ++index) {
             const auto pixels = makeSourcePixels(channels, index);
             const auto source = directory / ("source_" + std::to_string(index) + ".tif");
             writeSource(source, pixels);
@@ -130,21 +123,24 @@ namespace {
     struct FusionSample {
         double milliseconds;
         std::uint64_t hash;
-        std::uint64_t opens;
-        std::uint64_t strips;
-        std::uint64_t tiles;
         StepNs::Json report;
     };
 
     FusionSample measureFusion(const fs::path& scene, StepNs::DataStoreClass& store) {
         StepsNs::FusionStepClass fusion({IONs::pathToUtf8(scene / "cache")});
         fusion.setDataStore(store);
-        IONs::fusionBenchmarkOpens = IONs::fusionBenchmarkTiles = IONs::fusionBenchmarkStrips = 0;
         const auto started = std::chrono::steady_clock::now();
         if (!fusion.execute()) throw std::runtime_error(fusion.getResult().dump());
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-        const auto opens = IONs::fusionBenchmarkOpens, strips = IONs::fusionBenchmarkStrips, tiles = IONs::fusionBenchmarkTiles;
-        return {elapsed, hashMosaic(fusion.getOutput().value), opens, strips, tiles, fusion.getResult()};
+        return {elapsed, hashMosaic(fusion.getOutput().value), fusion.getResult()};
+    }
+
+    // Le gain visé par #331 : un fichier ouvert une fois par tuile, une bande décodée une fois, quel que soit le
+    // nombre de blocs.
+    void expectEachStripIsDecodedOnce(const StepNs::Json& rendering) {
+        EXPECT_EQ(rendering.at("openCount").get<int>(), TILE_COUNT);
+        EXPECT_EQ(rendering.at("stripDecodeCount").get<int>(), TILE_COUNT * HEIGHT / STRIP_HEIGHT);
+        EXPECT_EQ(rendering.at("tileDecodeCount").get<int>(), 0);
     }
 
     void benchmarkScene(const fs::path& scene, int channels) {
@@ -159,8 +155,8 @@ namespace {
             EXPECT_EQ(sample.hash, warmup.hash);
             durations.push_back(sample.milliseconds);
             std::cout << "FUSION_SAMPLE channels=" << channels << " ms=" << sample.milliseconds << " hash=" << sample.hash;
-            if (sample.opens) std::cout << " tiffOpens=" << sample.opens << " stripDecodes=" << sample.strips << " tileDecodes=" << sample.tiles;
             std::cout << '\n';
+            expectEachStripIsDecodedOnce(sample.report.at("rendering"));
             if (repeat == REPEATS - 1) std::cout << "FUSION_REPORT " << sample.report.dump() << '\n';
         }
         std::sort(durations.begin(), durations.end());

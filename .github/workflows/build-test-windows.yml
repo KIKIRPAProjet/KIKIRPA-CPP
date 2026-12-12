@@ -69,10 +69,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~\AppData\Local\vcpkg\archives
-          key: vcpkg-x64-windows-tiff-gtest-lcms-${{ steps.vcpkg.outputs.image }}-${{ steps.vcpkg.outputs.commit }}
+          key: vcpkg-x64-windows-tiff-gtest-${{ steps.vcpkg.outputs.image }}-${{ steps.vcpkg.outputs.commit }}
 
-      - name: Install libtiff, GoogleTest and Little CMS
-        run: C:\vcpkg\vcpkg install tiff gtest lcms --triplet x64-windows
+      - name: Install libtiff and GoogleTest
+        run: C:\vcpkg\vcpkg install tiff gtest --triplet x64-windows
 
       - name: Restore LightGlue model
         uses: actions/cache@v4
