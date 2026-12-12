@@ -419,6 +419,39 @@ TEST_F(PipelineWorkerTestClass, MissingCheckpointOutputRestoresPrefixAndRecalcul
     EXPECT_EQ(executed, (std::vector<int>{2, 3, 4, 5, 6}));
 }
 
+// Disque des photos débranché pendant une reprise : l'import échoue, mais l'historique et les checkpoints restent.
+// Une fois le dossier revenu, la reprise retrouve tout sans rien recalculer.
+TEST_F(PipelineWorkerTestClass, FailedResumeKeepsHistoryUntilTheImagesAreBack) {
+    const Json script = makeScript(tilesDirectory, outputDirectory, checkpointDirectory);
+    const QString scriptText = QString::fromStdString(script.dump());
+    PipelineWorkerClass initial;
+    initial.runPipeline(scriptText, QString(), true, false);
+
+    const fs::path unpluggedDirectory = rootDirectory / "unplugged";
+    fs::rename(tilesDirectory, unpluggedDirectory);
+    PipelineWorkerClass failing;
+    int failedStep = 0;
+    QObject::connect(&failing, &PipelineWorkerClass::pipelineFailed,
+                     [&](int step, const QString&, const QString&) { failedStep = step; });
+    failing.runPipeline(scriptText, QString(), true, true);
+    EXPECT_EQ(failedStep, 1);
+    Json saved;
+    std::ifstream(checkpointDirectory / "run.json") >> saved;
+    EXPECT_EQ(saved.at("run").at("completedSteps").size(), TOTAL_PIPELINE_STEPS);
+
+    fs::rename(unpluggedDirectory, tilesDirectory);
+    PipelineWorkerClass resumed;
+    std::vector<int> executed;
+    bool succeeded = false;
+    QObject::connect(&resumed, &PipelineWorkerClass::stepCompleted,
+                     [&](int step, int, const QString&) { executed.push_back(step); });
+    QObject::connect(&resumed, &PipelineWorkerClass::pipelineFinished,
+                     [&](bool success, const QString&, const QImage&) { succeeded = success; });
+    resumed.runPipeline(scriptText, QString(), true, true);
+    EXPECT_TRUE(succeeded);
+    EXPECT_TRUE(executed.empty());
+}
+
 // Supprimer l'image fusionnée change l'empreinte du step fusion : le projet n'est plus terminé et la reprise
 // recalcule fusion et export.
 TEST_F(PipelineWorkerTestClass, MissingFusedMosaicMakesProjectResumableFromFusion) {

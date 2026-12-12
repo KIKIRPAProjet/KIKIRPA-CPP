@@ -20,7 +20,8 @@ namespace MemoryNs {
 
     std::optional<std::uint64_t> availableMemoryBytes();
 
-    // Estimation du pic d'une tâche : l'image décodée, sa copie pendant la conversion des canaux, et une marge fixe.
+    // Estimation du pic d'une tâche : l'image décodée, sa copie pendant la conversion des canaux, le tampon RGBA du
+    // décodage en 8 bits, et une marge fixe.
     std::uint64_t estimatePyramidMemory(
         int width, int height, int imageType);
 

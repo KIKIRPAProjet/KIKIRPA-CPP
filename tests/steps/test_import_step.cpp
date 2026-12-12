@@ -666,6 +666,16 @@ TEST(ImportStepTest, WorkerCountRespectsExplicitLimit) {
         MemoryNs::chooseImportWorkerCount(1, 4, limits, 1ULL << 40U).workerCount, 1U);
 }
 
+TEST(ImportStepTest, MemoryEstimateCoversTheRgbaDecodeBufferOf8BitImages) {
+    constexpr std::uint64_t MEBIBYTE = 1024ULL * 1024ULL;
+    // Pics mesurés à l'import d'un TIFF 8192 x 8192 d'une seule bande.
+    EXPECT_GE(MemoryNs::estimatePyramidMemory(8192, 8192, CV_8UC1), 391 * MEBIBYTE);
+    EXPECT_GE(MemoryNs::estimatePyramidMemory(8192, 8192, CV_8UC3), 647 * MEBIBYTE);
+    EXPECT_GE(MemoryNs::estimatePyramidMemory(8192, 8192, CV_8UC4), 776 * MEBIBYTE);
+    EXPECT_GE(MemoryNs::estimatePyramidMemory(8192, 8192, CV_16UC1), 262 * MEBIBYTE);
+    EXPECT_GE(MemoryNs::estimatePyramidMemory(8192, 8192, CV_16UC3), 776 * MEBIBYTE);
+}
+
 TEST(ImportStepTest, LowAvailableMemoryFallsBackToOneWorkerWithoutRefusing) {
     const std::uint64_t required = MemoryNs::estimatePyramidMemory(11600, 8700, CV_16UC3);
 

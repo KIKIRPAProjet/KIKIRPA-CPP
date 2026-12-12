@@ -7,6 +7,7 @@
 #include "core/pipeline/run_state.h"
 #include "core/step/step.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -157,7 +158,7 @@ namespace PipelineNs {
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
-    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
+    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback, std::size_t restorableStepCount) {
         const size_t stepCount = steps.size();
         failedStepIndex = NO_FAILED_STEP;
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
@@ -166,6 +167,8 @@ namespace PipelineNs {
         const std::vector<std::string> previousCompletedSteps = runState.completedSteps;
         const std::string previousStartFromStep = runState.startFromStep;
         const bool previousSkipCompletedSteps = runState.skipCompletedSteps;
+        RunState restorableState = runState;
+        restorableState.completedSteps.resize(std::min(restorableState.completedSteps.size(), restorableStepCount));
         const auto restorePendingRerun = [&]() {
             runState.completedSteps = previousCompletedSteps;
             runState.startFromStep = previousStartFromStep;
@@ -174,7 +177,7 @@ namespace PipelineNs {
 
         // 1. Où démarrer ?
         size_t startIndex = 0;
-        if (runState.skipCompletedSteps) startIndex = resolveStart(steps, runState, checkpoint, log);
+        if (runState.skipCompletedSteps) startIndex = resolveStart(steps, restorableState, checkpoint, log);
         else if (!runState.startFromStep.empty()) report(log, "run.startFromStep ignored: skipCompletedSteps=false restarts from the first step", false);
         if (startIndex > 0 && startIndex < stepCount) report(log, "resuming at step " + std::to_string(startIndex + 1) + "/" + std::to_string(stepCount), false);
 

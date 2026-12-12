@@ -2,6 +2,7 @@
 #include "core/memory/import_memory.h"
 
 #include <opencv2/core/cvdef.h>
+#include <opencv2/core/hal/interface.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -31,6 +32,9 @@ namespace MemoryNs {
         // Image décodée + copie faite par la conversion BGR -> RGB. Mesuré sur une tuile Philadelphia (577 Mio) :
         // pic de 1 165 Mio.
         constexpr std::uint64_t WORKING_COPY_FACTOR = 2;
+        // En 8 bits, OpenCV décode chaque bande en RGBA : 4 octets par pixel de plus quand une seule bande contient
+        // toute l'image (mesuré en gris, RGB et RGBA). Compté pour tout TIFF 8 bits, donc surestimé s'il a des bandes courtes.
+        constexpr std::uint64_t RGBA_DECODE_BYTES_8_BIT = 4;
         constexpr std::uint64_t TASK_OVERHEAD_MIB = 64;
         constexpr std::uint64_t AVAILABLE_MEMORY_DIVISOR = 2;
 
@@ -71,17 +75,19 @@ namespace MemoryNs {
         const auto pixelCount =
             static_cast<std::uint64_t>(width) *
             static_cast<std::uint64_t>(height);
+        const std::uint64_t peakPixelBytes =
+            pixelBytes * WORKING_COPY_FACTOR +
+            (CV_MAT_DEPTH(imageType) == CV_8U ? RGBA_DECODE_BYTES_8_BIT : 0);
         const std::uint64_t overhead =
             TASK_OVERHEAD_MIB * BYTES_PER_MIB;
         const std::uint64_t maximum =
             std::numeric_limits<std::uint64_t>::max();
 
         if (pixelBytes == 0 ||
-            pixelCount > (maximum - overhead) /
-            WORKING_COPY_FACTOR / pixelBytes)
+            pixelCount > (maximum - overhead) / peakPixelBytes)
             throw std::invalid_argument("image memory estimate overflows");
 
-        return pixelCount * pixelBytes * WORKING_COPY_FACTOR + overhead;
+        return pixelCount * peakPixelBytes + overhead;
     }
 
     // NOLINTNEXTLINE(readability-function-size, bugprone-easily-swappable-parameters) -- Regroupe les limites CPU/RAM ; ordre contractuel : octets, nombre de tâches, limites.

@@ -180,7 +180,8 @@ checkpoints. Une réutilisation du cache ne rescane pas les pixels.
 `maximumWorkers` borne la concurrence ; zéro utilise la limite matérielle.
 `memoryBudgetMiB` borne la mémoire estimée ; zéro utilise la moitié de la
 mémoire physique disponible, qui reste la limite même avec un budget plus grand.
-Une tuile compte pour deux fois sa taille décodée, plus 64 Mio.
+Une tuile compte pour deux fois sa taille décodée, plus 64 Mio, et plus
+4 octets par pixel en 8 bits (tampon RGBA du décodage).
 
 Si une seule tuile dépasse la moitié de la mémoire disponible, les pyramides
 sont générées une par une, avec un avertissement. L'import n'est refusé que si

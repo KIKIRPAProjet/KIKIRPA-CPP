@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -58,7 +59,10 @@ namespace PipelineNs {
             // de redémarrer plus tôt. Lève std::invalid_argument si startFromStep est inconnu ou situé après le premier
             // step à refaire. Les messages vont à `log` ; sans `log`, seuls les échecs vont sur std::cerr.
             // Si `progressCallback` est fourni, il reçoit l'avancement interne des steps qui en émettent.
-            bool run(const Logger& log = {}, const StepProgressCallback& progressCallback = {});
+            // `restorableStepCount` : nombre de steps de tête dont les sorties sont lisibles (restoreCompletedCheckpoints) ;
+            // les suivants sont refaits. L'historique complet reste dans runState tant que le premier step refait n'a pas réussi.
+            bool run(const Logger& log = {}, const StepProgressCallback& progressCallback = {},
+                     std::size_t restorableStepCount = std::numeric_limits<std::size_t>::max());
             // Recharge le préfixe terminé et lisible sans exécuter de step ni modifier les fichiers du run.
             // Une sortie illisible arrête la lecture ; les résultats des steps précédents restent consultables.
             std::size_t restoreCompletedCheckpoints(const Logger& log = {});

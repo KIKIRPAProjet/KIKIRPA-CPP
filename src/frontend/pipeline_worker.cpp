@@ -559,15 +559,13 @@ void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QStri
     bool success = false;
     std::string executionError;
     try {
+        std::size_t restorableStepCount = std::numeric_limits<std::size_t>::max();
         if (isResume) {
             // Vérification seule : l'aperçu et les calques ont été publiés au chargement, run() les republiera.
-            const std::size_t restoredCount = pipeline->restoreCompletedCheckpoints(logger);
-            auto state = pipeline->getRunState();
             // Un fichier supprimé après le dernier run doit faire recalculer son step, pas bloquer la reprise.
-            state.completedSteps.resize(restoredCount);
-            pipeline->setRunState(state);
+            restorableStepCount = pipeline->restoreCompletedCheckpoints(logger);
         }
-        success = pipeline->run(logger, stepProgress);
+        success = pipeline->run(logger, stepProgress, restorableStepCount);
     } catch (const std::exception& exception) {
         executionError = exception.what();
     }
