@@ -56,7 +56,7 @@ La casse donne déjà une information : `TileClass` est un type, `tileCount` une
 | Alias de type | `PascalCase` | `TileList` |
 | Clé JSON | `camelCase` | `skipCompletedSteps`, `pointsInA` |
 | Nom d'un step dans le JSON | minuscules, mots séparés par `-` | `"phase-correlation"` |
-| Paramètre d'un step | `camelCase` | `nbPoints`, `overlap` |
+| Paramètre d'un step | `camelCase` | `maximumPointCount`, `overlap` |
 
 Accesseurs : `getX()` / `setX()`. Un nom dit ce que la chose contient ou fait, avec son unité si elle est utile (`rotationRadians`, `overlapFraction`).
 
@@ -217,7 +217,7 @@ Les algorithmes ont été migrés (noms anglais, un namespace par dossier, types
 - `tests/` : noms internes en français (`verifier`, `LARGEUR_TUILE`, noms des `TEST(…, QuatreDirections)`…), et en `snake_case` dans `tests/seamline/` (`random_pair`, `maze_grid`, namespace `testmaps`). Les appels aux algorithmes, eux, sont à jour.
 - Retours d'erreur : `ImagePretreatmentClass::processImages` renvoie un `int` (1 ou -1) au lieu d'un `bool`. Ni le step `graphcut` ni ses algorithmes n'écrivent sur la console : la cause d'un échec est lue par `getErrorMessage()` puis placée dans `result["error"]`.
 - Noms gardés pour ne pas casser les scripts et les configurations :
-  - les paramètres du step `phase-correlation` (`niveau`, `lissage`, `marge`…), alors que les champs C++ correspondants sont en anglais (`PhaseCorrelationInput::level`, `PhaseCorrelationNs::Parameters::smoothingSigma`…). Les steps `sift` et `lightglue` exposent, eux, des paramètres en `camelCase` (`maxFeatures`, `modelPath`…) ;
+  - les anciens noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `marge`…) : depuis l'issue #321, le step utilise les noms des champs C++ (`level`, `smoothingSigma`, `railMargin`…), mais `PhaseCorrelationStepClass::importConfig` lit encore les anciens ;
   - les clés JSON lues par les algorithmes eux-mêmes, que les steps traduisent : SIFT (`max_features`, `lowe_ratio`, `contrast_threshold`, `clahe_clip_limit`, en `snake_case`), LightGlue (`model_path`), vote (`seuil`, `case`, et `ransacReprojThreshold` accepté comme ancien nom de `seuil`) ;
   - les valeurs texte : `"correlation_phase"` dans `PositioningNs::PositioningSettings::matcherName`, les options de `CostMapParameters` (`"noise"`, `"euclidian"`, `"caped"`…) et les noms du notebook (`"color_gradient"`, `"DP"`, `"Dijkstra-8"`).
 

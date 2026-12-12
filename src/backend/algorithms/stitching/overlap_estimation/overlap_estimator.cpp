@@ -113,6 +113,11 @@ namespace OverlapEstimationNs {
                             "whether it is outside the artwork";
             return std::nullopt;
         }
+        if (!pair->isClippingCeilingComplete) {
+            isFullTileReadRequired = true;
+            failureReason = "bright area in the overlap bands: the full tiles are needed to determine saturation";
+            return std::nullopt;
+        }
         const auto strips = PreparationClass::extractNominalStrips(*pair, orientRectangles(*pair, rectangles), parameters);
         return estimatePreparedPair(*pair, strips, context);
     }

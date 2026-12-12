@@ -12,7 +12,9 @@
 #include <QWidget>
 #include <QImage>
 #include <QCache>
+#include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QSize>
 #include <QFutureWatcher>
 #include <QPoint>
@@ -43,6 +45,7 @@ class ArtworkCanvas final : public QWidget
 {
     Q_OBJECT
     friend class UndoRedoTestFixture;
+    friend class ArtworkCanvasCacheTest;
 
 public:
     struct PointPickingState
@@ -153,9 +156,10 @@ public:
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
-        m_pyramidLevels.clear();   // les pyramides générées depuis remplacent les lectures précédentes
         update();
     }
+    // Actualise les lectures lorsque le cache a change.
+    void refreshPyramidCache();
     // Définit et mémorise l'aperçu de la mosaïque assemblée pour le mode Image finale.
     void setMosaicPreview(const QImage &image);
     // TIFF de la mosaïque : ses dimensions servent à l'affichage, et sa zone visible y est relue quand on zoome.
@@ -166,7 +170,7 @@ public:
     const QImage &originalMosaicPreview() const { return m_originalMosaicPreview; }
     QRect mosaicDisplayedRect() const;
     // Calque des lignes de couture calculées (même taille que l'aperçu), affiché en modes Ligne de couture et Image finale.
-    void setSeamLines(const SeamLines &seams) { m_seamLines = seams; update(); }
+    void setSeamLines(const SeamLines &seams);
     const SeamLines &seamLines() const { return m_seamLines; }
     const QVector<ResultTile> &resultTiles() const { return m_resultTiles; }
     // Toutes les tuiles et toutes les paires du dernier calcul, pour la vue d'ensemble du mode Alignement.
@@ -186,6 +190,8 @@ public:
             update();
     }
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
+    void setSeamModeLineVisible(bool visible); // afficher ou masquer la ligne de couture en mode Ligne de couture
+    bool isSeamModeLineVisible() const { return seamModeLineVisible; }
     void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
     bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
@@ -236,6 +242,7 @@ public:
     // Rétablit l'image originale non recadrée.
     void resetCrop();
 
+    // Conserve les aperçus si les chemins et le cache du projet ouvert sont inchangés.
     void setImagePaths(const QStringList &paths);
 
     signals:
@@ -276,6 +283,7 @@ private:
     bool drawAssemblyLayers(QPainter &p);
     // Lignes de couture calculées, ajustées au rectangle où la mosaïque entière est dessinée.
     void drawSeamOverlay(QPainter &p, const QRectF &imageRect);
+    void drawSeamLines(QPainter &p, const QRectF &imageRect) const;
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
@@ -301,6 +309,9 @@ private:
     QRect contentRect() const;
     QRect emptyImportCardRect() const;
     int gridCellAt(const QPoint &point) const;
+    // Taille et date du fichier, mémorisées (voir m_fileRevisions) : elles périment les clés de lecture.
+    QString fileRevision(const QString &path) const;
+    void forgetFileRevisions();
     void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
     void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                          qreal zoom, const QString &cacheKey);
@@ -348,7 +359,7 @@ private:
     QVector<ImageLayer> imageLayers;
     QRectF imageLayerBounds;
     qreal globalImageLayerOpacity = 1.0;
-    bool fusedMosaicVisible = false;
+    bool fusedMosaicVisible = true;
     QVector<GridTile> gridTiles;
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
@@ -364,10 +375,17 @@ private:
     QImage m_mosaicPreview;
     QString m_mosaicFilePath;
     QSize m_mosaicFullDimensions;
+    struct CachedSeamPath {
+        QRectF bounds;
+        QPainterPath path;
+    };
+
     SeamLines m_seamLines;
+    QVector<CachedSeamPath> m_seamCache;
     QVector<ResultTile> m_resultTiles;
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
-    bool seamVisible = true;
+    bool seamVisible = false;
+    bool seamModeLineVisible = true;
     bool tileProvenanceVisible = false;
     bool alignmentErrorVisible = true;
     bool pairOverlayMode = false;
@@ -384,16 +402,32 @@ private:
     bool m_panning = false;
     bool m_emptyCardHovered = false;
     QCache<QString, QImage> m_imageCache;
+    // Cache du projet ouvert : il entre dans les clés, deux projets ne partagent pas leurs lectures.
+    QString m_projectCacheDirectory;
+    // Une publication peut précéder le finished d'une ancienne tentative en échec.
+    quint64 m_pyramidCacheGeneration = 0;
+    quint64 m_pendingPreviewGeneration = 0;
+    quint64 m_pendingViewportGeneration = 0;
     QFutureWatcher<QImage> *m_previewWatcher = nullptr;
     QString m_pendingPreviewKey;
-    QString m_failedPreviewKey;
+    // Un ensemble, et non une seule clé : avec deux images illisibles, la seconde chassait la première, qui
+    // repartait en lecture à chaque dessin. Vidé dès qu'une lecture réussit ou qu'une pyramide est publiée.
+    QSet<QString> m_failedPreviewKeys;
     QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
     QString m_pendingViewportKey;
-    QString m_failedViewportKey;
+    QSet<QString> m_failedViewportKeys;
     // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
-    // Résolu une fois, pas à chaque dessin.
-    struct PyramidLevels { QString path; QVector<QSize> sizes; };
+    // Les dimensions sont relues si la source ou le TIFF a changé, ou si une pyramide vient d'être publiée.
+    struct PyramidLevels { QString path; QVector<QSize> sizes; QString revision; };
     QHash<QString, PyramidLevels> m_pyramidLevels;
+
+    // Taille et date d'un fichier, relues au plus toutes les kFileRevisionTtlMs. Sans ce cache, chaque dessin
+    // interrogeait le disque une fois par tuile visible : un survol ou un glisser de tuile sur une grille 9 × 9
+    // en demandait 162, et les photos sont souvent sur le partage en lecture seule d'un musée. Oubliées à chaque
+    // actualisation de la grille et à chaque pyramide publiée, pour voir tout de suite un fichier remplacé.
+    struct FileRevision { QString value; qint64 readAtMs = 0; };
+    mutable QHash<QString, FileRevision> m_fileRevisions;
+    mutable QElapsedTimer m_fileRevisionClock;
 
     // Zoom et déplacement de la vue : repère de l'image non zoomée -> écran (paintEvent, recadrage).
     QTransform viewTransform() const;

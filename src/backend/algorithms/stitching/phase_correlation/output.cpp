@@ -3,6 +3,12 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
+#include "core/data/algorithm_types.h"
+
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -11,9 +17,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <opencv2/core/mat.hpp>
-#include <opencv2/core/types.hpp>
 
 namespace PhaseCorrelationNs {
 
@@ -64,7 +67,7 @@ namespace PhaseCorrelationNs {
 
     }
 
-    // NOLINTNEXTLINE(readability-function-size) : signature publique appelée par PhaseCorrelationMatcherClass
+    // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, signature de la façade partagée avec ses appelants
     DataNs::Matches OutputClass::buildMatches(const OrientedPair& pair, const Measurement& measurement, cv::Point originInA,
                                               std::vector<Correspondence> points, int maximumPointCount) {
         DataNs::Matches matches;
@@ -85,9 +88,6 @@ namespace PhaseCorrelationNs {
                                                  const DataNs::PairContext& context) {
         if (imageA.empty() || imageB.empty())
             return std::string("tile ") + (imageA.empty() ? "A" : "B") + " is empty (image not loaded)";
-        if (imageA.size() != imageB.size())
-            return "tiles have different sizes (A " + std::to_string(imageA.cols) + " x " + std::to_string(imageA.rows) +
-                   ", B " + std::to_string(imageB.cols) + " x " + std::to_string(imageB.rows) + ")";
         return "nominal overlap " + formatNumber(context.overlapFraction, 2) +
                " outside ]0, 1] (fraction of the tile, e.g. 0.2)";
     }
@@ -179,6 +179,12 @@ namespace PhaseCorrelationNs {
                formatNumber(parameters.minimumValidFraction * PERCENTAGE_MULTIPLIER, 0) +
                " % of usable pixels, or common area too small. "
                "Check the first pass translation (PairContext::estimatedTranslation)";
+    }
+
+    std::string OutputClass::describeAmbiguousRefinement(double peakRatio, const Parameters& parameters) {
+        return "second pass: ambiguous correlation peak in the actual common area (peak / second peak ratio " +
+               formatNumber(peakRatio, 2) + " < threshold " + formatNumber(parameters.minimumPeakRatio, 2) +
+               " within the rail margin): weakly textured common area or repetitive pattern";
     }
 
     std::string OutputClass::describeRefinementFailure(cv::Point2d translation, const Strips& commonArea) {

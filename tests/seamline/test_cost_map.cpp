@@ -1,28 +1,69 @@
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
 
 #include <gtest/gtest.h>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <cmath>
 #include <stdexcept>
 
-using namespace DynamicProgrammingDijkstraNs;
+using DynamicProgrammingDijkstraNs::CostMapParameters;
+using DynamicProgrammingDijkstraNs::CostMaps;
+using DynamicProgrammingDijkstraNs::Gradients;
+using DynamicProgrammingDijkstraNs::computeCostMaps;
+using DynamicProgrammingDijkstraNs::computeGradients;
+using DynamicProgrammingDijkstraNs::computeMedianAbsoluteDeviation;
+using DynamicProgrammingDijkstraNs::convertToRawGrey;
+using DynamicProgrammingDijkstraNs::normalizeByPercentile;
+using DynamicProgrammingDijkstraNs::normalizeMinMax;
+
+namespace {
+
+    constexpr int CONSTANT_IMAGE_SIZE = 20;
+    constexpr double CONSTANT_IMAGE_VALUE = 7.0;
+    constexpr int RAMP_IMAGE_SIZE = 10;
+    constexpr int PERCENTILE_SAMPLE_COUNT = 101;
+    constexpr int PERCENTILE_MAX_VALUE = 100;
+    constexpr int RAW_GREY_IMAGE_SIZE = 4;
+    constexpr int TEXTURE_IMAGE_SIZE = 40;
+    constexpr int TEXTURE_BAND_START = 15;
+    constexpr int TEXTURE_BAND_END = 25;
+    constexpr int TEXTURE_ROW_SCALE = 100;
+    constexpr int RANDOM_TEXTURE_HEIGHT = 40;
+    constexpr int RANDOM_TEXTURE_WIDTH = 12;
+    constexpr int RECALL_IMAGE_HEIGHT = 10;
+    constexpr int RECALL_IMAGE_WIDTH = 21;
+    constexpr double RECALL_TEST_WEIGHT = 0.05;
+    constexpr double UNIFORM_TEST_PIXEL_VALUE = 100.0;
+    constexpr int OPTION_MATRIX_HEIGHT = 30;
+    constexpr int OPTION_MATRIX_WIDTH = 15;
+    constexpr int SIGMOID_MATRIX_HEIGHT = 30;
+    constexpr int SIGMOID_MATRIX_WIDTH = 20;
+    constexpr int UINT16_PIXEL_MAX = 65535;
+    constexpr int UINT8_PIXEL_MAX = 255;
+
+}
 
 TEST(CostMap, GradientOfConstantImageIsZero) {
-    const cv::Mat img(20, 20, CV_32F, cv::Scalar(7.0));
+    const cv::Mat img(CONSTANT_IMAGE_SIZE, CONSTANT_IMAGE_SIZE, CV_32F,
+        cv::Scalar(CONSTANT_IMAGE_VALUE));
     const Gradients g = computeGradients(img);
-    EXPECT_EQ(g.gradientX.type(), CV_64F);
+    EXPECT_EQ(g.gradientX.type(), CV_32F);
     EXPECT_EQ(cv::countNonZero(g.magnitude), 0);
 }
 
 TEST(CostMap, SobelOfHorizontalRampIsEight) {
-    cv::Mat img(10, 10, CV_32F);
-    for (int y = 0; y < 10; ++y)
-        for (int x = 0; x < 10; ++x) img.at<float>(y, x) = float(x);   // pente de 1 par pixel
+    cv::Mat img(RAMP_IMAGE_SIZE, RAMP_IMAGE_SIZE, CV_32F);
+    for (int y = 0; y < RAMP_IMAGE_SIZE; ++y)
+        for (int x = 0; x < RAMP_IMAGE_SIZE; ++x) img.at<float>(y, x) = float(x);   // pente de 1 par pixel
     const Gradients g = computeGradients(img);
     // Noyau de Sobel non normalisé : 1 + 2 + 1 lignes × écart de 2 pixels = 8, à l'intérieur de l'image.
-    EXPECT_DOUBLE_EQ(g.gradientX.at<double>(5, 5), 8.0);
-    EXPECT_DOUBLE_EQ(g.gradientY.at<double>(5, 5), 0.0);
-    EXPECT_DOUBLE_EQ(g.magnitude.at<double>(5, 5), 8.0);
+    EXPECT_FLOAT_EQ(g.gradientX.at<float>(5, 5), 8.0f);
+    EXPECT_FLOAT_EQ(g.gradientY.at<float>(5, 5), 0.0f);
+    EXPECT_FLOAT_EQ(g.magnitude.at<float>(5, 5), 8.0f);
 }
 
 TEST(CostMap, MinmaxMapsToUnitIntervalAndConstantToZero) {
@@ -41,26 +82,47 @@ TEST(CostMap, MadIsRobustToOutlier) {
 }
 
 TEST(CostMap, PercentileDividesByNthPercentileAndCaps) {
-    cv::Mat x(1, 101, CV_32F);
-    for (int i = 0; i <= 100; ++i) x.at<float>(0, i) = float(i);   // 99e percentile = 99
+    cv::Mat x(1, PERCENTILE_SAMPLE_COUNT, CV_32F);
+    for (int i = 0; i <= PERCENTILE_MAX_VALUE; ++i) x.at<float>(0, i) = float(i);   // 99e percentile = 99
     const cv::Mat p = normalizeByPercentile(x, 99);
     EXPECT_NEAR(p.at<float>(0, 50), 50.0 / 99.0, 1e-6);
     EXPECT_FLOAT_EQ(p.at<float>(0, 100), 1.f);                    // 100 est plafonné à 99
 }
 
 TEST(CostMap, GrayRawKeepsSignAndUnits) {
-    const cv::Mat img(4, 4, CV_32FC3, cv::Scalar(-1000.0, -1000.0, -1000.0));
+    const cv::Mat img(RAW_GREY_IMAGE_SIZE, RAW_GREY_IMAGE_SIZE, CV_32FC3,
+        cv::Scalar(-1000.0, -1000.0, -1000.0));
     const cv::Mat g = convertToRawGrey(img);
     EXPECT_EQ(g.type(), CV_32F);
     EXPECT_NEAR(g.at<float>(0, 0), -1000.f, 1e-2);
 }
 
+TEST(CostMap, NoiseFloorScalesForNormalizedFloatPixels) {
+    const cv::Mat a(8, 8, CV_32F, cv::Scalar(0.5f));
+    const cv::Mat b(8, 8, CV_32F, cv::Scalar(0.501f));
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+    const CostMaps maps = computeCostMaps(a, b, parameters);
+    EXPECT_NEAR(maps.colorTerm.at<float>(4, 4), 0.001 / (1.0 / 255.0), 0.02);
+}
+
+TEST(CostMap, TextureFactorIncludesVerticalGradient) {
+    cv::Mat a(TEXTURE_IMAGE_SIZE, TEXTURE_IMAGE_SIZE, CV_16U, cv::Scalar(0));
+    for (int row = 0; row < a.rows; ++row)
+        a.colRange(TEXTURE_BAND_START, TEXTURE_BAND_END).row(row).setTo(cv::Scalar(row * TEXTURE_ROW_SCALE));
+    const cv::Mat b = a + 100;
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+    const CostMaps maps = computeCostMaps(a, b, parameters);
+    EXPECT_LT(maps.treated.at<float>(20, 20), maps.treated.at<float>(20, 5) * 0.8f);
+}
+
 TEST(CostMap, IdenticalOverlapsGiveFlatSigmoidCost) {
-    cv::Mat a(40, 12, CV_16UC3);
-    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(65535));
+    cv::Mat a(RANDOM_TEXTURE_HEIGHT, RANDOM_TEXTURE_WIDTH, CV_16UC3);
+    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(UINT16_PIXEL_MAX));
     const CostMaps m = computeCostMaps(a, a.clone());
     EXPECT_EQ(m.colorTerm.type(), CV_32F);
-    EXPECT_EQ(m.gradientTerm.type(), CV_64F);
+    EXPECT_EQ(m.gradientTerm.type(), CV_32F);
     EXPECT_EQ(m.treated.type(), CV_32F);
     EXPECT_EQ(m.treated.size(), a.size());
     // A = B : combined = 0, donc sigmoïde = 1 / (1 + e^12) partout.
@@ -71,11 +133,12 @@ TEST(CostMap, IdenticalOverlapsGiveFlatSigmoidCost) {
 }
 
 TEST(CostMap, RecallIsZeroAtCenterAndLamAtBorder) {
-    cv::Mat a(10, 21, CV_8UC3, cv::Scalar(100, 100, 100));
+    cv::Mat a(RECALL_IMAGE_HEIGHT, RECALL_IMAGE_WIDTH, CV_8UC3,
+        cv::Scalar(UNIFORM_TEST_PIXEL_VALUE, UNIFORM_TEST_PIXEL_VALUE, UNIFORM_TEST_PIXEL_VALUE));
     CostMapParameters p;
     p.treatment = "linear";
     p.recall = true;
-    p.recallWeight = 0.05;
+    p.recallWeight = RECALL_TEST_WEIGHT;
     const CostMaps m = computeCostMaps(a, a.clone(), p);   // coût nul hors rappel
     EXPECT_NEAR(m.treated.at<float>(5, 10), 0.0, 1e-7);      // centre
     EXPECT_NEAR(m.treated.at<float>(5, 0), 0.05, 1e-7);      // bord gauche
@@ -83,9 +146,10 @@ TEST(CostMap, RecallIsZeroAtCenterAndLamAtBorder) {
 }
 
 TEST(CostMap, AllOptionsRunAndInvalidOptionsThrow) {
-    cv::Mat a(30, 15, CV_8UC3), b(30, 15, CV_8UC3);
-    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(255));
-    cv::randu(b, cv::Scalar::all(0), cv::Scalar::all(255));
+    cv::Mat a(OPTION_MATRIX_HEIGHT, OPTION_MATRIX_WIDTH, CV_8UC3);
+    cv::Mat b(OPTION_MATRIX_HEIGHT, OPTION_MATRIX_WIDTH, CV_8UC3);
+    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(UINT8_PIXEL_MAX));
+    cv::randu(b, cv::Scalar::all(0), cv::Scalar::all(UINT8_PIXEL_MAX));
     for (const char* n : { "noise", "percentile" })
         for (const char* c : { "manhattan", "euclidian" })
             for (const char* t : { "sigmoid", "linear", "squared", "caped" }) {
@@ -105,9 +169,10 @@ TEST(CostMap, AllOptionsRunAndInvalidOptionsThrow) {
 // qu'avec normalization = "noise". Avec "percentile", les valeurs sont dans [0, 1] et
 // treatment = "sigmoid" se comporte comme "linear".
 TEST(CostMap, SigmoidOnlyAppliesToNoiseNormalization) {
-    cv::Mat a(30, 20, CV_8UC3), b(30, 20, CV_8UC3);
-    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(255));
-    cv::randu(b, cv::Scalar::all(0), cv::Scalar::all(255));
+    cv::Mat a(SIGMOID_MATRIX_HEIGHT, SIGMOID_MATRIX_WIDTH, CV_8UC3);
+    cv::Mat b(SIGMOID_MATRIX_HEIGHT, SIGMOID_MATRIX_WIDTH, CV_8UC3);
+    cv::randu(a, cv::Scalar::all(0), cv::Scalar::all(UINT8_PIXEL_MAX));
+    cv::randu(b, cv::Scalar::all(0), cv::Scalar::all(UINT8_PIXEL_MAX));
 
     CostMapParameters sig, lin;
     lin.treatment = "linear";

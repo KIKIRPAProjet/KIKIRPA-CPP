@@ -1,6 +1,7 @@
 // src/backend/steps/phase_correlation_step.cpp
 #include "steps/phase_correlation_step.h"
 
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_matcher.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/config/pipeline_config.h"
@@ -8,6 +9,7 @@
 #include "core/data/tile.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/step/step.h"
 #include "steps/matching_step_utils.h"
 
 #include <nlohmann/json.hpp>
@@ -38,13 +40,16 @@ namespace StepsNs {
 
         constexpr float PIXEL_CENTER = 0.5f;
 
-        // Auto-similarité : passe-haut (les grandes taches d'une texture normale se ressemblent à quelques px près, pas le
-        // grain fin), puis écrêtage à ±3 écarts robustes (1,4826 × médiane des |valeurs| non vides).
+        // Auto-similarité : calculée sur la zone commune réduite de moitié (comme le niveau suivant de la pyramide) :
+        // 4 fois moins de pixels. Les longueurs ci-dessous sont en px du niveau analysé, et réduites avec elle.
+        constexpr double SELF_SIMILARITY_SCALE = 0.5;
+        // Passe-haut (les grandes taches d'une texture normale se ressemblent à quelques px près, pas le grain fin),
+        // puis écrêtage à ±3 écarts robustes (1,4826 × médiane des |valeurs| non vides).
         constexpr double HIGH_PASS_SIGMA = 4.0;
         constexpr float CLIP_DEVIATIONS = 3.0f;
         constexpr float ROBUST_DEVIATION_FACTOR = 1.4826f;
         constexpr int NEIGHBOURHOOD = 10;              // px : comme le voisinage exclu autour du pic de l'algorithme
-        constexpr int MINIMUM_CENTER_SIZE = 16;        // px : côté minimal de la partie centrale de la bande
+        constexpr int MINIMUM_CENTER_SIZE = 16;        // px de la zone réduite : côté minimal de sa partie centrale
         constexpr double DEFAULT_MARGIN_FRACTION = 0.05;   // marge du rail par défaut, comme l'algorithme
         constexpr double MINIMUM_DEFAULT_MARGIN = 48.0;
 
@@ -84,20 +89,20 @@ namespace StepsNs {
             return *middle;
         }
 
-        // Bande de recouvrement nominal de A du côté de B, en gris float. Vide si son épaisseur n'a pas de sens.
-        cv::Mat extractGreyBand(const cv::Mat& imageA, DataNs::Direction direction, float overlap) {
-            const bool isBottom = direction == DataNs::Direction::Bottom;
-            const int side = isBottom ? imageA.rows : imageA.cols;
-            const int thickness = static_cast<int>(std::lround(overlap * static_cast<float>(side)));
-            if (thickness <= 0 || thickness > side) return {};
-            const cv::Rect bandRect = isBottom ? cv::Rect(0, imageA.rows - thickness, imageA.cols, thickness)
-                                               : cv::Rect(imageA.cols - thickness, 0, thickness, imageA.rows);
-            cv::Mat grey = imageA(bandRect);
+        // Zone commune de A quand B (de taille `sizeB`) est placée à `translation`, en gris float, réduite de
+        // SELF_SIMILARITY_SCALE. Vide si les tuiles ne se superposent pas.
+        cv::Mat extractReducedGreyArea(const cv::Mat& imageA, cv::Size sizeB, cv::Point2d translation) {
+            // Même découpe (et même arrondi) que la zone commune de l'algorithme
+            const cv::Rect area =
+                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(imageA.size(), sizeB, translation).first;
+            if (area.width < 2 || area.height < 2) return {};
+            cv::Mat grey = imageA(area);
             // Les pixels arrivent en RGB (core/io/tile_pixel_reader.h) ; la luminance est la même qu'avec du BGR
             // converti par COLOR_BGR2GRAY, seuls les noms changent.
             if (grey.channels() > 1) cv::cvtColor(grey, grey, grey.channels() == 4 ? cv::COLOR_RGBA2GRAY : cv::COLOR_RGB2GRAY);
             cv::Mat band;
             grey.convertTo(band, CV_32F);
+            cv::resize(band, band, cv::Size(), SELF_SIMILARITY_SCALE, SELF_SIMILARITY_SCALE, cv::INTER_AREA);
             return band;
         }
 
@@ -105,7 +110,7 @@ namespace StepsNs {
         // décale le long du bord.
         void highPassAndClip(cv::Mat& band, const cv::Mat& notEmpty) {
             cv::Mat blurred;
-            cv::GaussianBlur(band, blurred, {0, 0}, HIGH_PASS_SIGMA);
+            cv::GaussianBlur(band, blurred, {0, 0}, HIGH_PASS_SIGMA * SELF_SIMILARITY_SCALE);
             band -= blurred;
 
             std::vector<float> values;
@@ -123,26 +128,28 @@ namespace StepsNs {
             if (ceiling > 0) cv::min(cv::max(band, -ceiling), ceiling, band);
         }
 
-        // Meilleure ressemblance de la bande avec elle-même, à un décalage non nul dans la marge. NaN si la bande est trop
-        // étroite pour chercher une répétition.
+        // Meilleure ressemblance de la bande (réduite) avec elle-même, à un décalage non nul dans la marge (px du niveau
+        // analysé). NaN si la bande est trop étroite pour chercher une répétition.
         double computeBestShiftedCorrelation(const cv::Mat& band, double margin, int side) {
             const double railMargin = margin > 0 ? margin : std::max(DEFAULT_MARGIN_FRACTION * side, MINIMUM_DEFAULT_MARGIN);
-            const int marginY = std::min(static_cast<int>(railMargin), (band.rows - MINIMUM_CENTER_SIZE) / 2);
-            const int marginX = std::min(static_cast<int>(railMargin), (band.cols - MINIMUM_CENTER_SIZE) / 2);
-            if (marginY <= NEIGHBOURHOOD || marginX <= NEIGHBOURHOOD) return NAN;
+            const auto reducedMargin = static_cast<int>(railMargin * SELF_SIMILARITY_SCALE);
+            const auto neighbourhood = static_cast<int>(std::lround(NEIGHBOURHOOD * SELF_SIMILARITY_SCALE));
+            const int marginY = std::min(reducedMargin, (band.rows - MINIMUM_CENTER_SIZE) / 2);
+            const int marginX = std::min(reducedMargin, (band.cols - MINIMUM_CENTER_SIZE) / 2);
+            if (marginY <= neighbourhood || marginX <= neighbourhood) return NAN;
 
             const cv::Mat center = band(cv::Rect(marginX, marginY, band.cols - 2 * marginX, band.rows - 2 * marginY));
             cv::Mat map;   // (2·marginY + 1) × (2·marginX + 1), décalage nul au centre
             cv::matchTemplate(band, center, map, cv::TM_CCOEFF_NORMED);
-            const int excludedSize = 2 * NEIGHBOURHOOD + 1;
-            map(cv::Rect(marginX - NEIGHBOURHOOD, marginY - NEIGHBOURHOOD, excludedSize, excludedSize)).setTo(-1);
+            const int excludedSize = 2 * neighbourhood + 1;
+            map(cv::Rect(marginX - neighbourhood, marginY - neighbourhood, excludedSize, excludedSize)).setTo(-1);
             double maximum = 0.0;
             cv::minMaxLoc(map, nullptr, &maximum);
             return maximum;
         }
 
         // Tous les indicateurs mesurables d'une paire, sans décision.
-        PairConfidence measureIndicators(const DataNs::Matches& matches, const cv::Mat& imageA,
+        PairConfidence measureIndicators(const DataNs::Matches& matches, const cv::Mat& imageA, cv::Size sizeB,
                                          const ConfidenceContext& context) {
             PairConfidence confidence;
             confidence.direction = context.direction;
@@ -156,24 +163,25 @@ namespace StepsNs {
                 confidence.ncc = computeMedian(std::vector<double>(matches.confidenceScores.begin(), matches.confidenceScores.end()));
                 confidence.dispersion = computeMedian(gaps);
             }
-            const double autosim = PhaseCorrelationStepClass::selfSimilarity(imageA, context.direction, context.overlap,
-                                                                             context.parameters.railMargin);
+            const double autosim = PhaseCorrelationStepClass::selfSimilarity(
+                imageA, sizeB, context.direction, {matches.translationX, matches.translationY}, context.parameters.railMargin);
             if (!std::isnan(autosim)) confidence.autosim = autosim;
             return confidence;
         }
 
         // Pas de point : soit la zone commune est trop petite pour un patch (rien à vérifier, la paire est gardée), soit
         // elle est assez grande mais aucun point n'a été jugé fiable (bruit, zone sans texture) : rejet. Taille minimale :
-        // celle qu'exige PreparationClass::extractOverlap pour chercher des points.
-        std::string findMissingPointsReason(const DataNs::Matches& matches, const cv::Mat& imageA,
+        // celle qu'exige PreparationClass::extractOverlap pour chercher des points, sur la même zone commune.
+        std::string findMissingPointsReason(const DataNs::Matches& matches, const cv::Mat& imageA, cv::Size sizeB,
                                             const ConfidenceContext& context) {
             const auto& parameters = context.parameters;
             const bool checksPoints = context.control.nccMin > 0 || context.control.dispersionMax > 0;
             if (!checksPoints || parameters.maximumPointCount <= 0) return {};
             const int patchMargin = parameters.patchSize / 2 + static_cast<int>(std::ceil(parameters.maximumLocalDeviation)) + 1;
             const int minimum = parameters.patchSize + 2 * patchMargin;
-            const int width = imageA.cols - static_cast<int>(std::lround(std::abs(matches.translationX)));
-            const int height = imageA.rows - static_cast<int>(std::lround(std::abs(matches.translationY)));
+            const cv::Rect area = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+                imageA.size(), sizeB, {matches.translationX, matches.translationY}).first;
+            const int width = area.width, height = area.height;
             if (width < minimum || height < minimum) return {};
             return "confiance : aucun point local fiable alors que la zone commune (" + std::to_string(width) + " x " +
                    std::to_string(height) + " px) permet d'en placer : bruit ou zone sans texture, translation non vérifiable";
@@ -194,16 +202,43 @@ namespace StepsNs {
         }
 
         std::string checkInput(const PhaseCorrelationInput& input) {
-            const std::string overlapError = checkOverlaps(input.overlap, input.verticalOverlap);
+            std::string overlapError = checkOverlaps(input.overlap, input.verticalOverlap);
             if (!overlapError.empty()) return overlapError;
             if (input.level < 0 || input.level >= DataNs::LEVEL_COUNT) {
-                return "niveau must be in [0, " + std::to_string(DataNs::LEVEL_COUNT - 1) + "], got " + std::to_string(input.level);
+                return "level must be in [0, " + std::to_string(DataNs::LEVEL_COUNT - 1) + "], got " + std::to_string(input.level);
             }
             return {};
         }
 
+        // Après une mesure réussie (record.pair.featureMatches, au niveau analysé) : contrôles de confiance, recouvrement
+        // observé (record.observation) et conversion en pleine résolution. Renvoie la confiance de la paire.
+        // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, le contexte, la paire d'images et son résultat
+        PairConfidence checkMeasuredPair(const MeasureContext& context, const cv::Mat& imageA, cv::Size sizeB, float overlap,
+                                         PairRecord& record) {
+            const PhaseCorrelationInput& input = context.input;
+            DataNs::PairMatches& pair = record.pair;
+            const ConfidenceContext confidenceContext{pair.direction, overlap, input.parameters, input.confiance};
+            PairConfidence confidence =
+                PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, sizeB, confidenceContext);
+            confidence.ambiguityTestSkipped = context.matcher.isAmbiguityTestSkipped();
+            // Seule une paire gardée témoigne du recouvrement réel (une paire ambiguë peut être fausse d'une période)
+            if (confidence.reason.empty()) {
+                const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
+                record.observation = OverlapObservation{
+                    pair.direction, measuredOverlapFraction(pair.direction, imageA.size(), translation), false};
+            }
+            PhaseCorrelationStepClass::scaleToFullResolution(pair.featureMatches, input.level);
+            if (confidence.dispersion) *confidence.dispersion *= static_cast<double>(1 << input.level);
+            const DataNs::Matches& matches = pair.featureMatches;
+            for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
+                confidence.points.push_back({matches.pointsInA[index], matches.pointsInB[index], matches.confidenceScores[index]});
+            }
+            return confidence;
+        }
+
         // Mesure sur les images du niveau analysé, au recouvrement nominal `overlap`, contrôles de confiance, puis
         // conversion en pleine résolution. Remplit record.pair.featureMatches, record.confidence et record.observation.
+        // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, le contexte, la paire d'images et son résultat
         void measurePair(const MeasureContext& context, const cv::Mat& imageA, const cv::Mat& imageB, float overlap,
                          PairRecord& record) {
             const PhaseCorrelationInput& input = context.input;
@@ -218,20 +253,7 @@ namespace StepsNs {
             if (estimatedTranslation) *estimatedTranslation /= static_cast<double>(1 << input.level);
             if (context.matcher.match(imageA, imageB, DataNs::PairContext{pair.direction, overlap, estimatedTranslation},
                                       pair.featureMatches)) {
-                const ConfidenceContext confidenceContext{pair.direction, overlap, input.parameters, input.confiance};
-                confidence = PhaseCorrelationStepClass::checkConfidence(pair.featureMatches, imageA, confidenceContext);
-                // Seule une paire gardée témoigne du recouvrement réel (une paire ambiguë peut être fausse d'une période)
-                if (confidence.reason.empty()) {
-                    const cv::Point2d translation(pair.featureMatches.translationX, pair.featureMatches.translationY);
-                    record.observation = OverlapObservation{
-                        pair.direction, measuredOverlapFraction(pair.direction, imageA.size(), translation), false};
-                }
-                PhaseCorrelationStepClass::scaleToFullResolution(pair.featureMatches, input.level);
-                if (confidence.dispersion) *confidence.dispersion *= static_cast<double>(1 << input.level);
-                const DataNs::Matches& matches = pair.featureMatches;
-                for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
-                    confidence.points.push_back({matches.pointsInA[index], matches.pointsInB[index], matches.confidenceScores[index]});
-                }
+                confidence = checkMeasuredPair(context, imageA, imageB.size(), overlap, record);
             } else {
                 confidence.state = ConfidenceState::Rejected;
                 confidence.reason = context.matcher.getFailureReason();
@@ -269,6 +291,22 @@ namespace StepsNs {
             return {};
         }
 
+        // Mesure une seconde fois la paire `record` (refusée) au recouvrement recalé `overlap`, et garde ce résultat s'il
+        // passe (++recoveredCount). Renvoie l'erreur qui arrête le step, vide sinon.
+        std::string retryPair(const MeasureContext& context, float overlap, PairRecord& record, int& recoveredCount) {
+            const cv::Mat imageA = PhaseCorrelationStepClass::readPixels(*record.tileA, context.input.level);
+            if (imageA.empty()) return "cannot read " + IONs::pathToUtf8(record.tileA->getSource());
+            const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*record.tileB, context.input.level);
+            if (imageB.empty()) return "cannot read " + IONs::pathToUtf8(record.tileB->getSource());
+            PairRecord retry = record;
+            measurePair(context, imageA, imageB, overlap, retry);
+            if (retry.confidence.reason.empty()) {
+                record = std::move(retry);
+                ++recoveredCount;
+            }
+            return {};
+        }
+
         // Recalage du recouvrement nominal (voir calibrateOverlap) : pour chaque direction recalée, les paires refusées
         // sont mesurées une seconde fois au recouvrement recalé. Une paire qui échoue encore garde sa première raison.
         // Le détail va dans result["overlapCalibration"]. Renvoie l'erreur qui arrête le step, vide sinon.
@@ -284,16 +322,8 @@ namespace StepsNs {
                 int recoveredCount = 0;
                 for (PairRecord& record : records) {
                     if (record.pair.direction != direction || record.confidence.reason.empty()) continue;
-                    const cv::Mat imageA = PhaseCorrelationStepClass::readPixels(*record.tileA, input.level);
-                    if (imageA.empty()) return "cannot read " + IONs::pathToUtf8(record.tileA->getSource());
-                    const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*record.tileB, input.level);
-                    if (imageB.empty()) return "cannot read " + IONs::pathToUtf8(record.tileB->getSource());
-                    PairRecord retry = record;
-                    measurePair(context, imageA, imageB, static_cast<float>(*calibrated), retry);
-                    if (retry.confidence.reason.empty()) {
-                        record = std::move(retry);
-                        ++recoveredCount;
-                    }
+                    std::string error = retryPair(context, static_cast<float>(*calibrated), record, recoveredCount);
+                    if (!error.empty()) return error;
                 }
                 result["overlapCalibration"].push_back(
                     {{"dir", directionName(direction)},
@@ -302,6 +332,57 @@ namespace StepsNs {
                      {"recoveredPairs", recoveredCount}});
             }
             return {};
+        }
+
+        // Mesure toutes les paires voisines de `tiles`, puis reprend les paires refusées si le recalage du recouvrement
+        // est demandé (détail dans result["overlapCalibration"]). Renvoie l'erreur qui arrête le step, vide sinon.
+        std::string measureAllPairs(const MeasureContext& context, const DataNs::TileList& tiles,
+                                    std::vector<PairRecord>& records, Json& result) {
+            for (const auto& tile : tiles) {
+                std::string error = measureTile(*tile, context, records);
+                if (!error.empty()) return error;
+            }
+            if (context.input.overlapCalibration) return retryWithCalibratedOverlaps(context, records, result);
+            return {};
+        }
+
+        // Range chaque paire dans output (paires gardées, confiance de toutes) et dans result : "failures" (paires
+        // refusées, avec leur raison ; absent s'il n'y en a pas) et "confidence" (confiance de toutes).
+        void publishRecords(std::vector<PairRecord>& records, PhaseCorrelationOutput& output, Json& result) {
+            Json failures = Json::array();
+            Json confidences = Json::array();
+            for (PairRecord& record : records) {
+                confidences.push_back(PhaseCorrelationStepClass::toJson(record.confidence));
+                if (record.confidence.reason.empty()) {
+                    output.pairs.push_back(std::move(record.pair));
+                } else {
+                    failures.push_back({{"idA", record.pair.tileIdA}, {"idB", record.pair.tileIdB}, {"reason", record.confidence.reason}});
+                }
+                output.confidence.push_back(std::move(record.confidence));
+            }
+            if (!failures.empty()) result["failures"] = failures;
+            result["confidence"] = confidences;
+        }
+
+        // Anciens noms des paramètres (français, avant l'issue #321) et leur nom actuel
+        constexpr std::array<std::pair<const char*, const char*>, 11> OLD_PARAMETER_NAMES = {{
+            {"niveau", "level"}, {"lissage", "smoothingSigma"}, {"seuilRapport", "minimumPeakRatio"},
+            {"lissageLocal", "localSmoothingSigma"}, {"ecartMax", "maximumLocalDeviation"},
+            {"espacementMin", "minimumPointSpacing"}, {"marge", "railMargin"}, {"fractionValideMin", "minimumValidFraction"},
+            {"nbPoints", "maximumPointCount"}, {"fenetre", "patchSize"}, {"facteurDft", "upsamplingFactor"}}};
+
+        // Ancien défaut de facteurDft, écrit dans le script de chaque projet enregistré avant l'issue #321
+        constexpr int OLD_DEFAULT_UPSAMPLING_FACTOR = 100;
+
+        // Donne son nom actuel à un paramètre du script JSON qui porte un ancien nom. Un facteurDft resté à l'ancien
+        // défaut (×100) prend le nouveau (×10) : sinon, aucun projet existant ne profiterait du changement.
+        void renameOldParameter(Json& parameter) {
+            if (!parameter.is_object() || !parameter.contains("name") || !parameter.at("name").is_string()) return;
+            const std::string name = parameter.at("name").get<std::string>();
+            if (name == "facteurDft" && parameter.contains("value") && parameter.at("value") == OLD_DEFAULT_UPSAMPLING_FACTOR)
+                parameter["value"] = PhaseCorrelationNs::DEFAULT_UPSAMPLING_FACTOR;
+            for (const auto& [oldName, newName] : OLD_PARAMETER_NAMES)
+                if (name == oldName) parameter["name"] = newName;
         }
 
     }
@@ -315,17 +396,17 @@ namespace StepsNs {
         stepConfig.parameters = {{"float", "overlap", initialInput.overlap},
                                  {"float", "verticalOverlap", initialInput.verticalOverlap},
                                  {"bool", "overlapCalibration", initialInput.overlapCalibration},
-                                 {"int", "niveau", initialInput.level},
-                                 {"float", "lissage", correlationParameters.smoothingSigma},
-                                 {"float", "seuilRapport", correlationParameters.minimumPeakRatio},
-                                 {"float", "lissageLocal", correlationParameters.localSmoothingSigma},
-                                 {"float", "ecartMax", correlationParameters.maximumLocalDeviation},
-                                 {"float", "espacementMin", correlationParameters.minimumPointSpacing},
-                                 {"float", "marge", correlationParameters.railMargin},
-                                 {"float", "fractionValideMin", correlationParameters.minimumValidFraction},
-                                 {"int", "nbPoints", correlationParameters.maximumPointCount},
-                                 {"int", "fenetre", correlationParameters.patchSize},
-                                 {"int", "facteurDft", correlationParameters.upsamplingFactor},
+                                 {"int", "level", initialInput.level},
+                                 {"float", "smoothingSigma", correlationParameters.smoothingSigma},
+                                 {"float", "minimumPeakRatio", correlationParameters.minimumPeakRatio},
+                                 {"float", "localSmoothingSigma", correlationParameters.localSmoothingSigma},
+                                 {"float", "maximumLocalDeviation", correlationParameters.maximumLocalDeviation},
+                                 {"float", "minimumPointSpacing", correlationParameters.minimumPointSpacing},
+                                 {"float", "railMargin", correlationParameters.railMargin},
+                                 {"float", "minimumValidFraction", correlationParameters.minimumValidFraction},
+                                 {"int", "maximumPointCount", correlationParameters.maximumPointCount},
+                                 {"int", "patchSize", correlationParameters.patchSize},
+                                 {"int", "upsamplingFactor", correlationParameters.upsamplingFactor},
                                  {"float", "nccMin", initialInput.confiance.nccMin},
                                  {"float", "dispersionMax", initialInput.confiance.dispersionMax},
                                  {"float", "autosimMax", initialInput.confiance.autosimMax}};
@@ -353,13 +434,24 @@ namespace StepsNs {
         matches.translationY *= scale;
     }
 
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : fraction et longueur en px, documentées dans le header
-    double PhaseCorrelationStepClass::selfSimilarity(const cv::Mat& imageA, DataNs::Direction direction, float overlap,
-                                                     double margin) {
-        cv::Mat band = extractGreyBand(imageA, direction, overlap);
+    // Anciens noms (français, avant l'issue #321) relus comme les nouveaux : un projet enregistré avant s'ouvre encore.
+    // Le script réécrit ensuite (getConfigJson) porte les nouveaux noms.
+    void PhaseCorrelationStepClass::importConfig(const Json& newConfig) {
+        Json renamedConfig = newConfig;
+        if (renamedConfig.is_object() && renamedConfig.contains("parameters") && renamedConfig.at("parameters").is_array())
+            for (Json& parameter : renamedConfig.at("parameters")) renameOldParameter(parameter);
+        StepClass::importConfig(renamedConfig);   // contrôles habituels (structure, nom, types)
+    }
+
+    // NOLINTNEXTLINE(readability-function-size) : 5 paramètres, la tuile A, la taille de B, leur position et la marge
+    double PhaseCorrelationStepClass::selfSimilarity(const cv::Mat& imageA, cv::Size sizeB, DataNs::Direction direction,
+                                                     cv::Point2d translation, double margin) {
+        cv::Mat band = extractReducedGreyArea(imageA, sizeB, translation);
         if (band.empty()) return NAN;
         const cv::Mat notEmpty = (band != 0);   // noir exact = hors de l'œuvre
-        if (cv::countNonZero(notEmpty) < static_cast<int>(band.total() / 4)) return NAN;
+        // Aucun pixel gardé : rien à mesurer (le quart de la bande vaut 0 quand elle a moins de 4 px)
+        const int keptCount = cv::countNonZero(notEmpty);
+        if (keptCount == 0 || keptCount < static_cast<int>(band.total() / 4)) return NAN;
         highPassAndClip(band, notEmpty);
         const int side = direction == DataNs::Direction::Bottom ? imageA.rows : imageA.cols;
         return computeBestShiftedCorrelation(band, margin, side);
@@ -386,19 +478,22 @@ namespace StepsNs {
                               {"b", {rounded(point.pointInB.x), rounded(point.pointInB.y)}},
                               {"ncc", rounded(point.ncc)}});
         }
-        return {{"idA", confidence.tileIdA}, {"idB", confidence.tileIdB},
-                {"dir", confidence.direction == DataNs::Direction::Bottom ? "Bottom" : "Right"},
-                {"etat", stateName(confidence.state)}, {"ncc", value(confidence.ncc)},
-                {"dispersion", value(confidence.dispersion)}, {"autosim", value(confidence.autosim)}, {"points", points}};
+        Json json = {{"idA", confidence.tileIdA}, {"idB", confidence.tileIdB},
+                     {"dir", confidence.direction == DataNs::Direction::Bottom ? "Bottom" : "Right"},
+                     {"etat", stateName(confidence.state)}, {"ncc", value(confidence.ncc)},
+                     {"dispersion", value(confidence.dispersion)}, {"autosim", value(confidence.autosim)}, {"points", points}};
+        if (confidence.ambiguityTestSkipped) json["ambiguityTestSkipped"] = true;
+        return json;
     }
 
     PairConfidence PhaseCorrelationStepClass::checkConfidence(const DataNs::Matches& matches, const cv::Mat& imageA,
-                                                              const ConfidenceContext& context) {
-        PairConfidence confidence = measureIndicators(matches, imageA, context);
+                                                              cv::Size sizeB, const ConfidenceContext& context) {
+        PairConfidence confidence = measureIndicators(matches, imageA, sizeB, context);
         const bool hasPoints = !matches.pointsInA.empty();
         const ConfidenceControl& control = context.control;
 
-        std::string reason = hasPoints ? findPointsReason(confidence, control) : findMissingPointsReason(matches, imageA, context);
+        std::string reason =
+            hasPoints ? findPointsReason(confidence, control) : findMissingPointsReason(matches, imageA, sizeB, context);
         if (!reason.empty()) {
             confidence.state = ConfidenceState::Rejected;
             confidence.reason = std::move(reason);
@@ -429,17 +524,17 @@ namespace StepsNs {
         readParameter("overlap", input.overlap);
         readParameter("verticalOverlap", input.verticalOverlap);
         readParameter("overlapCalibration", input.overlapCalibration);
-        readParameter("niveau", input.level);
-        readParameter("lissage", correlationParameters.smoothingSigma);
-        readParameter("seuilRapport", correlationParameters.minimumPeakRatio);
-        readParameter("lissageLocal", correlationParameters.localSmoothingSigma);
-        readParameter("ecartMax", correlationParameters.maximumLocalDeviation);
-        readParameter("espacementMin", correlationParameters.minimumPointSpacing);
-        readParameter("marge", correlationParameters.railMargin);
-        readParameter("fractionValideMin", correlationParameters.minimumValidFraction);
-        readParameter("nbPoints", correlationParameters.maximumPointCount);
-        readParameter("fenetre", correlationParameters.patchSize);
-        readParameter("facteurDft", correlationParameters.upsamplingFactor);
+        readParameter("level", input.level);
+        readParameter("smoothingSigma", correlationParameters.smoothingSigma);
+        readParameter("minimumPeakRatio", correlationParameters.minimumPeakRatio);
+        readParameter("localSmoothingSigma", correlationParameters.localSmoothingSigma);
+        readParameter("maximumLocalDeviation", correlationParameters.maximumLocalDeviation);
+        readParameter("minimumPointSpacing", correlationParameters.minimumPointSpacing);
+        readParameter("railMargin", correlationParameters.railMargin);
+        readParameter("minimumValidFraction", correlationParameters.minimumValidFraction);
+        readParameter("maximumPointCount", correlationParameters.maximumPointCount);
+        readParameter("patchSize", correlationParameters.patchSize);
+        readParameter("upsamplingFactor", correlationParameters.upsamplingFactor);
         readParameter("nccMin", input.confiance.nccMin);
         readParameter("dispersionMax", input.confiance.dispersionMax);
         readParameter("autosimMax", input.confiance.autosimMax);
@@ -490,37 +585,15 @@ namespace StepsNs {
                                                     PhaseCorrelationNs::PhaseCorrelationMatcherClass& matcher) {
         const MeasureContext context{input, matcher, findOverlapEstimates(*dataStore)};
         std::vector<PairRecord> records;
-        for (const auto& tile : dataStore->get<DataNs::TileList>("tiles")) {
-            const std::string error = measureTile(*tile, context, records);
-            if (!error.empty()) {
-                result["error"] = error;
-                return false;
-            }
-        }
-        if (input.overlapCalibration) {
-            const std::string error = retryWithCalibratedOverlaps(context, records, result);
-            if (!error.empty()) {
-                result["error"] = error;
-                return false;
-            }
+        const std::string error = measureAllPairs(context, dataStore->get<DataNs::TileList>("tiles"), records, result);
+        if (!error.empty()) {
+            result["error"] = error;
+            return false;
         }
 
-        Json failures = Json::array();
-        Json confidences = Json::array();
-        for (PairRecord& record : records) {
-            confidences.push_back(toJson(record.confidence));
-            if (record.confidence.reason.empty()) {
-                output.pairs.push_back(std::move(record.pair));
-            } else {
-                failures.push_back({{"idA", record.pair.tileIdA}, {"idB", record.pair.tileIdB}, {"reason", record.confidence.reason}});
-            }
-            output.confidence.push_back(std::move(record.confidence));
-        }
-
-        result["niveau"] = input.level;
+        publishRecords(records, output, result);
+        result["level"] = input.level;
         result["pairs"] = output.pairs.size();
-        if (!failures.empty()) result["failures"] = failures;
-        result["confidence"] = confidences;
         if (output.pairs.empty()) {
             result["error"] = "no pair could be measured";
             return false;

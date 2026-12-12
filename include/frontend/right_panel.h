@@ -16,19 +16,29 @@ class RightPanel : public QTabWidget
 {
     Q_OBJECT
 public:
+    // Plafond de largeur du panneau (issue #339 : il mangeait l'espace de travail). Il borne aussi la largeur
+    // minimale déduite du contenu, sinon un libellé insécable — un nom de fichier — le ferait sauter.
+    static constexpr int kMaximumPanelWidthPx = 480;
+
     explicit RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
                         WorkspaceCenter *centerArea, QWidget *parent = nullptr);
 
     GridTab *gridTab() const { return m_gridTab; }
     AlignmentTab *alignmentTab() const { return m_alignmentTab; }
     MasksTab *masksTab() const { return m_masksTab; }
+    void showGridTab();
     void showPairTab();
 
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setActiveStep(int stepNumber);
+    // Ajuste la largeur minimale au contenu réel des onglets (après application du QSS) pour éviter tout rognage.
+    void updateMinimumWidthFromContent();
 
 private:
+    // Largeur réellement peinte de la barre de défilement verticale (QSS), avec repli sur la métrique du style.
+    int verticalScrollBarWidth() const;
+
     MainWindow *m_mainWindow;
     ProjectGrid *m_projectGrid;
     WorkspaceCenter *m_centerArea;

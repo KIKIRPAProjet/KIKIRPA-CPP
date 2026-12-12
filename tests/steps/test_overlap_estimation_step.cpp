@@ -279,7 +279,25 @@ TEST(OverlapEstimationBandPreparationTest, EstimateBandsAsksForFullTilesWhenABla
 }
 
 // Deux tuiles voisines de tailles différentes : seule leur paire échoue, les autres estimations sont publiées.
-TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenNeighbouringTilesHaveDifferentSizes) {
+TEST(OverlapEstimationBandPreparationTest, RequestsFullTilesWhenTheSaturationCeilingIsAmbiguous) {
+    constexpr int SENSOR_CEILING_12_BIT = 4095;
+    constexpr int SENSOR_CEILING_16_BIT = 65535;
+    const cv::Size tileSize(TILE_WIDTH, TILE_WIDTH);
+    cv::Mat tileA(tileSize, CV_16UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));
+    const cv::Mat tileB = tileA.clone();
+    const auto rectangles = PhaseCorrelationNs::PreparationClass::nominalBandRects(
+        DataNs::Direction::Right, tileSize, TEST_OVERLAP, 0.0);
+    tileA(rectangles.readA).setTo(cv::Scalar(SENSOR_CEILING_12_BIT));
+    tileA.at<unsigned short>(0, 0) = SENSOR_CEILING_16_BIT;
+
+    const DataNs::PairContext context{DataNs::Direction::Right, TEST_OVERLAP, std::nullopt};
+    OverlapEstimationNs::OverlapEstimatorClass estimator({});
+    EXPECT_FALSE(estimator.estimateBands({tileA(rectangles.readA), tileB(rectangles.readB), tileSize, rectangles},
+                                         context).has_value());
+    EXPECT_TRUE(estimator.requiresFullTiles());
+}
+
+TEST(OverlapEstimationStepTest, MeasuresPairsWithDifferentTileSizes) {
     Directory dir;
     const auto source = makeTexture();
     auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
@@ -296,14 +314,11 @@ TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenNeighbouringTilesHaveDifferen
     step.setDataStore(data);
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
 
-    ASSERT_EQ(step.getOutput().value.size(), 1u);
-    EXPECT_EQ(step.getOutput().value[0].tileIdB, TILE_ID_B);
-    const auto result = step.getResult();
-    const auto& failures = result.at("failures");
-    ASSERT_EQ(failures.size(), 1u) << result.dump();
-    EXPECT_EQ(failures[0].at("idB").get<int>(), TILE_ID_C);
-    EXPECT_NE(failures[0].at("reason").get<std::string>().find("different sizes"), std::string::npos);
-    EXPECT_EQ(data.get<DataNs::OverlapEstimates>("overlapEstimates").size(), 1u);
+    const auto& estimates = step.getOutput().value;
+    ASSERT_EQ(estimates.size(), 2u) << step.getResult().dump();
+    EXPECT_EQ(estimates[0].tileIdB, TILE_ID_B);
+    EXPECT_EQ(estimates[1].tileIdB, TILE_ID_C);
+    EXPECT_NEAR(estimates[1].estimate.translationBInA.y, TILE_SHIFT, TRANSLATION_TOLERANCE);
 }
 
 // Un recouvrement horizontal trop petit pour donner une bande d'un pixel : les paires horizontales échouent seules,

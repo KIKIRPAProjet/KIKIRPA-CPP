@@ -1,6 +1,7 @@
 #include "masks_tab.h"
 #include "mainwindow.h"
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 
 #include <QVBoxLayout>
 #include <QLabel>
@@ -14,21 +15,28 @@
 
 namespace {
 constexpr int MAX_OPACITY_PERCENT = 100;
+constexpr int LAYERS_LAYOUT_SPACING_PX = 8;
+constexpr int LAYER_FORM_VERTICAL_SPACING_PX = 8;
 }
 
 MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
     : QWidget(parent), m_mainWindow(mainWindow), m_canvas(canvas)
 {
     auto *layersLayout = new QVBoxLayout(this);
+    layersLayout->setSpacing(LAYERS_LAYOUT_SPACING_PX);
     layersLayout->addWidget(new QLabel(tr("Calques")));
     const QStringList layerNames = {tr("Lignes de couture"), tr("Erreur d'alignement")};
     for (const QString &name : layerNames) {
         auto *check = new QCheckBox(name);
-        check->setChecked(true);
-        if (name == tr("Lignes de couture"))
+        // Sous macOS, QMacStyle retire une marge de focus Aqua autour des QCheckBox, ce qui écrase l'espacement entre deux cases consécutives.
+        check->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        if (name == tr("Lignes de couture")) {
             m_seamCheck = check;
-        else if (name == tr("Erreur d'alignement"))
+            check->setChecked(m_canvas ? m_canvas->isSeamVisible() : false);
+        } else if (name == tr("Erreur d'alignement")) {
             m_alignmentErrorCheck = check;
+            check->setChecked(m_canvas ? m_canvas->isAlignmentErrorVisible() : true);
+        }
         layersLayout->addWidget(check);
         connect(check, &QCheckBox::toggled, this, [this, name](bool checked) {
             const bool seam = (name == tr("Lignes de couture")) ? checked : m_canvas->isSeamVisible();
@@ -40,9 +48,12 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         });
     }
     imageLayerControls = new QGroupBox(tr("Images superposées"), this);
-    auto *opacityForm = new QFormLayout(imageLayerControls);
+    auto *opacityForm = FrontendUtils::makePanelFormLayout(imageLayerControls);
+    opacityForm->setVerticalSpacing(LAYER_FORM_VERTICAL_SPACING_PX);
     fusedMosaicCheck = new QCheckBox(tr("Afficher la mosaïque fusionnée"), imageLayerControls);
     fusedMosaicCheck->setObjectName(QStringLiteral("fusedMosaicCheck"));
+    fusedMosaicCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider = new QSlider(Qt::Horizontal, imageLayerControls);
     globalOpacitySlider->setObjectName(QStringLiteral("globalOpacitySlider"));
     globalOpacitySlider->setRange(0, MAX_OPACITY_PERCENT);
@@ -56,6 +67,7 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     layerOpacitySlider->setRange(0, MAX_OPACITY_PERCENT);
     layerVisibilityCheck = new QCheckBox(tr("Afficher la tuile"), imageLayerControls);
     layerVisibilityCheck->setObjectName(QStringLiteral("layerVisibilityCheck"));
+    layerVisibilityCheck->setAttribute(Qt::WA_LayoutUsesWidgetRect);
 
     opacityForm->addRow(fusedMosaicCheck);
     opacityForm->addRow(tr("Opacité globale"), globalOpacitySlider);
@@ -99,7 +111,7 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
     for (const ImageLayer &layer : layers)
         layerSelector->addItem(layer.name, layer.id);
 
-    fusedMosaicCheck->setChecked(false);
+    fusedMosaicCheck->setChecked(true);
     globalOpacitySlider->setValue(MAX_OPACITY_PERCENT);
     layerSelector->setCurrentIndex(layers.isEmpty() ? -1 : 0);
     imageLayerControls->setEnabled(!layers.isEmpty());

@@ -208,7 +208,7 @@ namespace {
     // Après un échec, nomme le step fautif sur stderr (la progression, elle, est sur stdout).
     void reportFailedStep(const PipelineNs::PipelineClass& pipeline, const std::string& scriptArgument) {
         const auto& steps = pipeline.getSteps();
-        const std::size_t failedIndex = pipeline.getRunState().completedSteps.size();
+        const std::size_t failedIndex = pipeline.getFailedStepIndex();
         std::cerr << "Pipeline error: ";
         if (failedIndex >= steps.size()) {
             std::cerr << "the run stopped before the end\n";

@@ -50,9 +50,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
-            m_failedPreviewKey.clear();
-        } else {
-            m_failedPreviewKey = key;
+            m_failedPreviewKeys.clear();
+        } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
+            m_failedPreviewKeys.insert(key);
         }
         update();
     });
@@ -65,9 +65,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!viewport.image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
-            m_failedViewportKey.clear();
-        } else {
-            m_failedViewportKey = key;
+            m_failedViewportKeys.clear();
+        } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
+            m_failedViewportKeys.insert(key);
         }
         update();
     });
@@ -76,12 +76,34 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
 {
-    imagePaths = paths;
-    m_imageCache.clear();
-    m_pyramidLevels.clear();
-    m_failedPreviewKey.clear();
-    m_failedViewportKey.clear();
+    const QString cacheDirectory = QString::fromStdString(IONs::pathToUtf8(FrontendUtils::projectCacheDirectory()));
+    // Une actualisation de la grille est le moment où une source a pu être remplacée : on relit les dates sans
+    // attendre, au lieu de les interroger à chaque dessin.
+    forgetFileRevisions();
+    // Sélectionner une case ou terminer une autre pyramide ne change pas les images déjà décodées.
+    if (paths != imagePaths || cacheDirectory != m_projectCacheDirectory) {
+        imagePaths = paths;
+        m_projectCacheDirectory = cacheDirectory;
+        m_imageCache.clear();
+        refreshPyramidCache();
+    }
     updateGridNavigation();
+}
+
+void ArtworkCanvas::refreshPyramidCache()
+{
+    // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
+    ++m_pyramidCacheGeneration;
+    m_pyramidLevels.clear();
+    forgetFileRevisions();
+    m_failedPreviewKeys.clear();
+    m_failedViewportKeys.clear();
+    update();
+}
+
+void ArtworkCanvas::forgetFileRevisions()
+{
+    m_fileRevisions.clear();
 }
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
@@ -99,13 +121,15 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
         || m_viewportWatcher->isRunning()) {
         return;
     }
 
     m_pendingPreviewKey = cacheKey;
+    m_pendingPreviewGeneration = m_pyramidCacheGeneration;
     m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
         return readPreviewImage(path, size);
     }));
@@ -114,13 +138,15 @@ void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const
 void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                                    qreal zoom, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedViewportKeys.contains(cacheKey)
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
         || m_previewWatcher->isRunning()) {
         return;
     }
 
     m_pendingViewportKey = cacheKey;
+    m_pendingViewportGeneration = m_pyramidCacheGeneration;
     m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() {
         return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
     }));
@@ -794,7 +820,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
     // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
     if (modeValue == kModeSeam) {
-        if (!drawInView([&] { return drawMosaicPreview(p, true); }))
+        if (!drawInView([&] { return drawMosaicPreview(p, seamModeLineVisible); }))
             drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
     }
@@ -821,10 +847,32 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     });
 }
 
+void ArtworkCanvas::setSeamLines(const SeamLines &seams)
+{
+    m_seamLines = seams;
+    m_seamCache.clear();
+    m_seamCache.reserve(seams.lines.size());
+    for (const QPolygonF &line : seams.lines) {
+        if (line.isEmpty()) continue;
+        QPainterPath path;
+        path.addPolygon(line);
+        m_seamCache.append({line.boundingRect(), path});
+    }
+    update();
+}
+
 void ArtworkCanvas::setSeamVisible(bool visible)
 {
     if (seamVisible != visible) {
         seamVisible = visible;
+        update();
+    }
+}
+
+void ArtworkCanvas::setSeamModeLineVisible(bool visible)
+{
+    if (seamModeLineVisible != visible) {
+        seamModeLineVisible = visible;
         update();
     }
 }
@@ -947,8 +995,8 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
         m_pyramidLevels.clear();
-        m_failedPreviewKey.clear();
-        m_failedViewportKey.clear();
+        m_failedPreviewKeys.clear();
+        m_failedViewportKeys.clear();
     }
     m_mosaicFilePath = path;
     m_mosaicFullDimensions = m_originalMosaicPreview.size();

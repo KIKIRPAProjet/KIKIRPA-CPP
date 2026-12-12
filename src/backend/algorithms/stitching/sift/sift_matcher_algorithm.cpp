@@ -1,183 +1,336 @@
 // src/backend/algorithms/stitching/sift/sift_matcher_algorithm.cpp
 #include "algorithms/stitching/sift/sift_matcher_algorithm.h"
+
+#include "algorithms/stitching/robust_normalization.h"
 #include "core/data/algorithm_types.h"
 
-#include <opencv2/features2d.hpp>
-#include <opencv2/imgproc.hpp>
-
-#include <algorithm>
-#include <stdexcept>
-#include <vector>
-#include <nlohmann/json.hpp>
-#include <opencv2/core.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (méthode .value() sur nlohmann::json)
+#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/features2d.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace SiftNs {
 
     namespace {
 
-        // Conversion en niveaux de gris, SANS PERTE : tout est ramené en CV_16UC1 (8 bits -> x257, 16 bits inchangé).
-        // Les images attendues sont des tuiles .tif 16 bits lues par GraphCutNs::ImagePretreatmentClass::read16Bit.
-        cv::Mat convertToGrey(const cv::Mat& image) {
-            cv::Mat image16Bit;
-            switch (image.depth()) {
-                case CV_16U:
-                    image16Bit = image;
-                    break;
-                case CV_8U:
-                    image.convertTo(image16Bit, CV_MAKETYPE(CV_16U, image.channels()), 257.0);
-                    break;
-                default:
-                    throw std::invalid_argument("SIFT expects 8- or 16-bit integer images");
-            }
+        constexpr int DEFAULT_MAX_FEATURES = 500;
+        constexpr float DEFAULT_LOWE_RATIO = 0.75f;
+        constexpr double DEFAULT_CONTRAST_THRESHOLD = 0.01;
+        constexpr double DEFAULT_CLAHE_CLIP_LIMIT = 2.0;
 
+        constexpr int SIFT_OCTAVE_LAYERS = 3;
+        constexpr double SIFT_EDGE_THRESHOLD = 10.0;
+        constexpr double SIFT_SIGMA = 1.6;
+        constexpr int MINIMUM_MATCH_COUNT = 4;
+
+        constexpr int GRID_ROWS = 4;
+        constexpr int GRID_COLS = 4;
+        constexpr int GRID_CELL_COUNT = GRID_ROWS * GRID_COLS;
+        constexpr double HALF_PIXEL = 0.5;
+        constexpr float POSITION_QUANTIZE_SCALE = 100.f;
+
+        struct SiftSettings {
+            int maxFeatures = DEFAULT_MAX_FEATURES;
+            float loweRatio = DEFAULT_LOWE_RATIO;
+            double contrastThreshold = DEFAULT_CONTRAST_THRESHOLD;
+            double claheClipLimit = DEFAULT_CLAHE_CLIP_LIMIT;
+        };
+
+        struct DetectedFeatures {
+            std::vector<cv::KeyPoint> keypoints;
+            cv::Mat descriptors;
+        };
+
+        struct PreparedStrip {
+            cv::Mat enhanced8Bit;
+            cv::Mat artworkMask;
+        };
+
+        SiftSettings parseSettings(const nlohmann::json& parameters) {
+            SiftSettings settings;
+            settings.maxFeatures = parameters.value("max_features", DEFAULT_MAX_FEATURES);
+            settings.loweRatio = parameters.value("lowe_ratio", DEFAULT_LOWE_RATIO);
+            settings.contrastThreshold = parameters.value("contrast_threshold", DEFAULT_CONTRAST_THRESHOLD);
+            settings.claheClipLimit = parameters.value("clahe_clip_limit", DEFAULT_CLAHE_CLIP_LIMIT);
+            if (settings.maxFeatures <= 0 || settings.loweRatio <= 0.f || settings.loweRatio >= 1.f
+                || settings.contrastThreshold <= 0.0 || settings.claheClipLimit < 0.0) {
+                throw std::invalid_argument(
+                    "SIFT parameters must have max_features > 0, lowe_ratio between 0 and 1, "
+                    "contrast_threshold > 0, and clahe_clip_limit >= 0");
+            }
+            return settings;
+        }
+
+        // Conversion en niveaux de gris en conservant la profondeur d'origine (8 ou 16 bits, canaux RGB/RGBA).
+        cv::Mat convertToGrey(const cv::Mat& image) {
+            if (image.depth() != CV_8U && image.depth() != CV_16U) {
+                throw std::invalid_argument("SIFT expects 8- or 16-bit integer images");
+            }
             cv::Mat grey;
-            switch (image16Bit.channels()) {
+            switch (image.channels()) {
                 case 1:
-                    grey = image16Bit;
-                    break;
+                    return image;
                 case 3:
-                    cv::cvtColor(image16Bit, grey, cv::COLOR_RGB2GRAY);
-                    break;
+                    cv::cvtColor(image, grey, cv::COLOR_RGB2GRAY);
+                    return grey;
                 case 4:
-                    cv::cvtColor(image16Bit, grey, cv::COLOR_RGBA2GRAY);
-                    break;
+                    cv::cvtColor(image, grey, cv::COLOR_RGBA2GRAY);
+                    return grey;
                 default:
                     throw std::invalid_argument("SIFT expects 1-, 3-, or 4-channel images");
             }
-            return grey;
         }
 
-        // std::nth_element : plutôt que de trier complètement la liste (ce qui prend du temps), réorganise juste les
-        // données pour placer la médiane (la valeur du milieu) à sa position exacte, avec tout ce qui est plus petit à
-        // gauche et tout ce qui est plus grand à droite.
+        // Normalisation robuste par percentiles [0,5 % ; 99,5 %] hors fond noir, puis CLAHE sur l'image 8 bits.
+        PreparedStrip prepareStrip(const cv::Mat& image, double claheClipLimit) {
+            PreparedStrip strip;
+            strip.artworkMask = StitchingNs::computeArtworkMask(image);
+            const cv::Mat grey = convertToGrey(image);
+            const cv::Mat normalized8Bit = StitchingNs::robustTo8Bit(grey, strip.artworkMask);
+            if (claheClipLimit > 0.0) {
+                const auto clahe = cv::createCLAHE(claheClipLimit);
+                clahe->apply(normalized8Bit, strip.enhanced8Bit);
+            } else {
+                strip.enhanced8Bit = normalized8Bit;
+            }
+            return strip;
+        }
+
+        bool isStrongerKeypoint(const cv::KeyPoint& left, const cv::KeyPoint& right) {
+            if (left.response != right.response) return left.response > right.response;
+            if (left.pt.y != right.pt.y) return left.pt.y < right.pt.y;
+            return left.pt.x < right.pt.x;
+        }
+
+        std::array<std::vector<cv::KeyPoint>, GRID_CELL_COUNT> bucketKeypoints(
+            const std::vector<cv::KeyPoint>& allKeypoints, cv::Size imageSize) {
+            std::array<std::vector<cv::KeyPoint>, GRID_CELL_COUNT> cells;
+            for (const auto& keypoint : allKeypoints) {
+                const int column = std::clamp(
+                    static_cast<int>(keypoint.pt.x * static_cast<float>(GRID_COLS) / static_cast<float>(imageSize.width)),
+                    0, GRID_COLS - 1);
+                const int row = std::clamp(
+                    static_cast<int>(keypoint.pt.y * static_cast<float>(GRID_ROWS) / static_cast<float>(imageSize.height)),
+                    0, GRID_ROWS - 1);
+                const std::size_t cellIndex =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(GRID_COLS) +
+                    static_cast<std::size_t>(column);
+                cells[cellIndex].push_back(keypoint);
+            }
+            for (auto& cell : cells) {
+                std::sort(cell.begin(), cell.end(), isStrongerKeypoint);
+            }
+            return cells;
+        }
+
+        struct RoundRobinState {
+            const std::array<std::vector<cv::KeyPoint>, GRID_CELL_COUNT>& cells;
+            std::array<std::size_t, GRID_CELL_COUNT>& consumed;
+            std::size_t maxFeatures = 0;
+        };
+
+        bool takeOneRoundRobinPass(const std::array<std::size_t, GRID_CELL_COUNT>& order,
+                                   RoundRobinState& state, std::vector<cv::KeyPoint>& selected) {
+            bool progress = false;
+            for (const std::size_t cellIndex : order) {
+                if (selected.size() >= state.maxFeatures) break;
+                if (state.consumed[cellIndex] >= state.cells[cellIndex].size()) continue;
+                selected.push_back(state.cells[cellIndex][state.consumed[cellIndex]++]);
+                progress = true;
+            }
+            return progress;
+        }
+
+        void fillRemainderRoundRobin(RoundRobinState& state, std::vector<cv::KeyPoint>& selected) {
+            std::array<std::size_t, GRID_CELL_COUNT> order{};
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                const bool hasA = state.consumed[a] < state.cells[a].size();
+                const bool hasB = state.consumed[b] < state.cells[b].size();
+                if (hasA != hasB) return hasA;
+                if (!hasA) return a < b;
+                return isStrongerKeypoint(state.cells[a][state.consumed[a]], state.cells[b][state.consumed[b]]);
+            });
+
+            while (selected.size() < state.maxFeatures && takeOneRoundRobinPass(order, state, selected)) {}
+        }
+
+        // Répartit le budget `maxFeatures` sur une grille 4×4 (quota par cellule + complément équilibré)
+        // en gardant les points les plus forts par cellule.
+        std::vector<cv::KeyPoint> selectGridKeypoints(const std::vector<cv::KeyPoint>& allKeypoints,
+                                                      cv::Size imageSize, int maxFeatures) {
+            if (allKeypoints.empty() || imageSize.width <= 0 || imageSize.height <= 0) return {};
+            auto cells = bucketKeypoints(allKeypoints, imageSize);
+            const auto targetCount = static_cast<std::size_t>(maxFeatures);
+            const std::size_t baseQuota = targetCount / GRID_CELL_COUNT;
+
+            std::vector<cv::KeyPoint> selected;
+            selected.reserve(std::min(targetCount, allKeypoints.size()));
+            std::array<std::size_t, GRID_CELL_COUNT> consumed{};
+            for (std::size_t cellIndex = 0; cellIndex < GRID_CELL_COUNT; ++cellIndex) {
+                const std::size_t count = std::min(baseQuota, cells[cellIndex].size());
+                selected.insert(selected.end(), cells[cellIndex].begin(),
+                                cells[cellIndex].begin() + static_cast<std::ptrdiff_t>(count));
+                consumed[cellIndex] = count;
+            }
+            RoundRobinState state{cells, consumed, targetCount};
+            fillRemainderRoundRobin(state, selected);
+            return selected;
+        }
+
+        // Une seule détection globale (pyramide SIFT construite une seule fois), filtrage par grille 4×4,
+        // puis calcul des descripteurs uniquement sur les points retenus.
+        DetectedFeatures detectAndComputeBalanced(const PreparedStrip& strip, const SiftSettings& settings) {
+            const auto detector = cv::SIFT::create(
+                0, SIFT_OCTAVE_LAYERS, settings.contrastThreshold, SIFT_EDGE_THRESHOLD, SIFT_SIGMA);
+            std::vector<cv::KeyPoint> rawKeypoints;
+            detector->detect(strip.enhanced8Bit, rawKeypoints, strip.artworkMask);
+
+            DetectedFeatures features;
+            features.keypoints = selectGridKeypoints(rawKeypoints, strip.enhanced8Bit.size(), settings.maxFeatures);
+            if (!features.keypoints.empty()) {
+                detector->compute(strip.enhanced8Bit, features.keypoints, features.descriptors);
+            }
+            return features;
+        }
+
+        bool passesLoweRatio(const std::vector<cv::DMatch>& candidates, float loweRatio) {
+            return candidates.size() >= 2 && candidates[1].distance > 0.f
+                && candidates[0].distance < loweRatio * candidates[1].distance;
+        }
+
+        struct CandidateMatch {
+            cv::Point2f pointA;
+            cv::Point2f pointB;
+            float confidence = 0.f;
+        };
+
+        std::pair<int, int> quantizePosition(cv::Point2f point) {
+            return {static_cast<int>(std::lround(point.x * POSITION_QUANTIZE_SCALE)),
+                    static_cast<int>(std::lround(point.y * POSITION_QUANTIZE_SCALE))};
+        }
+
+        // Élimine les doublons spatiaux (ex. keypoints SIFT multi-orientations au même pixel) en gardant le meilleur score.
+        void appendUniqueMatches(std::vector<CandidateMatch>& candidates, DataNs::Matches& matches) {
+            std::sort(candidates.begin(), candidates.end(), [](const CandidateMatch& left, const CandidateMatch& right) {
+                return left.confidence > right.confidence;
+            });
+            std::set<std::pair<int, int>> usedInA;
+            std::set<std::pair<int, int>> usedInB;
+            for (const auto& candidate : candidates) {
+                const auto keyA = quantizePosition(candidate.pointA);
+                const auto keyB = quantizePosition(candidate.pointB);
+                if (usedInA.count(keyA) > 0 || usedInB.count(keyB) > 0) continue;
+                usedInA.insert(keyA);
+                usedInB.insert(keyB);
+                matches.pointsInA.push_back(candidate.pointA);
+                matches.pointsInB.push_back(candidate.pointB);
+                matches.confidenceScores.push_back(candidate.confidence);
+            }
+        }
+
+        // Appariement bidirectionnel : une paire (a, b) est gardée seulement si elle passe le test de Lowe dans les
+        // deux sens ET si a et b sont mutuellement meilleurs voisins (garantit des correspondances 1-vers-1).
+        void matchBidirectional(const DetectedFeatures& featuresA, const DetectedFeatures& featuresB,
+                                float loweRatio, DataNs::Matches& matches) {
+            const cv::BFMatcher bruteForceMatcher(cv::NORM_L2);
+            std::vector<std::vector<cv::DMatch>> matchesBToA;
+            std::vector<std::vector<cv::DMatch>> matchesAToB;
+            bruteForceMatcher.knnMatch(featuresB.descriptors, featuresA.descriptors, matchesBToA, 2);
+            bruteForceMatcher.knnMatch(featuresA.descriptors, featuresB.descriptors, matchesAToB, 2);
+
+            std::vector<CandidateMatch> candidates;
+            for (std::size_t indexB = 0; indexB < matchesBToA.size(); ++indexB) {
+                const auto& forward = matchesBToA[indexB];
+                if (!passesLoweRatio(forward, loweRatio)) continue;
+                const int indexA = forward[0].trainIdx;
+                if (indexA < 0 || static_cast<std::size_t>(indexA) >= matchesAToB.size()) continue;
+                const auto& backward = matchesAToB[static_cast<std::size_t>(indexA)];
+                if (!passesLoweRatio(backward, loweRatio) || backward[0].trainIdx != static_cast<int>(indexB)) continue;
+
+                const float ratioForward = forward[0].distance / forward[1].distance;
+                const float ratioBackward = backward[0].distance / backward[1].distance;
+                candidates.push_back({featuresA.keypoints[static_cast<std::size_t>(indexA)].pt,
+                                      featuresB.keypoints[indexB].pt,
+                                      std::clamp(1.f - std::max(ratioForward, ratioBackward), 0.f, 1.f)});
+            }
+            appendUniqueMatches(candidates, matches);
+        }
+
         float computeMedian(std::vector<float>& values) {
-            const auto middle = values.begin() + values.size() / 2;
+            const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
             std::nth_element(values.begin(), middle, values.end());
+            if (values.size() % 2 == 0) {
+                const float upper = *middle;
+                const float lower = *std::max_element(values.begin(), middle);
+                return static_cast<float>(HALF_PIXEL) * (lower + upper);
+            }
             return *middle;
+        }
+
+        void updateMedianTranslation(DataNs::Matches& matches) {
+            if (matches.pointsInA.empty()) {
+                matches.translationX = 0.f;
+                matches.translationY = 0.f;
+                return;
+            }
+            std::vector<float> translationsX;
+            std::vector<float> translationsY;
+            translationsX.reserve(matches.pointsInA.size());
+            translationsY.reserve(matches.pointsInA.size());
+            for (std::size_t i = 0; i < matches.pointsInA.size(); ++i) {
+                translationsX.push_back(matches.pointsInA[i].x - matches.pointsInB[i].x);
+                translationsY.push_back(matches.pointsInA[i].y - matches.pointsInB[i].y);
+            }
+            matches.translationX = computeMedian(translationsX);
+            matches.translationY = computeMedian(translationsY);
         }
 
     }
 
-    // & = on ne copie pas l'image en mémoire et const = on ne la modifie pas. matches : un & mais pas de const, c'est
-    // la variable de sortie, remplie avec nos résultats.
-    bool runSiftMatching(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
+    bool runSiftMatching(const cv::Mat& imageA, const cv::Mat& imageB,
                          const nlohmann::json& parameters, DataNs::Matches& matches) {
-        // Avant de commencer : vide les listes et remet la translation à 0, au cas où matches contiendrait de vieux
-        // résultats
         matches.pointsInA.clear();
         matches.pointsInB.clear();
         matches.confidenceScores.clear();
         matches.translationX = 0.f;
         matches.translationY = 0.f;
 
-        if (imageA.empty() || imageB.empty()) return false;   // si image vide on arrête
+        if (imageA.empty() || imageB.empty()) return false;
+        const SiftSettings settings = parseSettings(parameters);
 
-        // Paramètres : va chercher la valeur dans le JSON. S'il n'y a rien, prend la valeur par défaut (500 points,
-        // à changer)
-        const int maximumFeatureCount = parameters.value("max_features", 500);
-        const float loweRatio = parameters.value("lowe_ratio", 0.75f);
-        const double contrastThreshold = parameters.value("contrast_threshold", 0.01);
-        const double claheClipLimit = parameters.value("clahe_clip_limit", 2.0);
-        if (maximumFeatureCount <= 0 || loweRatio <= 0.f || loweRatio >= 1.f
-            || contrastThreshold <= 0.0 || claheClipLimit < 0.0) {
-            throw std::invalid_argument(
-                "SIFT parameters must have max_features > 0, lowe_ratio between 0 and 1, "
-                "contrast_threshold > 0, and clahe_clip_limit >= 0");
-        }
-
-        const cv::Mat greyA = convertToGrey(imageA);
-        const cv::Mat greyB = convertToGrey(imageB);
-
-        // Les images transmises sont déjà les bandes d'overlap prédécoupées
-        (void)context;
-        const cv::Mat& cropA = greyA;
-        const cv::Mat& cropB = greyB;
-
-        // cv::createCLAHE : si demandé, on crée un algorithme qui va booster les micro-contrastes (les ombres/lumières)
-        // pour aider SIFT à voir des détails.
-        cv::Mat enhancedA, enhancedB;
-        if (claheClipLimit > 0.0) {
-            const auto clahe = cv::createCLAHE(claheClipLimit);
-            clahe->apply(cropA, enhancedA);
-            clahe->apply(cropB, enhancedB);
-        } else {
-            enhancedA = cropA;
-            enhancedB = cropB;
-        }
-
-        // cv::SIFT (OpenCV) n'accepte QUE du CV_8U en entrée : c'est la SEULE étape où l'on quantifie, tout en fin de
-        // chaîne. La lecture, le niveau de gris et le CLAHE ci-dessus restent en 16 bits. On étire la dynamique réelle
-        // conjointe vers [0, 255] avec les mêmes coefficients pour A et B afin de préserver la comparabilité des
-        // descripteurs, sans écraser les images 16 bits sombres ou infrarouges (Apollo).
-        cv::Mat inputA, inputB;
-        double minimumA = 0.0, maximumA = 0.0, minimumB = 0.0, maximumB = 0.0;
-        cv::minMaxLoc(enhancedA, &minimumA, &maximumA);
-        cv::minMaxLoc(enhancedB, &minimumB, &maximumB);
-        const double jointMinimum = std::min(minimumA, minimumB), jointRange = std::max(maximumA, maximumB) - jointMinimum;
-        const double scale = (jointRange > 0.0) ? (255.0 / jointRange) : (255.0 / 65535.0);
-        enhancedA.convertTo(inputA, CV_8U, scale, (jointRange > 0.0) ? (-jointMinimum * scale) : 0.0);
-        enhancedB.convertTo(inputB, CV_8U, scale, (jointRange > 0.0) ? (-jointMinimum * scale) : 0.0);
-
-        const auto siftDetector = cv::SIFT::create(
-            maximumFeatureCount, 3, contrastThreshold, 10.0, 1.6);
-        std::vector<cv::KeyPoint> keypointsA, keypointsB;
-        cv::Mat descriptorsA, descriptorsB;
-
-        // detectAndCompute : on lance SIFT. cv::noArray() signifie qu'on n'utilise pas de masque restrictif. OpenCV
-        // remplit keypointsA (les positions X, Y des points) et descriptorsA (l'empreinte mathématique de chaque point).
-        siftDetector->detectAndCompute(inputA, cv::noArray(), keypointsA, descriptorsA);
-        siftDetector->detectAndCompute(inputB, cv::noArray(), keypointsB, descriptorsB);
-        if (descriptorsA.empty() || descriptorsB.empty()
-            || descriptorsA.rows < 2 || descriptorsB.rows < 2) {
+        const PreparedStrip stripA = prepareStrip(imageA, settings.claheClipLimit);
+        const PreparedStrip stripB = prepareStrip(imageB, settings.claheClipLimit);
+        const DetectedFeatures featuresA = detectAndComputeBalanced(stripA, settings);
+        const DetectedFeatures featuresB = detectAndComputeBalanced(stripB, settings);
+        if (featuresA.descriptors.empty() || featuresB.descriptors.empty()
+            || featuresA.descriptors.rows < 2 || featuresB.descriptors.rows < 2) {
             return false;
         }
 
-        // BFMatcher : Brute Force Matcher. Il compare chaque point de B avec tous les points de A pour trouver ceux qui
-        // se ressemblent le plus. knnMatch(..., 2) : il garde les 2 meilleurs candidats de A pour chaque point de B.
-        cv::BFMatcher bruteForceMatcher(cv::NORM_L2);   // Il faudra peut-être changer ça par FLANN pour optimiser ?
-        std::vector<std::vector<cv::DMatch>> nearestMatches;
-        bruteForceMatcher.knnMatch(descriptorsB, descriptorsA, nearestMatches, 2);
-
-        // Le filtre de Lowe (candidates[0].distance >= loweRatio * candidates[1]...) : si le meilleur match (le n°0)
-        // ne se démarque pas assez du deuxième meilleur (le n°1), on le rejette car il est ambigu.
-        for (const auto& candidates : nearestMatches) {
-            if (candidates.size() < 2
-                || candidates[0].distance >= loweRatio * candidates[1].distance) {
-                continue;
-            }
-
-            const cv::DMatch& bestMatch = candidates[0];
-            matches.pointsInA.push_back(keypointsA[bestMatch.trainIdx].pt);   // coordonnées des points valides
-            matches.pointsInB.push_back(keypointsB[bestMatch.queryIdx].pt);
-            matches.confidenceScores.push_back(1.f - bestMatch.distance / candidates[1].distance);
-        }
-
-        // Moins de 4 points trouvés : on efface tout et on renvoie false, pas assez de points d'intérêt
-        if (matches.pointsInA.size() < 4) {
+        matchBidirectional(featuresA, featuresB, settings.loweRatio, matches);
+        if (matches.pointsInA.size() < static_cast<std::size_t>(MINIMUM_MATCH_COUNT)) {
             matches.pointsInA.clear();
             matches.pointsInB.clear();
             matches.confidenceScores.clear();
             return false;
         }
 
-        // reserve() : au lieu que la liste demande de la mémoire à chaque point ajouté, on réserve d'un coup la taille
-        // exacte nécessaire.
-        std::vector<float> translationsX, translationsY;
-        translationsX.reserve(matches.pointsInA.size());
-        translationsY.reserve(matches.pointsInA.size());
-        for (size_t pointIndex = 0; pointIndex < matches.pointsInA.size(); ++pointIndex) {
-            translationsX.push_back(matches.pointsInA[pointIndex].x - matches.pointsInB[pointIndex].x);
-            translationsY.push_back(matches.pointsInA[pointIndex].y - matches.pointsInB[pointIndex].y);
-        }
-
-        // Médiane sur X et sur Y : estimation de la translation de B vers A
-        matches.translationX = computeMedian(translationsX);
-        matches.translationY = computeMedian(translationsY);
+        updateMedianTranslation(matches);
         return true;
     }
 

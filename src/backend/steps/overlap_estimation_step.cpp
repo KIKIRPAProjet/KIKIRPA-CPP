@@ -73,10 +73,6 @@ namespace StepsNs {
             return {tile.getLevel(0).width, tile.getLevel(0).height};
         }
 
-        std::string describeSize(cv::Size size) {
-            return std::to_string(size.width) + " x " + std::to_string(size.height);
-        }
-
         cv::Mat readFullTile(const DataNs::TileClass& tile) {
             const cv::Mat image = PhaseCorrelationStepClass::readPixels(tile, 0);
             if (image.empty()) throw std::runtime_error("overlap-estimation: cannot read tile image");
@@ -107,9 +103,9 @@ namespace StepsNs {
         }
 
         PairResult estimatedPairResult(const NeighbourPair& pair, const DataNs::OverlapEstimate& estimate,
-                                       cv::Size tileSize) {
+                                       cv::Size sizeA, cv::Size sizeB) {
             const auto commonAreas = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
-                tileSize, tileSize, estimate.translationBInA);
+                sizeA, sizeB, estimate.translationBInA);
             if (commonAreas.first.empty() || commonAreas.second.empty())
                 return {std::nullopt, "estimated tiles have no common area", std::nullopt};
             return {DataNs::PairOverlapEstimate{pair.tileA->getId(), pair.tileB->getId(), pair.direction, estimate,
@@ -128,17 +124,18 @@ namespace StepsNs {
         }
 
         // Une paire non mesurable ne fait pas échouer le step : sa raison est gardée, et la paire est simplement absente
-        // du résultat. C'est aussi le cas de deux tuiles de tailles différentes, ou d'une bande nominale vide.
+        // du résultat. Les tuiles de tailles différentes sont mesurées sur les images entières.
         PairResult estimatePair(const NeighbourPair& pair, float overlap,
                                 OverlapEstimationNs::OverlapEstimatorClass& estimator,
                                 const PhaseCorrelationNs::Parameters& parameters) {
             const DataNs::PairContext context{pair.direction, overlap, std::nullopt};
             const cv::Size tileSize = levelZeroSize(*pair.tileA);
             const cv::Size tileBSize = levelZeroSize(*pair.tileB);
-            if (tileSize != tileBSize)
-                return {std::nullopt,
-                        "tiles have different sizes (A " + describeSize(tileSize) + ", B " + describeSize(tileBSize) + ")",
-                        std::nullopt};
+            if (tileSize != tileBSize) {
+                const auto estimate = estimator.estimate(readFullTile(*pair.tileA), readFullTile(*pair.tileB), context);
+                if (estimate) return estimatedPairResult(pair, *estimate, tileSize, tileBSize);
+                return failedPairResult(pair, estimator);
+            }
 
             const double margin = PhaseCorrelationNs::PreparationClass::computeRailMargin(tileSize, pair.direction, parameters);
             const PhaseCorrelationNs::NominalBandRects rectangles =
@@ -150,7 +147,7 @@ namespace StepsNs {
             const OverlapEstimationNs::TileBands bands{readBand(*pair.tileA, rectangles.readA),
                                                        readBand(*pair.tileB, rectangles.readB), tileSize, rectangles};
             const auto estimate = measurePair(pair, bands, context, estimator);
-            if (estimate.has_value()) return estimatedPairResult(pair, estimate.value(), tileSize);
+            if (estimate.has_value()) return estimatedPairResult(pair, estimate.value(), tileSize, tileBSize);
             return failedPairResult(pair, estimator);
         }
 
