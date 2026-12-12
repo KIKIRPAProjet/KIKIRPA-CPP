@@ -24,6 +24,7 @@
 #include <exception>
 #include <iomanip>
 #include <ios>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -184,10 +185,11 @@ namespace PositioningNs {
             }
 
             const cv::Point2d positionDifference(computeMedian(translationsX), computeMedian(translationsY));
-            // Angle relatif theta = atan2(m10, m00), extrait de la matrice 3x3 d'alignement
+            // Angle relatif theta = atan2(m10, m00), extrait de la matrice 3x3 d'alignement : seulement journalisé, le
+            // solveur commun ne calcule que des translations (poids 1 pour chaque paire).
             const double rotationRadians = alignment.transformBToA.empty() ? 0.0
                 : std::atan2(alignment.transformBToA.at<double>(1, 0), alignment.transformBToA.at<double>(0, 0));
-            measurement.offsets.push_back({pair.tileIndexA, pair.tileIndexB, positionDifference, rotationRadians});
+            measurement.offsets.push_back({pair.tileIndexA, pair.tileIndexB, positionDifference, 1.0});
             log << matches.pointsInA.size() << " matches, " << translationsX.size() << " inliers, offset = ("
                 << std::fixed << std::setprecision(2) << positionDifference.x << ", " << positionDifference.y << "), rot = "
                 << std::setprecision(4) << rotationRadians << " rad\n";
@@ -253,13 +255,13 @@ namespace PositioningNs {
             }
         }
 
-        // Solution globale, angle de rotation compris. L'identifiant d'une tuile est son rang dans l'ordre ligne par
+        // Solution globale, en translation seule (rotation 0). L'identifiant d'une tuile est son rang dans l'ordre ligne par
         // ligne, puis colonne par colonne, comme dans le step import.
         void collectPositions(const std::vector<TileInfo>& tiles, const PositionSolution& solved,
                               std::vector<DataNs::TilePositionData>& positions, std::ostream& log) {
             for (std::size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex) {
                 if (solved.connected[tileIndex]) {
-                    positions.push_back({static_cast<int>(tileIndex), solved.positions[tileIndex], solved.rotations[tileIndex]});
+                    positions.push_back({static_cast<int>(tileIndex), solved.positions[tileIndex], 0.0});
                 } else {
                     log << "WARNING: tile " << tiles[tileIndex].tileId << " is not linked to the reference tile by any valid pair\n";
                 }
@@ -294,9 +296,30 @@ namespace PositioningNs {
 
     namespace {
 
+        // Paires reliées à la tuile 0, la référence. Seules ses positions sont publiées : le solveur, qui résout aussi
+        // les autres groupes, ne reçoit pas leurs paires (pas de mémoire ni de temps pour eux, ni d'échec qui
+        // empêcherait de publier celui de la référence).
+        TileOffsets keepReferenceComponent(std::size_t tileCount, const TileOffsets& offsets) {
+            std::vector<bool> isLinked(tileCount, false);
+            isLinked[0] = true;
+            for (bool hasChanged = true; hasChanged;) {
+                hasChanged = false;
+                for (const RelativeTilePosition& offset : offsets) {
+                    if (isLinked[offset.tileIndexA] == isLinked[offset.tileIndexB]) continue;
+                    isLinked[offset.tileIndexA] = isLinked[offset.tileIndexB] = true;
+                    hasChanged = true;
+                }
+            }
+            TileOffsets kept;
+            std::copy_if(offsets.begin(), offsets.end(), std::back_inserter(kept),
+                         [&isLinked](const RelativeTilePosition& offset) { return isLinked[offset.tileIndexA]; });
+            return kept;
+        }
+
         // Ajustement global, puis résidus par paire et positions finales.
-        bool solveAndPublish(const std::vector<TileInfo>& tiles, const TileOffsets& offsets,
+        bool solveAndPublish(const std::vector<TileInfo>& tiles, const TileOffsets& allOffsets,
                              std::vector<DataNs::TilePositionData>& positions, std::ostream& log) {
+            const TileOffsets offsets = keepReferenceComponent(tiles.size(), allOffsets);
             PositionSolution solved;
             try {
                 solved = solveRelativePositions(tiles.size(), offsets);

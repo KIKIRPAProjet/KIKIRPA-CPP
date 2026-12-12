@@ -112,7 +112,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 
 **Dans le dossier des checkpoints :**
 - Il y a un sous-dossier par step (`00_import/`, `01_phase-correlation/`…), avec les sorties du step et un `manifest.json` écrit en dernier.
-- Un checkpoint est valide si le manifest est complet, pour le même step, avec les mêmes paramètres.
+- Un checkpoint est valide si le manifest est complet, pour le même step, avec les mêmes paramètres, la même empreinte des entrées externes et la même version de format (voir plus bas).
 - Dès qu'un step est invalide, lui et tous les suivants sont refaits.
 - `setScriptPath()` réécrit le script complet (`pipeline` + `run`) après chaque step, par exemple dans `<checkpoints>/run.json`.
 
@@ -121,7 +121,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 | Type | Ce qui est écrit |
 |---|---|
 | `Tiles` | les fiches `TileClass` (`id`, `source`, `row`, `column`, `tiff`, `width`, `height`, `type`, voisines). **Les pixels ne sont pas recopiés** : à la reprise, le TIFF pyramidal doit toujours exister. |
-| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY` |
+| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY`, `source` (`"automatic"` ou `"manual"` ; absent d'un checkpoint écrit avant #327 : automatique) |
 | `Positions` | `tileId` (l'`id` de la tuile), `position`, `rotationRadians` |
 | `Territories` | `tileIndex`, `polygons`, `holes` |
 | `IntensityCorrection` | `tileGains`, `fieldStrength`, `isolatedTileIndices` (enregistré par `registerType`, voir `core/checkpoint/intensity_correction_checkpoint.cpp`) |
@@ -137,6 +137,11 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 **Empreinte des entrées.**
 - `StepClass::externalInputsFingerprint()` décrit ce que le step lit hors du pipeline. Elle est gardée dans le manifest.
 - `ImportStepClass` y met le nom, la taille et la date de chaque image source. Une image ajoutée, retirée ou modifiée périme donc le checkpoint de l'import, et toute la suite est refaite.
+
+**Version du format.**
+- `StepClass::checkpointFormatVersion()` (0 par défaut) est gardée dans le manifest (`"formatVersion"`). Un step l'incrémente quand ce qu'il sauvegarde change de sens à paramètres égaux : un checkpoint d'une autre version est périmé, et ce step et les suivants sont refaits.
+- Un manifest écrit avant cette clé vaut version 0 : les checkpoints des steps restés en version 0 restent valables.
+- `manual-matches` est en version 1 depuis #327 : ses paires corrigées portent `source = "manual"`. Un checkpoint plus ancien relirait ces paires comme automatiques, sans la priorité qu'`absolute-pos` leur donne ; il est donc refait à la reprise.
 
 **Pause** : `PipelineClass::requestPause()` est thread-safe. La pause est prise en compte entre deux steps, et le statut passe à `paused`. Un nouveau `run()` reprend au step suivant.
 

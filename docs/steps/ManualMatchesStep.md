@@ -1,6 +1,6 @@
 # ManualMatchesStep
 
-`StepsNs::ManualMatchesStepClass`, enregistré sous `manual-matches`, applique les corrections faites à la main sur les points de contrôle d'une paire de tuiles (tâche 7). Il remplace les points des paires corrigées, recalcule leur translation et laisse les autres paires inchangées. Une paire que l'appariement ou `vote-2d` a écartée est ajoutée : c'est ainsi qu'on relie à la main une tuile qu'aucune paire ne reliait plus, et dont `absolute-pos` refuserait sinon le placement (« some tiles are disconnected from the reference »). Il se place après le step d'appariement et après `vote-2d` s'il est présent, juste avant `absolute-pos` : appariement → `vote-2d` → `manual-matches` → `absolute-pos`. Placé avant `vote-2d`, il verrait ses points saisis à la main refiltrés, voire la paire rejetée s'il en reste trop peu.
+`StepsNs::ManualMatchesStepClass`, enregistré sous `manual-matches`, applique les corrections faites à la main sur les points de contrôle d'une paire de tuiles (tâche 7). Il remplace les points des paires corrigées, recalcule leur translation et laisse les autres paires inchangées. Une paire que l'appariement ou `vote-2d` a écartée est ajoutée : c'est ainsi qu'on relie à la main une tuile qu'aucune paire ne reliait plus, et qu'`absolute-pos` poserait sinon à sa seule position de grille nominale, en la signalant dans `isolatedTiles` (#327 ; avant, il échouait : « some tiles are disconnected from the reference »). Il se place après le step d'appariement et après `vote-2d` s'il est présent, juste avant `absolute-pos` : appariement → `vote-2d` → `manual-matches` → `absolute-pos`. Placé avant `vote-2d`, il verrait ses points saisis à la main refiltrés, voire la paire rejetée s'il en reste trop peu.
 
 Ce step est la partie backend de la tâche. L'écran de saisie des points viendra quand l'interface sera reliée au backend (R2) : il n'aura qu'à écrire les corrections dans le paramètre `corrections` du script, puis à relancer le run.
 
@@ -25,7 +25,9 @@ Les paires de `matches` vont toujours de A vers sa voisine de droite ou du bas. 
 
 ## Calcul
 
-`absolute-pos` ne lit que `translationX` et `translationY`, pas les points. Après remplacement des points, la translation de la paire est donc recalculée, avec la même convention que les matchers (position de B dans le repère de A) :
+Chaque paire corrigée ou ajoutée est marquée `source = MatchSource::Manual` (`PairMatches`, écrit `"source": "manual"` dans le checkpoint). Un checkpoint de `manual-matches` écrit avant #327 n'a pas ce champ : il n'est plus reconnu (`checkpointFormatVersion()` vaut 1, voir [Pipeline.md](../core/Pipeline.md)), et le step est refait à la reprise avec la suite. `absolute-pos` lui donne alors 10 fois le plus fort poids automatique, quel que soit son nombre de points, et ne la retire jamais : si les autres mesures la contredisent, elle est listée dans `manualPairsInConflict` (voir [AbsolutePosStep.md](AbsolutePosStep.md#poids-dune-paire)).
+
+`absolute-pos` ne lit des points que leur nombre et leurs scores, pas leurs coordonnées. Après remplacement des points, la translation de la paire est donc recalculée, avec la même convention que les matchers (position de B dans le repère de A) :
 
 ```
 translationX = médiane de (pointsInA[i].x - pointsInB[i].x)
@@ -59,8 +61,8 @@ En cas d'erreur, `matches` n'est pas modifié, même si des corrections précéd
 - correction saisie dans l'autre sens appliquée à la paire existante ;
 - liste vide transmise sans changement ;
 - refus sans modification de `matches` (tuile inconnue, tuiles non voisines ou identiques, paire corrigée deux fois, listes vides, de tailles différentes ou mal formées, `corrections` qui n'est pas un tableau) ;
-- tuile reliée à aucune autre : `absolute-pos` échoue, puis la place une fois la paire ajoutée ;
-- checkpoint invalidé quand une correction change.
+- tuile reliée à aucune autre : `absolute-pos` la signale dans `isolatedTiles`, puis la relie une fois la paire ajoutée ;
+- checkpoint invalidé quand une correction change, ou quand il a été écrit avant les versions de format (#327).
 
 Non couvert : le paramètre lu depuis le script (`importConfig`) et le refus par `buildPipeline` sans step d'appariement.
 

@@ -138,7 +138,8 @@ namespace CheckpointNs {
         }
 
         // Sauvegarde du type "PairMatches" (std::vector<PairMatches>), une entrée par paire : identifiants des tuiles, direction,
-        // points appariés (pointsInA[i] <-> pointsInB[i]), scores de confiance et translation estimée.
+        // points appariés (pointsInA[i] <-> pointsInB[i]), scores de confiance, translation estimée et origine
+        // ("source" : "automatic" ou "manual").
         void savePairMatches(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             Json pairsJson = Json::array();
             for (const DataNs::PairMatches& pair : dataStore.get<std::vector<DataNs::PairMatches>>(key)) {
@@ -147,12 +148,14 @@ namespace CheckpointNs {
                 for (const auto& matchPoint : pair.featureMatches.pointsInB) pointsInBJson.push_back(point(matchPoint));
                 pairsJson.push_back({{"tileIdA", pair.tileIdA}, {"tileIdB", pair.tileIdB}, {"direction", directionName(pair.direction)},
                                     {"pointsInA", pointsInAJson}, {"pointsInB", pointsInBJson}, {"confidenceScores", pair.featureMatches.confidenceScores},
-                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY}});
+                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY},
+                                    {"source", pair.source == DataNs::MatchSource::Manual ? "manual" : "automatic"}});
             }
             writeJson(directory, key, pairsJson);
         }
 
-        // Chargement du type "PairMatches" : relit les champs écrits par savePairMatches.
+        // Chargement du type "PairMatches" : relit les champs écrits par savePairMatches. Un checkpoint écrit avant #327 n'a
+        // pas de "source" : la paire est automatique.
         void loadPairMatches(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             std::vector<DataNs::PairMatches> pairs;
             for (const Json& pairJson : readJson(directory, key)) {
@@ -165,6 +168,9 @@ namespace CheckpointNs {
                 pair.featureMatches.confidenceScores = pairJson.at("confidenceScores").get<std::vector<float>>();
                 pair.featureMatches.translationX = pairJson.at("translationX").get<float>();
                 pair.featureMatches.translationY = pairJson.at("translationY").get<float>();
+                const std::string source = pairJson.value("source", std::string("automatic"));
+                if (source != "automatic" && source != "manual") throw std::runtime_error("unknown pair source '" + source + "'");
+                pair.source = source == "manual" ? DataNs::MatchSource::Manual : DataNs::MatchSource::Automatic;
                 pairs.push_back(std::move(pair));
             }
             dataStore.replace(key, std::move(pairs));

@@ -183,6 +183,67 @@ TEST(PipelineResultsTest, AmbiguousVerdictMakesThePairDubious) {
 
 // Sans verdict (step repris d'un checkpoint, SIFT…), peu de points rend la paire douteuse, pas en échec : elle a servi
 // au positionnement.
+// Une paire retirée par absolute-pos (rejectedPairs) est à vérifier, avec son écart, même si l'appariement la jugeait fiable.
+TEST(PipelineResultsTest, PairRejectedByPositioningIsDubious) {
+    const nlohmann::json positioningResult = {{"rejectedPairs", {{{"idA", 0}, {"idB", 1}, {"residual", 200.26}}}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("200,3 px")));
+    EXPECT_TRUE(FrontendNs::describePairForOperator(pairs.at(0)).explanation.contains(QStringLiteral("contredit")));
+}
+
+// Une correction manuelle contredite par une autre (manualPairsInConflict) reste utilisée mais passe « à vérifier »,
+// avec son écart.
+TEST(PipelineResultsTest, ManualPairInConflictIsDubiousWithItsResidual) {
+    const nlohmann::json manualResult = {{"correctedPairs", {{{"idA", 0}, {"idB", 1}, {"added", false}}}}};
+    const nlohmann::json positioningResult = {{"manualPairsInConflict", {{{"idA", 0}, {"idB", 1}, {"residual", 20.04}}}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, 1)}, {manualResult, positioningResult}, {});
+    ASSERT_EQ(pairs.size(), 1);
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("20,0 px")));
+    const PairOperatorText text = FrontendNs::describePairForOperator(pairs.at(0));
+    EXPECT_EQ(text.state, QObject::tr("À vérifier"));
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("contredit une autre correction manuelle")));
+}
+
+// Tuile 2 isolée (isolatedTiles) : sa paire en échec le dit, et sa paire avec la tuile 3, citée nulle part, est
+// ajoutée en échec pour pouvoir être corrigée. La paire 0-1, qui ne la touche pas, ne change pas.
+TEST(PipelineResultsTest, PairsOfAnIsolatedTileExplainItsNominalPlacement) {
+    DataNs::TileList tiles = makeTiles();
+    tiles.push_back(std::make_shared<DataNs::TileClass>(3, "photo_3.tif", "pyramide.tif", TILE_WIDTH, TILE_HEIGHT, CV_8UC3));
+    tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, tiles[3].get());
+    tiles[2]->setNeighbours(nullptr, tiles[3].get(), tiles[0].get(), nullptr);
+    tiles[3]->setNeighbours(tiles[2].get(), nullptr, tiles[1].get(), nullptr);
+    const nlohmann::json positioningResult = {{"isolatedTiles", {2}}};
+    const auto pairs = FrontendNs::buildPairInfos(tiles, {makePair(0, 1, POINT_COUNT), makePair(1, 3, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    ASSERT_EQ(pairs.size(), 4);
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Reliable);
+    const auto &failed = pairs.at(2);
+    EXPECT_EQ(failed.tileIndexB, 2);
+    EXPECT_EQ(failed.status, PairStatus::Failed);
+    EXPECT_TRUE(failed.statusReason.contains(QStringLiteral("different sizes")));
+    EXPECT_TRUE(failed.statusReason.contains(QStringLiteral("photo_2 placée à sa position nominale")));
+    const auto &added = pairs.at(3);
+    EXPECT_EQ(added.tileIndexA, 2);
+    EXPECT_EQ(added.tileIndexB, 3);
+    EXPECT_EQ(added.status, PairStatus::Failed);
+    const PairOperatorText text = FrontendNs::describePairForOperator(added);
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("position nominale")));
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("correspondances manuelles")));
+}
+
+// Une paire de matches entre deux tuiles d'un groupe isolé a servi, mais le groupe entier est posé sur la grille :
+// elle est à vérifier.
+TEST(PipelineResultsTest, MatchedPairInsideAnIsolatedGroupIsDubious) {
+    const nlohmann::json positioningResult = {{"isolatedTiles", {0, 1}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_EQ(FrontendNs::describePairForOperator(pairs.at(0)).state, QObject::tr("À vérifier"));
+}
+
 TEST(PipelineResultsTest, FewPointsWithoutVerdictIsDubiousNotFailed) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, 2)}, {}, {});
     ASSERT_EQ(pairs.size(), 1);

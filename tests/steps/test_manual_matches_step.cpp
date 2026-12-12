@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -250,14 +251,16 @@ TEST(ManualMatchesStep, RejectsInvalidCorrectionsWithoutChangingMatches) {
     }
 }
 
-// Cas de la tâche 7 : la tuile 3 a perdu toutes ses paires, absolute-pos échoue. La paire (1, 3) saisie à la main
-// la relie de nouveau, et absolute-pos la place à la position de la tuile 1 plus la translation saisie.
+// Cas de la tâche 7 : la tuile 3 a perdu toutes ses paires, absolute-pos la signale isolée (posée sur la grille
+// nominale). La paire (1, 3) saisie à la main la relie de nouveau, et absolute-pos la place à la position de la
+// tuile 1 plus la translation saisie.
 TEST(ManualMatchesStep, AddedPairReconnectsATileForAbsolutePos) {
     StepNs::DataStoreClass store;
     fillStore(store);
     StepsNs::AbsolutePosStepClass absolutePos;
     absolutePos.setDataStore(store);
-    ASSERT_FALSE(absolutePos.execute());
+    ASSERT_TRUE(absolutePos.execute()) << absolutePos.getResult().dump();
+    EXPECT_EQ(absolutePos.getResult()["isolatedTiles"], Json::array({3}));
 
     StepsNs::ManualMatchesStepClass manualMatches(
         StepsNs::ManualMatchesInput{Json::array({correctionWithOneWrongPoint(1, 3)})});
@@ -270,6 +273,7 @@ TEST(ManualMatchesStep, AddedPairReconnectsATileForAbsolutePos) {
     EXPECT_EQ(positions.at(3).tileId, 3);
     EXPECT_NEAR(positions.at(3).position.x, MATCHED_SHIFT_X + TRUE_SHIFT_X, TOLERANCE);
     EXPECT_NEAR(positions.at(3).position.y, MATCHED_SHIFT_Y + TRUE_SHIFT_Y, TOLERANCE);
+    EXPECT_TRUE(absolutePos.getResult()["isolatedTiles"].empty());
 }
 
 // Reprise : modifier une correction invalide le checkpoint de manual-matches, donc ce step et les suivants sont
@@ -295,4 +299,32 @@ TEST(ManualMatchesStep, ChangedCorrectionInvalidatesItsCheckpoint) {
     checkpoint.load(0, step, "matches", "PairMatches", restored);
     EXPECT_NEAR(restored.get<std::vector<DataNs::PairMatches>>("matches").at(0).featureMatches.translationX,
                 TRUE_SHIFT_X, TOLERANCE);
+}
+
+// Un checkpoint de manual-matches écrit avant #327 (manifest sans "formatVersion") relirait ses paires corrigées
+// comme automatiques : il n'est plus reconnu, et le step est refait à la reprise.
+TEST(ManualMatchesStep, CheckpointWrittenBeforePairSourcesIsInvalid) {
+    TestDirectory directory;
+    StepNs::DataStoreClass store;
+    fillStore(store);
+    StepsNs::ManualMatchesStepClass step(StepsNs::ManualMatchesInput{Json::array({correctionWithOneWrongPoint(0, 1)})});
+    step.setDataStore(store);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").at(0).source, DataNs::MatchSource::Manual);
+    EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").at(1).source, DataNs::MatchSource::Automatic);
+
+    const CheckpointNs::CheckpointClass checkpoint(directory.path);
+    std::string failureReason;
+    ASSERT_TRUE(checkpoint.save(0, step, store, failureReason)) << failureReason;
+    ASSERT_TRUE(checkpoint.valid(0, step));
+
+    const std::filesystem::path manifestPath = directory.path / "00_manual-matches" / "manifest.json";
+    Json manifest;
+    {
+        std::ifstream input(manifestPath);
+        input >> manifest;
+    }
+    manifest.erase("formatVersion");
+    std::ofstream(manifestPath) << manifest.dump();
+    EXPECT_FALSE(checkpoint.valid(0, step));
 }
