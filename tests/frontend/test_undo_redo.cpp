@@ -288,6 +288,31 @@ TEST_F(UndoRedoTestFixture, TileRemovalAndSwapUndoRedo)
     EXPECT_EQ(grid()->state().gridTiles.at(1).path, path0);
 }
 
+TEST_F(UndoRedoTestFixture, RestoresExcludedMaskWhenUndoingTileSwap)
+{
+    setMode(FrontendUtils::kModeGrid);
+    auto *maskCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("excludedMaskCheck"));
+    ASSERT_NE(maskCheck, nullptr);
+
+    QImage mask(TILE_SIDE, TILE_SIDE, QImage::Format_ARGB32);
+    mask.fill(Qt::red);
+    masksTab()->setExcludedMaskOverlay(mask);
+    ASSERT_TRUE(maskCheck->isEnabledTo(masksTab()));
+    maskCheck->setChecked(true);
+
+    applyGridChange(QStringLiteral("Permuter"), [this]() { grid()->swapGridTiles(0, 1); });
+    EXPECT_FALSE(maskCheck->isEnabledTo(masksTab()));
+
+    triggerUndo();
+    EXPECT_EQ(canvas()->excludedMaskOverlay(), mask);
+    EXPECT_TRUE(maskCheck->isEnabledTo(masksTab()));
+    EXPECT_TRUE(maskCheck->isChecked());
+
+    triggerRedo();
+    EXPECT_FALSE(canvas()->hasExcludedMaskOverlay());
+    EXPECT_FALSE(maskCheck->isEnabledTo(masksTab()));
+}
+
 TEST_F(UndoRedoTestFixture, OverlapAndUncertaintyControlsUndoRedo)
 {
     setMode(1);

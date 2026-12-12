@@ -110,6 +110,7 @@ public:
     void setReferenceVisible(bool visible);
     bool isReferenceVisible() const { return referenceVisible; }
     void setExcludedMaskOverlay(const QImage &image) { m_excludedMaskOverlay = image; update(); }
+    const QImage &excludedMaskOverlay() const { return m_excludedMaskOverlay; }
     bool hasExcludedMaskOverlay() const { return !m_excludedMaskOverlay.isNull(); }
     void setExcludedMaskVisible(bool visible);
     bool isExcludedMaskVisible() const { return excludedMaskVisible; }

@@ -119,6 +119,8 @@ private:
         QVector<ResultTile> resultTiles;
         ArtworkCanvas::MosaicCropState cropState;
         QImage originalMosaicPreview;
+        QImage excludedMaskOverlay;
+        bool excludedMaskVisible = false;
         QString mosaicFilePath;
         bool pipelineResultsStale = false;
         bool exportVisible = false;

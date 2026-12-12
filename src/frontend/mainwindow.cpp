@@ -2542,6 +2542,8 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
         snapshot.resultTiles = canvasView->resultTiles();
         snapshot.cropState = canvasView->mosaicCropState();
         snapshot.originalMosaicPreview = canvasView->originalMosaicPreview();
+        snapshot.excludedMaskOverlay = canvasView->excludedMaskOverlay();
+        snapshot.excludedMaskVisible = canvasView->isExcludedMaskVisible();
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         snapshot.exportVisible = top->isExportVisible();
@@ -2573,6 +2575,12 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
         canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
         canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
         canvasView->setMosaicFilePath(mosaicFilePath);
+        if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
+            if (MasksTab *masks = right->masksTab()) {
+                masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+                canvasView->setExcludedMaskVisible(results.excludedMaskVisible);
+            }
+        }
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         top->setExportVisible(results.exportVisible);
