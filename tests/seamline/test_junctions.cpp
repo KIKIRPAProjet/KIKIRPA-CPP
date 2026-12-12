@@ -279,6 +279,35 @@ TEST(Junctions, GlobalNetworkRespectsJunctions) {
     }
 }
 
+TEST(Junctions, ScoresCandidatesAtTheirSharedMosaicCoordinates) {
+    SeamGrid grid;
+    grid.rowCount = 2;
+    grid.columnCount = 2;
+    const cv::Mat horizontalCost(9, 4, CV_32F, cv::Scalar(1));
+    const cv::Mat verticalCost(8, 4, CV_32F, cv::Scalar(2));
+    grid.edges["H_0_0"] = {horizontalCost, 4.0, 1.0, {6, 1}};
+    grid.edges["H_1_0"] = {horizontalCost, 4.0, 1.0, {8, 7}};
+    grid.edges["V_0_0"] = {verticalCost, 4.0, 1.0, {2, 6}};
+    grid.edges["V_0_1"] = {verticalCost, 4.0, 1.0, {8, 7}};
+    const cv::Rect commonOverlap(8, 7, 2, 3);
+
+    const auto method = SolverMethod::DynamicProgramming;
+    const auto junction = chooseJunctionPoint(grid, 0, 0, method, commonOverlap, 2);
+    const cv::Mat horizontalTop = computeDirectionalDistance(horizontalCost, "top", method);
+    const cv::Mat horizontalBottom = computeDirectionalDistance(horizontalCost, "bottom", method);
+    const cv::Mat verticalTop = computeDirectionalDistance(verticalCost, "top", method);
+    const cv::Mat verticalBottom = computeDirectionalDistance(verticalCost, "bottom", method);
+
+    // Le premier candidat est (8, 7) dans la mosaïque. Les cartes des coutures verticales sont transposées.
+    EXPECT_DOUBLE_EQ(junction.scoreMap.at<double>(0, 0),
+        horizontalTop.at<double>(6, 2) + horizontalBottom.at<double>(0, 0) +
+        verticalTop.at<double>(6, 1) + verticalBottom.at<double>(0, 0));
+    // Le dernier candidat est (9, 9).
+    EXPECT_DOUBLE_EQ(junction.scoreMap.at<double>(1, 1),
+        horizontalTop.at<double>(8, 3) + horizontalBottom.at<double>(2, 1) +
+        verticalTop.at<double>(7, 3) + verticalBottom.at<double>(1, 2));
+}
+
 TEST(Junctions, FourEdgesOfTwoByTwoGridMeetAtOnePoint) {
     SeamGrid grid;
     grid.rowCount = 2;

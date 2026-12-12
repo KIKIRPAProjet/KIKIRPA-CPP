@@ -330,6 +330,27 @@ TEST(DynamicProgrammingDijkstraStepTest, OffsetTileJunctionEndpointsShareMosaicC
     EXPECT_EQ(left->points.back(), right->points.front());
 }
 
+TEST(DynamicProgrammingDijkstraStepTest, DisjointJunctionOverlapsKeepIndependentSeams) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_disjoint_junction";
+    DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
+    ASSERT_EQ(tiles.size(), 4u);
+    constexpr double horizontalOffset = 320.0;
+    constexpr double verticalOffset = 240.0;
+    constexpr double bottomRowShift = 100.0;
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {0.0, 0.0}, 0.0}, {1, {horizontalOffset, 0.0}, 0.0},
+        {2, {bottomRowShift, verticalOffset}, 0.0},
+        {3, {horizontalOffset + bottomRowShift, verticalOffset}, 0.0}
+    };
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    const bool succeeded = executeDijkstraStep(tiles, positions, step);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().seamlines.size(), 4u);
+    EXPECT_TRUE(step.getOutput().fallbackPairs.empty()) << step.getResult().dump();
+}
+
 TEST(DynamicProgrammingDijkstraStepTest, OneRowOverlapStillProducesSeams) {
     const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_one_row_overlap";
     DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);

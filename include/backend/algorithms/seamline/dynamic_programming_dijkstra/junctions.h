@@ -51,6 +51,7 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat cost;                // carte de coût 1 canal (ex. CostMaps::treated) ; adjacence V : overlaps transposés
         double overlapPixels = 0.0;  // largeur de l'overlap en pixels d'origine
         double scale = 1.0;          // pixels solveur / pixels d'origine (1 si la carte n'est pas réduite)
+        cv::Point mosaicOrigin = {}; // origine de l'overlap dans la mosaïque, pour les cartes non réduites
     };
 
     // Grille complète : dimensions + adjacences indexées par "H_r_c" / "V_r_c".
@@ -92,6 +93,13 @@ namespace DynamicProgrammingDijkstraNs {
     // Choisit J_r_c (bloc 2×2 de coin haut-gauche (row, column)) sur une grille gridResolution × gridResolution.
     // Lève std::invalid_argument si une des 4 adjacences du bloc manque.
     Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution = 41);
+
+    // Pour les cartes pleine résolution : évalue chaque candidat dans le rectangle commun de la mosaïque.
+    Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method,
+                                 const cv::Rect& commonOverlap, int gridResolution = 41);
+
+    cv::Point junctionPointInMosaic(const cv::Rect& commonOverlap, cv::Point2d normalized);
+    cv::Point junctionPointInSolver(cv::Point mosaicPoint, cv::Point mosaicOrigin, bool horizontal);
 
     // Choisit les (rowCount−1) × (columnCount−1) jonctions. Les cartes de distances sont libérées après
     // chaque bloc (une adjacence sert aux deux blocs voisins, mais depuis des côtés différents).

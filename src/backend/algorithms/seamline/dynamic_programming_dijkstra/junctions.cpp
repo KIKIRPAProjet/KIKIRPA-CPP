@@ -69,7 +69,7 @@ namespace DynamicProgrammingDijkstraNs {
         }
 
         Junction chooseJunctionWithCache(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution,
-                                         DistanceCache& cache) {
+                                         DistanceCache& cache, const cv::Rect& commonOverlap = {}) {
             if (gridResolution < 1) throw std::invalid_argument("gridResolution must be >= 1");
             const auto startTime = std::chrono::steady_clock::now();
 
@@ -98,6 +98,17 @@ namespace DynamicProgrammingDijkstraNs {
                 return (gridResolution > 1 && gridIndex == gridResolution - 1) ? 1.0 : double(gridIndex) * gridStep;
             };
 
+            const auto distanceAt = [](const cv::Mat& distance, cv::Point point) {
+                return distance.at<double>(point);
+            };
+            const auto mosaicScore = [&](double column, double rowPosition) {
+                const cv::Point point = junctionPointInMosaic(commonOverlap, {column, rowPosition});
+                return distanceAt(distanceAB, junctionPointInSolver(point, edgeAB.mosaicOrigin, true)) +
+                       distanceAt(distanceCD, junctionPointInSolver(point, edgeCD.mosaicOrigin, true)) +
+                       distanceAt(distanceAC, junctionPointInSolver(point, edgeAC.mosaicOrigin, false)) +
+                       distanceAt(distanceBD, junctionPointInSolver(point, edgeBD.mosaicOrigin, false));
+            };
+
             // Recherche exhaustive sur la grille (u, v) : J = position où la somme des 4 distances
             // est minimale, c.-à-d. le point par lequel les 4 seamlines passent au moindre coût.
             for (int rowIndex = 0; rowIndex < gridResolution; ++rowIndex) {
@@ -114,8 +125,10 @@ namespace DynamicProgrammingDijkstraNs {
                     // AC proche de la droite ; BD de la gauche
                     const double rowAC = double(edgeAC.cost.rows - depthAC) + normalizedColumn * (depthAC - 1);
                     const double rowBD = normalizedColumn * (depthBD - 1);
-                    const double score = sampleValue(distanceAB, rowAB, columnAB) + sampleValue(distanceCD, rowCD, columnCD) +
-                                         sampleValue(distanceAC, rowAC, columnAC) + sampleValue(distanceBD, rowBD, columnBD);
+                    const double score = commonOverlap.empty()
+                        ? sampleValue(distanceAB, rowAB, columnAB) + sampleValue(distanceCD, rowCD, columnCD) +
+                          sampleValue(distanceAC, rowAC, columnAC) + sampleValue(distanceBD, rowBD, columnBD)
+                        : mosaicScore(normalizedColumn, normalizedRow);
                     junction.scoreMap.at<double>(rowIndex, columnIndex) = score;
                     if (score < junction.score) {
                         junction.score = score;
@@ -172,6 +185,23 @@ namespace DynamicProgrammingDijkstraNs {
     Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution) {
         DistanceCache cache;
         return chooseJunctionWithCache(grid, row, column, method, gridResolution, cache);
+    }
+
+    Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method,
+                                 const cv::Rect& commonOverlap, int gridResolution) {
+        DistanceCache cache;
+        return chooseJunctionWithCache(grid, row, column, method, gridResolution, cache, commonOverlap);
+    }
+
+    cv::Point junctionPointInMosaic(const cv::Rect& commonOverlap, cv::Point2d normalized) {
+        return commonOverlap.tl() + cv::Point(
+            roundLikePython(normalized.x * (commonOverlap.width - 1)),
+            roundLikePython(normalized.y * (commonOverlap.height - 1)));
+    }
+
+    cv::Point junctionPointInSolver(cv::Point mosaicPoint, cv::Point mosaicOrigin, bool horizontal) {
+        const cv::Point local = mosaicPoint - mosaicOrigin;
+        return horizontal ? local : cv::Point(local.y, local.x);
     }
 
     JunctionSet chooseAllJunctions(const SeamGrid& grid, SolverMethod method, int gridResolution) {

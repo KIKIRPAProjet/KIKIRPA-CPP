@@ -275,16 +275,6 @@ namespace StepsNs {
             return true;
         }
 
-        cv::Point junctionPointInMosaic(const DP::Junction& junction, const cv::Rect& overlap) {
-            const int x = overlap.x + std::clamp(
-                static_cast<int>(std::nearbyint(junction.normalizedColumn * (overlap.width - 1))),
-                0, overlap.width - 1);
-            const int y = overlap.y + std::clamp(
-                static_cast<int>(std::nearbyint(junction.normalizedRow * (overlap.height - 1))),
-                0, overlap.height - 1);
-            return {x, y};
-        }
-
         struct EndpointContext {
             const SeamlineWork& work;
             const PairWork& pair;
@@ -300,12 +290,10 @@ namespace StepsNs {
             if (junction == context.work.junctions.points.end() ||
                 overlap == context.work.junctionOverlaps.end()) return;
 
-            const cv::Point point = junctionPointInMosaic(junction->second, overlap->second);
-            const int localX = point.x - context.pair.overlap.x;
-            const int localY = point.y - context.pair.overlap.y;
-            const cv::Point solverPoint = context.horizontal
-                ? cv::Point(localX, localY)
-                : cv::Point(localY, localX);
+            const cv::Point point = DP::junctionPointInMosaic(
+                overlap->second, {junction->second.normalizedColumn, junction->second.normalizedRow});
+            const cv::Point solverPoint = DP::junctionPointInSolver(
+                point, context.pair.overlap.tl(), context.horizontal);
             const cv::Point boundedPoint(
                 std::clamp(solverPoint.x, 0, context.costSize.width - 1),
                 std::clamp(solverPoint.y, 0, context.costSize.height - 1));
@@ -441,7 +429,9 @@ namespace StepsNs {
                 if (pair->error.empty()) computePairCost(inputs, work, *pair, cost);
                 if (cost.empty()) cost = fallbackCost(*pair);
                 const DP::EdgeCost& metadata = work.grid.edges.at(key);
-                junctionGrid.edges[key] = {std::move(cost), metadata.overlapPixels, metadata.scale};
+                junctionGrid.edges[key] = {
+                    std::move(cost), metadata.overlapPixels, metadata.scale, pair->overlap.tl()
+                };
             }
             return true;
         }
@@ -454,10 +444,8 @@ namespace StepsNs {
             if (!complete) return;
 
             cv::Rect commonOverlap;
-            if (!commonJunctionOverlap(work, row, column, commonOverlap)) {
-                markJunctionError(work, keys, "the four overlaps have no common junction region");
-                return;
-            }
+            // Sans pixel commun aux quatre recouvrements, les coutures restent résolubles sans cette extrémité.
+            if (!commonJunctionOverlap(work, row, column, commonOverlap)) return;
 
             DP::SeamGrid junctionGrid;
             junctionGrid.rowCount = work.grid.rowCount;
@@ -468,7 +456,7 @@ namespace StepsNs {
                     return;
                 }
                 work.junctions.points[{row, column}] =
-                    DP::chooseJunctionPoint(junctionGrid, row, column, work.junctions.method);
+                    DP::chooseJunctionPoint(junctionGrid, row, column, work.junctions.method, commonOverlap);
                 work.junctionOverlaps[{row, column}] = commonOverlap;
             } catch (const std::exception& exception) {
                 const std::string error = std::string("junction computation failed: ") + exception.what();
