@@ -29,7 +29,7 @@ namespace {
     constexpr double POSITION_X_A = -10.25;
     constexpr double POSITION_X_B = -6.25;
     constexpr double POSITION_Y = -5.75;
-    constexpr double SEAM_X = -5.25;
+    constexpr double SEAM_X = TERRITORY_WIDTH - 1;
     constexpr double ROUNDED_SEAM_X = 6.0;
 
     cv::Mat rasterizeTerritory(const DataNs::TileTerritory& territory,
@@ -74,7 +74,7 @@ TEST(TerritoryBuilderTest, PreservesSeamlinesAndPartitionsTranslatedTiles) {
     seamline.tileIdB = TILE_ID_B;
     seamline.direction = DataNs::Direction::Right;
     for (int rowIndex = 0; rowIndex < TILE_HEIGHT; ++rowIndex)
-        seamline.points.emplace_back(SEAM_X, POSITION_Y + rowIndex);
+        seamline.points.emplace_back(SEAM_X, static_cast<double>(rowIndex));
 
     const DataNs::Seamlines seamlines{ seamline };
     const auto originalPoints = seamlines.front().points;

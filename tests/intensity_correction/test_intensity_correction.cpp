@@ -297,8 +297,8 @@ TEST(DynamicProgrammingDijkstraStepTest, OffsetTileJunctionEndpointsShareMosaicC
     DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
     ASSERT_EQ(tiles.size(), 4u);
     const std::vector<DataNs::TilePositionData> positions = {
-        {0, {0.2, 0.2}, 0.0}, {1, {320.4, 5.6}, 0.0},
-        {2, {5.3, 240.4}, 0.0}, {3, {325.2, 245.5}, 0.0}
+        {0, {-100.8, -200.8}, 0.0}, {1, {219.4, -195.4}, 0.0},
+        {2, {-95.7, 39.4}, 0.0}, {3, {224.2, 44.5}, 0.0}
     };
 
     StepsNs::DynamicProgrammingDijkstraStepClass step;
@@ -306,6 +306,7 @@ TEST(DynamicProgrammingDijkstraStepTest, OffsetTileJunctionEndpointsShareMosaicC
     fs::remove_all(directory);
     ASSERT_TRUE(succeeded) << step.getResult().dump();
     ASSERT_EQ(step.getOutput().seamlines.size(), 4u);
+    EXPECT_EQ(step.getOutput().territories.size(), tiles.size());
     EXPECT_TRUE(step.getOutput().fallbackPairs.empty());
 
     const DataNs::Seamline* top = nullptr;

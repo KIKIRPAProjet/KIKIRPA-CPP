@@ -160,15 +160,14 @@ namespace DynamicProgrammingDijkstraNs {
         struct PairCutInput {
             const DataNs::Seamline& seamline;
             const cv::Rect& rectangleA;
-            cv::Point2d positionA;
         };
 
         // Préserve chaque point du chemin, puis le replace relativement au coin
-        // entier de A : la seamline d'origine conserve son repère absolu.
+        // entier de A. La couture et le rectangle sont dans le repère de la mosaïque.
         bool appendPath(const PairCutInput& input, PairCut& cut, std::string& error) {
             cut.polygonA.reserve(input.seamline.points.size() + 4);
             for (const cv::Point2d& point : input.seamline.points) {
-                const cv::Point2d localPoint = point - input.positionA;
+                const cv::Point2d localPoint = point - cv::Point2d(input.rectangleA.tl());
                 if (!std::isfinite(localPoint.x) || !std::isfinite(localPoint.y) ||
                     localPoint.x < -1.0 || localPoint.y < -1.0 ||
                     localPoint.x > input.rectangleA.width || localPoint.y > input.rectangleA.height) {
@@ -227,8 +226,7 @@ namespace DynamicProgrammingDijkstraNs {
                 }
                 const cv::Rect& rectangleA = geometry.tileRects[cut.tileIndexA];
                 cut.overlap = rectangleA & geometry.tileRects[cut.tileIndexB];
-                const PairCutInput pairInput{ seamline, rectangleA,
-                                             input.positions[cut.tileIndexA].position };
+                const PairCutInput pairInput{ seamline, rectangleA };
                 if (!buildPairCut(pairInput, cut, error)) return false;
                 const TilePair key = buildPairKey(cut.tileIndexA, cut.tileIndexB);
                 if (!cuts.emplace(key, std::move(cut)).second) {
