@@ -24,13 +24,16 @@ class OverlapEstimatorClass {
         explicit OverlapEstimatorClass(const PhaseCorrelationNs::Parameters& initialParameters = {});
         std::optional<DataNs::OverlapEstimate> estimate(const cv::Mat& imageA, const cv::Mat& imageB,
                                                         const DataNs::PairContext& context);
+        std::optional<DataNs::OverlapEstimate> estimateBands(const TileBands& bands, const DataNs::PairContext& context);
         const std::string& getFailureReason() const;
+        bool requiresFullTiles() const;
         static std::pair<cv::Rect, cv::Rect> computeCommonAreas(cv::Size sizeA, cv::Size sizeB, cv::Point2d translation);
 };
 ```
 
 - **Paramètres** : ceux de la corrélation de phase. Seuls `smoothingSigma`, `minimumPeakRatio`, `railMargin` (marge du rail), `automaticRailMarginFraction` (marge automatique quand `railMargin` = 0) et `minimumValidFraction` servent ; `upsamplingFactor` est forcé à 1. Un paramètre invalide lève `std::invalid_argument` à la construction.
 - **`estimate(imageA, imageB, context)`** : `context.direction` et `context.overlapFraction` (recouvrement nominal) comme pour `match()`. Vide si la mesure est impossible ou peu fiable, dans les mêmes cas que `PhaseCorrelationMatcherClass::match` : tuiles vides, pas de contenu commun, pic hors de la marge du rail ou ambigu. Dans ce cas, `getFailureReason()` donne la raison, avec la marge ou le recouvrement à essayer quand ils sont connus.
+- **`estimateBands(bands, context)`** : même mesure, sur les seules régions lues par le step `overlap-estimation` (bande nominale élargie de la marge, rectangles de `PreparationClass::nominalBandRects`) ; le résultat est dans le repère complet des tuiles. Le masque du hors-œuvre ne part que des bords de région qui sont de vrais bords de tuile. Si une zone noire touche un bord de découpe sans être reliée à un vrai bord dans la région, elle peut le rejoindre hors de la lecture : la mesure est refusée, `requiresFullTiles()` est vrai, et le step mesure alors sur les tuiles entières avec `estimate()`. Le step lit aussi les tuiles entières si leurs tailles diffèrent ou si une zone claire dans une bande rend le plafond de saturation incertain.
 - **`computeCommonAreas(sizeA, sizeB, translation)`** : rectangles de la zone commune dans A et dans B (même taille), B placée à la translation arrondie. Rectangles vides si les tuiles ne se superposent pas.
 
 Sortie (`core/data/algorithm_types.h`) :

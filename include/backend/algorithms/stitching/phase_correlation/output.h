@@ -13,6 +13,13 @@
 
 namespace PhaseCorrelationNs {
 
+    // Mesure refusée par AlgorithmClass::measureGlobalTranslation, avec la paire et les bandes qui ont servi à la faire.
+    struct RejectedMeasurement {
+        const Diagnostic& diagnostic;
+        const OrientedPair& pair;
+        const Strips& strips;
+    };
+
     // Étape 3 : mise en forme du résultat au format commun des FeatureMatcherClass (DataNs::Matches),
     // ou du message qui explique pourquoi match() a renvoyé false.
     class OutputClass {
@@ -33,7 +40,7 @@ namespace PhaseCorrelationNs {
 
             // Échec de AlgorithmClass::measureGlobalTranslation : pic hors de la marge du rail (avec la marge et le
             // recouvrement à essayer), ou pic ambigu.
-            static std::string describeGlobalFailure(const Diagnostic& diagnostic, const OrientedPair& pair, const Strips& strips,
+            static std::string describeGlobalFailure(const RejectedMeasurement& rejected,
                                                      const DataNs::PairContext& context, const Parameters& parameters);
 
             // Après un échec de AlgorithmClass::measureGlobalTranslation : le recouvrement réel qu'indique le meilleur

@@ -54,14 +54,32 @@ namespace PhaseCorrelationNs {
         int upsamplingFactor = DEFAULT_UPSAMPLING_FACTOR;
     };
 
-    // Paire de tuiles ramenée au cas « B en bas ou à droite de A ».
+    // Place de deux régions lues dans leurs tuiles d'origine (de même taille).
+    struct RegionGeometry {
+        cv::Size tileSize;             // taille des tuiles d'origine
+        cv::Point originA, originB;    // coin de chaque région dans sa tuile
+    };
+
+    // Paire (ou régions de paire) ramenée au cas « B en bas ou à droite de A ».
     struct OrientedPair {
         cv::Mat imageA, imageB;               // en-têtes OpenCV : les pixels ne sont pas copiés
-        cv::Mat outsideMaskA, outsideMaskB;   // zones extérieures (masques 8 bits, 255 = hors de l'œuvre)
-        double clippingCeilingA, clippingCeilingB;   // plafond du capteur déduit de chaque tuile entière (255, 1023,
-                                                     // 4095, 16383, 65535 ; 1 en flottant ; 0 = aucun) : saturation
+        cv::Mat outsideMaskA, outsideMaskB;   // zones extérieures de la paire fournie (255 = hors de l'œuvre)
+        cv::Size tileSize;                    // taille des tuiles d'origine, même si imageA/B sont des régions
+        cv::Point originA, originB;            // origine de chaque région dans sa tuile d'origine
+        double clippingCeilingA, clippingCeilingB;   // plafonds de saturation des tuiles ou des régions lues
+        bool isClippingCeilingComplete;       // false si le plafond peut changer le masque d'une région
         DataNs::Direction direction;          // Bottom ou Right
         bool isSwapped;                       // true si A et B ont été échangées (B était en haut ou à gauche)
+        bool isOutsideMaskComplete;           // false si une zone noire touche un bord de découpe d'une région : elle
+                                              // peut rejoindre un bord réel de la tuile hors de la lecture, et seule
+                                              // la tuile entière dit alors si elle est hors de l'œuvre
+    };
+
+    // Rectangles pleine tuile à lire et bandes nominales à corréler, plus le repère nominal de la translation.
+    struct NominalBandRects {
+        cv::Rect readA, readB;
+        cv::Rect stripA, stripB;
+        cv::Point origin;
     };
 
     // Bandes prêtes pour la corrélation globale : bandes de recouvrement nominal (première passe)

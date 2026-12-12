@@ -7,12 +7,14 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -29,6 +31,7 @@ namespace PhaseCorrelationNs {
         constexpr double MINIMUM_COLUMN_FILL = 0.1;   // en dessous : colonne presque vide, retirée
         constexpr double MINIMUM_LINE_FILL = 0.5;     // en dessous : ligne / colonne à moitié vide, retirée
         constexpr int MINIMUM_CONTENT_SIDE = 32;      // px : zone commune plus petite = mesure peu fiable
+        constexpr int MINIMUM_PATCH_SIZE = 8;
         constexpr double MINIMUM_RAIL_MARGIN = 48.0;  // px : marge du rail par défaut minimale
         constexpr double MAXIMUM_AUTOMATIC_MARGIN_FRACTION = 0.5;   // au-delà, la marge dépasse la moitié de la tuile
         constexpr double SATURATION_FRACTION = 0.998; // gris ≥ cette part du plafond du capteur : pixel saturé (reflet)
@@ -36,9 +39,8 @@ namespace PhaseCorrelationNs {
         constexpr std::array<double, 5> SENSOR_MAXIMA = {255, 1023, 4095, 16383, 65535};
         constexpr int EROSION_RADIUS = 4;             // px rognés autour des pixels vides ou saturés
         constexpr double SECOND_PASS_MARGIN = 4.0;    // px : écart maximal permis à la translation de la première passe
-        constexpr int MINIMUM_PATCH_SIZE = 8;         // px : plus petit côté de patch accepté par validateParameters
-        constexpr int MASK_ON = 255;                  // pixel retenu dans un masque 8 bits OpenCV
-        constexpr int BORDER_CONNECTED = 128;         // computeOutsideMask : pixel vide relié au bord (marque provisoire)
+        constexpr std::uint8_t MASK_VALUE_MAX = 255;
+        constexpr std::uint8_t MASK_VISITED_VALUE = 128;
 
         // Côté opposé (Top ↔ Bottom, Left ↔ Right).
         Direction oppositeDirection(Direction direction) {
@@ -63,37 +65,83 @@ namespace PhaseCorrelationNs {
             return {};
         }
 
-        // Écart maximal (px) entre la translation globale et le recouvrement nominal : parameters.railMargin si > 0,
-        // sinon parameters.automaticRailMarginFraction de la tuile dans le sens du déplacement, au moins
-        // MINIMUM_RAIL_MARGIN.
-        double computeRailMargin(const OrientedPair& pair, const Parameters& parameters) {
-            if (parameters.railMargin > 0) return parameters.railMargin;
-            // L'imprécision du rail grandit avec le pas, donc avec la taille de la tuile dans le sens du déplacement.
-            // 5 % par défaut, comme la chaîne Python de référence (Stitching_Python).
-            const int tileLength = pair.direction == Direction::Bottom ? pair.imageA.rows : pair.imageA.cols;
-            return std::max(parameters.automaticRailMarginFraction * tileLength, MINIMUM_RAIL_MARGIN);
+        bool regionFitsTile(const cv::Mat& image, cv::Point origin, cv::Size tileSize) {
+            return origin.x >= 0 && origin.y >= 0 && origin.x <= tileSize.width && origin.y <= tileSize.height &&
+                   image.cols <= tileSize.width - origin.x && image.rows <= tileSize.height - origin.y;
         }
 
-        // Masque des pixels à 0 (tous les canaux) reliés au bord de la tuile : la zone hors de l'œuvre.
-        cv::Mat computeOutsideMask(const cv::Mat& tile) {
-            // Un pixel noir à l'intérieur de la peinture (ombre bouchée à 0) qui ne touche pas le bord reste une donnée.
-            // Calculé sur la tuile entière : une zone extérieure peut entrer dans une bande par l'intérieur de la tuile.
-            // Limite : les quatre bords servent de départ, y compris ceux partagés avec une tuile voisine (voir la doc).
-            cv::Mat emptyMask;
-            cv::inRange(tile, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
-            const int height = emptyMask.rows, width = emptyMask.cols;
+        void expandReadAreas(NominalBandRects& rectangles, Direction direction, cv::Size tileSize, int marginPixels) {
+            switch (direction) {
+                case Direction::Right:
+                    rectangles.readA.x = std::max(0, rectangles.stripA.x - marginPixels);
+                    rectangles.readA.width = tileSize.width - rectangles.readA.x;
+                    rectangles.readB.width = std::min(tileSize.width, rectangles.stripB.width + marginPixels);
+                    break;
+                case Direction::Left:
+                    rectangles.readA.width = std::min(tileSize.width, rectangles.stripA.width + marginPixels);
+                    rectangles.readB.x = std::max(0, rectangles.stripB.x - marginPixels);
+                    rectangles.readB.width = tileSize.width - rectangles.readB.x;
+                    break;
+                case Direction::Bottom:
+                    rectangles.readA.y = std::max(0, rectangles.stripA.y - marginPixels);
+                    rectangles.readA.height = tileSize.height - rectangles.readA.y;
+                    rectangles.readB.height = std::min(tileSize.height, rectangles.stripB.height + marginPixels);
+                    break;
+                case Direction::Top:
+                    rectangles.readA.height = std::min(tileSize.height, rectangles.stripA.height + marginPixels);
+                    rectangles.readB.y = std::max(0, rectangles.stripB.y - marginPixels);
+                    rectangles.readB.height = tileSize.height - rectangles.readB.y;
+                    break;
+            }
+        }
 
-            // Remplissage (connexité 4) depuis chaque pixel vide du bord : les zones reliées au bord passent à
-            // BORDER_CONNECTED
-            for (int column = 0; column < width; ++column)
-                for (int row : {0, height - 1})
-                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            for (int row = 0; row < height; ++row)
-                for (int column : {0, width - 1})
-                    if (emptyMask.at<uchar>(row, column) == MASK_ON)
-                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(BORDER_CONNECTED), nullptr, cv::Scalar(), cv::Scalar(), 4);
-            return emptyMask == BORDER_CONNECTED;
+        // Un bord (ligne ou colonne d'un pixel) d'une région, et s'il est aussi un bord réel de sa tuile.
+        struct RegionEdge {
+            cv::Rect line;
+            bool isTileEdge;
+        };
+
+        // Les quatre bords de `regionInTile`, en coordonnées de la région.
+        std::array<RegionEdge, 4> regionEdges(const cv::Rect& regionInTile, cv::Size tileSize) {
+            const int height = regionInTile.height, width = regionInTile.width;
+            return {{{cv::Rect(0, 0, width, 1), regionInTile.y == 0},
+                     {cv::Rect(0, height - 1, width, 1), regionInTile.br().y == tileSize.height},
+                     {cv::Rect(0, 0, 1, height), regionInTile.x == 0},
+                     {cv::Rect(width - 1, 0, 1, height), regionInTile.br().x == tileSize.width}}};
+        }
+
+        // Marque MASK_VISITED_VALUE les pixels vides reliés (4-connexité) à un pixel vide de `line`.
+        void floodFromLine(cv::Mat& emptyMask, cv::Rect line) {
+            for (int row = line.y; row < line.y + line.height; ++row)
+                for (int column = line.x; column < line.x + line.width; ++column)
+                    if (emptyMask.at<std::uint8_t>(row, column) == MASK_VALUE_MAX)
+                        cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(MASK_VISITED_VALUE), nullptr,
+                                      cv::Scalar(), cv::Scalar(), 4);
+        }
+
+        struct OutsideMask {
+            cv::Mat mask;      // 255 = hors de l'œuvre
+            bool isComplete;   // false : des pixels vides touchent un bord de découpe sans être reliés à un bord réel
+        };
+
+        // Masque des pixels à 0 (tous les canaux) reliés à un bord réel de la tuile : la zone hors de l'œuvre.
+        OutsideMask computeOutsideMask(const cv::Mat& region, cv::Point origin, cv::Size tileSize) {
+            // Un pixel noir à l'intérieur de la peinture (ombre bouchée à 0) qui ne touche pas le bord reste une donnée.
+            cv::Mat emptyMask;
+            cv::inRange(region, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
+
+            // Une lecture partielle peut commencer ou finir à l'intérieur de la tuile : ces bords de découpe ne
+            // doivent pas transformer en extérieur les pixels noirs de la peinture.
+            const auto edges = regionEdges(cv::Rect(origin, emptyMask.size()), tileSize);
+            for (const RegionEdge& edge : edges)
+                if (edge.isTileEdge) floodFromLine(emptyMask, edge.line);
+
+            // Une zone vide reliée à un bord réel seulement hors de la région en sort forcément par un bord de découpe :
+            // s'il n'y reste aucun pixel vide non marqué, le masque est celui de la tuile entière.
+            bool isComplete = true;
+            for (const RegionEdge& edge : edges)
+                if (!edge.isTileEdge && cv::countNonZero(emptyMask(edge.line) == MASK_VALUE_MAX) > 0) isComplete = false;
+            return {emptyMask == MASK_VISITED_VALUE, isComplete};
         }
 
         // Plafond d'écrêtage de la tuile : la plus petite valeur maximale d'un capteur (SENSOR_MAXIMA, ou 1 pour une
@@ -111,6 +159,12 @@ namespace PhaseCorrelationNs {
             return 0.0;
         }
 
+        cv::Mat saturationMask(const cv::Mat& luminance, double clippingCeiling) {
+            cv::Mat mask = luminance >= SATURATION_FRACTION * clippingCeiling;
+            cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::Mat());
+            return mask;
+        }
+
         // Pixels saturés (reflets) de `luminance` (gris d'une zone de la tuile) → NaN : gris ≥ SATURATION_FRACTION ×
         // `clippingCeiling` (plafond de la tuile, voir computeClippingCeiling), en plaques d'au moins 3 × 3 px.
         void removeSaturatedPixels(cv::Mat& luminance, double clippingCeiling) {
@@ -120,9 +174,7 @@ namespace PhaseCorrelationNs {
             // Un reflet forme une plaque ; des pixels isolés au plafond (bruit d'une zone presque écrêtée) sont écartés
             // par l'ouverture 3 × 3 : leurs trous, différents dans A et B, biaiseraient le sous-pixel.
             if (clippingCeiling <= 0) return;
-            cv::Mat saturatedMask = luminance >= SATURATION_FRACTION * clippingCeiling;
-            cv::morphologyEx(saturatedMask, saturatedMask, cv::MORPH_OPEN, cv::Mat());
-            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturatedMask);
+            luminance.setTo(std::numeric_limits<float>::quiet_NaN(), saturationMask(luminance, clippingCeiling));
         }
 
         // NaN de `luminance` étendu de EROSION_RADIUS px ; renvoie le masque des pixels restés valides.
@@ -141,10 +193,7 @@ namespace PhaseCorrelationNs {
             return validMask;
         }
 
-        // Gris float32 (moyenne des canaux) d'une zone de la tuile ; zone extérieure et pixels saturés (plafond
-        // `clippingCeiling` de la tuile) → NaN, puis NaN étendu de EROSION_RADIUS px ; zone uniforme → tout NaN.
-        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : la zone, puis son masque extérieur
-        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask, double clippingCeiling) {
+        cv::Mat toLuminance(const cv::Mat& tile) {
             // Pas de normalisation par percentiles comme dans le Python : la corrélation de phase (phase seule)
             // et la NCC sont insensibles à une transformation affine de l'intensité.
             cv::Mat luminance;
@@ -155,11 +204,25 @@ namespace PhaseCorrelationNs {
                 cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_32F, cv::Scalar(1.0 / luminance.channels())));
                 luminance = std::move(grey);
             }
+            return luminance;
+        }
+
+        // Un plafond régional ne peut changer le masque que si des pixels atteignent le seuil.
+        // On vérifie avant l'ouverture : une plaque peut toucher le bord de la bande nominale.
+        bool hasAmbiguousClipping(const cv::Mat& region, double ceiling) {
+            if (region.depth() == CV_8U || ceiling <= 0 ||
+                (region.depth() == CV_16U && ceiling >= SENSOR_MAXIMA.back()))
+                return false;
+            return cv::countNonZero(toLuminance(region) >= SATURATION_FRACTION * ceiling) > 0;
+        }
+
+        // Gris float32 ; extérieur et saturation deviennent des NaN, étendus autour des pixels invalides.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : la zone, puis son masque extérieur
+        cv::Mat convertToGrey(const cv::Mat& tile, const cv::Mat& outsideMask, double clippingCeiling) {
+            cv::Mat luminance = toLuminance(tile);
             luminance.setTo(std::numeric_limits<float>::quiet_NaN(), outsideMask);
             removeSaturatedPixels(luminance, clippingCeiling);
             const cv::Mat validMask = erodeAroundEmptyPixels(luminance);
-
-            // Zone vide ou uniforme : aucune information de position
             double lowestValue = 0, highestValue = 0;
             if (cv::countNonZero(validMask) > 0) cv::minMaxLoc(luminance, &lowestValue, &highestValue, nullptr, nullptr, validMask);
             if (highestValue == lowestValue) luminance.setTo(std::numeric_limits<float>::quiet_NaN());
@@ -198,7 +261,7 @@ namespace PhaseCorrelationNs {
             // sinon il crée un faux pic à décalage nul.
             cv::Mat filledFraction;
             cv::Mat(PreparationClass::computeValidMask(imageA) & PreparationClass::computeValidMask(imageB))
-                .convertTo(filledFraction, CV_64F, 1.0 / MASK_ON);
+                .convertTo(filledFraction, CV_64F, 1.0 / MASK_VALUE_MAX);
             const int width = filledFraction.cols;
             std::vector<int> keptColumns, keptRows;
 
@@ -222,21 +285,31 @@ namespace PhaseCorrelationNs {
                             keptColumns.back() - keptColumns.front() + 1, keptRows.back() - keptRows.front() + 1);
         }
 
-        // Zones `rectangleA` de A et `rectangleB` de B (même taille) en gris ; Strips découpées sur leur zone avec
-        // contenu. Vide si moins de parameters.minimumValidFraction pixels exploitables communs ou zone avec contenu
-        // trop petite.
-        // NOLINTNEXTLINE(readability-function-size) : 6 paramètres, les deux zones et ce que les deux passes y ajoutent
-        std::optional<Strips> prepareStrips(const OrientedPair& pair, cv::Rect rectangleA, cv::Rect rectangleB,
-                                            cv::Point2d origin, double searchMargin, const Parameters& parameters) {
+        bool hasEnoughCommonPixels(const cv::Mat& stripA, const cv::Mat& stripB, double minimumValidFraction) {
+            const cv::Mat commonValidMask = PreparationClass::computeValidMask(stripA) &
+                                           PreparationClass::computeValidMask(stripB);
+            const double validFraction = cv::countNonZero(commonValidMask) / static_cast<double>(stripA.total());
+            return validFraction >= minimumValidFraction;
+        }
+
+        // Zones à corréler et repère de la mesure (voir Strips).
+        struct StripRequest {
+            cv::Rect rectangleA, rectangleB;   // même taille, dans les images de la paire orientée
+            cv::Point2d origin;
+            double searchMargin;
+        };
+
+        // Zones `rectangleA` de A et `rectangleB` de B en gris ; vide si le contenu est insuffisant.
+        std::optional<Strips> prepareStrips(const OrientedPair& pair, const StripRequest& request,
+                                            const Parameters& parameters) {
+            const cv::Rect& rectangleA = request.rectangleA;
+            const cv::Rect& rectangleB = request.rectangleB;
             if (rectangleA.width < 2 || rectangleA.height < 2) return std::nullopt;
             const cv::Mat stripA = convertToGrey(pair.imageA(rectangleA), pair.outsideMaskA(rectangleA), pair.clippingCeilingA);
             const cv::Mat stripB = convertToGrey(pair.imageB(rectangleB), pair.outsideMaskB(rectangleB), pair.clippingCeilingB);
 
             // Bandes surtout faites de fond ou de reflets : le peu qui reste ne suffit pas à une mesure fiable
-            const double validFraction = cv::countNonZero(cv::Mat(PreparationClass::computeValidMask(stripA) &
-                                                                  PreparationClass::computeValidMask(stripB))) /
-                                         static_cast<double>(stripA.total());
-            if (validFraction < parameters.minimumValidFraction) return std::nullopt;
+            if (!hasEnoughCommonPixels(stripA, stripB, parameters.minimumValidFraction)) return std::nullopt;
 
             // Même découpe dans les deux bandes : le décalage résiduel mesuré n'en est pas modifié
             const auto contentRectangle = findContentRectangle(stripA, stripB);
@@ -245,9 +318,9 @@ namespace PhaseCorrelationNs {
             Strips strips;
             strips.stripA = stripA(*contentRectangle);
             strips.stripB = stripB(*contentRectangle);
-            strips.origin = origin;
-            strips.searchMargin = searchMargin;
-            strips.ambiguityMargin = computeRailMargin(pair, parameters);
+            strips.origin = request.origin;
+            strips.searchMargin = request.searchMargin;
+            strips.ambiguityMargin = PreparationClass::computeRailMargin(pair.tileSize, pair.direction, parameters);
             return strips;
         }
 
@@ -269,23 +342,68 @@ namespace PhaseCorrelationNs {
 
     std::optional<OrientedPair> PreparationClass::orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
                                                              const DataNs::PairContext& context) {
-        // Les tuiles peuvent être de tailles différentes (tuile de bord recadrée) : chaque passe découpe des zones
-        // de même taille dans les deux
-        if (imageA.empty() || imageB.empty()) return std::nullopt;
-        if (context.overlapFraction <= 0.f || context.overlapFraction > 1.f) return std::nullopt;
+        return orientPair(imageA, imageB, context, {cv::Size(), cv::Point(), cv::Point()});
+    }
+
+    std::optional<OrientedPair> PreparationClass::orientPair(const cv::Mat& imageA, const cv::Mat& imageB,
+                                                             const DataNs::PairContext& context,
+                                                             const RegionGeometry& geometry) {
+        if (imageA.empty() || imageB.empty() || context.overlapFraction <= 0.f || context.overlapFraction > 1.f)
+            return std::nullopt;
+        const cv::Size sizeA = geometry.tileSize == cv::Size() ? imageA.size() : geometry.tileSize;
+        const cv::Size sizeB = geometry.tileSize == cv::Size() ? imageB.size() : geometry.tileSize;
+        if (!regionFitsTile(imageA, geometry.originA, sizeA) || !regionFitsTile(imageB, geometry.originB, sizeB))
+            return std::nullopt;
 
         // B en haut ou à gauche : on se ramène au cas bas / droite en échangeant A et B
         const bool isSwapped = context.direction == Direction::Top || context.direction == Direction::Left;
         OrientedPair pair;
         pair.imageA = isSwapped ? imageB : imageA;
         pair.imageB = isSwapped ? imageA : imageB;
-        pair.outsideMaskA = computeOutsideMask(pair.imageA);
-        pair.outsideMaskB = computeOutsideMask(pair.imageB);
+        pair.tileSize = isSwapped ? sizeB : sizeA;
+        pair.originA = isSwapped ? geometry.originB : geometry.originA;
+        pair.originB = isSwapped ? geometry.originA : geometry.originB;
+        const OutsideMask outsideA = computeOutsideMask(pair.imageA, pair.originA, pair.tileSize);
+        const OutsideMask outsideB = computeOutsideMask(pair.imageB, pair.originB, isSwapped ? sizeA : sizeB);
+        pair.outsideMaskA = outsideA.mask;
+        pair.outsideMaskB = outsideB.mask;
+        pair.isOutsideMaskComplete = outsideA.isComplete && outsideB.isComplete;
         pair.clippingCeilingA = computeClippingCeiling(pair.imageA);
         pair.clippingCeilingB = computeClippingCeiling(pair.imageB);
+        pair.isClippingCeilingComplete =
+            (pair.imageA.size() == pair.tileSize || !hasAmbiguousClipping(pair.imageA, pair.clippingCeilingA)) &&
+            (pair.imageB.size() == (isSwapped ? sizeA : sizeB) || !hasAmbiguousClipping(pair.imageB, pair.clippingCeilingB));
         pair.direction = isSwapped ? oppositeDirection(context.direction) : context.direction;
         pair.isSwapped = isSwapped;
         return pair;
+    }
+
+    NominalBandRects PreparationClass::nominalBandRects(Direction direction, cv::Size tileSize,
+                                                         double overlapFraction, double margin) {
+        if (tileSize.width <= 0 || tileSize.height <= 0 || !std::isfinite(overlapFraction) ||
+            overlapFraction <= 0 || overlapFraction > 1 || !std::isfinite(margin) || margin < 0)
+            return {};
+
+        const bool isVertical = direction == Direction::Top || direction == Direction::Bottom;
+        const int length = isVertical ? tileSize.height : tileSize.width;
+        const int thickness = static_cast<int>(std::lround(length * overlapFraction));
+        const cv::Size stripSize = isVertical ? cv::Size(tileSize.width, thickness) : cv::Size(thickness, tileSize.height);
+        const cv::Rect stripA = stripRectangle(tileSize, stripSize, direction);
+        const cv::Rect stripB = stripRectangle(tileSize, stripSize, oppositeDirection(direction));
+        if (stripA.empty() || stripB.empty()) return {};
+
+        const int maximumMargin = std::max(tileSize.width, tileSize.height);
+        const int marginPixels = static_cast<int>(std::ceil(std::min(margin, static_cast<double>(maximumMargin))));
+        NominalBandRects rectangles{stripA, stripB, stripA, stripB, stripA.tl() - stripB.tl()};
+        expandReadAreas(rectangles, direction, tileSize, marginPixels);
+        return rectangles;
+    }
+
+    double PreparationClass::computeRailMargin(cv::Size tileSize, Direction direction, const Parameters& parameters) {
+        if (parameters.railMargin > 0) return parameters.railMargin;
+        const int tileLength = direction == Direction::Bottom || direction == Direction::Top ? tileSize.height
+                                                                                              : tileSize.width;
+        return std::max(parameters.automaticRailMarginFraction * tileLength, MINIMUM_RAIL_MARGIN);
     }
 
     cv::Point2d PreparationClass::orientTranslation(const OrientedPair& pair, cv::Point2d translation) {
@@ -310,8 +428,19 @@ namespace PhaseCorrelationNs {
         const cv::Rect rectangleB = stripRectangle(pair.imageB.size(), stripSize, oppositeDirection(pair.direction));
         // Les bandes sont prises au recouvrement nominal : le décalage résiduel attendu est nul (B en
         // rectangleA.tl() - rectangleB.tl()), et la marge du rail le borne directement
-        return prepareStrips(pair, rectangleA, rectangleB, cv::Point2d(rectangleA.tl() - rectangleB.tl()),
-                             computeRailMargin(pair, parameters), parameters);
+        return prepareStrips(pair,
+                             {rectangleA, rectangleB, cv::Point2d(rectangleA.tl() - rectangleB.tl()),
+                              computeRailMargin(pair.tileSize, pair.direction, parameters)},
+                             parameters);
+    }
+
+    std::optional<Strips> PreparationClass::extractNominalStrips(const OrientedPair& pair,
+                                                                 const NominalBandRects& rectangles,
+                                                                 const Parameters& parameters) {
+        return prepareStrips(pair,
+                             {rectangles.stripA, rectangles.stripB, rectangles.origin,
+                              computeRailMargin(pair.tileSize, pair.direction, parameters)},
+                             parameters);
     }
 
     std::optional<Strips> PreparationClass::extractCommonArea(const OrientedPair& pair, cv::Point2d translation,
@@ -322,7 +451,8 @@ namespace PhaseCorrelationNs {
         const auto [rectangleA, rectangleB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
             pair.imageA.size(), pair.imageB.size(), translation);
         // Le décalage résiduel est mesuré autour de la translation arrondie : il est de l'ordre du pixel
-        return prepareStrips(pair, rectangleA, rectangleB, cv::Point2d(rectangleA.tl() - rectangleB.tl()), SECOND_PASS_MARGIN,
+        return prepareStrips(pair,
+                             {rectangleA, rectangleB, cv::Point2d(rectangleA.tl() - rectangleB.tl()), SECOND_PASS_MARGIN},
                              parameters);
     }
 
