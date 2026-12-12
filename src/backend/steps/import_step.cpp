@@ -309,17 +309,18 @@ namespace StepsNs {
             return outputDirectory;
         }
 
-        // Repère les pyramides réutilisables et choisit la concurrence pour générer les autres. Une RAM disponible trop
-        // faible ajoute un avertissement ; un budget explicite trop petit lève une erreur qui nomme la tuile.
-        std::size_t planPyramidWork(
-            std::vector<ImageFile>& imageFiles,
-            const fs::path& outputDirectory,
-            const MemoryNs::ImportMemoryLimits& limits,
-            Json& warnings) {
+        // Pyramides à générer : leur nombre, et la tuile dont la génération demande le plus de mémoire.
+        struct PendingPyramidWork {
+            std::size_t taskCount = 0;
             std::uint64_t largestTaskBytes = 0;
             std::string largestFileName;
-            std::size_t rebuildCount = 0;
+        };
 
+        // Retient dans chaque ImageFile sa pyramide réutilisable, et résume le travail des autres.
+        PendingPyramidWork findPendingPyramids(
+            std::vector<ImageFile>& imageFiles,
+            const fs::path& outputDirectory) {
+            PendingPyramidWork work;
             for (ImageFile& imageFile : imageFiles) {
                 IONs::PyramidCacheEntry pyramid;
                 std::string errorMessage;
@@ -330,29 +331,37 @@ namespace StepsNs {
                 }
 
                 imageFile.cachedPyramid.reset();
-                ++rebuildCount;
+                ++work.taskCount;
                 const std::uint64_t taskBytes = MemoryNs::estimatePyramidMemory(
                     imageFile.header.width,
                     imageFile.header.height,
                     imageFile.header.type);
-                if (taskBytes > largestTaskBytes) {
-                    largestTaskBytes = taskBytes;
-                    largestFileName = IONs::pathToUtf8(imageFile.filePath);
+                if (taskBytes > work.largestTaskBytes) {
+                    work.largestTaskBytes = taskBytes;
+                    work.largestFileName = IONs::pathToUtf8(imageFile.filePath);
                 }
             }
+            return work;
+        }
 
+        // Choisit la concurrence pour générer les pyramides. Une RAM disponible trop faible ajoute un avertissement ;
+        // un budget explicite trop petit lève une erreur qui nomme la tuile.
+        std::size_t planPyramidWork(
+            const PendingPyramidWork& work,
+            const MemoryNs::ImportMemoryLimits& limits,
+            Json& warnings) {
             try {
                 const MemoryNs::ImportWorkerPlan plan = MemoryNs::chooseImportWorkerCount(
-                    largestTaskBytes, rebuildCount, limits, MemoryNs::availableMemoryBytes());
+                    work.largestTaskBytes, work.taskCount, limits, MemoryNs::availableMemoryBytes());
                 if (plan.memoryIsLow)
                     warnings.push_back({
-                        {"file", largestFileName},
+                        {"file", work.largestFileName},
                         {"reason", "low available memory: pyramids are generated one at a time"}
                         });
                 return plan.workerCount;
             }
             catch (const std::runtime_error& exception) {
-                throw std::runtime_error(largestFileName + ": " + exception.what());
+                throw std::runtime_error(work.largestFileName + ": " + exception.what());
             }
         }
 
@@ -645,7 +654,7 @@ namespace StepsNs {
 
             const fs::path outputDirectory = pyramidDirectory(parameters);
             const std::size_t workerCount =
-                planPyramidWork(imageFiles, outputDirectory, parameters.memoryLimits, result["warnings"]);
+                planPyramidWork(findPendingPyramids(imageFiles, outputDirectory), parameters.memoryLimits, result["warnings"]);
 
             result["workerCount"] = workerCount;
             result["placement"] = cellSourceName(imageFiles.front().cellSource);
