@@ -1,10 +1,16 @@
 // tests/intensity_correction/test_intensity_correction.cpp
 // Step intensity-correction : paramètres, échecs et estimation d'un gain connu sur de vraies tuiles 16 bits.
 #include "core/data/algorithm_types.h"
+#include "algorithms/brightness_equalization/output.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
+#include "algorithms/seamline/dynamic_programming_dijkstra/solver.h"
 #include "core/data/tile.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/step/data_store.h"
+#include "core/io/pyramid_cache.h"
+#include "core/io/tile_pixel_reader.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "steps/dynamic_programming_dijkstra_step.h"
 #include "steps/intensity_correction_step.h"
 
@@ -18,8 +24,11 @@
 #include <opencv2/imgproc.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -39,6 +48,8 @@ namespace {
     constexpr double TEXTURE_MAX = 40000.0;
     constexpr double TILE_B_GAIN = 1.25;      // B est 25 % plus lumineuse que A
     constexpr double GAIN_TOLERANCE = 0.02;   // erreur relative acceptée sur le rapport des gains
+    constexpr double DIJKSTRA_FIELD_STRENGTH = 0.75;
+    constexpr double NO_OVERLAP_GAP = 10.0;
 
     // Deux tuiles 16 bits img_C00_R00.tif et img_C01_R00.tif découpées dans la même texture : dans le recouvrement,
     // B vaut exactement TILE_B_GAIN fois A.
@@ -56,6 +67,46 @@ namespace {
         texture(cv::Rect(TILE_OFFSET_X, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileB, CV_16U, TILE_B_GAIN);
         cv::imwrite((directory / "img_C00_R00.tif").string(), tileA);
         cv::imwrite((directory / "img_C01_R00.tif").string(), tileB);
+    }
+
+    DataNs::TileList makeRepeatedDijkstraTiles(const fs::path& directory) {
+        createTiles(directory);
+        const fs::path cacheDirectory = directory / "pyramids";
+        IONs::PyramidCacheEntry entries[2];
+        for (int index = 0; index < 2; ++index) {
+            const fs::path source = directory / (index == 0 ? "img_C00_R00.tif" : "img_C01_R00.tif");
+            std::string errorMessage;
+            const bool prepared = IONs::preparePyramidCache(source, cacheDirectory, entries[index], errorMessage);
+            EXPECT_TRUE(prepared) << errorMessage;
+            if (!prepared) return {};
+        }
+
+        DataNs::TileList tiles;
+        for (int id = 0; id < 4; ++id) {
+            const IONs::PyramidCacheEntry& entry = entries[id % 2];
+            const fs::path source = directory / (id % 2 == 0 ? "img_C00_R00.tif" : "img_C01_R00.tif");
+            tiles.push_back(std::make_shared<DataNs::TileClass>(
+                id, source, entry.pyramidPath, entry.width, entry.height, entry.type));
+            tiles.back()->setGridPosition(id / 2, id % 2);
+        }
+        tiles[0]->setNeighbours(nullptr, tiles[1].get(), nullptr, tiles[2].get());
+        tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, tiles[3].get());
+        tiles[2]->setNeighbours(nullptr, tiles[3].get(), tiles[0].get(), nullptr);
+        tiles[3]->setNeighbours(tiles[2].get(), nullptr, tiles[1].get(), nullptr);
+        return tiles;
+    }
+
+    bool executeDijkstraStep(const DataNs::TileList& tiles,
+                             const std::vector<DataNs::TilePositionData>& positions,
+                             StepsNs::DynamicProgrammingDijkstraStepClass& step) {
+        StepNs::DataStoreClass dataStore;
+        dataStore.add("tiles", tiles);
+        dataStore.add("positions", positions);
+        DataNs::IntensityCorrection correction;
+        correction.tileGains.assign(tiles.size(), 1.0);
+        dataStore.add("intensityCorrection", correction);
+        step.setDataStore(dataStore);
+        return step.execute();
     }
 
     Json parameter(const std::string& valueType, const std::string& name, const Json& value) {
@@ -181,11 +232,161 @@ TEST(IntensityCorrectionStepTest, FeedsDynamicProgrammingDijkstraStep) {
     dijkstraStore.add("tiles", pipelineStore.get<DataNs::TileList>("tiles"));
     dijkstraStore.add("positions", std::vector<DataNs::TilePositionData>{
         {0, cv::Point2d(0.0, 0.0), 0.0}, {1, cv::Point2d(TILE_OFFSET_X, 0.0), 0.0} });
-    dijkstraStore.add("intensityCorrection", pipelineStore.get<DataNs::IntensityCorrection>("intensityCorrection"));
+    DataNs::IntensityCorrection correction =
+        pipelineStore.get<DataNs::IntensityCorrection>("intensityCorrection");
+    correction.fieldStrength = DIJKSTRA_FIELD_STRENGTH;
+    dijkstraStore.add("intensityCorrection", correction);
 
     StepsNs::DynamicProgrammingDijkstraStepClass dijkstraStep;
     dijkstraStep.setDataStore(dijkstraStore);
     EXPECT_TRUE(dijkstraStep.execute()) << dijkstraStep.getResult().dump();
     EXPECT_EQ(dijkstraStep.getOutput().seamlines.size(), 1u);
+    EXPECT_TRUE(dijkstraStep.getOutput().fallbackPairs.empty());
+
+    const DataNs::TileList tiles = pipelineStore.get<DataNs::TileList>("tiles");
+    const cv::Mat imageA = IONs::readTileLevel(tiles[0]->getSource(), tiles[0]->getTiff(), 0);
+    const cv::Mat imageB = IONs::readTileLevel(tiles[1]->getSource(), tiles[1]->getTiff(), 0);
+    const auto [areaA, areaB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+        imageA.size(), imageB.size(), cv::Point2d(TILE_OFFSET_X, 0.0));
+    const cv::Mat correctedA = BrightnessEqualizationNs::OutputClass::correctRegion(
+        imageA(areaA), {areaA.tl(), imageA.size()}, correction.tileGains[0], correction.fieldStrength);
+    const cv::Mat correctedB = BrightnessEqualizationNs::OutputClass::correctRegion(
+        imageB(areaB), {areaB.tl(), imageB.size()}, correction.tileGains[1], correction.fieldStrength);
+    const auto expectedPath = DynamicProgrammingDijkstraNs::solveEdge(
+        DynamicProgrammingDijkstraNs::computeCost(correctedA, correctedB,
+            DynamicProgrammingDijkstraNs::CostFunction::ColorGradient,
+            DynamicProgrammingDijkstraNs::CostMapParameters()).treated,
+        DynamicProgrammingDijkstraNs::SolverMethod::DynamicProgramming).path;
+    ASSERT_EQ(dijkstraStep.getOutput().seamlines.front().points.size(), expectedPath.size());
+    for (std::size_t i = 0; i < expectedPath.size(); ++i)
+        EXPECT_EQ(dijkstraStep.getOutput().seamlines.front().points[i],
+                  cv::Point2d(TILE_OFFSET_X + expectedPath[i].x, expectedPath[i].y));
     fs::remove_all(directory);
+}
+
+TEST(IntensityCorrectionStepTest, IsolatesPairsWithoutOverlap) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_pair_without_overlap";
+    createTiles(directory);
+    PipelineNs::PipelineClass pipeline = PipelineNs::buildPipeline(buildScript(directory, "gain"));
+    ASSERT_TRUE(pipeline.run([](const std::string&) {}));
+
+    const StepNs::DataStoreClass& store = pipeline.getDataStore();
+    const DataNs::TileList tiles = store.get<DataNs::TileList>("tiles");
+    StepNs::DataStoreClass dijkstraStore;
+    dijkstraStore.add("tiles", tiles);
+    dijkstraStore.add("positions", std::vector<DataNs::TilePositionData>{
+        {tiles[0]->getId(), {0.0, 0.0}, 0.0},
+        {tiles[1]->getId(), {TILE_WIDTH + NO_OVERLAP_GAP, 0.0}, 0.0}
+    });
+    dijkstraStore.add("intensityCorrection",
+        store.get<DataNs::IntensityCorrection>("intensityCorrection"));
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    step.setDataStore(dijkstraStore);
+    EXPECT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_TRUE(step.getOutput().seamlines.empty());
+    ASSERT_EQ(step.getOutput().fallbackPairs.size(), 1u);
+    EXPECT_EQ(step.getOutput().fallbackPairs.front(),
+              std::make_pair(tiles[0]->getId(), tiles[1]->getId()));
+    ASSERT_EQ(step.getResult()["fallbackPairs"].size(), 1u);
+    fs::remove_all(directory);
+}
+
+TEST(DynamicProgrammingDijkstraStepTest, OffsetTileJunctionEndpointsShareMosaicCoordinates) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_offset_junctions";
+    DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
+    ASSERT_EQ(tiles.size(), 4u);
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {-100.8, -200.8}, 0.0}, {1, {219.4, -195.4}, 0.0},
+        {2, {-95.7, 39.4}, 0.0}, {3, {224.2, 44.5}, 0.0}
+    };
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    const bool succeeded = executeDijkstraStep(tiles, positions, step);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().seamlines.size(), 4u);
+    EXPECT_EQ(step.getOutput().territories.size(), tiles.size());
+    EXPECT_TRUE(step.getOutput().fallbackPairs.empty());
+
+    const DataNs::Seamline* top = nullptr;
+    const DataNs::Seamline* bottom = nullptr;
+    const DataNs::Seamline* left = nullptr;
+    const DataNs::Seamline* right = nullptr;
+    for (const DataNs::Seamline& seamline : step.getOutput().seamlines) {
+        if (seamline.tileIdA == 0 && seamline.tileIdB == 1) top = &seamline;
+        if (seamline.tileIdA == 2 && seamline.tileIdB == 3) bottom = &seamline;
+        if (seamline.tileIdA == 0 && seamline.tileIdB == 2) left = &seamline;
+        if (seamline.tileIdA == 1 && seamline.tileIdB == 3) right = &seamline;
+    }
+    ASSERT_NE(top, nullptr);
+    ASSERT_NE(bottom, nullptr);
+    ASSERT_NE(left, nullptr);
+    ASSERT_NE(right, nullptr);
+    ASSERT_FALSE(top->points.empty());
+    ASSERT_FALSE(bottom->points.empty());
+    ASSERT_FALSE(left->points.empty());
+    ASSERT_FALSE(right->points.empty());
+    EXPECT_EQ(top->points.back(), bottom->points.front());
+    EXPECT_EQ(left->points.back(), right->points.front());
+}
+
+TEST(DynamicProgrammingDijkstraStepTest, DisjointJunctionOverlapsKeepIndependentSeams) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_disjoint_junction";
+    DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
+    ASSERT_EQ(tiles.size(), 4u);
+    constexpr double HORIZONTAL_OFFSET = 320.0;
+    constexpr double VERTICAL_OFFSET = 240.0;
+    constexpr double BOTTOM_ROW_SHIFT = 100.0;
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {0.0, 0.0}, 0.0}, {1, {HORIZONTAL_OFFSET, 0.0}, 0.0},
+        {2, {BOTTOM_ROW_SHIFT, VERTICAL_OFFSET}, 0.0},
+        {3, {HORIZONTAL_OFFSET + BOTTOM_ROW_SHIFT, VERTICAL_OFFSET}, 0.0}
+    };
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    const bool succeeded = executeDijkstraStep(tiles, positions, step);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().seamlines.size(), 4u);
+    EXPECT_TRUE(step.getOutput().fallbackPairs.empty()) << step.getResult().dump();
+}
+
+TEST(DynamicProgrammingDijkstraStepTest, OneRowOverlapStillProducesSeams) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_one_row_overlap";
+    DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
+    ASSERT_EQ(tiles.size(), 4u);
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {0.0, 0.0}, 0.0}, {1, {320.0, 299.0}, 0.0},
+        {2, {5.0, 0.0}, 0.0}, {3, {325.0, 299.0}, 0.0}
+    };
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    const bool succeeded = executeDijkstraStep(tiles, positions, step);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << step.getResult().dump();
+    EXPECT_EQ(step.getOutput().seamlines.size(), 4u);
+    EXPECT_TRUE(step.getOutput().fallbackPairs.empty());
+}
+
+TEST(DynamicProgrammingDijkstraStepTest, SparseHighGridCoordinatesDoNotScanEmptyCells) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_dijkstra_sparse_grid";
+    DataNs::TileList tiles = makeRepeatedDijkstraTiles(directory);
+    ASSERT_EQ(tiles.size(), 4u);
+    tiles.resize(2);
+    constexpr int SPARSE_GRID_INDEX = 100000;
+    tiles[0]->setGridPosition(SPARSE_GRID_INDEX, SPARSE_GRID_INDEX);
+    tiles[1]->setGridPosition(SPARSE_GRID_INDEX, SPARSE_GRID_INDEX + 1);
+    tiles[0]->setNeighbours(nullptr, tiles[1].get(), nullptr, nullptr);
+    tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, nullptr);
+    const std::vector<DataNs::TilePositionData> positions = {
+        {0, {0.0, 0.0}, 0.0}, {1, {TILE_OFFSET_X, 0.0}, 0.0}
+    };
+
+    StepsNs::DynamicProgrammingDijkstraStepClass step;
+    const bool succeeded = executeDijkstraStep(tiles, positions, step);
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().seamlines.size(), 1u);
+    EXPECT_TRUE(step.getOutput().fallbackPairs.empty());
 }
