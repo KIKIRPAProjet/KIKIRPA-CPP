@@ -98,7 +98,7 @@ Le gain est proportionnel au niveau :
 | Niveau | Lu avant (source + réductions) | Lu maintenant | Qui |
 |---|---|---|---|
 | 0 | 578 Mio | 578 Mio | `sift`, `lightglue`, `overlap-estimation`, `dp-dijkstra` |
-| 1 | 578 Mio + une réduction | 145 Mio | `phase-correlation` avec `niveau` = 1 |
+| 1 | 578 Mio + une réduction | 145 Mio | `phase-correlation` avec `level` = 1 |
 | 3 | 578 Mio + trois réductions | ~10 Mio | `intensity-correction` |
 
 Le repli sans cache donne **exactement les mêmes pixels** : réduire puis échanger les canaux, ou l'inverse, revient

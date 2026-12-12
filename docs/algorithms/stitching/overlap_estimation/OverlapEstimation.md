@@ -11,7 +11,7 @@ Le rail d'acquisition annonce un recouvrement nominal (environ 20 %), mais le re
 
 `OverlapEstimatorClass` mesure, pour une paire de tuiles voisines, **la position de B par rapport à A au pixel près**, et en déduit le **recouvrement réel**. Chaque méthode d'appariement peut ensuite travailler directement sur la zone commune réelle :
 
-- la corrélation de phase y mesure la translation au 1/100 px (deuxième passe, voir [PhaseCorrelation.md](../phase_correlation/PhaseCorrelation.md), étape 1) ;
+- la corrélation de phase y mesure la translation au 1/10 px (deuxième passe, voir [PhaseCorrelation.md](../phase_correlation/PhaseCorrelation.md), étape 1) ;
 - SIFT et LightGlue, qui attendent des bandes déjà découpées, y cherchent leurs points.
 
 La mesure est une corrélation de phase sur les bandes de recouvrement nominal, avec les mêmes modules que `PhaseCorrelationMatcherClass` (`PreparationClass::orientPair`, `PreparationClass::extractNominalStrips`, `AlgorithmClass::measureGlobalTranslation`) mais **sans sous-pixel** : le pixel suffit pour découper la zone, et c'est le sous-pixel qui coûte le plus.
@@ -30,7 +30,7 @@ class OverlapEstimatorClass {
 ```
 
 - **Paramètres** : ceux de la corrélation de phase. Seuls `smoothingSigma`, `minimumPeakRatio`, `railMargin` (marge du rail), `automaticRailMarginFraction` (marge automatique quand `railMargin` = 0) et `minimumValidFraction` servent ; `upsamplingFactor` est forcé à 1. Un paramètre invalide lève `std::invalid_argument` à la construction.
-- **`estimate(imageA, imageB, context)`** : `context.direction` et `context.overlapFraction` (recouvrement nominal) comme pour `match()`. Vide si la mesure est impossible ou peu fiable, dans les mêmes cas que `PhaseCorrelationMatcherClass::match` : tuiles vides ou de tailles différentes, pas de contenu commun, pic hors de la marge du rail ou ambigu. Dans ce cas, `getFailureReason()` donne la raison, avec la marge ou le recouvrement à essayer quand ils sont connus.
+- **`estimate(imageA, imageB, context)`** : `context.direction` et `context.overlapFraction` (recouvrement nominal) comme pour `match()`. Vide si la mesure est impossible ou peu fiable, dans les mêmes cas que `PhaseCorrelationMatcherClass::match` : tuiles vides, pas de contenu commun, pic hors de la marge du rail ou ambigu. Dans ce cas, `getFailureReason()` donne la raison, avec la marge ou le recouvrement à essayer quand ils sont connus.
 - **`computeCommonAreas(sizeA, sizeB, translation)`** : rectangles de la zone commune dans A et dans B (même taille), B placée à la translation arrondie. Rectangles vides si les tuiles ne se superposent pas.
 
 Sortie (`core/data/algorithm_types.h`) :

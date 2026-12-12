@@ -422,7 +422,7 @@ Ces mesures portent sur des tuiles IRR, scan à capteur mobile, non corrigées p
 
 - **Des décalages mesurés à plusieurs endroits du recouvrement.** `matches` les contient déjà : `pointsInA[i] ↔ pointsInB[i]`, avec `pointsInA[i] − pointsInB[i] ≈ (translationX, translationY)`. L'écart résiduel d'un point est donc `pointsInA[i] − pointsInB[i] − (translationX, translationY)`. Le step n'a pas à relire les images ni à refaire les fenêtres du script.
 - **Des correspondances propres.** Un faux appariement ressemble à une distorsion ([§2.2](#22-ce-qui-ressemble-à-une-distorsion-sans-en-être-une)) et fausserait le champ estimé. Le rejet des aberrants (vote 2D) passe donc avant. Il n'est pas branché sur `main` aujourd'hui ; ce document suppose qu'il le sera.
-- **Assez de points, bien répartis.** `phase-correlation` publie au plus `nbPoints` points locaux par paire (10 par défaut, un par petit patch) ; `sift` et `lightglue` en publient beaucoup plus. Le nombre de paramètres du modèle de distorsion doit rester petit devant le nombre de points, sinon le modèle ajuste le bruit.
+- **Assez de points, bien répartis.** `phase-correlation` publie au plus `maximumPointCount` points locaux par paire (10 par défaut, un par petit patch) ; `sift` et `lightglue` en publient beaucoup plus. Le nombre de paramètres du modèle de distorsion doit rester petit devant le nombre de points, sinon le modèle ajuste le bruit.
 
 ### 4.2 Les positions possibles
 

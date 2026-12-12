@@ -89,6 +89,17 @@ TEST(PipelineResultsTest, ReliablePairCarriesPointsSizesAndResidual) {
     EXPECT_DOUBLE_EQ(pair.nccScore.value_or(0.0), 0.9);
 }
 
+// Second pic non contrôlé (marge du rail trop étroite) : « corrélation fiable » le dit.
+TEST(PipelineResultsTest, SkippedAmbiguityTestIsMentioned) {
+    nlohmann::json result = phaseCorrelationResult("fiable");
+    result["confidence"][0]["ambiguityTestSkipped"] = true;
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)}, {result}, {});
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("second pic non fait"))) << pairs.at(0).statusReason.toStdString();
+    const auto checkedPairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                         {phaseCorrelationResult("fiable")}, {});
+    EXPECT_FALSE(checkedPairs.at(0).statusReason.contains(QStringLiteral("second pic")));
+}
+
 // Sans verdict ni résidu (SIFT, LightGlue, reprise) : NCC et écart restent « non mesurés », pas 1,00 et 0,00 px.
 TEST(PipelineResultsTest, MissingNccAndResidualStayUnmeasured) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)}, {}, {});

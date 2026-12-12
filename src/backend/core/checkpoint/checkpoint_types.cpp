@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -268,7 +269,10 @@ namespace CheckpointNs {
                 entry.estimate.translationBInA = {entryJson.at("translationX").get<double>(),
                                                   entryJson.at("translationY").get<double>()};
                 entry.estimate.overlapFraction = entryJson.at("overlapFraction").get<float>();
-                entry.estimate.peakRatio = entryJson.at("peakRatio").get<double>();
+                // Rapport infini (test du second pic non fait) : nlohmann::json l'écrit null
+                const Json& peakRatio = entryJson.at("peakRatio");
+                entry.estimate.peakRatio =
+                    peakRatio.is_null() ? std::numeric_limits<double>::infinity() : peakRatio.get<double>();
                 const auto& areaA = entryJson.at("commonAreaInA");
                 entry.commonAreaInA = {areaA.at(0).get<int>(), areaA.at(1).get<int>(),
                                        areaA.at(2).get<int>(), areaA.at(3).get<int>()};

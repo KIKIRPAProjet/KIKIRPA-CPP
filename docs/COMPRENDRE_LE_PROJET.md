@@ -107,7 +107,7 @@ Les chemins relatifs se lisent depuis le dossier du script : ici, les images son
           { "valueType": "string", "name": "format", "value": "img_C(\\d+)_R(\\d+)\\.tif" }
         ] },
       { "name": "phase-correlation",
-        "parameters": [ { "valueType": "int", "name": "niveau", "value": 2 } ] },
+        "parameters": [ { "valueType": "int", "name": "level", "value": 2 } ] },
       { "name": "absolute-pos" },
       { "name": "intensity-correction" },
       { "name": "graphcut",
@@ -132,7 +132,7 @@ Une ligne par step, avec son compte rendu (`getResult()`) :
 
 ```
 Step 1/7 OK {"tiles":6}
-Step 2/7 OK {"confidence":[...],"failures":[],"niveau":2,"pairs":7}
+Step 2/7 OK {"confidence":[...],"failures":[],"level":2,"pairs":7}
 Step 3/7 OK {"failures":[],"pairs":7,"positions":6}
 ...
 ```
@@ -201,7 +201,7 @@ Non dessinés : `dynamic-programming-dijkstra`, l'autre méthode de couture, se 
 |---|---|---|---|---|
 | `import` | `path`, `tiles` (liste des tuiles), `format`, `columns` | — | `tiles` : `Tiles` | [ImportStep.md](steps/ImportStep.md) |
 | `overlap-estimation` | `overlap`, `verticalOverlap`, `overlapCalibration`, réglages de la corrélation (marge automatique de 10 %) | `tiles` | `overlapEstimates` : `OverlapEstimates` | [OverlapEstimationStep.md](steps/OverlapEstimationStep.md) |
-| `phase-correlation` | `overlap`, `verticalOverlap`, `overlapCalibration`, `niveau` (0–3), réglages de la corrélation | `tiles` | `matches` : `PairMatches` | [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md) |
+| `phase-correlation` | `overlap`, `verticalOverlap`, `overlapCalibration`, `level` (0–3), réglages de la corrélation | `tiles` | `matches` : `PairMatches` | [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md) |
 | `sift` | `overlap`, `verticalOverlap`, `railMargin`, `maxFeatures`, `loweRatio`, `minMatches`… | `tiles` | `matches` : `PairMatches` | [SiftStep.md](steps/SiftStep.md) |
 | `lightglue` | `modelPath`, `minMatches`, `overlap`, `verticalOverlap`, `railMargin` | `tiles` | `matches` : `PairMatches` | [LightGlueStep.md](steps/LightGlueStep.md) |
 | `vote-2d` | `seuil`, `case`, `minMatches`, `minInliers` | `matches` | `matches` : `PairMatches` | [Vote2DStep.md](steps/Vote2DStep.md) |
@@ -416,7 +416,7 @@ Une tuile en 16 bits couleur occupe 6 octets par pixel : une tuile de 100 millio
 - **Une fiche de tuile ne contient aucun pixel** (`TileClass`). Les pixels restent sur disque.
 - **Une ou deux tuiles en mémoire à la fois**, jamais toutes : `import`, `intensity-correction` et `graphcut` respectent cette règle.
 - **Le TIFF pyramidal** : à l'import, chaque image est réécrite en blocs de 512 × 512 pixels, à 4 résolutions (1, 1/2, 1/4, 1/8). `IONs::PyramidalTiffReaderClass::readRegion` permet de lire **un rectangle à un niveau donné**, sans charger le reste ([core/PyramidalTiff.md](core/PyramidalTiff.md)).
-- **Travailler en résolution réduite** quand c'est possible : `niveau` de `phase-correlation`, réduction 1/8 de `intensity-correction`, `scale` de `graphcut`.
+- **Travailler en résolution réduite** quand c'est possible : `level` de `phase-correlation`, réduction 1/8 de `intensity-correction`, `scale` de `graphcut`.
 
 ### À quoi sert `MemoryScopeClass`
 
