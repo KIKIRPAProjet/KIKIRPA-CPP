@@ -25,6 +25,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "steps/export_step.h"
 
 #include <opencv2/core/mat.hpp>
@@ -51,6 +52,8 @@
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
 #include <QFile>
+
+#include <filesystem>
 
 void MainWindow::showExportDialog()
 {
@@ -170,6 +173,19 @@ void MainWindow::showExportDialog()
             QMessageBox::warning(&dialog, tr("Export impossible"),
                 tr("Impossible de créer le dossier de destination."));
             return;
+        }
+
+        // Le cache d'un projet est vidé par « Libérer l'espace » et à la suppression du projet : une image exportée
+        // là disparaîtrait avec lui.
+        const QString canonicalDirectory = QFileInfo(destinationDirectory.absolutePath()).canonicalFilePath();
+        for (std::filesystem::path folder = IONs::pathFromUtf8(canonicalDirectory.toStdString());
+             folder.has_relative_path(); folder = folder.parent_path()) {
+            if (IONs::isProjectCacheDirectory(folder)) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Ce dossier fait partie du cache de calcul, qui peut être vidé à tout moment. "
+                       "Choisissez un autre dossier."));
+                return;
+            }
         }
 
         destination = requestedFile.absoluteFilePath();

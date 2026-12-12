@@ -14,6 +14,7 @@
 #include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "pipeline_results.h"
+#include "project_serializer.h"
 #include "project_setup_model.h"
 
 class QAction;
@@ -124,6 +125,7 @@ private:
         bool exportVisible = false;
         bool resultsNeedRecalculation = false;
         std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
+        ProjectResultsConfiguration resultsConfiguration;
     };
 
     PipelineViewSnapshot capturePipelineViewSnapshot() const;
@@ -165,6 +167,16 @@ private:
     bool pipelineResultsStale = false;
     // Reste vrai tant qu'un nouveau calcul n'a pas remplacé les résultats invalidés.
     bool resultsNeedRecalculation = false;
+    // Choix dont est tiré le script transmis au runner, donc ceux qu'applique le calcul, même si l'opérateur les
+    // modifie pendant qu'il tourne ou qu'une reprise réutilise ce script. Comparés aux choix actuels à la fin du calcul.
+    FrontendNs::PipelineChoices runPipelineChoices;
+    nlohmann::json runScript;
+    // Script et choix des résultats du cache (dernier calcul lancé, ou résultats relus à l'ouverture), enregistrés avec
+    // le projet. Vidé seulement quand la grille change : un choix modifié laisse ces résultats lisibles, à recalculer.
+    ProjectResultsConfiguration resultsConfiguration;
+    // Steps de tête dont le cache a des checkpoints valides (calcul terminé, ou steps relus à l'ouverture). Une relance
+    // depuis manual-matches exige que tous ceux qui le précèdent le soient, sinon le backend la refuse.
+    int validResultStepCount = 0;
     std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
     bool hasResultTiles = false;
     bool hasSeamResults = false;
@@ -173,6 +185,7 @@ private:
     // Chargement des résultats enregistrés en cours : ce que sa fin doit faire (voir savedResultsLoaded).
     struct SavedResultsLoad {
         QString scriptJson;
+        ProjectResultsConfiguration resultsConfiguration;
         int mode = -1;                 // mode enregistré, rétabli si l'utilisateur n'a pas navigué entre-temps
         int expectedSteps = 0;         // steps à jour d'après les manifestes
         bool resume = false;           // « Ouvrir et reprendre »
@@ -182,6 +195,8 @@ private:
     bool continuingFromValidatedCheckpoint = false;
     // Construit et valide le script JSON décrivant la suite des étapes backend.
     QString generatePipelineScript(int firstStep) const;
+    // Transmet au runner un script tiré des choix actuels et mémorise ces choix (runPipelineChoices).
+    void setRunScript(const QString &scriptJson);
     // Ouvre le mode Tuiles, le panneau latéral et l'onglet Grille centré sur la validation.
     void focusGridValidation();
     // Finalise la validation (script backend + écriture JSON) ; en mode non interactif, redirige vers la grille en cas d'erreur.
@@ -190,6 +205,7 @@ private:
     // Tente de reprendre un calcul sauvegardé en attente si la configuration validée correspond toujours.
     bool tryResumePendingProject(const nlohmann::json &currentScript);
     void requestRun(int firstStep);
+    void startPipeline(int firstStep, bool reuseCheckpoints);
     void requestPausedRunContinuation();
     void showExportDialog();
     void updateStatus(const QString &message);
@@ -208,6 +224,9 @@ private slots:
     void applyLoadedProject(const QString &path);
     void resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
+    // Suppression confirmée depuis l'accueil : le .kikproj, son entrée récente et son cache de calcul. Les photos et
+    // les exports ne sont jamais touchés. Le projet ouvert est fermé d'abord, et refusé si un calcul l'utilise.
+    void deleteRecentProject(const QString &path);
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
@@ -248,6 +267,9 @@ private:
     std::filesystem::path projectCacheDirectory() const;
     // Donne au projet ouvert sa clé de cache, et à l'aperçu et à la grille le dossier qui va avec.
     void useProjectCache(const QString &key);
+    // Revient à l'état sans projet du démarrage : grille vide, résultats et journal effacés, aucun cache, aucun
+    // fichier. Aucun enregistrement n'est proposé : seule la suppression du projet ouvert y mène.
+    void closeProject();
     // Dossier proposé par la fenêtre d'export : le dernier choisi, sinon <travail>/<projet>.
     QString defaultExportDirectory() const;
 };

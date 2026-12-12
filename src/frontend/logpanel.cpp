@@ -19,6 +19,7 @@
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSizePolicy>
@@ -348,7 +349,7 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
     connect(successCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(warningCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(errorCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
-    connect(clearButton, &QPushButton::clicked, this, &LogPanel::clearLog);
+    connect(clearButton, &QPushButton::clicked, this, &LogPanel::confirmClearLog);
     connect(textBrowser, &QTextBrowser::anchorClicked, this, &LogPanel::handleAnchorClicked);
 }
 
@@ -523,4 +524,17 @@ void LogPanel::clearLog()
     severityCounts = {};
     textBrowser->clear();
     updateFilterLabels();
+}
+
+void LogPanel::confirmClearLog()
+{
+    const auto answer = QMessageBox::question(
+        this,
+        tr("Effacer le journal"),
+        tr("Toutes les entrées du journal seront définitivement effacées. Voulez-vous continuer ?"),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer == QMessageBox::Yes) {
+        clearLog();
+    }
 }
