@@ -259,7 +259,7 @@ namespace PositioningNs {
             double variance = 0.0;
             if (variableA >= 0) variance += covariance.at<double>(variableA, variableA);
             if (variableB >= 0) variance += covariance.at<double>(variableB, variableB);
-            if (variableA >= 0 && variableB >= 0) variance -= 2.0 * covariance.at<double>(variableA, variableB);
+            if (variableA >= 0 && variableB >= 0) variance -= 2 * covariance.at<double>(variableA, variableB);
             return variance;
         }
 

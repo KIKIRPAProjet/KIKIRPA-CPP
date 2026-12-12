@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <map>
+#include <system_error>
 #include <utility>
 
 namespace {
@@ -38,6 +40,25 @@ constexpr double TILE_GAP_FRACTION = 0.04;   // espace entre deux tuiles voisine
 constexpr double MIN_SCALE = 1e-3;
 constexpr qreal OVERLAY_OPACITY = 0.65;
 constexpr qreal kMaxViewportPixels = 4'194'304.0;
+
+// Durée pendant laquelle une taille et une date déjà lues servent telles quelles : assez courte pour qu'un
+// fichier remplacé pendant que la vue est immobile se voie, assez longue pour qu'un survol ne lise pas le disque.
+constexpr qint64 kFileRevisionTtlMs = 250;
+
+// La date native conserve aussi les changements rapprochés ; aucune lecture des pixels pour vérifier le cache.
+QString readFileRevision(const QString &path)
+{
+    const auto filePath = IONs::pathFromUtf8(path.toStdString());
+    std::error_code error;
+    const auto size = std::filesystem::file_size(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    const auto modified = std::filesystem::last_write_time(filePath, error);
+    if (error)
+        return QStringLiteral("unreadable");
+    return QStringLiteral("%1:%2").arg(static_cast<qulonglong>(size))
+        .arg(static_cast<qlonglong>(modified.time_since_epoch().count()));
+}
 
 QSize boundedViewportSize(const QSize &requested)
 {
@@ -109,17 +130,6 @@ int previewBucket(const QRect &r, qreal screenScale)
     while (bucket < needed && bucket < kPreviewMaxDimension)
         bucket *= 2;
     return bucket;
-}
-
-// Coutures en vecteur, mises à l'échelle de l'image affichée.
-void drawSeamLines(QPainter &p, const QRectF &imageRect, const SeamLines &seams)
-{
-    if (seams.isEmpty() || seams.frame.isEmpty()) return;
-    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
-    toScreen.scale(imageRect.width() / seams.frame.width(), imageRect.height() / seams.frame.height());
-    QPainterPath path;
-    for (const QPolygonF &line : seams.lines) path.addPolygon(toScreen.map(line));
-    strokePath(p, path, BOUNDARY_COLOR, BOUNDARY_WIDTH);
 }
 
 // Placement d'une tuile dans la vue : rectangle dessiné et facteur pleine résolution -> écran.
@@ -221,7 +231,8 @@ qreal scaledPointRadius(qreal baseRadius, qreal zoomPercent)
 
 // Tous les points appariés de la paire (bleu : retenus, rose : rejetés), reliés d'une tuile à l'autre.
 void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, const TilePlacement &placementA,
-                    const TilePlacement &placementB, bool overlay, qreal zoomPercent)
+                    const TilePlacement &placementB, bool overlay, bool showControlPoints, bool showErrors,
+                    qreal zoomPercent)
 {
     const int count = static_cast<int>(qMin(pair.pointsInA.size(), pair.pointsInB.size()));
     const int stride = qMax(1, count / MAX_DRAWN_POINTS);
@@ -231,6 +242,8 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
     QVector<std::pair<QPointF, bool>> dots;
     for (int index = 0; index < count; index += stride) {
         const bool inlier = index >= pair.isInlier.size() || pair.isInlier.at(index);
+        if ((inlier && !showControlPoints) || (!inlier && !showErrors))
+            continue;
         const QPointF pointA = placementA.map(pair.pointsInA.at(index));
         const QPointF pointB = placementB.map(pair.pointsInB.at(index));
         QPainterPath &links = inlier ? retainedLinks : rejectedLinks;
@@ -241,7 +254,8 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
     }
     if (!overlay) {
         strokePath(p, retainedLinks, LINK_COLOR, LINE_WIDTH);
-        strokePath(p, rejectedLinks, BOUNDARY_COLOR, LINE_WIDTH, Qt::DashLine);
+        if (showErrors)
+            strokePath(p, rejectedLinks, BOUNDARY_COLOR, LINE_WIDTH, Qt::DashLine);
     }
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
@@ -356,10 +370,25 @@ std::pair<TilePlacement, TilePlacement> superposedPairPlacements(const FrontendU
 }
 }
 
+// Une seule interrogation du disque par fichier et par tranche de kFileRevisionTtlMs, partagée par les clés
+// d'aperçu, de viewport et par la résolution des niveaux de pyramide.
+QString ArtworkCanvas::fileRevision(const QString &path) const
+{
+    if (!m_fileRevisionClock.isValid())
+        m_fileRevisionClock.start();
+    const qint64 now = m_fileRevisionClock.elapsed();
+    const auto known = m_fileRevisions.constFind(path);
+    if (known != m_fileRevisions.constEnd() && now - known->readAtMs < kFileRevisionTtlMs)
+        return known->value;
+    const QString revision = readFileRevision(path);
+    m_fileRevisions.insert(path, FileRevision{revision, now});
+    return revision;
+}
+
 // Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
-    if (!tileProvenanceVisible || modeValue != FrontendUtils::kModeSeam || m_resultTiles.isEmpty() ||
+    if (!tileProvenanceVisible || m_resultTiles.isEmpty() ||
         imageRect.isEmpty()) return;
     const QTransform world = p.worldTransform();
     const QRectF viewport(rect());
@@ -371,6 +400,32 @@ void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const 
         if (!world.mapRect(tileRect).intersects(viewport)) continue;
         const QPainterPath clip = tile.territoryClip.isEmpty() ? QPainterPath() : toScreen.map(tile.territoryClip);
         fillTileProvenance(p, clip, tileRect, index);
+    }
+}
+
+void ArtworkCanvas::drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
+{
+    if (!tileOutlinesVisible || m_resultTiles.isEmpty() || imageRect.isEmpty())
+        return;
+    const QTransform world = p.worldTransform();
+    const QRectF viewport(rect());
+    QPen outline(QColor(80, 220, 245, 220), 1.5);
+    outline.setCosmetic(true);
+    for (const ResultTile &tile : m_resultTiles) {
+        if (tile.mosaicRect.isEmpty())
+            continue;
+        const QRectF tileRect = toScreen.mapRect(tile.mosaicRect);
+        if (!world.mapRect(tileRect).intersects(viewport))
+            continue;
+        p.save();
+        p.setPen(outline);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(tileRect);
+        const QRectF label(tileRect.left() + 4, tileRect.top() + 4, 36, 20);
+        p.fillRect(label, QColor(0, 0, 0, 170));
+        p.setPen(Qt::white);
+        p.drawText(label, Qt::AlignCenter, QString::number(tile.id));
+        p.restore();
     }
 }
 
@@ -405,7 +460,7 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 
     QImage preview = m_originalMosaicPreview;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1").arg(m_mosaicFilePath);
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
         if (const QImage *cached = m_imageCache.object(previewKey))
             preview = *cached;
         else if (!m_panning)
@@ -416,12 +471,31 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     if (!m_mosaicFilePath.isEmpty())
         drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
-    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    drawMosaicOverlays(p, imageRect, preview.size());
+    if (withSeams) drawSeamLines(p, imageRect);
+    return true;
+}
+
+void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize)
+{
+    if (referenceVisible && !m_referenceImage.isNull()) {
+        const QSizeF referenceSize = QSizeF(m_referenceImage.size()).scaled(imageRect.size(), Qt::KeepAspectRatio);
+        const QRectF referenceRect(imageRect.center() - QPointF(referenceSize.width(), referenceSize.height()) / 2.0,
+                                   referenceSize);
+        p.save();
+        p.setOpacity(0.45);
+        p.drawImage(referenceRect, m_referenceImage);
+        p.restore();
+    }
+    if (excludedMaskVisible && !m_excludedMaskOverlay.isNull())
+        p.drawImage(imageRect, m_excludedMaskOverlay);
+
+    // Les territoires sont dans le repère de l'aperçu ; les worldRect des calques ont une autre origine et échelle.
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(previewSize);
     QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
     toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
     drawMosaicTiles(p, imageRect, toScreen);
-    if (withSeams) drawSeamLines(p, imageRect, m_seamLines);
-    return true;
+    drawTileOutlines(p, imageRect, toScreen);
 }
 
 void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
@@ -433,9 +507,12 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
         return;   // l'aperçu suffit
 
     auto pyramid = m_pyramidLevels.constFind(path);
-    if (pyramid == m_pyramidLevels.constEnd()) {   // première fois : ouvrir le TIFF une seule fois
+    const QString sourceRevision = fileRevision(path);
+    if (pyramid == m_pyramidLevels.constEnd()
+        || pyramid->revision != sourceRevision + QLatin1Char('|') + fileRevision(pyramid->path)) {
         const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
-        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}};
+        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}, {}};
+        entry.revision = sourceRevision + QLatin1Char('|') + fileRevision(entry.path);
         std::vector<cv::Size> sizes;
         std::string error;
         if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
@@ -468,8 +545,9 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
     const qreal readZoom = 100.0 * screenSize.width() / block.width();
 
-    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6")
-                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width());
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6|%7|%8")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width())
+                            .arg(pyramid->revision, m_projectCacheDirectory);
     if (const QImage *cached = m_imageCache.object(key))
         p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
     else if (!m_panning)
@@ -478,7 +556,26 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
 
 void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
 {
-    drawSeamLines(p, imageRect, m_seamLines);
+    drawSeamLines(p, imageRect);
+}
+
+// Coutures en vecteur, mises à l'échelle de l'image affichée (chemins et bornes précalculés dans setSeamLines).
+void ArtworkCanvas::drawSeamLines(QPainter &p, const QRectF &imageRect) const
+{
+    if (m_seamCache.isEmpty() || m_seamLines.frame.isEmpty()) return;
+    QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
+    toScreen.scale(imageRect.width() / m_seamLines.frame.width(), imageRect.height() / m_seamLines.frame.height());
+    p.save();
+    p.setTransform(toScreen, true);
+    const QRectF visible = p.worldTransform().inverted().mapRect(QRectF(p.viewport()));
+    for (const CachedSeamPath &entry : m_seamCache) {
+        // Test direct sur les bornes : QRectF::intersects() renvoie false si largeur ou hauteur vaut 0 (lignes droites).
+        if (entry.bounds.right() >= visible.left() && entry.bounds.left() <= visible.right() &&
+            entry.bounds.bottom() >= visible.top() && entry.bounds.top() <= visible.bottom()) {
+            strokePath(p, entry.path, BOUNDARY_COLOR, BOUNDARY_WIDTH);
+        }
+    }
+    p.restore();
 }
 
 bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
@@ -505,10 +602,14 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
         const QRectF target(frame.topLeft() + (layer.worldRect.topLeft() - bounds.topLeft()) * scale,
                             layer.worldRect.size() * scale);
         p.setOpacity(globalImageLayerOpacity * layer.opacity);
-        p.drawImage(target, layer.image);
+        const QImage &image = brightnessCorrectionVisible && !layer.correctedImage.isNull()
+                                  ? layer.correctedImage
+                                  : layer.image;
+        p.drawImage(target, image);
     }
     p.restore();
-    if (seamVisible) drawSeamLines(p, frame, m_seamLines);
+    drawMosaicOverlays(p, frame, m_originalMosaicPreview.size());
+    if (seamVisible) drawSeamLines(p, frame);
     return true;
 }
 
@@ -552,8 +653,11 @@ void ArtworkCanvas::drawTilesOverview(QPainter &p)
             const auto placementB = placements.find(pair.tileIndexB);
             if (placementA == placements.end() || placementB == placements.end()) continue;
             if (pass == 0) drawPairOverlap(p, pair, placementA->second, placementB->second, false);
-            else if (pass == 1) drawPairPoints(p, pair, placementA->second, placementB->second, false, zoomPercent);
-            else if (pair.totalMatches == 0) drawFailedJunction(p, placementA->second.rect, placementB->second.rect);
+            else if (pass == 1)
+                drawPairPoints(p, pair, placementA->second, placementB->second, false, controlPointsVisible,
+                               alignmentErrorVisible, zoomPercent);
+            else if (pair.totalMatches == 0 && alignmentErrorVisible)
+                drawFailedJunction(p, placementA->second.rect, placementB->second.rect);
         }
     }
 }
@@ -595,8 +699,9 @@ void ArtworkCanvas::drawFocusedPair(QPainter &p)
     drawTileLabel(p, placementA.rect, currentPair.tileA, true);
     drawTileLabel(p, placementB.rect, currentPair.tileB, true);
     drawPairOverlap(p, currentPair, placementA, placementB, false);
-    drawPairPoints(p, currentPair, placementA, placementB, false, zoomPercent);
-    if (currentPair.totalMatches == 0)
+    drawPairPoints(p, currentPair, placementA, placementB, false, controlPointsVisible, alignmentErrorVisible,
+                   zoomPercent);
+    if (currentPair.totalMatches == 0 && alignmentErrorVisible)
         drawFailedJunction(p, placementA.rect, placementB.rect);
     if (m_pickingPoints)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
@@ -611,7 +716,8 @@ void ArtworkCanvas::drawSuperposedPair(QPainter &p)
     drawPhoto(p, placementB.rect.toRect(), currentPair.imagePathB);
     p.setOpacity(1.0);
     drawPairOverlap(p, currentPair, placementA, placementB, true);
-    drawPairPoints(p, currentPair, placementA, placementB, true, zoomPercent);
+    drawPairPoints(p, currentPair, placementA, placementB, true, controlPointsVisible, alignmentErrorVisible,
+                   zoomPercent);
     drawTileLabel(p, placementA.rect | placementB.rect, currentPair.pairLabel(), true);
     if (m_pickingPoints)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
@@ -853,11 +959,11 @@ void ArtworkCanvas::drawGridCellLabel(QPainter& painter,
         .arg(cellIndex % columnCount, 2, 10, QLatin1Char('0'));
 
     if (tile.empty)
-        label += tr(" — CASE VIDE");
+        label += tr(" : CASE VIDE");
     else if (tile.path.isEmpty())
-        label += tr(" — Déposer une tuile ici");
+        label += tr(" : Déposer une tuile ici");
     else
-        label += QStringLiteral(" — ") + QFileInfo(tile.path).fileName();
+        label += QStringLiteral(" : ") + QFileInfo(tile.path).fileName();
 
     const QRect labelRect(
         cellRect.left(), cellRect.bottom() - GRID_LABEL_HEIGHT + 1,
@@ -934,7 +1040,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
     const int bucket = previewBucket(r, screenScale);
-    const QString key = QStringLiteral("%1|%2").arg(path).arg(bucket);
+    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(fileRevision(path), m_projectCacheDirectory);
 
     QImage image;
     if (const QImage *cached = m_imageCache.object(key)) {
@@ -945,7 +1051,7 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     }
     if (image.isNull()) {
         p.fillRect(r, QColor("#262626"));
-        const bool unreadable = key == m_failedPreviewKey && !m_pyramidLoading;
+        const bool unreadable = m_failedPreviewKeys.contains(key) && !m_pyramidLoading;
         p.setPen(unreadable ? QColor("#d35b55") : QColor("#b0b0b0"));
         p.drawText(r, Qt::AlignCenter, unreadable ? tr("Image illisible") : tr("Chargement…"));
         return;

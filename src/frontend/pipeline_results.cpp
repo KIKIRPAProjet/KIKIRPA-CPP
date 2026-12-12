@@ -20,10 +20,12 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,14 +37,11 @@ namespace FrontendNs {
         using FrontendUtils::PairAlignmentInfo;
         using FrontendUtils::PairStatus;
 
-        // Tolérance de simplification des coutures, en pixels de l'aperçu : efface les marches d'escalier du tracé
-        // au pixel sans déplacer la ligne de façon visible.
-        constexpr double SEAM_SIMPLIFICATION_PX = 0.75;
-
         // Verdict de l'appariement pour une paire, lu dans le résultat d'un step.
         struct PairVerdict {
             std::string state;   // "fiable", "ambigu", "non_verifie" ou "rejete" (phase-correlation)
             double ncc = -1.0;   // -1 : non mesuré
+            bool ambiguityTestSkipped = false;   // second pic non contrôlé : marge du rail trop étroite
         };
 
         struct StepFindings {
@@ -67,6 +66,8 @@ namespace FrontendNs {
                 if (!hasPairIds(entry) || !entry.value("etat", nlohmann::json()).is_string()) continue;
                 PairVerdict verdict{entry.at("etat").get<std::string>()};
                 if (entry.value("ncc", nlohmann::json()).is_number()) verdict.ncc = entry.at("ncc").get<double>();
+                if (entry.value("ambiguityTestSkipped", nlohmann::json()).is_boolean())
+                    verdict.ambiguityTestSkipped = entry.at("ambiguityTestSkipped").get<bool>();
                 findings.verdicts[pairKey(entry)] = verdict;
             }
         }
@@ -151,6 +152,9 @@ namespace FrontendNs {
                 info.statusReason = verdict.state == "ambigu" ? QObject::tr("pic de corrélation ambigu")
                                                               : QObject::tr("contrôle de confiance impossible");
             }
+            // La paire peut être fausse d'une période sans que rien ne le signale
+            if (verdict.ambiguityTestSkipped)
+                info.statusReason += QObject::tr(" (test du second pic non fait : marge du rail trop étroite)");
         }
 
         // Sans verdict (SIFT, LightGlue, ou step repris depuis un checkpoint) : une paire présente dans `matches` a servi
@@ -283,17 +287,17 @@ namespace FrontendNs {
         }
 
         struct SeamEdge {
-            int first = 0;
-            int second = 0;
+            std::int64_t first = 0;
+            std::int64_t second = 0;
             bool used = false;
         };
 
         struct SeamGraph {
-            int stride = 0;
+            std::int64_t stride = 0;
             std::vector<SeamEdge> edges;
-            std::map<int, std::vector<std::size_t>> incident;
+            std::unordered_map<std::int64_t, std::vector<std::size_t>> incident;
 
-            void addEdge(int first, int second) {
+            void addEdge(std::int64_t first, std::int64_t second) {
                 const std::size_t index = edges.size();
                 edges.push_back({first, second, false});
                 incident[first].push_back(index);
@@ -301,45 +305,111 @@ namespace FrontendNs {
             }
         };
 
-        // Arêtes entre deux pixels voisins appartenant à des tuiles différentes (sommets de la grille).
-        SeamGraph buildSeamGraph(const cv::Mat &labels) {
-            SeamGraph graph{labels.cols + 1, {}, {}};
-            for (int row = 0; row < labels.rows; ++row) {
-                for (int column = 0; column < labels.cols; ++column) {
+        struct TerritoryPolygonRef {
+            int tileIndex = 0;
+            const DataNs::TileTerritory *territory = nullptr;
+            std::size_t polygonIndex = 0;
+            cv::Rect bounds;
+        };
+
+        void addBlockSeamEdges(const cv::Mat &labels, int blockX, int blockY, int blockWidth, int blockHeight,
+                               SeamGraph &graph) {
+            for (int row = 0; row < blockHeight; ++row) {
+                const int globalY = blockY + row;
+                for (int column = 0; column < blockWidth; ++column) {
                     const int label = labels.at<int>(row, column);
                     if (label < 0) continue;
-                    const int bottomRight = (row + 1) * graph.stride + (column + 1);
+                    const int globalX = blockX + column;
+                    const std::int64_t bottomRight =
+                        static_cast<std::int64_t>(globalY + 1) * graph.stride + (globalX + 1);
                     if (column + 1 < labels.cols && labels.at<int>(row, column + 1) >= 0 &&
-                        labels.at<int>(row, column + 1) != label)
-                        graph.addEdge(row * graph.stride + (column + 1), bottomRight);
+                        labels.at<int>(row, column + 1) != label) {
+                        graph.addEdge(static_cast<std::int64_t>(globalY) * graph.stride + (globalX + 1), bottomRight);
+                    }
                     if (row + 1 < labels.rows && labels.at<int>(row + 1, column) >= 0 &&
-                        labels.at<int>(row + 1, column) != label)
-                        graph.addEdge((row + 1) * graph.stride + column, bottomRight);
+                        labels.at<int>(row + 1, column) != label) {
+                        graph.addEdge(static_cast<std::int64_t>(globalY + 1) * graph.stride + globalX, bottomRight);
+                    }
                 }
+            }
+        }
+
+        // Arêtes pleine résolution entre deux tuiles différentes, calculées bloc par bloc (DataNs::BLOCK_SIZE)
+        // uniquement sur les blocs touchés par au moins deux tuiles.
+        SeamGraph buildFullResSeamGraph(const std::vector<DataNs::TileTerritory> &territories) {
+            std::vector<TerritoryPolygonRef> polygons;
+            int maxX = 0;
+            int maxY = 0;
+            for (const DataNs::TileTerritory &territory : territories) {
+                for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex) {
+                    if (territory.polygons[polygonIndex].empty()) continue;
+                    const cv::Rect bounds = cv::boundingRect(territory.polygons[polygonIndex]);
+                    if (bounds.empty()) continue;
+                    maxX = std::max(maxX, bounds.x + bounds.width);
+                    maxY = std::max(maxY, bounds.y + bounds.height);
+                    polygons.push_back({territory.tileIndex, &territory, polygonIndex, bounds});
+                }
+            }
+            if (polygons.empty() || maxX <= 0 || maxY <= 0) return {};
+
+            std::map<PairKey, std::vector<std::size_t>> blocks;
+            for (std::size_t i = 0; i < polygons.size(); ++i) {
+                const cv::Rect &bounds = polygons[i].bounds;
+                // -1 pour inclure un polygone commençant juste sur la bordure droite/basse du bloc voisin.
+                const int minBx = bounds.x > 0 ? (bounds.x - 1) / DataNs::BLOCK_SIZE : 0;
+                const int minBy = bounds.y > 0 ? (bounds.y - 1) / DataNs::BLOCK_SIZE : 0;
+                const int maxBx = std::max(0, (bounds.x + bounds.width - 1) / DataNs::BLOCK_SIZE);
+                const int maxBy = std::max(0, (bounds.y + bounds.height - 1) / DataNs::BLOCK_SIZE);
+                for (int by = minBy; by <= maxBy; ++by)
+                    for (int bx = minBx; bx <= maxBx; ++bx) blocks[{bx, by}].push_back(i);
+            }
+
+            SeamGraph graph{static_cast<std::int64_t>(maxX) + 1, {}, {}};
+            cv::Mat labels;
+            for (const auto &[blockKey, refs] : blocks) {
+                const int firstTile = polygons[refs.front()].tileIndex;
+                const bool multiTile = std::any_of(refs.begin(), refs.end(), [&](std::size_t index) {
+                    return polygons[index].tileIndex != firstTile;
+                });
+                if (!multiTile) continue;
+
+                const int blockX = blockKey.first * DataNs::BLOCK_SIZE;
+                const int blockY = blockKey.second * DataNs::BLOCK_SIZE;
+                const int blockWidth = std::min(DataNs::BLOCK_SIZE, maxX - blockX);
+                const int blockHeight = std::min(DataNs::BLOCK_SIZE, maxY - blockY);
+                if (blockWidth <= 0 || blockHeight <= 0) continue;
+
+                const int labelCols = blockWidth + (blockX + blockWidth < maxX ? 1 : 0);
+                const int labelRows = blockHeight + (blockY + blockHeight < maxY ? 1 : 0);
+                labels.create(labelRows, labelCols, CV_32SC1);
+                labels.setTo(cv::Scalar(-1));
+
+                for (std::size_t index : refs) {
+                    const TerritoryPolygonRef &ref = polygons[index];
+                    std::vector<std::vector<cv::Point>> contours{ref.territory->polygons[ref.polygonIndex]};
+                    if (ref.polygonIndex < ref.territory->holes.size()) {
+                        const auto &holes = ref.territory->holes[ref.polygonIndex];
+                        contours.insert(contours.end(), holes.begin(), holes.end());
+                    }
+                    cv::fillPoly(labels, contours, cv::Scalar(ref.tileIndex), cv::LINE_8, 0,
+                                 cv::Point(-blockX, -blockY));
+                }
+                addBlockSeamEdges(labels, blockX, blockY, blockWidth, blockHeight, graph);
             }
             return graph;
         }
 
-        // Contour extérieur et trous ensemble : fillPoly remplit en pair-impair, les trous restent vides.
-        std::vector<std::vector<cv::Point>> scaledContours(const DataNs::TileTerritory &territory, std::size_t polygonIndex,
-                                                           double scale) {
-            std::vector<std::vector<cv::Point>> contours{territory.polygons[polygonIndex]};
-            if (polygonIndex < territory.holes.size())
-                contours.insert(contours.end(), territory.holes[polygonIndex].begin(), territory.holes[polygonIndex].end());
-            for (auto &contour : contours)
-                for (cv::Point &point : contour) point = cv::Point(cvRound(point.x * scale), cvRound(point.y * scale));
-            return contours;
-        }
-
-        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, int startVertex, std::size_t firstEdge) {
-            std::vector<cv::Point> chain{{startVertex % graph.stride, startVertex / graph.stride}};
-            int current = startVertex;
+        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, std::int64_t startVertex, std::size_t firstEdge) {
+            std::vector<cv::Point> chain{
+                {static_cast<int>(startVertex % graph.stride), static_cast<int>(startVertex / graph.stride)}};
+            std::int64_t current = startVertex;
             std::size_t edgeIndex = firstEdge;
             while (true) {
                 SeamEdge &edge = graph.edges[edgeIndex];
                 edge.used = true;
                 current = (edge.first == current) ? edge.second : edge.first;
-                chain.emplace_back(current % graph.stride, current / graph.stride);
+                chain.emplace_back(static_cast<int>(current % graph.stride),
+                                   static_cast<int>(current / graph.stride));
                 const auto &neighbours = graph.incident[current];
                 if (neighbours.size() != 2) break;
                 const std::size_t nextEdge = (neighbours[0] == edgeIndex) ? neighbours[1] : neighbours[0];
@@ -349,12 +419,22 @@ namespace FrontendNs {
             return chain;
         }
 
-        void appendSeamLine(const std::vector<cv::Point> &chain, QVector<QPolygonF> &lines) {
+        bool isCollinear(const cv::Point &a, const cv::Point &b, const cv::Point &c) {
+            const std::int64_t dx1 = static_cast<std::int64_t>(b.x) - a.x;
+            const std::int64_t dy1 = static_cast<std::int64_t>(b.y) - a.y;
+            const std::int64_t dx2 = static_cast<std::int64_t>(c.x) - b.x;
+            const std::int64_t dy2 = static_cast<std::int64_t>(c.y) - b.y;
+            return dx1 * dy2 == dy1 * dx2;
+        }
+
+        void appendSeamLine(const std::vector<cv::Point> &chain, double scale, QVector<QPolygonF> &lines) {
             if (chain.size() < 2) return;
-            std::vector<cv::Point> simplified;
-            cv::approxPolyDP(chain, simplified, SEAM_SIMPLIFICATION_PX, false);
             QPolygonF line;
-            for (const cv::Point &point : simplified) line << QPointF(point.x, point.y);
+            line << QPointF(chain.front().x * scale, chain.front().y * scale);
+            for (std::size_t i = 1; i + 1 < chain.size(); ++i)
+                if (!isCollinear(chain[i - 1], chain[i], chain[i + 1]))
+                    line << QPointF(chain[i].x * scale, chain[i].y * scale);
+            line << QPointF(chain.back().x * scale, chain.back().y * scale);
             lines.append(line);
         }
 
@@ -527,24 +607,22 @@ namespace FrontendNs {
         return corrections;
     }
 
-    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, de jonction en jonction (sans aller-retour).
+    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, en pleine résolution, sans aller-retour.
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale) {
         if (territories.empty() || previewSize.isEmpty() || !(previewScale > 0.0)) return {};
-        cv::Mat labels(previewSize.height(), previewSize.width(), CV_32SC1, cv::Scalar(-1));
-        for (const DataNs::TileTerritory &territory : territories)
-            for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex)
-                cv::fillPoly(labels, scaledContours(territory, polygonIndex, previewScale), cv::Scalar(territory.tileIndex));
-        SeamGraph graph = buildSeamGraph(labels);
+        SeamGraph graph = buildFullResSeamGraph(territories);
         SeamLines seams{previewSize, {}};
         for (const auto &[vertex, edges] : graph.incident) {
             if (edges.size() == 2) continue;
             for (std::size_t edgeIndex : edges)
-                if (!graph.edges[edgeIndex].used) appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), seams.lines);
+                if (!graph.edges[edgeIndex].used)
+                    appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), previewScale, seams.lines);
         }
         for (std::size_t edgeIndex = 0; edgeIndex < graph.edges.size(); ++edgeIndex)
             if (!graph.edges[edgeIndex].used)
-                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), seams.lines);
+                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), previewScale,
+                               seams.lines);
         return seams;
     }
 

@@ -73,3 +73,13 @@ add_executable(test_fusion_step test_fusion_step.cpp)
 kikirpa_copy_onnxruntime_dlls(test_fusion_step)
 target_link_libraries(test_fusion_step PRIVATE kikirpa_backend GTest::gtest_main)
 gtest_discover_tests(test_fusion_step PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_fusion_regressions test_fusion_regressions.cpp)
+kikirpa_copy_onnxruntime_dlls(test_fusion_regressions)
+target_link_libraries(test_fusion_regressions PRIVATE kikirpa_backend GTest::gtest_main)
+gtest_discover_tests(test_fusion_regressions PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
+add_executable(test_fusion_benchmark test_fusion_benchmark.cpp)
+kikirpa_copy_onnxruntime_dlls(test_fusion_benchmark)
+target_link_libraries(test_fusion_benchmark PRIVATE kikirpa_backend GTest::gtest_main)
+gtest_discover_tests(test_fusion_benchmark PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")

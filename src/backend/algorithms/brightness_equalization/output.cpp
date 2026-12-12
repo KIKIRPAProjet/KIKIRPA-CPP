@@ -20,6 +20,7 @@ namespace BrightnessEqualizationNs {
 
     namespace {
 
+        constexpr unsigned char CLIPPED_PIXEL = 255;
         constexpr int FORMATTED_NUMBER_SIZE = 64;      // tampon de formatNumber, largement suffisant pour un double
         constexpr double MAXIMUM_16_BIT_VALUE = 65535.0;
 
@@ -40,6 +41,7 @@ namespace BrightnessEqualizationNs {
             double fieldStrength = 0.0;
             DepthConversion conversion;
             std::vector<double> squaredColumns;   // u² de chaque colonne de la région, dans le repère de la tuile
+            cv::Mat clippedMask;
         };
 
         // Nombre écrit avec `decimalCount` chiffres après la virgule
@@ -103,10 +105,14 @@ namespace BrightnessEqualizationNs {
             cv::Mat rowValues;
             correction.region.row(row).convertTo(rowValues, CV_MAKETYPE(CV_64F, channelCount));
             auto* values = rowValues.ptr<double>();
+            cv::Mat clippedPixels = correction.clippedMask;
+            auto* clipped = clippedPixels.empty() ? nullptr : clippedPixels.ptr<unsigned char>(row);
             for (int column = 0; column < rowValues.cols; ++column)
                 for (int channelIndex = 0; channelIndex < channelCount; ++channelIndex) {
                     double& value = values[column * channelCount + channelIndex];
                     value *= channelIndex < colorChannelCount ? factors[static_cast<std::size_t>(column)] : conversion.scale;
+                    if (clipped && channelIndex < colorChannelCount && value > conversion.maximumValue)
+                        clipped[column] = CLIPPED_PIXEL;
                     value = std::clamp(conversion.isFloatingPoint ? value : std::round(value), 0.0, conversion.maximumValue);
                 }
             rowValues.convertTo(correction.corrected.row(row), correction.corrected.type());
@@ -120,6 +126,18 @@ namespace BrightnessEqualizationNs {
             }
         }
 
+        RegionCorrection prepareCorrection(const cv::Mat& region, const RegionInTile& placement, double gain,
+                                           double fieldStrength) {
+            const auto conversion = makeDepthConversion(region.depth());
+            return {region, cv::Mat(region.size(), CV_MAKETYPE(conversion.outputDepth, region.channels())), placement,
+                    gain, fieldStrength, conversion, computeSquaredColumns(placement, region.cols), {}};
+        }
+
+        void applyCorrection(const RegionCorrection& correction) {
+            cv::parallel_for_(cv::Range(0, correction.region.rows),
+                              [&correction](const cv::Range& range) { correctRows(correction, range); });
+        }
+
     }
 
     cv::Mat OutputClass::correctTile(const cv::Mat& tile, double gain, double fieldStrength) {
@@ -129,14 +147,18 @@ namespace BrightnessEqualizationNs {
     cv::Mat OutputClass::correctRegion(const cv::Mat& region, const RegionInTile& placement, double gain,
                                        double fieldStrength) {
         if (region.empty()) return {};
-        const DepthConversion conversion = makeDepthConversion(region.depth());
-        const RegionCorrection correction{
-            region, cv::Mat(region.size(), CV_MAKETYPE(conversion.outputDepth, region.channels())), placement, gain,
-            fieldStrength, conversion, computeSquaredColumns(placement, region.cols)};
-        // Ligne par ligne, en parallèle
-        cv::parallel_for_(cv::Range(0, region.rows),
-                          [&correction](const cv::Range& rowRange) { correctRows(correction, rowRange); });
+        const auto correction = prepareCorrection(region, placement, gain, fieldStrength);
+        applyCorrection(correction);
         return correction.corrected;
+    }
+
+    CorrectedRegion OutputClass::correctRegionWithClipping(const cv::Mat& region, const RegionInTile& placement,
+                                                           double gain, double fieldStrength) {
+        if (region.empty()) return {};
+        auto correction = prepareCorrection(region, placement, gain, fieldStrength);
+        correction.clippedMask = cv::Mat::zeros(region.size(), CV_8UC1);
+        applyCorrection(correction);
+        return {correction.corrected, correction.clippedMask};
     }
 
     std::string OutputClass::buildReport(const EqualizationResult& result) {

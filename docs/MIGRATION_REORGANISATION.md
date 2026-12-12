@@ -1,6 +1,6 @@
 # Migration : réorganisation du code (nov. 2026)
 
-Ce document décrit tout ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche existante une fois que `reformat-v3` sera fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), et ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
+Ce document décrit tout ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche existante une fois que `reformat-v3` sera fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026), l'issue #321 (corrélation de phase) au [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321), et l'issue #327 (positionnement robuste) au [§17](#17-positionnement-robuste-327-décembre-2026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
 
 ## Résumé
 
@@ -84,7 +84,7 @@ Champ `"run"` du script : `skip` devient `skipCompletedSteps`, `from` devient `s
 
 Checkpoints : le `manifest.json` utilise `parameters` (au lieu de `options`) et `dataType` (au lieu de `type`). Les fichiers de données changent de clés (`PairMatches` : `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY` ; `Positions` : `tileId`, `rotationRadians` ; `Territories` : `tileIndex`). Les anciens checkpoints sont jugés périmés et les steps sont refaits.
 
-Les noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `seuilRapport`, `marge`…) et ceux de `import` (`path`, `format`) n'ont pas changé.
+Les noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `seuilRapport`, `marge`…) et ceux de `import` (`path`, `format`) n'ont pas changé. Ceux de `phase-correlation` ont été renommés plus tard (voir [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)).
 
 ## 5. API de `core`
 
@@ -164,7 +164,7 @@ Tous les algorithmes de `algorithms/` suivent maintenant `docs/CONVENTIONS.md` :
 
 Ce qui ne change pas :
 - la logique et les résultats numériques (les 87 tests passent à l'identique) ;
-- les noms des steps (`phase-correlation`, `graphcut`) et de leurs paramètres JSON (`niveau`, `lissage`, `marge`, `scale`…) ;
+- les noms des steps (`phase-correlation`, `graphcut`) et de leurs paramètres JSON (`niveau`, `lissage`, `marge`, `scale`…) ; ceux de `phase-correlation` ont été renommés plus tard ([§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)) ;
 - les clés JSON lues par SIFT, LightGlue, RANSAC et le vote, et les valeurs texte des options (voir [CONVENTIONS.md §9](CONVENTIONS.md#9-ce-qui-nest-pas-encore-migré)) ;
 - les commentaires restent en français ; les messages des exceptions et des échecs passent en anglais (les tests qui cherchaient un mot du message ont été adaptés).
 
@@ -224,7 +224,7 @@ Les tests, dont le namespace était `stitching::tests`, sont dans un namespace a
 | `Sortie::construire`, `echecPaire`, `echecBandes`, `echecGlobal`, `echecZoneCommune`, `echecAffinage` | `OutputClass::buildMatches`, `describePairFailure`, `describeStripsFailure`, `describeGlobalFailure`, `describeCommonAreaFailure`, `describeRefinementFailure` |
 | fonctions `private` (`correlationDePhase`, `spectreCroise`, `rapportPics`, `zoneExterieure`, `enGris`, `nombre`…) et constantes (`RAYON_PIC`, `MARGE_DEUXIEME_PASSE`…) | dans un namespace anonyme du `.cpp` : `correlatePhase`, `computeCrossSpectrum`, `computePeakRatio`, `computeOutsideMask`, `convertToGrey`, `formatNumber`… ; `PEAK_RADIUS`, `SECOND_PASS_MARGIN`… |
 
-Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne change pas) :
+Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne changeait pas alors ; il a pris le nom du champ avec l'issue #321, voir [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)) :
 
 | Avant (= paramètre du step) | Après |
 |---|---|
@@ -239,7 +239,7 @@ Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne chan
 | `fenetre` | `patchSize` |
 | `facteurDft` | `upsamplingFactor` |
 
-Step `phase-correlation` : `PhaseCorrelationInput::parametres` → `parameters`, `niveau` → `level` (le paramètre JSON reste `niveau`).
+Step `phase-correlation` : `PhaseCorrelationInput::parametres` → `parameters`, `niveau` → `level` (le paramètre JSON restait `niveau` ; il est devenu `level` avec l'issue #321).
 
 ### Estimation du recouvrement
 
@@ -523,7 +523,61 @@ Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territ
 
 - La CI Windows installe une version figée d'aqt (`build-test-windows.yml`, `b9d1839`).
 
-## 16. Positionnement robuste (#327, décembre 2026)
+## 16. Corrélation de phase : coût et cas limites (issue #321)
+
+Le step `phase-correlation` est environ deux fois plus rapide (paire 4000 × 3000 : 1,5 s → 0,74 s), et quelques cas limites sont corrigés. Détail dans [PhaseCorrelation.md](algorithms/stitching/phase_correlation/PhaseCorrelation.md) et [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md).
+
+### Paramètres et résultat du step `phase-correlation`
+
+Les paramètres prennent le nom du champ C++ qu'ils remplissent. **Les anciens noms sont encore lus** : `PhaseCorrelationStepClass::importConfig` (surcharge de `StepClass::importConfig`, déjà virtuelle) les renomme avant la lecture. Un script ou un projet enregistré s'ouvre donc toujours ; il est réécrit avec les nouveaux noms.
+
+| Avant | Après |
+|---|---|
+| `niveau` | `level` |
+| `lissage` | `smoothingSigma` |
+| `seuilRapport` | `minimumPeakRatio` |
+| `lissageLocal` | `localSmoothingSigma` |
+| `ecartMax` | `maximumLocalDeviation` |
+| `espacementMin` | `minimumPointSpacing` |
+| `marge` | `railMargin` |
+| `fractionValideMin` | `minimumValidFraction` |
+| `nbPoints` | `maximumPointCount` |
+| `fenetre` | `patchSize` |
+| `facteurDft` | `upsamplingFactor` |
+| `nccMin`, `dispersionMax`, `autosimMax` | inchangés |
+
+| Avant | Après |
+|---|---|
+| clé de résultat `niveau` | `level` |
+| `upsamplingFactor` (`facteurDft`) = 100 par défaut | 10 (`PhaseCorrelationNs::DEFAULT_UPSAMPLING_FACTOR`), affiné par une parabole entre deux points de la grille : même précision qu'au facteur 100 (≤ 0,003 px sur des paires synthétiques) |
+| — | `confidence[i].ambiguityTestSkipped` = `true`, présent seulement quand le test du second pic n'a pas pu être fait : rayon du voisinage exclu trop petit, min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`) (marge du rail sous 6 px par défaut ; toujours si `smoothingSigma` > 10, le rayon ne dépassant jamais 10 px) |
+| message « Increase the rail margin (Parameters::railMargin, 'marge' in the step, >= N px) » | « Increase the rail margin (railMargin >= N px) » |
+
+**Reprise** : le checkpoint du step, enregistré avec les anciens noms, est jugé périmé une fois et refait. Un projet enregistré avant porte `facteurDft` = 100 (l'ancien défaut, écrit dans le script) : cette valeur est relue comme le nouveau défaut, 10. Une autre valeur de `facteurDft`, ou `upsamplingFactor` = 100 sous son nouveau nom, est gardée. Une fois le script réenregistré avec les nouveaux noms, un exécutable d'avant cette PR ne peut plus l'ouvrir (noms de paramètres inconnus) : garder une copie du script d'avant pour revenir en arrière. Le checkpoint `overlap-estimation` déjà fait n'est pas invalidé (ses paramètres n'ont pas changé), alors que sa mesure, faite avec la même préparation et la même corrélation que `phase-correlation`, a changé ici (saturation, tuiles de tailles différentes, float32) : pour en profiter, reprendre depuis ce step.
+
+### API de la corrélation de phase
+
+| Avant | Après |
+|---|---|
+| `Correlation::peakHeight` | `Correlation::peakPixel` (position entière du pic sur la surface lissée) |
+| — | `Strips::ambiguityMargin` : marge du rail, où le second pic est cherché dans les deux passes |
+| `Measurement::peakRatio` NaN après la deuxième passe | rapport mesuré dans les deux passes ; infini si le test n'a pas pu être fait, et `Measurement::ambiguityTestSkipped` = `true` |
+| — | `OutputClass::describeAmbiguousRefinement(peakRatio, parameters)` : échec de la deuxième passe sur un pic ambigu |
+| — | `PhaseCorrelationMatcherClass::isAmbiguityTestSkipped()` ; `PairConfidence::ambiguityTestSkipped` dans le step |
+| `PhaseCorrelationStepClass::selfSimilarity(imageA, direction, overlap, margin)` : bande nominale de A | `selfSimilarity(imageA, sizeB, direction, translation, margin)` : zone commune réelle de A (B de taille `sizeB`) à la translation mesurée, réduite de moitié ; NaN si la zone n'a aucun pixel non noir |
+| `PhaseCorrelationStepClass::checkConfidence(matches, imageA, context)` | `checkConfidence(matches, imageA, sizeB, context)` : la zone commune (auto-similarité, « aucun point fiable ») tient compte de la taille de B |
+| `maximumValueOfDepth` (interne à `preparation.cpp`) | supprimée : remplacée par le plafond du capteur, déduit de la tuile entière (`OrientedPair::clippingCeilingA`, `clippingCeilingB` ; voir la ligne « saturation ») |
+| tuiles de tailles différentes refusées (`describePairFailure`) | acceptées : bandes nominales prises sur la taille commune, épaisseur en part de A (comme le recouvrement mesuré) bornée à la plus petite tuile |
+| corrélation en float64, à la taille des images | float32 (`CV_32F`), images recadrées (coin haut-gauche) à la plus grande taille rapide pour la DFT |
+| saturation : gris ≥ 99,8 % du maximum du type (65 535 en 16 bits) | gris ≥ 99,8 % du plafond du capteur (255, 1023, 4095, 16383 ou 65535 : le premier au moins égal à la valeur la plus claire de la tuile entière, tous canaux ; 1 en flottant), en plages d'au moins 3 × 3 px. Limite : une tuile 16 bits dont aucun pixel ne dépasse 4095 est prise pour du 12 bits |
+| épaisseur de bande tronquée (`static_cast<int>`) | arrondie (`std::lround`) |
+| checkpoint `overlapEstimates` : un `peakRatio` infini, écrit `null` par nlohmann::json, faisait échouer la relecture | relu comme infini (`loadOverlapEstimates`) ; possible dès que le test du second pic d'`overlap-estimation` est sauté (min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`)) |
+
+### Tests
+
+`test_phase_correlation` : la tolérance sur la translation reste 0,05 px. Le cas « tailles différentes → `false` » est retiré. Nouveaux tests : `PrecisionSousPixel` (≤ 0,01 px au facteur 10), `TaillesDifferentes`, `PetiteMarge`, `Saturation12Bits`, `PlafondSaturation`, `SecondPicDeuxiemePasse`, `PlafondTuileEntiere`, `EpaisseurBandeNominale`. `test_phase_correlation_confidence` : `StepReportsSkippedAmbiguityTest`, `OldFrenchParameterNamesAreStillRead`, `OldDefaultUpsamplingFactorBecomesNewDefault`, `SelfSimilarityUsesTheSizeOfB`, `SelfSimilarityOfEmptyTinyAreaIsNan`, `NoPointInNarrowBIsKeptUnverified`. `test_pipeline_results` : `SkippedAmbiguityTestIsMentioned` (l'interface signale le test du second pic non fait). Les tests qui écrivaient `niveau`, `marge` ou `nbPoints` (`test_project_setup`, `test_pipeline`) utilisent les nouveaux noms. Dans `test_reprise`, l'estimation d'essai a un `peakRatio` infini, pour éprouver l'aller-retour par `null`.
+
+## 17. Positionnement robuste (#327, décembre 2026)
 
 Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'`absolute-pos` pour une tuile non reliée, doit reprendre ces changements.
 

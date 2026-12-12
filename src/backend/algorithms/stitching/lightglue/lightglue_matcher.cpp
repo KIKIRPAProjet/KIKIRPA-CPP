@@ -1,10 +1,13 @@
 // src/backend/algorithms/stitching/lightglue/lightglue_matcher.cpp
 #include "algorithms/stitching/lightglue/lightglue_matcher.h"
 
+#include "algorithms/stitching/match_refinement.h"
+#include "algorithms/stitching/robust_normalization.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/io/unicode_path.h"
 
-#include <nlohmann/json.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (méthodes .value(), .is_null(), Json::object())
 #include <onnxruntime_c_api.h>
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/core/hal/interface.h>
@@ -22,8 +25,21 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>     // Pour la gestion dynamique du nombre de cœurs disponibles
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #if defined(__APPLE__) && __has_include(<coreml_provider_factory.h>)
 #include <coreml_provider_factory.h>
@@ -38,8 +54,8 @@ namespace LightGlueNs {
 
     namespace {
 
-        // Seules les correspondances dont le score atteint ce seuil sont conservées.
-        constexpr float MINIMUM_CONFIDENCE_SCORE = 0.9f;
+        // Seuil par défaut ; réglable via le paramètre JSON "min_confidence".
+        constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.9f;
 
         // RACO/ALIKED+LightGlue exige des dimensions multiples de 32, même sans réduction. Cette contrainte reste
         // valide pour SuperPoint/DISK.
@@ -50,8 +66,6 @@ namespace LightGlueNs {
         constexpr unsigned int MAXIMUM_THREAD_COUNT = 16U;
 
         constexpr double MAXIMUM_VALUE_8_BITS = 255.0;
-        constexpr double MAXIMUM_VALUE_16_BITS = 65535.0;
-        constexpr float MIDDLE_VALUE_COUNT = 2.0f;
         constexpr std::size_t COORDINATES_PER_POINT = 2;
 
         // Modèles RACO/ALIKED : une entrée batch, trois sorties.
@@ -76,6 +90,7 @@ namespace LightGlueNs {
             cv::Mat blob;
             float scaleX = 1.0f;
             float scaleY = 1.0f;
+            cv::Size originalSize;
         };
 
         cv::Size computeModelSize(const cv::Mat& image) {
@@ -123,10 +138,13 @@ namespace LightGlueNs {
                 cv::resize(image, resizedImage, modelSize, 0.0, 0.0, cv::INTER_AREA);
             }
 
-            // Convertir l'image en float, normaliser les valeurs et passer au format NCHW.
-            cv::Mat finalImage = convertChannels(resizedImage, isGreyscale);
-            const double maximumValue = image.depth() == CV_16U ? MAXIMUM_VALUE_16_BITS : MAXIMUM_VALUE_8_BITS;
-            finalImage.convertTo(finalImage, CV_32F, 1.0 / maximumValue);
+            // Normalisation robuste par percentiles [0,5 % ; 99,5 %] hors fond noir (partagée avec SIFT),
+            // puis conversion en float [0, 1] et passage au format NCHW.
+            const cv::Mat artworkMask = DataNs::computeArtworkMask(resizedImage);
+            const cv::Mat normalizedImage = StitchingNs::robustTo8Bit(
+                convertChannels(resizedImage, isGreyscale), artworkMask);
+            cv::Mat finalImage;
+            normalizedImage.convertTo(finalImage, CV_32F, 1.0 / MAXIMUM_VALUE_8_BITS);
 
             PreparedImage prepared;
             // swapRB = false : convertChannels rend déjà du RGB, l'ordre que le modèle attend. Échanger ici
@@ -136,6 +154,7 @@ namespace LightGlueNs {
             prepared.blob = cv::dnn::blobFromImage(finalImage, 1.0, cv::Size(), cv::Scalar(), false, false);
             prepared.scaleX = static_cast<float>(modelSize.width) / static_cast<float>(image.cols);
             prepared.scaleY = static_cast<float>(modelSize.height) / static_cast<float>(image.rows);
+            prepared.originalSize = image.size();
             return prepared;
         }
 
@@ -146,19 +165,53 @@ namespace LightGlueNs {
             return inputDimensions.size() >= 2 && inputDimensions[1] == 1;
         }
 
-        // Essaie le chemin configuré en premier pour que les chemins absolus et les chemins relatifs au répertoire de
-        // travail de l'appelant continuent de fonctionner.
+        struct MatchExtractionContext {
+            PreparedImage imageA;
+            PreparedImage imageB;
+            float minConfidence = DEFAULT_MINIMUM_CONFIDENCE_SCORE;
+        };
+
+        std::filesystem::path executableDirectory() {
+#if defined(_WIN32)
+            constexpr DWORD MAX_EXTENDED_PATH = 32768;
+            std::vector<wchar_t> buffer(MAX_EXTENDED_PATH, L'\0');
+            const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (length == 0 || length >= buffer.size()) return {};
+            return std::filesystem::path(buffer.data()).parent_path();
+#elif defined(__APPLE__)
+            uint32_t size = 0;
+            _NSGetExecutablePath(nullptr, &size);
+            std::vector<char> buffer(size, '\0');
+            if (_NSGetExecutablePath(buffer.data(), &size) != 0) return {};
+            std::error_code errorCode;
+            const auto resolved = std::filesystem::weakly_canonical(buffer.data(), errorCode);
+            return errorCode ? std::filesystem::path(buffer.data()).parent_path() : resolved.parent_path();
+#elif defined(__linux__)
+            std::error_code errorCode;
+            const auto resolved = std::filesystem::read_symlink("/proc/self/exe", errorCode);
+            return errorCode ? std::filesystem::path{} : resolved.parent_path();
+#else
+            return {};
+#endif
+        }
+
+        // Résout un chemin relatif par rapport au dossier de l'exécutable en priorité (raccourci, CLI),
+        // puis au répertoire de travail et aux dossiers classiques du projet.
         std::filesystem::path resolveModelPath(const std::string& configuredPath) {
             std::filesystem::path modelPath = IONs::pathFromUtf8(configuredPath);
-            if (!modelPath.is_absolute() && !std::filesystem::is_regular_file(modelPath)) {
+            if (!modelPath.is_absolute()) {
+                const auto exeDirectory = executableDirectory();
                 const auto workingDirectory = std::filesystem::current_path();
-                const std::array<std::filesystem::path, 3> candidatePaths = {
+                constexpr std::size_t CANDIDATE_PATH_COUNT = 5;
+                const std::array<std::filesystem::path, CANDIDATE_PATH_COUNT> candidatePaths = {
+                    exeDirectory.empty() ? std::filesystem::path{} : exeDirectory / modelPath,
+                    modelPath,
                     workingDirectory.parent_path() / modelPath,
                     std::filesystem::path(STITCHING_PROJECT_ROOT) / modelPath,
                     workingDirectory / "build" / modelPath,
                 };
                 const auto found = std::find_if(candidatePaths.begin(), candidatePaths.end(), [](const auto& candidate) {
-                    return std::filesystem::is_regular_file(candidate);
+                    return !candidate.empty() && std::filesystem::is_regular_file(candidate);
                 });
                 if (found != candidatePaths.end()) {
                     modelPath = *found;
@@ -202,7 +255,10 @@ namespace LightGlueNs {
         }
 
         cv::Point2f restorePoint(float x, float y, const PreparedImage& image) {
-            return {x / image.scaleX, y / image.scaleY};
+            constexpr float BOUNDARY_EPSILON = 1e-3f;
+            const float maxX = std::max(0.f, static_cast<float>(image.originalSize.width) - BOUNDARY_EPSILON);
+            const float maxY = std::max(0.f, static_cast<float>(image.originalSize.height) - BOUNDARY_EPSILON);
+            return {std::clamp(x / image.scaleX, 0.f, maxX), std::clamp(y / image.scaleY, 0.f, maxY)};
         }
 
         std::vector<Ort::Value> runBatchModel(Ort::Session& session, const PreparedImage& imageA,
@@ -256,8 +312,8 @@ namespace LightGlueNs {
         }
 
         // Pour une paire, le batch entrelacé est [image A, image B] : les points de B suivent ceux de A.
-        void appendBatchMatches(const std::vector<Ort::Value>& outputs, const PreparedImage& imageA,
-                                const PreparedImage& imageB, DataNs::Matches& matches) {
+        void appendBatchMatches(const std::vector<Ort::Value>& outputs, const MatchExtractionContext& context,
+                                DataNs::Matches& matches) {
             const auto keypointCount = static_cast<std::size_t>(outputs[0].GetTensorTypeAndShapeInfo().GetShape()[1]);
             const auto matchCount = static_cast<std::size_t>(outputs[1].GetTensorTypeAndShapeInfo().GetShape()[0]);
             const auto* keypoints = outputs[0].GetTensorData<float>();
@@ -273,14 +329,14 @@ namespace LightGlueNs {
                     static_cast<std::size_t>(triple[2]) >= keypointCount) {
                     throw std::runtime_error("LightGlue: RACO/ALIKED keypoint index out of range.");
                 }
-                if (scores[matchIndex] < MINIMUM_CONFIDENCE_SCORE) {
+                if (scores[matchIndex] < context.minConfidence) {
                     continue;
                 }
                 const float* pointA = keypoints + static_cast<std::size_t>(triple[1]) * COORDINATES_PER_POINT;
                 const float* pointB = keypoints + (keypointCount + static_cast<std::size_t>(triple[2])) * COORDINATES_PER_POINT;
-                matches.pointsInA.push_back(restorePoint(pointA[0], pointA[1], imageA));
-                matches.pointsInB.push_back(restorePoint(pointB[0], pointB[1], imageB));
-                matches.confidenceScores.push_back(scores[matchIndex]);
+                matches.pointsInA.push_back(restorePoint(pointA[0], pointA[1], context.imageA));
+                matches.pointsInB.push_back(restorePoint(pointB[0], pointB[1], context.imageB));
+                matches.confidenceScores.push_back(std::clamp(scores[matchIndex], 0.f, 1.f));
             }
         }
 
@@ -343,8 +399,8 @@ namespace LightGlueNs {
             return restorePoint(static_cast<float>(values[offset]), static_cast<float>(values[offset + 1]), image);
         }
 
-        void appendPairMatches(const std::vector<Ort::Value>& outputs, const PreparedImage& imageA,
-                               const PreparedImage& imageB, DataNs::Matches& matches) {
+        void appendPairMatches(const std::vector<Ort::Value>& outputs, const MatchExtractionContext& context,
+                               DataNs::Matches& matches) {
             const std::size_t matchElementCount = outputs[MATCHES0].GetTensorTypeAndShapeInfo().GetElementCount();
             const std::size_t keypoints1Count =
                 outputs[KPTS1].GetTensorTypeAndShapeInfo().GetElementCount() / COORDINATES_PER_POINT;
@@ -359,59 +415,52 @@ namespace LightGlueNs {
                 if (static_cast<std::size_t>(matchedIndex) >= keypoints1Count) {
                     throw std::runtime_error("LightGlue: matches0 contains an index out of range in kpts1.");
                 }
-                if (scores[keypointIndex] < MINIMUM_CONFIDENCE_SCORE) {
+                if (scores[keypointIndex] < context.minConfidence) {
                     continue;
                 }
-                matches.pointsInA.push_back(readKeypoint(outputs[KPTS0], keypointIndex, imageA));
-                matches.pointsInB.push_back(readKeypoint(outputs[KPTS1], static_cast<std::size_t>(matchedIndex), imageB));
-                matches.confidenceScores.push_back(scores[keypointIndex]);
+                matches.pointsInA.push_back(readKeypoint(outputs[KPTS0], keypointIndex, context.imageA));
+                matches.pointsInB.push_back(readKeypoint(outputs[KPTS1], static_cast<std::size_t>(matchedIndex), context.imageB));
+                matches.confidenceScores.push_back(std::clamp(scores[keypointIndex], 0.f, 1.f));
             }
         }
 
         // Lance le modèle sur les deux bandes et ajoute les correspondances assez sûres à matches.
-        void collectMatches(Ort::Session& session, PreparedImage& imageA, PreparedImage& imageB,
-                            DataNs::Matches& matches) {
+        void collectMatches(Ort::Session& session, MatchExtractionContext& context, DataNs::Matches& matches) {
             if (session.GetInputCount() == 1) {
-                const auto outputs = runBatchModel(session, imageA, imageB);
+                const auto outputs = runBatchModel(session, context.imageA, context.imageB);
                 checkBatchOutputs(outputs);
-                appendBatchMatches(outputs, imageA, imageB, matches);
+                appendBatchMatches(outputs, context, matches);
             } else if (session.GetInputCount() == 2) {
-                const auto outputs = runPairModel(session, imageA, imageB);
+                const auto outputs = runPairModel(session, context.imageA, context.imageB);
                 checkPairOutputs(outputs);
-                appendPairMatches(outputs, imageA, imageB, matches);
+                appendPairMatches(outputs, context, matches);
             } else {
                 throw std::runtime_error("LightGlue: unsupported number of ONNX inputs.");
             }
         }
 
-        // Médiane ; pour un nombre pair de valeurs, moyenne des deux valeurs du milieu. La médiane limite l'effet des
-        // mauvaises correspondances.
-        float computeMedian(std::vector<float>& values) {
-            const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
-            std::nth_element(values.begin(), middle, values.end());
-            if (values.size() % 2 == 0) {
-                const float upper = *middle;
-                std::nth_element(values.begin(), middle - 1, values.end());
-                return (*(middle - 1) + upper) / MIDDLE_VALUE_COUNT;
+        float parseMinConfidence(const Json& parameters) {
+            const float value = parameters.value("min_confidence", DEFAULT_MINIMUM_CONFIDENCE_SCORE);
+            if (!std::isfinite(value) || value < 0.f || value > 1.f) {
+                throw std::invalid_argument("LightGlue: min_confidence must be finite and in [0, 1]");
             }
-            return *middle;
+            return value;
         }
 
-        void computeTranslation(DataNs::Matches& matches) {
-            std::vector<float> translationsX;
-            std::vector<float> translationsY;
-            for (std::size_t pointIndex = 0; pointIndex < matches.pointsInA.size(); ++pointIndex) {
-                translationsX.push_back(matches.pointsInA[pointIndex].x - matches.pointsInB[pointIndex].x);
-                translationsY.push_back(matches.pointsInA[pointIndex].y - matches.pointsInB[pointIndex].y);
-            }
-            matches.translationX = computeMedian(translationsX);
-            matches.translationY = computeMedian(translationsY);
+        double computeReductionScale(const MatchExtractionContext& extraction) {
+            return std::max({
+                1.0 / static_cast<double>(extraction.imageA.scaleX),
+                1.0 / static_cast<double>(extraction.imageA.scaleY),
+                1.0 / static_cast<double>(extraction.imageB.scaleX),
+                1.0 / static_cast<double>(extraction.imageB.scaleY),
+            });
         }
 
     }
 
     struct LightGlueMatcherClass::SessionState {
         Json parameters;
+        float minConfidence = DEFAULT_MINIMUM_CONFIDENCE_SCORE;
         // Permet de ne pas recharger le modèle à chaque paire d'images
         Ort::Env onnxEnvironment{ORT_LOGGING_LEVEL_WARNING, "LightGlue"};
         std::unique_ptr<Ort::Session> session;
@@ -424,7 +473,8 @@ namespace LightGlueNs {
     // Cherche le fichier du modèle ONNX sélectionné et initialise la session ONNX
     LightGlueMatcherClass::LightGlueMatcherClass(const Json& initialParameters)
         : state(std::make_unique<SessionState>()) {
-        state->parameters = initialParameters;
+        state->parameters = initialParameters.is_null() ? Json::object() : initialParameters;
+        state->minConfidence = parseMinConfidence(state->parameters);
 
         // Lire le chemin du modèle passé par la configuration du pipeline
         const auto configuredPath = state->parameters.value("model_path", std::string{});
@@ -443,29 +493,22 @@ namespace LightGlueNs {
 
     bool LightGlueMatcherClass::match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
                                       DataNs::Matches& matches) {
-        // On supprime les anciens résultats si la sortie est réutilisée.
         matches = DataNs::Matches{};
-
-        if (imageA.empty() || imageB.empty()) {
-            return false;
-        }
-        if (!state->session) {
-            throw std::runtime_error("LightGlue: the ONNX session is not initialized.");
-        }
-
-        // Les images transmises sont déjà les bandes d'overlap prédécoupées
+        if (imageA.empty() || imageB.empty()) return false;
+        if (!state->session) throw std::runtime_error("LightGlue: the ONNX session is not initialized.");
+        // Les images transmises sont déjà les bandes d'overlap prédécoupées.
         (void)context;
 
         Ort::Session& session = *state->session;
         const bool useGreyscale = modelExpectsGreyscale(session);
-        PreparedImage preparedA = preprocessImage(imageA, useGreyscale);
-        PreparedImage preparedB = preprocessImage(imageB, useGreyscale);
-
-        collectMatches(session, preparedA, preparedB, matches);
-        if (matches.pointsInA.empty()) {
-            return false;
-        }
-        computeTranslation(matches);
+        MatchExtractionContext extraction{
+            preprocessImage(imageA, useGreyscale),
+            preprocessImage(imageB, useGreyscale),
+            state->minConfidence,
+        };
+        collectMatches(session, extraction, matches);
+        if (matches.pointsInA.empty()) return false;
+        StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, computeReductionScale(extraction));
         return true;
     }
 

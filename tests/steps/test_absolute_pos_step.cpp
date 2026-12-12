@@ -142,8 +142,9 @@ namespace {
 
     std::vector<PositioningNs::RelativeTilePosition> makeTwoLoopOffsets() {
         constexpr double STEP = TWO_LOOP_STEP;
-        return {{0, 1, {STEP, 0.0}}, {1, 2, {STEP, 0.0}}, {3, 4, {STEP, 0.0}}, {4, 5, {STEP, 0.0}},
-                {0, 3, {0.0, STEP}}, {1, 4, {0.0, STEP}}, {2, 5, {0.0, STEP}}};
+        constexpr std::size_t LAST_TILE = TWO_LOOP_TILE_COUNT - 1;
+        return {{0, 1, {STEP, 0.0}}, {1, 2, {STEP, 0.0}}, {3, 4, {STEP, 0.0}}, {4, LAST_TILE, {STEP, 0.0}},
+                {0, 3, {0.0, STEP}}, {1, 4, {0.0, STEP}}, {2, LAST_TILE, {0.0, STEP}}};
     }
 
     nlohmann::json overlapParameters(double overlap, double verticalOverlap) {
@@ -618,13 +619,14 @@ namespace {
         constexpr std::size_t GRID_SIZE = 4;
         constexpr double STEP = 100.0;
         constexpr double SMALLER_ERROR = 60.0;
+        constexpr std::size_t WRONG_TILE = 10;   // tuile de gauche de la paire 10-11
         std::vector<PositioningNs::RelativeTilePosition> offsets;
         std::vector<bool> expected;
         for (std::size_t tileIndex = 0; tileIndex < GRID_SIZE * GRID_SIZE; ++tileIndex) {
             if (tileIndex % GRID_SIZE + 1 < GRID_SIZE) {
-                const double error = tileIndex == 0 ? WRONG_SHIFT : (tileIndex == 10 ? SMALLER_ERROR : 0.0);
+                const double error = tileIndex == 0 ? WRONG_SHIFT : (tileIndex == WRONG_TILE ? SMALLER_ERROR : 0.0);
                 offsets.push_back({tileIndex, tileIndex + 1, {STEP + error, 0.0}});
-                expected.push_back(tileIndex == 10);
+                expected.push_back(tileIndex == WRONG_TILE);
             }
             if (tileIndex + GRID_SIZE < GRID_SIZE * GRID_SIZE) {
                 offsets.push_back({tileIndex, tileIndex + GRID_SIZE, {0.0, STEP}});

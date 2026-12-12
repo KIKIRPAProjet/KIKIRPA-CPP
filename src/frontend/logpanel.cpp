@@ -9,6 +9,8 @@
 
 #include "logpanel.h"
 
+#include "frontendutils.h"
+
 #include <QCheckBox>
 #include <QClipboard>
 #include <QDateTime>
@@ -17,6 +19,7 @@
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSizePolicy>
@@ -323,8 +326,11 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
     // Désactive la navigation automatique pour traiter nos liens internes ("toggle:" / "copy:").
     textBrowser->setOpenLinks(false);
     textBrowser->setStyleSheet(
-        QStringLiteral("QTextBrowser { background-color:%1; color:#d5d5d5; border:1px solid %2; padding:6px; }")
+        QStringLiteral(
+            "QTextBrowser { background-color:%1; color:#d5d5d5; border:1px solid %2; padding:6px; }"
+            "QScrollBar:vertical, QScrollBar:horizontal { background:%1; }")
             .arg(QString::fromLatin1(LOG_BACKGROUND_COLOR), QString::fromLatin1(LOG_BORDER_COLOR)));
+    FrontendUtils::installAutoHideScrollBars(textBrowser);
     layout->addWidget(textBrowser);
     addTab(content, tr("Journal"));
     auto *minimizeButton = new QToolButton(this);
@@ -343,7 +349,7 @@ LogPanel::LogPanel(MainWindow *mainWindow, QWidget *parent)
     connect(successCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(warningCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
     connect(errorCheckBox, &QCheckBox::toggled, this, &LogPanel::refreshLog);
-    connect(clearButton, &QPushButton::clicked, this, &LogPanel::clearLog);
+    connect(clearButton, &QPushButton::clicked, this, &LogPanel::confirmClearLog);
     connect(textBrowser, &QTextBrowser::anchorClicked, this, &LogPanel::handleAnchorClicked);
 }
 
@@ -518,4 +524,17 @@ void LogPanel::clearLog()
     severityCounts = {};
     textBrowser->clear();
     updateFilterLabels();
+}
+
+void LogPanel::confirmClearLog()
+{
+    const auto answer = QMessageBox::question(
+        this,
+        tr("Effacer le journal"),
+        tr("Toutes les entrées du journal seront définitivement effacées. Voulez-vous continuer ?"),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer == QMessageBox::Yes) {
+        clearLog();
+    }
 }

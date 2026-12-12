@@ -18,9 +18,9 @@
 | `rapport` | Première passe (`OverlapEstimate::peakRatio`) | Pic / second pic. Proche de 1 : deux positions se valent. Seuil actuel : 1,5 |
 | `ncc` | Médiane de `Matches::confidenceScores` | Ressemblance des patchs locaux une fois recalés (0 à 1) |
 | `disp` | Médiane de \|`pointsA − pointsB − (dx, dy)`\| | Les points locaux sont-ils d'accord avec la translation globale ? (px) |
-| `autosim` | **Nouveau** : `PhaseCorrelationStepClass::selfSimilarity` | La bande de A ressemble-t-elle à elle-même à un décalage non nul dans la marge ? 1 = motif répété, 0 = aucune répétition |
+| `autosim` | **Nouveau** : `PhaseCorrelationStepClass::selfSimilarity` | La zone commune de A ressemble-t-elle à elle-même à un décalage non nul dans la marge ? 1 = motif répété, 0 = aucune répétition |
 
-`autosim` : bande de A en passe-haut (image − flou gaussien σ = 4 px), écrêtée à ±3 écarts robustes pour qu'un bord net ne domine pas, puis corrélation normalisée de sa partie centrale avec la bande entière sur les décalages de la marge (±50 px), hors du voisinage ±10 px du décalage nul.
+`autosim` : zone commune réelle de A (à la translation mesurée), réduite de moitié (`cv::INTER_AREA`), en passe-haut (image − flou gaussien σ = 4 px de pleine résolution), écrêtée à ±3 écarts robustes pour qu'un bord net ne domine pas, puis corrélation normalisée de sa partie centrale avec la zone entière sur les décalages de la marge (±50 px), hors du voisinage ±10 px du décalage nul (distances de pleine résolution, divisées par 2 sur l'image réduite). Avant l'issue #321, elle portait sur la bande nominale à pleine résolution : 4 fois plus de calcul, pour des valeurs semblables.
 
 ---
 
@@ -85,7 +85,7 @@ Pour `autosim`, les seuils 0,6 et 0,8 donnent exactement les mêmes résultats :
 
 ## 4. Ce que montrent les cas
 
-**Fond noir exact : bien géré.** Les pixels à 0 reliés au bord sont exclus. Jusqu'à 70 % de noir, la mesure reste juste à 0,01 px ; au-delà de 75 %, elle est rejetée (`fractionValideMin`). Aucune erreur.
+**Fond noir exact : bien géré.** Les pixels à 0 reliés au bord sont exclus. Jusqu'à 70 % de noir, la mesure reste juste à 0,01 px ; au-delà de 75 %, elle est rejetée (`minimumValidFraction`). Aucune erreur.
 
 **Fond presque noir et peinture peu contrastée : le rapport ne suffit pas, les points locaux oui.** Quand le bruit domine (fond uni sur ≥ 90 % de la bande, ou contraste/bruit ≤ 4), le pic reste « franc » (rapport de 1,6 à 6,3) mais il est décalé de 0,5 à 3,6 px. Dans ces cas, soit les patchs ne se ressemblent plus (**NCC ≈ 0,04 à 0,10**, contre 0,99 normalement), soit les points ne sont pas d'accord avec la translation (**dispersion ≈ erreur**, 0,5 à 3,6 px). Les deux contrôles rattrapent les 9 faux acceptés de ces familles, pour 2 rejets inutiles : des mesures justes à 0,16 et 0,40 px, mais avec des patchs trop bruités.
 
@@ -98,7 +98,7 @@ Pour `autosim`, les seuils 0,6 et 0,8 donnent exactement les mêmes résultats :
 1. **Translation réelle hors de la marge + motif répété : indétectable.** Si le rail s'écarte du nominal de plus que la marge (ici 60 et 70 px pour ±50) et que le motif a une période un peu plus grande que l'écart, une copie tombe dans la marge. La mesure est fausse de 75 px avec rapport 19 à 60, NCC 0,99, dispersion 0,01 et `autosim` 0,30 : **tous les indicateurs disent « fiable »**. Le même écart sur une texture normale est bien rejeté (rapport 1,1). Ce cas ne se détecte qu'avec une information extérieure à la paire (§6).
 2. **`autosim` est prudente : elle rejette les motifs imparfaits.** Grille + 5 à 30 % de texture : la texture suffit à la corrélation de phase pour trouver la bonne copie (9 mesures justes sur 9), mais `autosim` reste à 0,99–1,00 et les signale comme ambiguës. Elle détecte la *présence* d'un motif répété, pas le fait que la mesure se soit trompée.
 3. **`autosim` ne voit que les périodes inférieures à la marge.** Une période > 50 px n'est pas cherchée (0,19 à 0,30). C'est voulu : seule une copie qui tombe dans la marge peut tromper la mesure. Mais c'est aussi pour cela que la limite 1 lui échappe.
-4. **NCC et dispersion demandent des points.** Sans point local (zone commune trop étroite, `nbPoints = 0`), ces deux contrôles ne peuvent pas être évalués. Le step garde alors la paire avec l'état `non_verifie` : sur une petite bande, une mesure fausse sur fond sombre peut donc passer (§6).
+4. **NCC et dispersion demandent des points.** Sans point local (zone commune trop étroite, `maximumPointCount = 0`), ces deux contrôles ne peuvent pas être évalués. Le step garde alors la paire avec l'état `non_verifie` : sur une petite bande, une mesure fausse sur fond sombre peut donc passer (§6).
 5. **Seuils réglés sur ce banc.** Les données sont synthétiques (textures générées, bruit gaussien, motifs parfaits, direction `Bottom` seule). Le seuil de dispersion de 0,5 px ne tient pas sur de vraies tuiles (§6). Les valeurs 0,3 (NCC) et 0,6 (`autosim`) passent sur les 4 paires essayées, mais restent à confirmer sur d'autres tuiles, en particulier des toiles visibles et des cadres.
 6. **Pistes écartées.**
    - Monter le seuil du rapport à 2 ou 3 : on passe de 20 à 12–14 faux acceptés, mais 6 à 9 mesures justes sont rejetées (contre 2), et le motif à 30 px (rapport 7,96) passe toujours.

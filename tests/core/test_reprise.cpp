@@ -27,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <memory>
 #include <stdexcept>
@@ -63,9 +64,11 @@ constexpr double FORCE_CHAMP = -0.03125;
 constexpr double ESTIMATION_TRANSLATION_X = 319.875;
 constexpr double ESTIMATION_TRANSLATION_Y = -0.03125;
 constexpr float ESTIMATION_RECOUVREMENT = 0.1875F;
-constexpr double ESTIMATION_RAPPORT_PIC = 2.5;
+constexpr double ESTIMATION_RAPPORT_PIC = std::numeric_limits<double>::infinity();   // test du second pic non fait : écrit null
 constexpr int ESTIMATION_LARGEUR_COMMUNE = 80;
 constexpr int ESTIMATION_ORIGINE_EN_A = 320;
+constexpr double OBSERVED_MAXIMUM_12_BITS = 4095.0;
+constexpr int EFFECTIVE_DEPTH_12_BITS = 12;
 
 // Vérification non bloquante : en cas d'échec, GoogleTest affiche le message
 void verifier(bool ok, const std::string& message) {
@@ -237,16 +240,63 @@ void testerPause(const fs::path& dossier) {
     PipelineNs::PipelineClass* cible = nullptr;
     Banc b(dossier, [&] { cible->requestPause(); });
     cible = &b.p;
+    const fs::path scriptPath = dossier / "run.json";
+    b.p.setScriptPath(scriptPath);
     verifier(!b.lancer(), "run interrompu");
     verifier(b.p.getRunState().status == PipelineNs::RunStatus::Paused, "statut paused");
     verifier(b.execA == 1 && b.execB == 0, "pause entre a et b");
 
-    Banc suite(dossier);   // nouveau processus : même dossier de checkpoints
-    PipelineNs::RunState r = suite.p.getRunState();
-    r.completedSteps = b.p.getRunState().completedSteps;
-    suite.p.setRunState(r);
+    std::ifstream scriptInput(scriptPath, std::ios::binary);
+    const Json pausedScript = Json::parse(scriptInput, nullptr, false);
+    scriptInput.close();
+    verifier(!pausedScript.is_discarded() && pausedScript.at("run").at("status") == "paused",
+             "script de pause sauvegardé");
+    Banc suite(dossier);   // nouveau processus : même script et dossier de checkpoints
+    suite.p.configure(pausedScript);
+    suite.p.setScriptPath(scriptPath);
     verifier(suite.lancer() && suite.execA == 0 && suite.execB == 1, "reprise : seul b exécuté");
     verifier(suite.y() == VALEUR_A + VALEUR_B, "sortie finale correcte");
+    std::ifstream completedInput(scriptPath, std::ios::binary);
+    const Json completedScript = Json::parse(completedInput, nullptr, false);
+    completedInput.close();
+    verifier(!completedScript.is_discarded() && completedScript.at("run").at("status") == "completed" &&
+                 completedScript.at("run").at("completedSteps").size() == 2,
+             "script terminé sauvegardé après la reprise");
+}
+
+Json lireScript(const fs::path& chemin) {
+    std::ifstream input(chemin, std::ios::binary);
+    return Json::parse(input, nullptr, false);
+}
+
+void testerArretAvantSuppressionCheckpoints(const fs::path& dossier) {
+    fs::remove_all(dossier);
+    const fs::path scriptPath = dossier / "run.json";
+    Banc initial(dossier);
+    initial.p.setScriptPath(scriptPath);
+    verifier(initial.lancerEtCompter({1, 1}), "run initial complet");
+    const Json scriptInitial = lireScript(scriptPath);
+    verifier(!scriptInitial.is_discarded() && scriptInitial.at("run").at("status") == "completed" &&
+                 scriptInitial.at("run").at("completedSteps").size() == 2,
+             "run.json initial terminé");
+    Banc modifie(dossier);
+    modifie.p.configure(scriptInitial);
+    modifie.p.setScriptPath(scriptPath);
+    modifie.option(0, "valeur", VALEUR_A_MODIFIEE);
+    modifie.p.requestPause();
+    verifier(!modifie.lancer(), "arrêt pris avant suppression des checkpoints");
+    verifier(modifie.p.getRunState().status == PipelineNs::RunStatus::Paused, "statut paused");
+    verifier(modifie.execA == 0 && modifie.execB == 0, "aucun step exécuté");
+    const Json scriptApres = lireScript(scriptPath);
+    verifier(!scriptApres.is_discarded() && scriptApres.at("run").at("status") == "completed" &&
+                 scriptApres.at("run").at("completedSteps").size() == 2,
+             "run.json conservé intact");
+    verifier(fs::exists(dossier / "00_a" / "x.txt") && fs::exists(dossier / "01_b" / "y.txt"),
+             "fichiers de checkpoints conservés");
+    Banc reprise(dossier);
+    reprise.p.configure(scriptInitial);
+    verifier(reprise.lancerEtCompter({0, 0}), "anciens checkpoints réutilisés");
+    verifier(reprise.y() == VALEUR_A + VALEUR_B, "sortie finale conservée");
 }
 
 void testerScript(const fs::path& dossier) {
@@ -318,6 +368,7 @@ DataNs::PairOverlapEstimate estimationDEssai() {
 void remplirDonneesDEssai(StepNs::DataStoreClass& avant) {
     auto t0 = std::make_shared<DataNs::TileClass>(0, "a.tif", "", LARGEUR_TUILE, HAUTEUR_TUILE, CV_16UC3);
     auto t1 = std::make_shared<DataNs::TileClass>(1, "b.tif", "", LARGEUR_TUILE, HAUTEUR_TUILE, CV_16UC3);
+    t0->setIntensityMetadata(OBSERVED_MAXIMUM_12_BITS, EFFECTIVE_DEPTH_12_BITS);
     t0->setNeighbours(nullptr, t1.get(), nullptr, nullptr);
     t1->setNeighbours(t0.get(), nullptr, nullptr, nullptr);
     t0->setGridPosition(0, 0);
@@ -341,6 +392,18 @@ void verifierTuilesEtAppariements(const StepNs::DataStoreClass& apres) {
     verifier(tuiles[0]->getGridRow() == 0 && tuiles[0]->getGridColumn() == 0 && tuiles[1]->getGridRow() == 0 &&
                  tuiles[1]->getGridColumn() == 1,
              "Tiles : case de chaque tuile dans la grille");
+    EXPECT_DOUBLE_EQ(
+        tuiles[0]->getObservedMaximum(), OBSERVED_MAXIMUM_12_BITS);
+    EXPECT_EQ(
+        tuiles[0]->getEffectiveBitDepth(), EFFECTIVE_DEPTH_12_BITS);
+    EXPECT_EQ(
+        tuiles[0]->getEstimatedBitDepth(), EFFECTIVE_DEPTH_12_BITS);
+    EXPECT_DOUBLE_EQ(
+        DataNs::effectiveMaximumOf(*tuiles[0]), OBSERVED_MAXIMUM_12_BITS);
+
+    // L'autre tuile conserve le cas « métadonnées inconnues ».
+    EXPECT_DOUBLE_EQ(tuiles[1]->getObservedMaximum(), -1.0);
+    EXPECT_EQ(tuiles[1]->getEffectiveBitDepth(), 0);
     const DataNs::PairMatches attendu = appariementDEssai();
     const auto& m = apres.get<std::vector<DataNs::PairMatches>>("matches");
     verifier(m.size() == 1 && m[0].direction == DataNs::Direction::Bottom && m[0].featureMatches.translationX == attendu.featureMatches.translationX &&
@@ -446,9 +509,104 @@ protected:
     void TearDown() override { fs::remove_all(dossier); }
 };
 
+// NOLINTBEGIN(readability-function-size) -- Scénarios complets de conservation et d'invalidation des checkpoints.
+
+TEST_F(Reprise, FailedFirstRecomputedStepPreservesPreviousCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    const auto previousCompleted = banc.p.getRunState().completedSteps;
+    const auto readJson = [](const fs::path& path) {
+        std::ifstream input(path);
+        Json value;
+        input >> value;
+        return value;
+        };
+
+    const fs::path firstManifest = dossier / "00_a" / "manifest.json";
+    const fs::path secondManifest = dossier / "01_b" / "manifest.json";
+    const Json firstBefore = readJson(firstManifest);
+    const Json secondBefore = readJson(secondManifest);
+
+    banc.option(0, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    ASSERT_TRUE(fs::exists(firstManifest));
+    ASSERT_TRUE(fs::exists(secondManifest));
+    EXPECT_EQ(readJson(firstManifest), firstBefore);
+    EXPECT_EQ(readJson(secondManifest), secondBefore);
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "x.txt"));
+    EXPECT_TRUE(fs::exists(dossier / "01_b" / "y.txt"));
+    EXPECT_EQ(banc.p.getRunState().completedSteps, previousCompleted);
+
+    // Revenir aux anciens paramètres permet de reprendre les anciens résultats.
+    banc.option(0, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 0 }));
+    EXPECT_EQ(banc.y(), VALEUR_A + VALEUR_B);
+}
+
+TEST_F(Reprise, SuccessfulRecomputationInvalidatesDownstreamCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    banc.option(0, "valeur", VALEUR_A_MODIFIEE);
+    banc.option(1, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "manifest.json"));
+    EXPECT_FALSE(fs::exists(dossier / "01_b" / "manifest.json"));
+    EXPECT_EQ(
+        banc.p.getRunState().completedSteps,
+        (std::vector<std::string>{"a"}));
+
+    banc.option(1, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 1 }));
+    EXPECT_EQ(banc.y(), VALEUR_A_MODIFIEE + VALEUR_B);
+}
+
+// NOLINTEND(readability-function-size)
+
+TEST_F(Reprise, OldTileCheckpointHasUnknownIntensityMetadata) {
+    fs::create_directories(dossier);
+    StepNs::DataStoreClass before;
+    StepNs::DataStoreClass after;
+    remplirDonneesDEssai(before);
+
+    const auto types = CheckpointNs::pipelineTypes();
+    types.at("Tiles").first(before, "tiles", dossier);
+
+    const fs::path file = dossier / "tiles.json";
+    Json saved;
+    {
+        std::ifstream stream(file);
+        ASSERT_TRUE(stream.good());
+        stream >> saved;
+    }
+
+    for (auto& tile : saved) {
+        tile.erase("observedMaximum");
+        tile.erase("effectiveBitDepth");
+    }
+
+    {
+        std::ofstream stream(file);
+        ASSERT_TRUE(stream.good());
+        stream << saved.dump();
+    }
+
+    ASSERT_NO_THROW(
+        types.at("Tiles").second(after, "tiles", dossier));
+
+    const auto& tiles = after.get<DataNs::TileList>("tiles");
+    ASSERT_FALSE(tiles.empty());
+    EXPECT_DOUBLE_EQ(tiles.front()->getObservedMaximum(), -1.0);
+    EXPECT_EQ(tiles.front()->getEffectiveBitDepth(), 0);
+}
+
 TEST_F(Reprise, SansCheckpoint) { testerSansCheckpoint(); }
 TEST_F(Reprise, EchecPuisReprise) { testerEchecPuisReprise(dossier); }
 TEST_F(Reprise, Pause) { testerPause(dossier); }
+TEST_F(Reprise, ArretAvantSuppressionCheckpoints) { testerArretAvantSuppressionCheckpoints(dossier); }
 TEST_F(Reprise, Script) { testerScript(dossier); }
 TEST_F(Reprise, TypesDuPipeline) { testerTypesDuPipeline(dossier); }
 

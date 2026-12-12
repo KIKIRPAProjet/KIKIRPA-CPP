@@ -16,9 +16,12 @@ namespace LightGlueNs {
     // Appariement par un modèle LightGlue exporté en ONNX (SuperPoint/DISK à deux entrées, ou RACO/ALIKED en batch),
     // sur des bandes de recouvrement déjà découpées. Le SDK ONNX reste privé à ce module.
     //
-    // Réglages (JSON du constructeur) : model_path, chemin du modèle ONNX (absolu, ou relatif au répertoire de travail,
-    //   à son parent, à la racine du projet ou à build/). std::invalid_argument s'il manque ou si le fichier n'existe pas.
-    // Sortie : correspondances de score ≥ 0.9, translation = médiane de pointsInA − pointsInB ; false si aucune.
+    // Réglages (JSON du constructeur) :
+    //   - model_path : chemin du modèle ONNX (absolu, ou relatif au dossier de l'exécutable, au répertoire de
+    //     travail, à son parent, à la racine du projet ou à build/). std::invalid_argument s'il manque ou n'existe pas.
+    //   - min_confidence (optionnel, défaut 0.9) : seuil de confiance dans [0, 1].
+    // Sortie : correspondances de score ≥ min_confidence, affinées en pleine résolution par corrélation locale ;
+    //   translation = médiane de pointsInA − pointsInB ; false si aucune.
     class LightGlueMatcherClass : public StitchingNs::FeatureMatcherClass {
 
         public:

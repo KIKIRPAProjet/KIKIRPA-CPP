@@ -1,17 +1,22 @@
 // include/backend/algorithms/brightness_equalization/brightness_equalization_types.h
 #pragma once
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
+
+// Les valeurs par défaut correspondent aux réglages documentés de l'algorithme.
+// NOLINTBEGIN(readability-magic-numbers)
 
 // Structures échangées entre les étapes de l'égalisation de luminosité :
 // PreparationClass → AlgorithmClass → OutputClass (voir brightness_equalizer.cpp pour l'enchaînement).
 namespace BrightnessEqualizationNs {
 
     // Méthode de correction appliquée aux tuiles
-    enum class CorrectionMethod {
+    enum class CorrectionMethod : std::uint8_t {
         GlobalGain,     // A : un gain par tuile (Brown & Lowe, 2007)
         GainAndField    // B : A + champ d'éclairage exp(c · r²) commun à toutes les tuiles
     };
@@ -23,15 +28,19 @@ namespace BrightnessEqualizationNs {
         int borderMargin = 40;        // px (pleine résolution) ignorés au bord de chaque tuile
         double lowThreshold = 0.03;   // luminance (fraction de la dynamique) en dessous : pixel trop sombre, exclu
         double highThreshold = 0.97;  // luminance au-dessus : pixel saturé (reflet), exclu
+        int effectiveBitDepth = 16;   // profondeur utile des pixels stockés en 16 bits (12, 14 ou 16)
         int iterationCount = 6;       // itérations des moindres carrés repondérés (IRLS)
         double huberThreshold = 1.5;  // seuil des poids de Huber, en écarts-types robustes (MAD × 1,4826)
         double gaugeWeight = 1e3;     // poids de la contrainte « moyenne des log g = 0 »
+        // 0 : tous les échantillons, pour la comparaison dans les tests.
+        std::size_t maxSamplesPerPair = 10000;
     };
 
     // Ce que l'estimation garde d'une tuile : sa luminance réduite (quelques Mo au lieu de plusieurs centaines)
     struct ReducedTile {
-        cv::Mat luminance;   // luminance dans [0, 1], CV_32F, réduite puis floutée
-        cv::Size fullSize;   // taille de la tuile en pleine résolution
+        cv::Mat luminance;   // CV_32F
+        cv::Size fullSize;
+        cv::Mat validMask;   // CV_8U : 255 = utilisable, 0 = exclu
     };
 
     // Paire de tuiles voisines, avec la translation mesurée par le stitching (corrélation de phase, SIFT…)
@@ -68,6 +77,7 @@ namespace BrightnessEqualizationNs {
         std::vector<double> gainsB;       // méthode B : gain de chaque tuile
         double fieldStrength = 0.0;       // méthode B : champ V(x, y) = exp(c · r²), r² = u² + v², u, v ∈ [−1, 1]
         std::vector<int> isolatedTiles;   // tuiles sans aucune paire exploitable : gain 1, non égalisées
+        std::vector<std::vector<int>> disconnectedComponents;   // composantes de tuiles sans niveau relatif mesurable
         std::vector<int> emptyPairs;      // indices (dans le vecteur de paires) des paires sans échantillon valide
         std::size_t sampleCount = 0;
         QualityReport before, afterA, afterB;
@@ -75,6 +85,8 @@ namespace BrightnessEqualizationNs {
         double getGain(int tileIndex, CorrectionMethod method) const {
             return method == CorrectionMethod::GlobalGain ? gainsA.at(tileIndex) : gainsB.at(tileIndex);
         }
+
+// NOLINTEND(readability-magic-numbers)
         double getFieldStrength(CorrectionMethod method) const {
             return method == CorrectionMethod::GlobalGain ? 0.0 : fieldStrength;
         }

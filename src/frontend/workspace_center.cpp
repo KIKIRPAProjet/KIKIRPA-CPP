@@ -123,6 +123,13 @@ void WorkspaceCenter::createCanvasAndControls()
     provenanceBtn->setObjectName(QStringLiteral("tileProvenanceButton"));
     provenanceBtn->setVisible(false);
 
+    auto *seamLineBtn = FrontendUtils::makeButton(tr("Ligne de couture"), canvasControls);
+    seamLineBtn->setCheckable(true);
+    seamLineBtn->setChecked(true);
+    seamLineBtn->setToolTip(tr("Afficher ou masquer les lignes de couture entre les tuiles"));
+    seamLineBtn->setObjectName(QStringLiteral("seamLineToggleButton"));
+    seamLineBtn->setVisible(false);
+
     canvasControlsLayout->addWidget(minus);
     canvasControlsLayout->addWidget(plus);
     canvasControlsLayout->addWidget(m_zoomLabel);
@@ -131,6 +138,7 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
     canvasControlsLayout->addWidget(provenanceBtn);
+    canvasControlsLayout->addWidget(seamLineBtn);
     canvasControlsLayout->addStretch();
 
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
@@ -186,6 +194,18 @@ void WorkspaceCenter::createCanvasAndControls()
         m_mainWindow->updateStatus(checked
             ? tr("Provenance des tuiles affichée (une couleur par tuile).")
             : tr("Provenance des tuiles masquée."));
+    });
+    connect(seamLineBtn, &QPushButton::toggled, this, [this](bool checked) {
+        m_canvas->setSeamModeLineVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Lignes de couture affichées.")
+            : tr("Lignes de couture masquées."));
+    });
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, [provenanceBtn, seamLineBtn, this]() {
+        const QSignalBlocker provenanceBlocker(provenanceBtn);
+        const QSignalBlocker seamBlocker(seamLineBtn);
+        provenanceBtn->setChecked(m_canvas->isTileProvenanceVisible());
+        seamLineBtn->setChecked(m_canvas->isSeamModeLineVisible());
     });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
         if (m_canvas->hasActiveCropSelection()) {
