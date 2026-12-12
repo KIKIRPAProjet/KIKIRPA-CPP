@@ -343,12 +343,15 @@ void MainWindow::setupProjectGridConnections()
         // Un choix modifié (point ajouté, méthode changée) ne périme pas les résultats : la mosaïque, les coutures et
         // l'export restent disponibles, à recalculer. Pendant un calcul, le TIFF qu'il produit est gardé de même, et
         // sa fin compare ses choix aux choix actuels (runSucceeded). Seul un changement de grille les invalide.
-        resultsNeedRecalculation = true;
+        // Revenir aux choix de l'image affichée ne laisse rien à recalculer (#289).
+        resultsNeedRecalculation = !finalMosaicMatchesChoices();
         // Une reprise après pause doit repartir des choix actuels, pas de la reprise validée.
         continuingFromValidatedCheckpoint = false;
         if (hasFinalMosaic && !pipelineRunner->isRunning())
-            updateStatus(tr("Choix modifié : l'image affichée ne le prend pas encore en compte. "
-                            "Relancez le calcul pour l'appliquer."));
+            updateStatus(resultsNeedRecalculation
+                ? tr("Choix modifié : l'image affichée ne le prend pas encore en compte. "
+                     "Relancez le calcul pour l'appliquer.")
+                : tr("Les choix sont de nouveau ceux de l'image affichée : rien à recalculer."));
         pendingResumeScriptJson.clear();
         savedLoad.resume = false;
         refreshManualCorrectionState();
@@ -475,6 +478,16 @@ void MainWindow::setupPipelineConnections()
                 continuingFromValidatedCheckpoint = false;
                 updateActiveUndoStack();
             });
+    // Un calcul échoué ou arrêté a effacé l'image finale sans la remplacer : il reste à refaire, même si les choix
+    // n'ont pas changé depuis.
+    const auto requireCalculationWithoutMosaic = [this]() {
+        if (hasFinalMosaic)
+            return;
+        resultsNeedRecalculation = true;
+        refreshManualCorrectionState();
+    };
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, requireCalculationWithoutMosaic);
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, requireCalculationWithoutMosaic);
     connect(pipelineRunner, &PipelineRunnerClass::runFailed,
             this, &MainWindow::showPipelineError);
     // Émis aussi à la fin, à l'arrêt et au chargement des résultats enregistrés : le bouton de relance suit l'état.
@@ -1824,9 +1837,10 @@ bool MainWindow::chooseReferenceImage()
         this, tr("Importer une image de référence"), QString(),
         tr("Images (*.tif *.tiff *.png *.jpg *.jpeg *.bmp);;Tous les fichiers (*)"));
     if (!path.isEmpty()) {
-        applyGridChange(tr("Importer une image de référence"), [this, path]() {
-            projectGrid->importReferenceImage(path);
-        });
+        applyGridChange(
+            tr("Importer une image de référence"),
+            [this, path]() { projectGrid->importReferenceImage(path); },
+            false);
     }
     return !projectGrid->state().referenceImagePath.isEmpty();
 }
@@ -2675,12 +2689,38 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     updateStatus(statusMessage);
 }
 
-void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation)
+bool MainWindow::hasResultsToInvalidate() const
+{
+    // Résultats d'un projet rouvert encore en lecture : une grille modifiée avant la fin les ferait ignorer.
+    const bool savedResultsLoading = savedLoad.expectedSteps > 0 && !pipelineResultsStale;
+    return hasResultTiles || !m_pairs.isEmpty() || hasSeamResults || hasFinalMosaic ||
+           !pendingResumeScriptJson.isEmpty() || savedLoad.resume || savedResultsLoading;
+}
+
+bool MainWindow::finalMosaicMatchesChoices() const
+{
+    return hasFinalMosaic && resultsConfiguration.script.is_object() &&
+           resultsConfiguration.choices == projectGrid->state().pipelineChoices;
+}
+
+void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation,
+                                 bool invalidatesResults)
 {
     if (m_restoringUndoState) {
         if (operation)
             operation();
         return;
+    }
+    if (invalidatesResults && hasResultsToInvalidate()) {
+        const bool confirmed = m_invalidationConfirmer
+            ? m_invalidationConfirmer(description)
+            : DialogHelpers::confirmPipelineInvalidation(this, description);
+        if (!confirmed) {
+            // Rétablit visuellement les contrôles (champs, cases à cocher) à leur valeur précédente.
+            refreshGridControls();
+            updateStatus(tr("Modification annulée : les résultats du pipeline sont conservés."));
+            return;
+        }
     }
     const ProjectGrid::State beforeGrid = projectGrid->state();
     const PipelineViewSnapshot beforeResults = capturePipelineViewSnapshot();

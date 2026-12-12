@@ -17,9 +17,12 @@
 #include <filesystem>
 #include <system_error>
 #include <vector>
+#include <QEvent>
 #include <QFileDialog>
+#include <QGuiApplication>
 #include <QLocale>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -63,6 +66,18 @@ class NoWheelSpinBoxBase final : public BaseSpinBox
         void wheelEvent(QWheelEvent *event) override
         {
             event->ignore();
+        }
+
+        // Un clic sur une flèche peut ouvrir la confirmation de MainWindow::applyGridChange : le relâchement de la
+        // souris part alors dans la boîte, et le champ continuerait à défiler une fois celle-ci fermée.
+        void mousePressEvent(QMouseEvent *event) override
+        {
+            BaseSpinBox::mousePressEvent(event);
+            if (QGuiApplication::mouseButtons().testFlag(Qt::LeftButton))
+                return;
+            QMouseEvent release(QEvent::MouseButtonRelease, event->position(), event->globalPosition(),
+                                event->button(), Qt::NoButton, event->modifiers());
+            BaseSpinBox::mouseReleaseEvent(&release);
         }
 };
 

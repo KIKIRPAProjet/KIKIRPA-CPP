@@ -681,7 +681,8 @@ TEST_F(PipelineWorkerTestClass, OpenButtonRestoresCompletedProjectViewsAndHidesR
     originalPair.pairIndex = 0;
     emit alignment->manualPairEditReverted(0, originalPair, {});
     EXPECT_TRUE(grid->state().pipelineChoices.manualCorrections.empty());
-    EXPECT_FALSE(recalculate->parentWidget()->isHidden());
+    // La correction retirée, les choix sont de nouveau ceux de l'image affichée : rien à recalculer (#289).
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
 
     auto *runner = window.findChild<PipelineRunnerClass *>();
     ASSERT_NE(runner, nullptr);
@@ -762,6 +763,13 @@ TEST_F(PipelineWorkerTestClass, CorrectionAddedDuringRunKeepsFinalImageAndStaysT
     EXPECT_TRUE(recalculate->isEnabledTo(alignment));
     EXPECT_FALSE(recalculate->parentWidget()->isHidden());
     EXPECT_EQ(recalculate->text(), QStringLiteral("Appliquer et recalculer"));
+
+    // La retirer après le calcul ramène aux choix de l'image affichée : rien à recalculer (#289).
+    FrontendNs::PipelineChoices choices = grid->state().pipelineChoices;
+    choices.manualCorrections.clear();
+    grid->setPipelineChoices(choices);
+    EXPECT_TRUE(recalculate->parentWidget()->isHidden());
+    EXPECT_FALSE(canvas->mosaicPreview().isNull());
 }
 
 // Une correction ajoutée puis retirée pendant le calcul ramène les choix à ceux de son script : rien à recalculer.

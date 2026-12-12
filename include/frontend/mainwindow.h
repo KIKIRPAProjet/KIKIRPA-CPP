@@ -131,7 +131,15 @@ private:
     void restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                 const PipelineViewSnapshot &results,
                                 const QString &statusMessage);
-    void applyGridChange(const QString &description, const std::function<void()> &operation);
+    // Vrai si une modification de la grille effacerait des résultats ou une reprise en attente.
+    bool hasResultsToInvalidate() const;
+    // Vrai si l'image finale affichée a été calculée avec les choix actuels du pipeline.
+    bool finalMosaicMatchesChoices() const;
+    // Applique une modification du projet et l'ajoute à l'historique undo/redo. invalidatesResults : la modification
+    // efface les résultats (grille, tuiles), une confirmation est donc demandée s'il y en a. Faux pour un choix du
+    // pipeline ou l'image de référence, qui les gardent.
+    void applyGridChange(const QString &description, const std::function<void()> &operation,
+                         bool invalidatesResults = true);
     void renameProject(const QString &newName);
     void applyLayerVisibilityChange(const QString &description, bool seamVisible,
                                     bool alignmentErrorVisible);
@@ -150,6 +158,8 @@ private:
     void setupUndoConnections();
 
     bool m_restoringUndoState = false;
+    // Permet aux tests unitaires de simuler la réponse sans ouvrir de boîte modale.
+    std::function<bool(const QString &)> m_invalidationConfirmer;
     bool projectModified = false;
     // « Ne pas enregistrer » répondu en revenant à l'accueil : la question suivante n'est pas reposée (#301).
     bool unsavedChangesDiscarded = false;
