@@ -67,6 +67,8 @@ constexpr float ESTIMATION_RECOUVREMENT = 0.1875F;
 constexpr double ESTIMATION_RAPPORT_PIC = std::numeric_limits<double>::infinity();   // test du second pic non fait : écrit null
 constexpr int ESTIMATION_LARGEUR_COMMUNE = 80;
 constexpr int ESTIMATION_ORIGINE_EN_A = 320;
+constexpr double OBSERVED_MAXIMUM_12_BITS = 4095.0;
+constexpr int EFFECTIVE_DEPTH_12_BITS = 12;
 
 // Vérification non bloquante : en cas d'échec, GoogleTest affiche le message
 void verifier(bool ok, const std::string& message) {
@@ -366,6 +368,7 @@ DataNs::PairOverlapEstimate estimationDEssai() {
 void remplirDonneesDEssai(StepNs::DataStoreClass& avant) {
     auto t0 = std::make_shared<DataNs::TileClass>(0, "a.tif", "", LARGEUR_TUILE, HAUTEUR_TUILE, CV_16UC3);
     auto t1 = std::make_shared<DataNs::TileClass>(1, "b.tif", "", LARGEUR_TUILE, HAUTEUR_TUILE, CV_16UC3);
+    t0->setIntensityMetadata(OBSERVED_MAXIMUM_12_BITS, EFFECTIVE_DEPTH_12_BITS);
     t0->setNeighbours(nullptr, t1.get(), nullptr, nullptr);
     t1->setNeighbours(t0.get(), nullptr, nullptr, nullptr);
     t0->setGridPosition(0, 0);
@@ -389,6 +392,18 @@ void verifierTuilesEtAppariements(const StepNs::DataStoreClass& apres) {
     verifier(tuiles[0]->getGridRow() == 0 && tuiles[0]->getGridColumn() == 0 && tuiles[1]->getGridRow() == 0 &&
                  tuiles[1]->getGridColumn() == 1,
              "Tiles : case de chaque tuile dans la grille");
+    EXPECT_DOUBLE_EQ(
+        tuiles[0]->getObservedMaximum(), OBSERVED_MAXIMUM_12_BITS);
+    EXPECT_EQ(
+        tuiles[0]->getEffectiveBitDepth(), EFFECTIVE_DEPTH_12_BITS);
+    EXPECT_EQ(
+        tuiles[0]->getEstimatedBitDepth(), EFFECTIVE_DEPTH_12_BITS);
+    EXPECT_DOUBLE_EQ(
+        DataNs::effectiveMaximumOf(*tuiles[0]), OBSERVED_MAXIMUM_12_BITS);
+
+    // L'autre tuile conserve le cas « métadonnées inconnues ».
+    EXPECT_DOUBLE_EQ(tuiles[1]->getObservedMaximum(), -1.0);
+    EXPECT_EQ(tuiles[1]->getEffectiveBitDepth(), 0);
     const DataNs::PairMatches attendu = appariementDEssai();
     const auto& m = apres.get<std::vector<DataNs::PairMatches>>("matches");
     verifier(m.size() == 1 && m[0].direction == DataNs::Direction::Bottom && m[0].featureMatches.translationX == attendu.featureMatches.translationX &&
@@ -493,6 +508,100 @@ protected:
     }
     void TearDown() override { fs::remove_all(dossier); }
 };
+
+// NOLINTBEGIN(readability-function-size) -- Scénarios complets de conservation et d'invalidation des checkpoints.
+
+TEST_F(Reprise, FailedFirstRecomputedStepPreservesPreviousCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    const auto previousCompleted = banc.p.getRunState().completedSteps;
+    const auto readJson = [](const fs::path& path) {
+        std::ifstream input(path);
+        Json value;
+        input >> value;
+        return value;
+        };
+
+    const fs::path firstManifest = dossier / "00_a" / "manifest.json";
+    const fs::path secondManifest = dossier / "01_b" / "manifest.json";
+    const Json firstBefore = readJson(firstManifest);
+    const Json secondBefore = readJson(secondManifest);
+
+    banc.option(0, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    ASSERT_TRUE(fs::exists(firstManifest));
+    ASSERT_TRUE(fs::exists(secondManifest));
+    EXPECT_EQ(readJson(firstManifest), firstBefore);
+    EXPECT_EQ(readJson(secondManifest), secondBefore);
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "x.txt"));
+    EXPECT_TRUE(fs::exists(dossier / "01_b" / "y.txt"));
+    EXPECT_EQ(banc.p.getRunState().completedSteps, previousCompleted);
+
+    // Revenir aux anciens paramètres permet de reprendre les anciens résultats.
+    banc.option(0, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 0 }));
+    EXPECT_EQ(banc.y(), VALEUR_A + VALEUR_B);
+}
+
+TEST_F(Reprise, SuccessfulRecomputationInvalidatesDownstreamCheckpoints) {
+    Banc banc(dossier);
+    ASSERT_TRUE(banc.lancer());
+
+    banc.option(0, "valeur", VALEUR_A_MODIFIEE);
+    banc.option(1, "echoue", true);
+    ASSERT_FALSE(banc.lancer());
+
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "manifest.json"));
+    EXPECT_FALSE(fs::exists(dossier / "01_b" / "manifest.json"));
+    EXPECT_EQ(
+        banc.p.getRunState().completedSteps,
+        (std::vector<std::string>{"a"}));
+
+    banc.option(1, "echoue", false);
+    EXPECT_TRUE(banc.lancerEtCompter({ 0, 1 }));
+    EXPECT_EQ(banc.y(), VALEUR_A_MODIFIEE + VALEUR_B);
+}
+
+// NOLINTEND(readability-function-size)
+
+TEST_F(Reprise, OldTileCheckpointHasUnknownIntensityMetadata) {
+    fs::create_directories(dossier);
+    StepNs::DataStoreClass before;
+    StepNs::DataStoreClass after;
+    remplirDonneesDEssai(before);
+
+    const auto types = CheckpointNs::pipelineTypes();
+    types.at("Tiles").first(before, "tiles", dossier);
+
+    const fs::path file = dossier / "tiles.json";
+    Json saved;
+    {
+        std::ifstream stream(file);
+        ASSERT_TRUE(stream.good());
+        stream >> saved;
+    }
+
+    for (auto& tile : saved) {
+        tile.erase("observedMaximum");
+        tile.erase("effectiveBitDepth");
+    }
+
+    {
+        std::ofstream stream(file);
+        ASSERT_TRUE(stream.good());
+        stream << saved.dump();
+    }
+
+    ASSERT_NO_THROW(
+        types.at("Tiles").second(after, "tiles", dossier));
+
+    const auto& tiles = after.get<DataNs::TileList>("tiles");
+    ASSERT_FALSE(tiles.empty());
+    EXPECT_DOUBLE_EQ(tiles.front()->getObservedMaximum(), -1.0);
+    EXPECT_EQ(tiles.front()->getEffectiveBitDepth(), 0);
+}
 
 TEST_F(Reprise, SansCheckpoint) { testerSansCheckpoint(); }
 TEST_F(Reprise, EchecPuisReprise) { testerEchecPuisReprise(dossier); }

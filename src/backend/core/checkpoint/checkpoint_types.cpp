@@ -98,7 +98,8 @@ namespace CheckpointNs {
                                     {"row", tile->getGridRow()}, {"column", tile->getGridColumn()}, {"tiff", tile->getTiff().u8string()},
                                     {"width", fullResolutionLevel.width}, {"height", fullResolutionLevel.height}, {"type", tile->getType()},
                                     {"left", neighbourId(tile->getLeft())}, {"right", neighbourId(tile->getRight())},
-                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())}});
+                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())},{"observedMaximum", tile->getObservedMaximum()},
+                                    {"effectiveBitDepth", tile->getEffectiveBitDepth()}});
             }
             writeJson(directory, key, tilesJson);
         }
@@ -117,6 +118,9 @@ namespace CheckpointNs {
                                                                     tiffPath, tileJson.at("width").get<int>(), tileJson.at("height").get<int>(),
                                                                     tileJson.at("type").get<int>()));
                 tiles.back()->setGridPosition(tileJson.at("row").get<int>(), tileJson.at("column").get<int>());
+                tiles.back()->setIntensityMetadata(
+                    tileJson.value("observedMaximum", -1.0),
+                    tileJson.value("effectiveBitDepth", 0));
                 tileById[tiles.back()->getId()] = tiles.back().get();
             }
             // Deuxième passe : identifiant JSON -> pointeur vers la tuile (-1 ou inconnu -> pas de voisine).

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -58,7 +59,10 @@ namespace PipelineNs {
             // de redémarrer plus tôt. Lève std::invalid_argument si startFromStep est inconnu ou situé après le premier
             // step à refaire. Les messages vont à `log` ; sans `log`, seuls les échecs vont sur std::cerr.
             // Si `progressCallback` est fourni, il reçoit l'avancement interne des steps qui en émettent.
-            bool run(const Logger& log = {}, const StepProgressCallback& progressCallback = {});
+            // `restorableStepCount` : nombre de steps de tête dont les sorties sont lisibles (restoreCompletedCheckpoints) ;
+            // les suivants sont refaits. L'historique complet reste dans runState tant que le premier step refait n'a pas réussi.
+            bool run(const Logger& log = {}, const StepProgressCallback& progressCallback = {},
+                     std::size_t restorableStepCount = std::numeric_limits<std::size_t>::max());
             // Recharge le préfixe terminé et lisible sans exécuter de step ni modifier les fichiers du run.
             // Une sortie illisible arrête la lecture ; les résultats des steps précédents restent consultables.
             std::size_t restoreCompletedCheckpoints(const Logger& log = {});
@@ -69,6 +73,9 @@ namespace PipelineNs {
             // État et consignes du run (voir RunState).
             void setRunState(const RunState& newRunState) { runState = newRunState; }
             const RunState& getRunState() const { return runState; }
+            // Index du step en échec lors du dernier run() ; NO_FAILED_STEP si aucun step n'a échoué.
+            static constexpr std::size_t NO_FAILED_STEP = static_cast<std::size_t>(-1);
+            std::size_t getFailedStepIndex() const { return failedStepIndex; }
             // Fichier où le script complet (exportScript) est réécrit après chaque step ; vide : pas d'écriture.
             void setScriptPath(std::filesystem::path newScriptPath) { scriptPath = std::move(newScriptPath); }
 
@@ -85,6 +92,7 @@ namespace PipelineNs {
             StepNs::DataStoreClass dataStore;
             RunState runState;
             std::filesystem::path scriptPath;
+            std::size_t failedStepIndex = NO_FAILED_STEP;
             // shared_ptr : un std::atomic n'est pas déplaçable, alors que PipelineClass doit l'être (buildPipeline la renvoie).
             std::shared_ptr<std::atomic<bool>> pauseRequested = std::make_shared<std::atomic<bool>>(false);
 
