@@ -3,6 +3,7 @@
 
 #include "algorithms/stitching/robust_normalization.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 
 #include <nlohmann/json.hpp>   // IWYU pragma: keep (méthode .value() sur nlohmann::json)
 #include <nlohmann/json_fwd.hpp>
@@ -98,7 +99,7 @@ namespace SiftNs {
         // Normalisation robuste par percentiles [0,5 % ; 99,5 %] hors fond noir, puis CLAHE sur l'image 8 bits.
         PreparedStrip prepareStrip(const cv::Mat& image, double claheClipLimit) {
             PreparedStrip strip;
-            strip.artworkMask = StitchingNs::computeArtworkMask(image);
+            strip.artworkMask = DataNs::computeArtworkMask(image);
             const cv::Mat grey = convertToGrey(image);
             const cv::Mat normalized8Bit = StitchingNs::robustTo8Bit(grey, strip.artworkMask);
             if (claheClipLimit > 0.0) {

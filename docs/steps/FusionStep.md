@@ -14,7 +14,7 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 | Entrée facultative | `intensityCorrection` | `IntensityCorrection` | `DataNs::IntensityCorrection` | `intensity-correction`, si placé avant |
 | Sortie | `mosaic` | `Mosaic` | `DataNs::Mosaic` | `export` |
 
-- **Lit** dans `tiles` le TIFF pyramidal de chaque tuile (`getTiff()`), niveau 0 seulement, **région par région** : pour chaque bloc, uniquement l'intersection tuile / bloc, et seulement si le territoire de la tuile touche cette intersection. Le nom du fichier source (`getSource()`) sert à retrouver la position ; l'image source n'est pas relue.
+- **Lit** dans `tiles` la pleine résolution, dans la source ou dans le cache selon la disposition de la pyramide, **région par région**. Chaque bloc ne parcourt que les tuiles candidates et ne lit que les régions dont il retient des pixels. Le nom du fichier source ne sert jamais à retrouver une position.
 - **Lit** dans `positions` la position de chaque tuile, retrouvée par l'identifiant de la tuile (`tileId` = `TileClass::getId()`), comme `graphcut`. Le nom du fichier n'est pas lu. La rotation est ignorée, comme dans `graphcut`.
 - **Lit** dans `territories` les polygones et les trous de chaque tuile (`tileIndex` = place dans `tiles`).
 - **Lit**, si la clé existe, `intensityCorrection` : `tileGains`, `fieldStrength`, `isolatedTileIndices`. Elle n'est pas déclarée dans `inputs`, parce que le moteur n'a pas d'entrée facultative : la déclarer imposerait `intensity-correction` dans tout pipeline.
@@ -26,7 +26,14 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 | `mosaic_provenance.tif` | `CV_16UC1` | `TileClass::getId()` de la tuile d'où vient le pixel ; 0 là où le masque vaut 0 |
 | `mosaic_mask.tif` | `CV_8UC1` | 255 = pixel fourni par une tuile, 0 = aucun territoire |
 
-`getResult()` : `image` (chemin), `canvasSize`, `blockCount`, ou `error`.
+`getResult()` : `image` (chemin), `canvasSize`, `blockCount`, `warnings` et `rendering`, ou `error`.
+
+`warnings` est une liste d'objets `{ "file", "reason" }`, le format d'`import` que l'interface affiche : tuiles dont le profil ICC diffère (voir [Masques, couleurs et écrêtage](#masques-couleurs-et-écrêtage)) et hautes lumières écrêtées par la correction d'intensité.
+
+`rendering` publie `openCount` (ouvertures des lecteurs de régions), `tileDecodeCount`, `stripDecodeCount`,
+`cacheHitCount`, `tileVisitCount`, `peakOpenReaders`, `peakCacheBytes` (pixels décodés conservés),
+`validPixelCount`, `intensityClippedPixelCount` et `intensityClippedPixelRate` (fraction sur les pixels valides).
+Ces ouvertures ne comptent pas les sondes initiales, lectures de métadonnées et lectures réduites des masques.
 
 ## Paramètre
 
@@ -40,10 +47,11 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 
 1. **Placement** : les coins des tuiles sont calculés par `DataNs::computeMosaicCorners` ([mosaic_corners.h](../../include/backend/core/data/mosaic_corners.h)), **la même fonction que `graphcut`** : le minimum des positions est soustrait sans être arrondi, puis chaque coin est arrondi au pixel (`cvRound`). Les territoires sont dans ce repère. La tuile la plus à gauche est en x = 0, la plus haute en y = 0, et la mosaïque mesure `max(coin + taille)` des tuiles : aucune ligne ni colonne vide sur les bords haut et gauche.
 2. **Grille** : des blocs de `DataNs::BLOCK_SIZE` (512) depuis (0, 0), ligne par ligne ; ceux des bords droit et bas sont plus petits.
-3. **Un bloc** (`renderBlock`, fonction pure) : pour chaque tuile qui chevauche le bloc,
+3. **Un bloc** : `FusionRendererClass` calcule une fois l'index des tuiles par bloc et réutilise ses lecteurs entre les blocs. Pour chaque tuile candidate,
    - le territoire est dessiné sur l'intersection, polygone par polygone (`cv::drawContours`, avec la règle de `GraphCutSeamFinderClass::verifyTiling` : un trou est vidé mais son contour appartient au territoire) ;
-   - s'il touche l'intersection, la région est lue par `IONs::TilePixelReaderClass` — dans l'image de l'œuvre si elle sait servir une région de sa pleine résolution, sinon dans le TIFF du cache ([TilePixelReader.md](../core/TilePixelReader.md)) —, divisée par `tileGains[i] · exp(fieldStrength · r²)` avec `OutputClass::correctRegion` (r² calculé dans le repère de la tuile entière ; tuile isolée : non corrigée), puis copiée sous le masque. Depuis le 24/11/2026 il n'y a plus d'échange de canaux ici : le TIFF pyramidal contient déjà du RGB (un niveau de gris est étalé sur trois canaux, un canal alpha est laissé de côté) ;
-   - provenance et masque sont remplis au même endroit.
+   - s'il touche l'intersection, la région est lue par `IONs::CachedTiffReaderClass`. Le choix source/cache suit la disposition déterminée par [TilePixelReader.md](../core/TilePixelReader.md). Elle est divisée par `tileGains[i] · exp(fieldStrength · r²)` (r² dans le repère de la tuile entière ; tuile isolée : non corrigée) et copiée sous le masque, sans conversion de couleur. Les pixels sont déjà en RGB ; le gris est étalé sur trois canaux et l'alpha est laissé de côté ;
+   - le territoire est combiné avec le masque d'œuvre local réduit, conservé par `graphcut` dans les territoires et leurs checkpoints. Un ancien checkpoint sans masque reste lisible : la fusion recalcule ce masque depuis un niveau réduit ;
+   - provenance et masque sont remplis au même endroit. Si le propriétaire du territoire est hors œuvre, une voisine contenant des données fournit le pixel. Aucun mélange n'est effectué, et un trou sans territoire reste vide.
 4. **Écriture** : le bloc est écrit aussitôt dans les trois fichiers, puis oublié. Les fichiers sont sous un nom temporaire jusqu'à la fin ; en cas d'échec, les temporaires sont supprimés.
 
 **Tuiles acceptées** : 8 ou 16 bits par canal, 1, 3 ou 4 canaux (le niveau de gris est recopié sur les trois canaux, l'alpha est abandonné). Les tuiles 8 bits sont multipliées par 257 (255 → 65535) : la mosaïque est toujours en 16 bits.
@@ -80,11 +88,41 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 
 ## Mémoire
 
-Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue d'une tuile et sa copie corrigée (au plus un bloc chacune), le masque de territoire, et un bloc de tampon par writer. La mémoire ne dépend ni de la taille de la mosaïque ni de celle des tuiles. Le TIFF d'une tuile est rouvert à chaque lecture (`readRegion` ouvre et ferme le fichier).
+Le LRU conserve au maximum quatre lecteurs ouverts, avec 64 Mio de pixels décodés par lecteur : au plus 256 Mio de cache. S'ajoutent les blocs de travail, les tampons des writers et les métadonnées (index spatial et masques réduits). Les handles sont réservés au fil de rendu séquentiel.
+
+Une exception à ces 64 Mio : pour une source aux bandes décodées (voir ci-dessous) et très larges, le lecteur garde toutes les bandes que touche une rangée de blocs de 512 lignes (`reserveForRows`), sinon chaque bloc les redécoderait. Exemple : trois bandes de 256 lignes, soit 70 Mio, pour une tuile RGB 16 bits de 16 000 px de large.
+
+Les TIFF tuilés sont lus dans le cache pleine résolution lorsqu'il est présent. Si l'import n'y a conservé que les niveaux réduits, le lecteur garde la source pleine résolution : les bandes non compressées sont lues directement par décalage sur le handle ouvert, sans cache. Les bandes compressées, et les bandes non compressées dont l'ordre des bits (LSB2MSB) ou des octets diffère de celui de la machine, sont décodées par libtiff puis réutilisées dans le LRU. Aucun niveau réduit n'est utilisé pour les pixels finaux. Un bloc décodé dépassant la limite du lecteur est refusé avec un message demandant un cache tuilé pleine résolution, plutôt que d'allouer sans borne.
+
+Le nombre de niveaux et les dimensions sont vérifiés sur le handle qui fournit les pixels, y compris après éviction puis réouverture. Une publication concurrente d'un cache réduit ne peut donc pas passer pour la pleine résolution. L'ordre des bits LSB2MSB est décodé par libtiff, sans copie brute.
+
+## Masques, couleurs et écrêtage
+
+Le masque hors œuvre vient de `DataNs::computeArtworkMask` ([artwork_mask.h](../../include/backend/core/data/artwork_mask.h)), la même règle que l'appariement : seuls les pixels noirs (couleur à 0, alpha ignoré) **reliés au bord** de la tuile sont exclus. Un noir intérieur reste une donnée. La connexité est calculée sur la tuile réduite entière, puis le masque est projeté par voisin le plus proche dans les blocs.
+
+Un pixel réduit à cheval sur le contour de l'œuvre est une moyenne non nulle : seul, le masque réduit garderait un liseré de fond noir de quelques pixels. À un pixel réduit du fond ou du bord de la tuile, c'est donc la pleine résolution qui tranche : un pixel noir y est hors œuvre. Limites : une peinture noire qui atteint le bord est prise pour le fond, et un pixel noir isolé tout contre le contour est traité comme du fond (la voisine le fournit, sinon il reste noir avec un masque à 0). À l'inverse, un pixel presque noir dont la moyenne réduite vaut 0 (au plus une dizaine de niveaux) reste du fond : le reprendre remplacerait l'œuvre de la voisine par le bruit du fond.
+
+**Profils ICC.** Les pixels ne sont **jamais convertis** : les tuiles d'une œuvre viennent normalement du même appareil, avec les mêmes réglages. `fusion` compare les profils de toutes les tuiles et étiquette la mosaïque avec le profil RGB le plus fréquent (à égalité, celui de la première tuile).
+
+| Tuiles | Mosaïque | Avertissement |
+|---|---|---|
+| toutes le même profil RGB | ce profil | non |
+| aucune n'a de profil | sans profil | non |
+| certaines ont un autre profil, ou aucun | le profil le plus fréquent | un par tuile concernée : ses couleurs peuvent être fausses |
+| des profils, mais aucun RGB (gris) | sans profil : la mosaïque est en RGB | un seul |
+
+En cas d'avertissement, réexporter les tuiles concernées avec le profil des autres, puis relancer. Ce profil, et la résolution physique de la première tuile, sont transmis au TIFF et conservés lors d'un export TIFF recadré.
+
+Pour une source transposée à l'import (orientations TIFF 5 à 8), les axes de résolution physique sont échangés avant écriture du raster TOPLEFT.
+
+La correction conserve sa formule et ses couleurs par défaut : elle **divise** par le gain. Un gain inférieur à 1 ou un champ éclaircissant peut donc écrêter. Le masque d'écrêtage est calculé avant bornage, sans compter l'alpha, puis compté uniquement sur les pixels effectivement retenus dans la mosaïque. Le rapport le signale sans normalisation automatique.
+
+L'empreinte inclut une version de fusion : les anciennes mosaïques sont recalculées une fois pour appliquer ces règles.
 
 ## Limites
 
 - Pas de fondu le long de la couture : chaque pixel vient d'une seule tuile.
+- Le rééchantillonnage sous-pixel reste à coordonner avec [#321](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/321) : les territoires et la fusion utilisent actuellement le même placement entier. Le fondu reste suivi dans [#302](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/302).
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
 - Deux pipelines lancés en même temps **sur le même dossier d'images** avec le dossier par défaut écriraient au même endroit.
@@ -105,3 +143,6 @@ Par bloc : le bloc lui-même (512² × 9 octets, environ 2,4 Mo), la région lue
 - le dossier ne dépend que de `cacheDirectory` : l'empreinte est connue avant `execute()`, y compris dans un nouveau processus.
 
 `tests/brightness_equalization/test_region_correction.cpp` vérifie que corriger une tuile région par région redonne `correctTile`.
+
+`tests/steps/test_fusion_regressions.cpp` couvre le cache de bandes/tuiles, l'éviction des lecteurs, les chemins Unicode, le remplacement hors œuvre sans liseré noir, les noirs intérieurs, le fond noir opaque, les profils ICC différents ou absents, l'écrêtage et le format des avertissements, les checkpoints et la résolution TIFF.
+`test_fusion_benchmark` compare des sources 16 bits en bandes, grises et RGB, avec recouvrement, sur trois répétitions après chauffe. L'empreinte de tous les pixels est comparée entre répétitions et à celle de l'ancienne fusion. Les compteurs de `rendering` sont vérifiés : une ouverture par tuile, un décodage par bande.

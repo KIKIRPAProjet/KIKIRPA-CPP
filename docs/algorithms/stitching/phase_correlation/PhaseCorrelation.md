@@ -172,7 +172,9 @@ match(imageA, imageB, context)
 
 Il faut savoir quels pixels noirs sont « hors de l'œuvre » (sans valeur) et lesquels sont du vrai noir dans la peinture (ombre bouchée à 0). La règle : **un pixel à 0 n'est vide que s'il est relié au bord de la tuile par d'autres pixels à 0**.
 
-1. `cv::inRange` marque les pixels dont tous les canaux valent 0.
+La règle est écrite une seule fois, dans `DataNs::computeArtworkMask` ([artwork_mask.h](../../../../include/backend/core/data/artwork_mask.h)), partagée avec SIFT, LightGlue, `graphcut` et `fusion` ; `computeOutsideMask` en est l'inverse.
+
+1. `cv::inRange` marque les pixels dont tous les canaux de couleur valent 0 (l'alpha est ignoré).
 2. Depuis chaque pixel à 0 du bord de la tuile, on lance un remplissage par diffusion (`cv::floodFill`, connexité 4). Tous les pixels noirs reliés au bord sont marqués.
 3. Seuls ces pixels deviennent NaN dans `convertToGrey`. Une tache noire isolée au milieu de la peinture reste une donnée normale.
 
