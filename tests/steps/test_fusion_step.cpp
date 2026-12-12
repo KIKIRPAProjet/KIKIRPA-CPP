@@ -393,7 +393,7 @@ TEST(FusionStepTest, MosaicIsPublishedByExport) {
     StepNs::DataStoreClass dataStore;
     fillTwoTileStore(dataStore, temporaryDirectory.path / "tiles", smallScene());
     StepsNs::FusionStepClass fusion = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
-    StepsNs::ExportStepClass exportStep(StepsNs::ExportInput{(temporaryDirectory.path / "output").u8string()});
+    StepsNs::ExportStepClass exportStep(StepsNs::ExportInput{(temporaryDirectory.path / "output").string()});
     exportStep.setDataStore(dataStore);
 
     ASSERT_TRUE(fusion.execute()) << fusion.getResult().dump();
