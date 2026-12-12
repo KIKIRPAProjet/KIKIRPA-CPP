@@ -93,6 +93,8 @@ namespace StepsNs {
             pair.featureMatches.translationY = computeMedian(offsetsY);
             // Points vérifiés par l'utilisateur : confiance maximale.
             pair.featureMatches.confidenceScores.assign(correction.pointsInA.size(), 1.F);
+            pair.featureMatches.downscaleFactor = 1.f;
+            pair.confidence = 1.f;
             pair.featureMatches.pointsInA = std::move(correction.pointsInA);
             pair.featureMatches.pointsInB = std::move(correction.pointsInB);
         }

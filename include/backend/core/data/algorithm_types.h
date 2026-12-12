@@ -63,6 +63,7 @@ namespace DataNs {
         std::vector<float> confidenceScores;   // un score entre 0 et 1 par paire de points
         float translationX = 0.f;              // translation estimée de B dans le repère de A, en pixels
         float translationY = 0.f;              // (pointsInA - pointsInB)
+        float downscaleFactor = 1.f;           // facteur de réduction appliqué avant appariement (>= 1)
     };
 
     // Appariement d'une paire de tuiles voisines (type "PairMatches", clé "matches"),
@@ -72,12 +73,14 @@ namespace DataNs {
         int tileIdB = 0;
         Direction direction = Direction::Right;   // position de B par rapport à A
         Matches featureMatches;
+        float confidence = 1.f;                // confiance globale de la paire dans [0, 1]
     };
 
     // Sortie d'un RejectionNs::OutlierRejectorClass.
     struct Alignment {
         cv::Mat transformBToA;           // transformation de B vers A (3x3, CV_64F)
         std::vector<std::uint8_t> inlierMask;   // 1 = inlier ; même taille que les points de Matches
+        double confidence = 1.0;               // confiance estimée par le rejector dans [0, 1]
     };
 
     // Position finale d'une tuile, calculée par le placement global (PositioningNs::computeTilePositions).

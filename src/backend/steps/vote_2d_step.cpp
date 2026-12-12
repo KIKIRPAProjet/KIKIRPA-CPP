@@ -24,6 +24,7 @@ namespace StepsNs {
     namespace {
 
         constexpr int MINIMUM_POINT_COUNT = 2;
+
         //filtre les paires de correspondances par Vote2D
         void filterPairs(const std::vector<DataNs::PairMatches>& pairs,
                          RejectionNs::VoteRejectorClass& rejector,
@@ -36,13 +37,14 @@ namespace StepsNs {
                 const bool hasValidScores = scores.empty() || scores.size() == filteredPair.featureMatches.pointsInA.size();
 
                 //Si les correspondances sont suffisantes et que le filtrage est réussi, on garde la paire, sinon on l'ajoute aux échecs.
-                if (hasValidScores && rejector.filterPairMatches(filteredPair, alignment)) { 
-                    keptPairs.push_back(std::move(filteredPair));
-                } else {
-                    failures.push_back({{"idA", pair.tileIdA},
-                                        {"idB", pair.tileIdB},
-                                        {"reason", "insufficient valid correspondences or inliers"}});
+                if (!hasValidScores || !rejector.filterPairMatches(filteredPair, alignment)) {
+                    const std::string reason = hasValidScores && !rejector.getFailureReason().empty()
+                                                   ? rejector.getFailureReason()
+                                                   : "insufficient valid correspondences or inliers";
+                    failures.push_back({{"idA", pair.tileIdA}, {"idB", pair.tileIdB}, {"reason", reason}});
+                    continue;
                 }
+                keptPairs.push_back(std::move(filteredPair));
             }
         }
 
@@ -55,7 +57,8 @@ namespace StepsNs {
         stepConfig.parameters = {{"float", "seuil", input.seuil},
                                  {"float", "case", input.cellSize},
                                  {"int", "minMatches", input.minMatches},
-                                 {"int", "minInliers", input.minInliers}};
+                                 {"int", "minInliers", input.minInliers},
+                                 {"float", "maxSecondPeakRatio", input.maxSecondPeakRatio}};
         stepConfig.inputs = {{"PairMatches", "matches"}};
         stepConfig.outputs = {{output.type, output.key}};
         configJson = stepConfig;
@@ -73,10 +76,13 @@ namespace StepsNs {
         input.cellSize = getParameter("case").get<float>();
         input.minMatches = readCount("minMatches");
         input.minInliers = readCount("minInliers");
+        input.maxSecondPeakRatio = getParameter("maxSecondPeakRatio").get<float>();
         if (!std::isfinite(input.seuil) || input.seuil <= 0.f)
             throw std::invalid_argument("vote-2d: seuil must be finite and positive");
         if (!std::isfinite(input.cellSize) || input.cellSize <= 0.f)
             throw std::invalid_argument("vote-2d: case must be finite and positive");
+        if (!std::isfinite(input.maxSecondPeakRatio) || input.maxSecondPeakRatio <= 0.f || input.maxSecondPeakRatio > 1.f)
+            throw std::invalid_argument("vote-2d: maxSecondPeakRatio must be in ]0, 1]");
         return input;
     }
 
@@ -90,14 +96,15 @@ namespace StepsNs {
             RejectionNs::VoteRejectorClass rejector(Json{{"seuil", input.seuil},
                                                          {"case", input.cellSize},
                                                          {"minMatches", input.minMatches},
-                                                         {"minInliers", input.minInliers}});
+                                                         {"minInliers", input.minInliers},
+                                                         {"maxSecondPeakRatio", input.maxSecondPeakRatio}});
             filterPairs(pairs, rejector, output.value, result["failures"]);
             result["pairs"] = output.value.size();
             result["kept"] = output.value.size();
             result["removed"] = pairs.size() - output.value.size();
-            if (output.value.empty()) throw std::runtime_error("vote-2d: no pair has enough inliers");
 
             // En dernier : `pairs` désigne l'ancienne donnée, qui n'existe plus après replace.
+            // Même si aucune paire n'est retenue, on publie la liste vide pour que manual-matches puisse prendre le relais.
             dataStore->replace(output.key, output.value);
             return true;
         } catch (const std::exception& exception) {

@@ -8,11 +8,9 @@
 #include "algorithms/rejection/outlier_rejector.h"
 
 #include <nlohmann/json.hpp>
+#include <string>
 
-// Règle de nommage 'readability-identifier-naming' neutralisée ici :
-// Conservation du namespace historique 'stitching::rejection' pour garantir la compatibilité
-// avec l'ensemble du projet sans casser le code existant.
-namespace stitching::rejection { // NOLINT(readability-identifier-naming)
+namespace Vote2DNs {
 
 using OutlierRejector = RejectionNs::OutlierRejectorClass;
 using Matches = DataNs::Matches;
@@ -28,19 +26,21 @@ public:
     bool estimate(const Matches& matches, Alignment& out) override;
     bool filterMatches(Matches& matches, Alignment& out);
     bool filterPairMatches(PairMatches& pairMatches, Alignment& out);
+    const std::string& getFailureReason() const { return failureReason; }
     static Json toEqualizationJson(int tileIdA, int tileIdB, const Alignment& alignment);
 
 private:
     Json parameters = Json::object();
+    std::string failureReason;
 };
 
 using VoteRejector = VoteRejectorClass;
 
-} // namespace stitching::rejection
+} // namespace Vote2DNs
 
 namespace RejectionNs {
-using VoteRejectorClass = stitching::rejection::VoteRejectorClass;
-using VoteRejector = stitching::rejection::VoteRejector;
+using VoteRejectorClass = Vote2DNs::VoteRejectorClass;
+using VoteRejector = Vote2DNs::VoteRejector;
 } // namespace RejectionNs
 
 // NOLINTEND(misc-include-cleaner)

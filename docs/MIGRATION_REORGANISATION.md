@@ -353,7 +353,7 @@ Les PR mergées après #76 n'ont pas fait de réorganisation d'ensemble, mais ce
 | Avant | Après |
 |---|---|
 | `algorithms/rejection/ransac/ransac_{algorithm,preprocessor,rejector,types}.h` (`RansacNs`) | **supprimés** : RANSAC n'existe plus |
-| `RansacNs::VoteRejectorClass` (dans `ransac_rejector.h`) | `stitching::rejection::VoteRejectorClass` dans `algorithms/rejection/vote_2d/vote_rejector.h`, avec les alias `RejectionNs::VoteRejectorClass` et `RejectionNs::VoteRejector` |
+| `RansacNs::VoteRejectorClass` (dans `ransac_rejector.h`) | `Vote2DNs::VoteRejectorClass` dans `algorithms/rejection/vote_2d/vote_rejector.h`, avec les alias `RejectionNs::VoteRejectorClass` et `RejectionNs::VoteRejector` |
 | — | `VoteRejectorClass::filterMatches`, `filterPairMatches`, `toEqualizationJson` |
 | `PositioningSettings::rejectorName = "ransac"` | valeurs acceptées : `"vote"` (par défaut) ou `"vote_2d"` |
 

@@ -42,6 +42,7 @@ namespace StepsNs {
             // La fabrique optionnelle remplace seulement l'inférence dans les tests du step.
             explicit LightGlueStepClass(const LightGlueInput& input = {}, MatcherFactory factory = {});
             bool execute() override;
+            nlohmann::json externalInputsFingerprint() const override;
             const LightGlueOutput& getOutput() const { return output; }
 
         private:
