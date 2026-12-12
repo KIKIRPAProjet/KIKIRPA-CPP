@@ -53,7 +53,7 @@ namespace {
 
     // Deux tuiles 16 bits img_C00_R00.tif et img_C01_R00.tif découpées dans la même texture : dans le recouvrement,
     // B vaut exactement TILE_B_GAIN fois A.
-    void createTiles(const fs::path& directory) {
+    void createTiles(const fs::path& directory, double tileBStorageScale = 1.0) {
         fs::remove_all(directory);
         fs::create_directories(directory);
         cv::Mat texture(TILE_HEIGHT, TILE_OFFSET_X + TILE_WIDTH, CV_32F);
@@ -64,7 +64,7 @@ namespace {
 
         cv::Mat tileA, tileB;
         texture(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileA, CV_16U);
-        texture(cv::Rect(TILE_OFFSET_X, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileB, CV_16U, TILE_B_GAIN);
+        texture(cv::Rect(TILE_OFFSET_X, 0, TILE_WIDTH, TILE_HEIGHT)).convertTo(tileB, CV_16U, TILE_B_GAIN * tileBStorageScale);
         cv::imwrite((directory / "img_C00_R00.tif").string(), tileA);
         cv::imwrite((directory / "img_C01_R00.tif").string(), tileB);
     }
@@ -170,6 +170,66 @@ TEST(IntensityCorrectionStepTest, RecoversKnownTileGain) {
     const double estimatedRatio = correction.tileGains[1] / correction.tileGains[0];
     EXPECT_NEAR(estimatedRatio / TILE_B_GAIN, 1.0, GAIN_TOLERANCE);
     EXPECT_DOUBLE_EQ(correction.fieldStrength, 0.0);   // la méthode "gain" n'estime pas de champ d'éclairage
+    EXPECT_TRUE(correction.isolatedTileIndices.empty());
+}
+
+TEST(IntensityCorrectionStepTest, ReadsSourceWhenPyramidCacheIsInvalid) {
+    const fs::path directory = fs::temp_directory_path() / "kikirpa_test_intensity_invalid_tile_cache";
+    createTiles(directory);
+    // Un TIFF avec un seul niveau ne constitue pas un cache pyramidal valide.
+    const fs::path invalidCache = directory / "single_level_cache.tif";
+    fs::copy_file(directory / "img_C00_R00.tif", invalidCache);
+    const DataNs::TileList tiles{
+        std::make_shared<DataNs::TileClass>(0, directory / "img_C00_R00.tif",
+            invalidCache, TILE_WIDTH, TILE_HEIGHT, CV_16UC1),
+        std::make_shared<DataNs::TileClass>(1, directory / "img_C01_R00.tif",
+            invalidCache, TILE_WIDTH, TILE_HEIGHT, CV_16UC1)
+    };
+
+    StepNs::DataStoreClass store;
+    store.add("tiles", tiles);
+    store.add("matches", std::vector<DataNs::PairMatches>{{0, 1, DataNs::Direction::Right, {}}});
+    store.add("positions", std::vector<DataNs::TilePositionData>{
+        {0, {0.0, 0.0}, 0.0}, {1, {TILE_OFFSET_X, 0.0}, 0.0}
+    });
+    StepsNs::IntensityCorrectionStepClass step;
+    const bool succeeded = executeStep(step, store, {parameter("string", "method", "gain")});
+    fs::remove_all(directory);
+
+    ASSERT_TRUE(succeeded) << errorOf(step);
+    const auto& correction = store.get<DataNs::IntensityCorrection>("intensityCorrection");
+    ASSERT_EQ(correction.tileGains.size(), 2u);
+    EXPECT_NEAR(correction.tileGains[1] / correction.tileGains[0] / TILE_B_GAIN, 1.0, GAIN_TOLERANCE);
+    EXPECT_TRUE(correction.isolatedTileIndices.empty());
+}
+
+TEST(IntensityCorrectionStepTest, UsesTheDepthDeclaredForEachImportedTile) {
+    constexpr int EFFECTIVE_DEPTH = 12;
+    constexpr double MAXIMUM_12_BIT = 4095.0;
+    constexpr double MAXIMUM_16_BIT = 65535.0;
+    const auto directory = fs::temp_directory_path() / "kikirpa_test_intensity_imported_depth";
+    createTiles(directory, MAXIMUM_12_BIT / MAXIMUM_16_BIT);
+
+    auto script = buildScript(directory, "gain");
+    const Json tiles = Json::array({
+        {{"file", "img_C00_R00.tif"}, {"row", 0}, {"column", 0}},
+        {{"file", "img_C01_R00.tif"}, {"row", 0}, {"column", 1}, {"effectiveBitDepth", EFFECTIVE_DEPTH}}
+    });
+    script["pipeline"]["steps"][0]["parameters"].push_back(parameter("json", "tiles", tiles));
+    auto pipeline = PipelineNs::buildPipeline(script);
+    std::string journal;
+    const bool succeeded = pipeline.run([&](const std::string& message) { journal += message + '\n'; });
+    fs::remove_all(directory);
+    ASSERT_TRUE(succeeded) << journal;
+
+    const auto& store = pipeline.getDataStore();
+    const auto& importedTiles = store.get<DataNs::TileList>("tiles");
+    ASSERT_EQ(importedTiles.size(), 2u);
+    EXPECT_EQ(importedTiles[0]->getEffectiveBitDepth(), 0);
+    EXPECT_EQ(importedTiles[1]->getEffectiveBitDepth(), EFFECTIVE_DEPTH);
+    const auto& correction = store.get<DataNs::IntensityCorrection>("intensityCorrection");
+    ASSERT_EQ(correction.tileGains.size(), 2u);
+    EXPECT_NEAR(correction.tileGains[1] / correction.tileGains[0] / TILE_B_GAIN, 1.0, GAIN_TOLERANCE);
     EXPECT_TRUE(correction.isolatedTileIndices.empty());
 }
 

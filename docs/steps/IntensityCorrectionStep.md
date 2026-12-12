@@ -33,12 +33,13 @@ Les translations de `matches` doivent être en pixels de pleine résolution, dan
 | `borderMargin` | int | 40 | marge exclue aux bords, en pixels pleine résolution |
 | `lowThreshold` | float | 0.03 | luminance minimale retenue |
 | `highThreshold` | float | 0.97 | luminance maximale retenue |
-| `effectiveBitDepth` | int | 16 | profondeur utile des pixels stockés en 16 bits (12, 14 ou 16) |
 | `iterationCount` | int | 6 | itérations de moindres carrés robustes |
 | `huberThreshold` | float | 1.5 | seuil de Huber |
 | `gaugeWeight` | float | 1000 | poids de la jauge des gains |
 
 `StepClass::importConfig()` contrôle les noms et les types. Le step refuse une `method` inconnue ; l'algorithme valide le domaine des autres paramètres.
+
+La saturation et la luminance sont calculées avec la profondeur utile déclarée à l'import pour chaque tuile. En l'absence de déclaration, le maximum est celui du stockage, 255 pour un TIFF 8 bits et 65535 pour un TIFF 16 bits.
 
 La réduction n'est pas un paramètre : elle suit le niveau de pyramide lu, le niveau 3 (1/8), et le step l'impose à l'algorithme (`reductionFactor = 8`).
 

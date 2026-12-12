@@ -8,7 +8,6 @@
 #include "core/data/tile.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
-#include "steps/phase_correlation_step.h"
 #include "algorithms/brightness_equalization/preparation.h"
 #include "core/io/tile_pixel_reader.h"
 
@@ -40,6 +39,7 @@ namespace StepsNs {
         // Niveau de pyramide lu pour l'estimation : 1/8 de la résolution. Le modèle n'a que (tuiles + 1) inconnues,
         // une image réduite suffit, et une seule image pleine résolution est en mémoire à la fois.
         constexpr int ANALYSIS_LEVEL = 3;
+        constexpr int DEFAULT_EFFECTIVE_BIT_DEPTH = 16;
 
         // Valeurs possibles du paramètre "method".
         constexpr const char* GAIN_METHOD = "gain";
@@ -52,56 +52,59 @@ namespace StepsNs {
             return std::nullopt;
         }
 
-        // NOLINTNEXTLINE(readability-function-size) -- source selection and error reporting stay together.
-        std::vector<ReducedTile> reduceTiles(
-            const DataNs::TileList& tiles,
-            const BrightnessEqualizationNs::Parameters& parameters,
-            std::string& errorMessage) {
+        ReducedTile reduceFromSource(const DataNs::TileClass& tile,
+                                     const BrightnessEqualizationNs::Parameters& parameters) {
+            const cv::Mat pixels = IONs::readTileLevel(tile.getSource(), {}, 0);
+            if (pixels.empty())
+                throw std::runtime_error("cannot read source image");
+            return BrightnessEqualizationNs::PreparationClass::reduceTile(pixels, parameters);
+        }
+
+        ReducedTile reduceFromCache(const DataNs::TileClass& tile,
+                                    const BrightnessEqualizationNs::Parameters& parameters) {
+            const DataNs::Level& fullResolution = tile.getLevel(0);
+            const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
+            const BrightnessEqualizationNs::RegionReader readRegion = [&reader](const cv::Rect& region) -> cv::Mat {
+                cv::Mat pixels;
+                std::string readError;
+                if (!reader.readRegion(0, region, pixels, readError))
+                    throw std::runtime_error(readError);
+                return pixels;
+            };
+            return BrightnessEqualizationNs::PreparationClass::reduceTile(
+                cv::Size(fullResolution.width, fullResolution.height), readRegion, parameters);
+        }
+
+        ReducedTile reduceTile(const DataNs::TileClass& tile,
+                               BrightnessEqualizationNs::Parameters parameters) {
+            const int importedDepth = tile.getEffectiveBitDepth();
+            parameters.effectiveBitDepth = importedDepth == 0 ? DEFAULT_EFFECTIVE_BIT_DEPTH : importedDepth;
+            if (!tile.getTiff().empty()) {
+                try {
+                    return reduceFromCache(tile, parameters);
+                } catch (const std::runtime_error&) {
+                    // Repartir de la source pour toute la tuile : la réduction partielle du cache est abandonnée.
+                    return reduceFromSource(tile, parameters);
+                }
+            }
+            return reduceFromSource(tile, parameters);
+        }
+
+        std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles,
+                                            const BrightnessEqualizationNs::Parameters& parameters,
+                                            std::string& errorMessage) {
             std::vector<ReducedTile> reducedTiles;
             reducedTiles.reserve(tiles.size());
-
             for (const auto& tile : tiles) {
                 try {
-                    // Les tuiles sans cache restent acceptées, notamment dans les tests.
-                    if (tile->getTiff().empty()) {
-                        const cv::Mat pixels =
-                            PhaseCorrelationStepClass::readPixels(*tile, 0);
-
-                        if (pixels.empty())
-                            throw std::runtime_error("cannot read source image");
-
-                        reducedTiles.push_back(
-                            BrightnessEqualizationNs::PreparationClass::reduceTile(
-                                pixels, parameters));
-                        continue;
-                    }
-
-                    const DataNs::Level& fullResolution = tile->getLevel(0);
-                    const IONs::TilePixelReaderClass reader(
-                        tile->getSource(), tile->getTiff());
-
-                    const BrightnessEqualizationNs::RegionReader readRegion =
-                        [&reader](const cv::Rect& region) -> cv::Mat {
-                        cv::Mat pixels;
-                        std::string readError;
-                        if (!reader.readRegion(0, region, pixels, readError))
-                            throw std::runtime_error(readError);
-                        return pixels;
-                        };
-
-                    reducedTiles.push_back(
-                        BrightnessEqualizationNs::PreparationClass::reduceTile(
-                            cv::Size(fullResolution.width, fullResolution.height),
-                            readRegion, parameters));
-                }
-                catch (const std::exception& exception) {
+                    reducedTiles.push_back(reduceTile(*tile, parameters));
+                } catch (const std::exception& exception) {
                     errorMessage =
                         "cannot prepare " + IONs::pathToUtf8(tile->getSource()) +
                         ": " + exception.what();
                     return {};
                 }
             }
-
             return reducedTiles;
         }
 
@@ -213,7 +216,6 @@ namespace StepsNs {
                          {"int", "borderMargin", algorithmParameters.borderMargin},
                          {"float", "lowThreshold", algorithmParameters.lowThreshold},
                          {"float", "highThreshold", algorithmParameters.highThreshold},
-                         {"int", "effectiveBitDepth", algorithmParameters.effectiveBitDepth},
                          {"int", "iterationCount", algorithmParameters.iterationCount},
                          {"float", "huberThreshold", algorithmParameters.huberThreshold},
                          {"float", "gaugeWeight", algorithmParameters.gaugeWeight} };
@@ -235,7 +237,6 @@ namespace StepsNs {
             readParameter("borderMargin", algorithmParameters.borderMargin);
             readParameter("lowThreshold", algorithmParameters.lowThreshold);
             readParameter("highThreshold", algorithmParameters.highThreshold);
-            readParameter("effectiveBitDepth", algorithmParameters.effectiveBitDepth);
             readParameter("iterationCount", algorithmParameters.iterationCount);
             readParameter("huberThreshold", algorithmParameters.huberThreshold);
             readParameter("gaugeWeight", algorithmParameters.gaugeWeight);
