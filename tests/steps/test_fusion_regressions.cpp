@@ -441,6 +441,33 @@ namespace {
         EXPECT_EQ(cv::countNonZero(block.provenance.colRange(BACKGROUND_WIDTH, SIDE) != OWNER_ID), 0);
     }
 
+    TEST_F(FusionRegressionTestClass, MaskedSeamHasNoDarkFringeAcrossBlocks) {
+        constexpr int WIDTH = 160;
+        constexpr int HEIGHT = DataNs::BLOCK_SIZE + 96;
+        constexpr int SEAM = WIDTH / 2;
+        constexpr int CONTOUR = DataNs::BLOCK_SIZE + 4;
+        const cv::Size size(WIDTH, HEIGHT);
+        cv::Mat ownerPixels(size, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        const cv::Mat neighborPixels(size, CV_16UC3, cv::Scalar::all(OWNER_VALUE));
+        ownerPixels.rowRange(0, CONTOUR).setTo(0);
+        auto owner = place(*makeTile(directory, OWNER_ID, ownerPixels));
+        auto neighbor = place(*makeTile(directory, NEIGHBOR_ID, neighborPixels));
+        owner.artworkMask = quarterArtworkMask(ownerPixels);
+        owner.territory = {polygon({0, 0, SEAM, HEIGHT})};
+        neighbor.territory = {polygon({SEAM, 0, WIDTH - SEAM, HEIGHT})};
+
+        StepsNs::FusionContext context;
+        context.canvasSize = size;
+        context.tiles = {owner, neighbor};
+        StepsNs::FusionRendererClass renderer(context);
+        const auto upper = renderer.render({0, 0, WIDTH, DataNs::BLOCK_SIZE});
+        const auto lower = renderer.render({0, DataNs::BLOCK_SIZE, WIDTH, HEIGHT - DataNs::BLOCK_SIZE});
+        EXPECT_EQ(cv::norm(upper.imageRgb, neighborPixels.rowRange(0, DataNs::BLOCK_SIZE), cv::NORM_INF), 0);
+        EXPECT_EQ(cv::norm(lower.imageRgb, neighborPixels.rowRange(DataNs::BLOCK_SIZE, HEIGHT), cv::NORM_INF), 0);
+        EXPECT_EQ(lower.provenance.at<std::uint16_t>(0, SEAM - 1), NEIGHBOR_ID);
+        EXPECT_EQ(lower.provenance.at<std::uint16_t>(CONTOUR - DataNs::BLOCK_SIZE, SEAM - 1), OWNER_ID);
+    }
+
     TEST_F(FusionRegressionTestClass, AnOpaqueBlackBackgroundIsOutsideTheArtwork) {
         constexpr int OPAQUE_ALPHA = 65535;
         cv::Mat pixels(SMALL_SIDE, SMALL_SIDE, CV_16UC4, cv::Scalar(OWNER_VALUE, OWNER_VALUE, OWNER_VALUE, OPAQUE_ALPHA));

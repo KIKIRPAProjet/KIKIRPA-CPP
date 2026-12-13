@@ -90,7 +90,7 @@ Au début de `execute()`, `mosaic` est remplacé par une description vide : apr�
 
 Le LRU conserve au maximum quatre lecteurs ouverts, avec 64 Mio de pixels décodés par lecteur : au plus 256 Mio de cache. S'ajoutent les blocs de travail, les tampons des writers et les métadonnées (index spatial et masques réduits). Les handles sont réservés au fil de rendu séquentiel.
 
-Une exception à ces 64 Mio : pour une source aux bandes décodées (voir ci-dessous) et très larges, le lecteur garde toutes les bandes que touche une rangée de blocs de 512 lignes (`reserveForRows`), sinon chaque bloc les redécoderait. Exemple : trois bandes de 256 lignes, soit 70 Mio, pour une tuile RGB 16 bits de 16 000 px de large.
+Une exception à ces 64 Mio : pour une source aux bandes décodées (voir ci-dessous) et très larges, le lecteur garde toutes les bandes que touche une rangée de blocs de 512 lignes et son halo de fondu (`reserveForRows`), sinon chaque bloc les redécoderait.
 
 Les TIFF tuilés sont lus dans le cache pleine résolution lorsqu'il est présent. Si l'import n'y a conservé que les niveaux réduits, le lecteur garde la source pleine résolution : les bandes non compressées sont lues directement par décalage sur le handle ouvert, sans cache. Les bandes compressées, et les bandes non compressées dont l'ordre des bits (LSB2MSB) ou des octets diffère de celui de la machine, sont décodées par libtiff puis réutilisées dans le LRU. Aucun niveau réduit n'est utilisé pour les pixels finaux. Un bloc décodé dépassant la limite du lecteur est refusé avec un message demandant un cache tuilé pleine résolution, plutôt que d'allouer sans borne.
 
@@ -119,10 +119,11 @@ La correction conserve sa formule et ses couleurs par défaut : elle **divise** 
 
 L'empreinte inclut une version de fusion : les anciennes mosaïques sont recalculées une fois pour appliquer ces règles.
 
+Le fondu de couture ajoute seulement une correction de luminance basse fréquence à chaque pixel valide, sur 24 pixels de chaque côté du contact. Le flou gaussien (sigma de 8 pixels) est normalisé par le masque de chaque tuile : le fond noir ne contribue pas, et le fondu revient à zéro au bord du chevauchement valide. Pour chaque bloc, le rendu et le fondu utilisent les candidats de l'index spatial dans un halo de 48 pixels. Seul le cœur du bloc est écrit, avec la provenance et le masque issus de la composition.
+
 ## Limites
 
-- Pas de fondu le long de la couture : chaque pixel vient d'une seule tuile.
-- Le rééchantillonnage sous-pixel reste à coordonner avec [#321](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/321) : les territoires et la fusion utilisent actuellement le même placement entier. Le fondu reste suivi dans [#302](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/302).
+- Le rééchantillonnage sous-pixel reste à coordonner avec [#321](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/321) : les territoires et la fusion utilisent actuellement le même placement entier.
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
 - Deux pipelines lancés en même temps **depuis le même dossier de travail** avec le paramètre `cacheDirectory` vide écriraient au même endroit (`<travail>/.cache/_default/mosaic/`).
@@ -145,4 +146,4 @@ L'empreinte inclut une version de fusion : les anciennes mosaïques sont recalcu
 `tests/brightness_equalization/test_region_correction.cpp` vérifie que corriger une tuile région par région redonne `correctTile`.
 
 `tests/steps/test_fusion_regressions.cpp` couvre le cache de bandes/tuiles, l'éviction des lecteurs, les chemins Unicode, le remplacement hors œuvre sans liseré noir, les noirs intérieurs, le fond noir opaque, les profils ICC différents ou absents, l'écrêtage et le format des avertissements, les checkpoints et la résolution TIFF.
-`test_fusion_benchmark` compare des sources 16 bits en bandes, grises et RGB, avec recouvrement, sur trois répétitions après chauffe. L'empreinte de tous les pixels est comparée entre répétitions et à celle de l'ancienne fusion. Les compteurs de `rendering` sont vérifiés : une ouverture par tuile, un décodage par bande.
+`test_fusion_benchmark` compare des sources 16 bits en bandes, grises et RGB, avec recouvrement, sur trois répétitions après chauffe. L’empreinte de tous les pixels est comparée entre répétitions. La comparaison avec l’ancienne fusion vérifie les pixels hors de la bande de fondu. Les compteurs de `rendering` sont vérifiés : une ouverture par tuile, un décodage par bande.

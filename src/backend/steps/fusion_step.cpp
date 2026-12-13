@@ -344,7 +344,7 @@ namespace StepsNs {
     // nouveau processus, et une reprise saute fusion tant que les trois fichiers n'ont pas changé.
     Json FusionStepClass::externalInputsFingerprint() const {
         const DataNs::Mosaic mosaic = makeMosaicPaths(resolveMosaicDirectory(configJson), {});
-        return Json::array({Json{{"fusionVersion", 2}}, IONs::computeFileFingerprint(mosaic.imagePath),
+        return Json::array({Json{{"fusionVersion", 3}}, IONs::computeFileFingerprint(mosaic.imagePath),
                             IONs::computeFileFingerprint(mosaic.provenancePath),
                             IONs::computeFileFingerprint(mosaic.maskPath)});
     }
