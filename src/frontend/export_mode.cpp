@@ -25,6 +25,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "steps/export_step.h"
 
 #include <opencv2/core/mat.hpp>
@@ -52,6 +53,7 @@
 #include <QVBoxLayout>
 #include <QFile>
 
+#include <filesystem>
 #include <limits>
 
 void MainWindow::showExportDialog()
@@ -85,8 +87,9 @@ void MainWindow::showExportDialog()
     layout.addLayout(imagePathLayout);
 
     auto *format = new QComboBox(&dialog);
-    format->addItems({tr("TIFF 16 bits"), tr("JPEG, perte de précision")});
-    constexpr int JPEG_FORMAT_INDEX = 1;
+    format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits"), tr("JPEG, perte de précision")});
+    constexpr int TIFF_8_BIT_FORMAT_INDEX = 1;
+    constexpr int JPEG_FORMAT_INDEX = 2;
 
     auto *pyramidCheck = new QCheckBox(tr("Créer une pyramide TIFF"), &dialog);
     pyramidCheck->setChecked(true);
@@ -131,7 +134,7 @@ void MainWindow::showExportDialog()
     });
     connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
             [pyramidCheck, alphaCheck, previewCheck, compression](int index) {
-        const bool tiff = index != JPEG_FORMAT_INDEX;
+        const bool tiff = index != JPEG_FORMAT_INDEX && index != TIFF_8_BIT_FORMAT_INDEX;
         pyramidCheck->setEnabled(tiff);
         alphaCheck->setEnabled(tiff);
         previewCheck->setEnabled(tiff);
@@ -156,6 +159,7 @@ void MainWindow::showExportDialog()
 
     connect(exportButton, &QPushButton::clicked, &dialog,
             [this, &dialog, format, report, imagePathEdit, pyramidCheck, alphaCheck, previewCheck, compression]() {
+        const bool isEightBitTiff = format->currentIndex() == TIFF_8_BIT_FORMAT_INDEX;
         const bool isJpeg = format->currentIndex() == JPEG_FORMAT_INDEX;
         const QString chosenPath = imagePathEdit->text().trimmed();
         if (chosenPath.isEmpty()) {
@@ -199,9 +203,22 @@ void MainWindow::showExportDialog()
             return;
         }
 
+        // Le cache d'un projet est vidé par « Libérer l'espace » et à la suppression du projet : une image exportée
+        // là disparaîtrait avec lui.
+        const QString canonicalDirectory = QFileInfo(destinationDirectory.absolutePath()).canonicalFilePath();
+        for (std::filesystem::path folder = IONs::pathFromUtf8(canonicalDirectory.toStdString());
+             folder.has_relative_path(); folder = folder.parent_path()) {
+            if (IONs::isProjectCacheDirectory(folder)) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Ce dossier fait partie du cache de calcul, qui peut être vidé à tout moment. "
+                       "Choisissez un autre dossier."));
+                return;
+            }
+        }
+
         destination = requestedFile.absoluteFilePath();
 
-        const bool includePreview = !isJpeg && previewCheck->isChecked();
+        const bool includePreview = !isJpeg && !isEightBitTiff && previewCheck->isChecked();
         const auto previewPathFor = [&destinationDirectory](const QString& imagePath) {
             const QFileInfo imageFile(imagePath);
             return destinationDirectory.filePath(imageFile.completeBaseName() + QStringLiteral("_preview.jpg"));
@@ -247,7 +264,7 @@ void MainWindow::showExportDialog()
             cropRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
         }
 
-        if (isJpeg) {
+        if (isJpeg || isEightBitTiff) {
             const auto sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
             const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
             dialog.setEnabled(false);
@@ -255,9 +272,12 @@ void MainWindow::showExportDialog()
             QEventLoop loop(&dialog);
             connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
             connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
-            watcher.setFuture(QtConcurrent::run([sourcePath, cropRegion, destinationPath]() {
+            watcher.setFuture(QtConcurrent::run([sourcePath, cropRegion, destinationPath, isJpeg]() {
                 std::string writeError;
-                if (StepsNs::exportTiffRegionToBaselineJpeg(sourcePath, cropRegion, destinationPath, writeError))
+                const bool exported = isJpeg
+                    ? StepsNs::exportTiffRegionToBaselineJpeg(sourcePath, cropRegion, destinationPath, writeError)
+                    : StepsNs::exportTiffRegionToEightBitTiff(sourcePath, cropRegion, destinationPath, writeError);
+                if (exported)
                     return QString();
                 return writeError.empty() ? QStringLiteral("erreur inconnue")
                                           : QString::fromStdString(writeError);
@@ -271,7 +291,7 @@ void MainWindow::showExportDialog()
             const QString errorText = watcher.result();
             if (!errorText.isEmpty()) {
                 QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le JPEG : %1").arg(errorText));
+                    tr("Impossible d'enregistrer l'image : %1").arg(errorText));
                 return;
             }
         } else {

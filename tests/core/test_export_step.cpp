@@ -102,8 +102,10 @@ namespace {
     }
 
     // Écrit l'image comme le ferait l'assemblage : bloc par bloc, avec le writer partagé.
-    void writeTiledImage(const fs::path& path, const cv::Mat& image) {
+    void writeTiledImage(const fs::path& path, const cv::Mat& image,
+                         const std::vector<std::uint8_t>& iccProfile = {}) {
         IONs::TiledTiffWriterClass writer;
+        writer.setIccProfile(iccProfile);
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
         for (int blockX = 0; blockX < image.cols; blockX += DataNs::BLOCK_SIZE) {
@@ -356,9 +358,9 @@ TEST(ExportStepTest, SingleLevelAlphaExportHasNoOverview) {
 
 TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourcePath = temporaryDirectory.path / "source_without_resolution_unit.tif";
+    const fs::path sourcePath = temporaryDirectory.path / u8"source_\u4F5C\u54C1.tif";
     const fs::path outputPath = temporaryDirectory.path / "export.tif";
-    TIFF* source = TIFFOpen(sourcePath.string().c_str(), "w");
+    TIFF* source = IONs::openTiff(sourcePath, "w");
     ASSERT_NE(source, nullptr);
     ASSERT_TRUE(TIFFSetField(source, TIFFTAG_IMAGEWIDTH, DataNs::BLOCK_SIZE));
     ASSERT_TRUE(TIFFSetField(source, TIFFTAG_IMAGELENGTH, DataNs::BLOCK_SIZE));
@@ -381,7 +383,7 @@ TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     std::string errorMessage;
     ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(sourcePath, {}, outputPath, false, false, {}, errorMessage))
         << errorMessage;
-    TIFF* output = TIFFOpen(outputPath.string().c_str(), "r");
+    TIFF* output = IONs::openTiff(outputPath, "r");
     ASSERT_NE(output, nullptr);
     std::uint16_t resolutionUnit = RESUNIT_NONE;
     ASSERT_TRUE(TIFFGetField(output, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit));
@@ -596,6 +598,82 @@ TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
     const cv::Vec3b& rightCropPixel = published.at<cv::Vec3b>(SAMPLE_OFFSET, cropRegion.width - SAMPLE_OFFSET);
     EXPECT_NEAR(rightCropPixel[2], static_cast<int>(std::round(RIGHT_VALUE / SIXTEEN_TO_EIGHT_BIT_DIVISOR)),
                 PIXEL_TOLERANCE);
+}
+
+TEST(ExportStepTest, ExportsFullImageToEightBitTiffWithoutChangingTheSource) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "source.tif";
+    const fs::path outputTiff = temporaryDirectory.path / "export_8bit.tif";
+    const cv::Mat sourceImage = makeReferenceImage(CV_16UC3);
+    const std::vector<std::uint8_t> iccProfile = makeTestIccProfile();
+    writeTiledImage(sourceTiff, sourceImage, iccProfile);
+
+    std::string errorMessage;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToEightBitTiff(sourceTiff, {}, outputTiff, errorMessage)) << errorMessage;
+
+    cv::Mat exportedImage;
+    IONs::PyramidalTiffReaderClass exportedReader(outputTiff);
+    ASSERT_TRUE(exportedReader.readRegion(0, cv::Rect({0, 0}, testCanvasSize()), exportedImage, errorMessage))
+        << errorMessage;
+    ASSERT_EQ(exportedImage.type(), CV_8UC3);
+    EXPECT_EQ(exportedImage.size(), testCanvasSize());
+
+    cv::Mat expectedExport;
+    sourceImage.convertTo(expectedExport, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+    EXPECT_EQ(cv::norm(exportedImage, expectedExport, cv::NORM_INF), 0.0);
+
+    cv::Mat sourceAfterExport;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(sourceTiff)
+                    .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), sourceAfterExport, errorMessage))
+        << errorMessage;
+    EXPECT_EQ(cv::norm(sourceAfterExport, sourceImage, cv::NORM_INF), 0.0);
+
+    std::vector<std::uint8_t> exportedIccProfile;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+    ASSERT_TRUE(exportedReader.readMetadata(exportedIccProfile, scaleX, scaleY, errorMessage)) << errorMessage;
+    EXPECT_EQ(exportedIccProfile, iccProfile);
+}
+
+TEST(ExportStepTest, ExportsCroppedRegionToEightBitTiff) {
+    ExportFixture fixture(CV_16UC3);
+    const fs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const fs::path outputTiff = fixture.outputDirectory / "cropped_region_8bit.tif";
+    const cv::Rect cropRegion(CROP_X, CROP_Y, CROP_WIDTH, CROP_HEIGHT);
+    std::string errorMessage;
+
+    ASSERT_TRUE(StepsNs::exportTiffRegionToEightBitTiff(sourceTiff, cropRegion, outputTiff, errorMessage))
+        << errorMessage;
+
+    cv::Mat exportedImage;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(outputTiff)
+                    .readRegion(0, cv::Rect({0, 0}, cropRegion.size()), exportedImage, errorMessage))
+        << errorMessage;
+    ASSERT_EQ(exportedImage.type(), CV_8UC3);
+    EXPECT_EQ(exportedImage.size(), cropRegion.size());
+
+    cv::Mat expectedExport;
+    makeReferenceImage(CV_16UC3)(cropRegion).convertTo(
+        expectedExport, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+    EXPECT_EQ(cv::norm(exportedImage, expectedExport, cv::NORM_INF), 0.0);
+}
+
+TEST(ExportStepTest, RejectsEightBitTiffExportOverTheSource) {
+    TemporaryDirectoryClass temporaryDirectory;
+    const fs::path sourceTiff = temporaryDirectory.path / "source.tif";
+    const cv::Mat sourceImage = makeReferenceImage(CV_16UC3);
+    writeTiledImage(sourceTiff, sourceImage, makeTestIccProfile());
+
+    const fs::path aliasedOutput = temporaryDirectory.path / "." / "source.tif";
+    std::string errorMessage;
+    EXPECT_FALSE(StepsNs::exportTiffRegionToEightBitTiff(sourceTiff, {}, aliasedOutput, errorMessage));
+    EXPECT_EQ(errorMessage, "output TIFF must not be the source TIFF");
+
+    cv::Mat sourceAfterExport;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(sourceTiff)
+                    .readRegion(0, cv::Rect({0, 0}, testCanvasSize()), sourceAfterExport, errorMessage))
+        << errorMessage;
+    EXPECT_EQ(cv::norm(sourceAfterExport, sourceImage, cv::NORM_INF), 0.0);
 }
 
 TEST(ExportStepTest, KeepsTheMosaicCacheWhenExportingJpeg) {

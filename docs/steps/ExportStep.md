@@ -20,12 +20,14 @@ Dernier step du pipeline. Il **publie** la mosaïque assemblée en TIFF tuilé, 
 
 `getOutput()` fournit le chemin publié, les dimensions et l'indication TIFF/BigTIFF. `getResult()` contient `image` (`path`, `bigTiff`), `canvasSize`, éventuellement `preview` (`path`, `canvasSize`) et `removedMosaicCacheFiles`, ou `error`.
 
+Dans le dialogue d'export, le TIFF 8 bits reste disponible pour la mosaïque entière ou recadrée. Les options de pyramide, d'alpha, d'aperçu et de compression configurables s'appliquent au TIFF 16 bits.
+
 ## Paramètres
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
 | `outputDirectory` | string | vide | dossier où publier l'image ; vide = dossier Téléchargements de l'utilisateur courant. Créé s'il n'existe pas |
-| `filename` | string | `mosaic.tif` | nom du fichier de sortie. S'il n'a pas d'extension, `.tif` est ajouté. Avec une extension `.jpg` ou `.jpeg`, l'image est convertie en JPEG Baseline 8 bits en streaming (sous-échantillonnée uniquement au-delà de 65 500 px). S'il existe déjà dans le dossier, un suffixe ` (1)`, ` (2)`... est ajouté |
+| `filename` | string | vide (`""`) | nom du fichier de sortie (vide → `mosaic.tif` ; tout dossier est retiré via `.filename()`). S'il n'a pas d'extension, `.tif` est ajouté. Avec une extension `.jpg` ou `.jpeg`, l'image est convertie en JPEG Baseline 8 bits en streaming (sous-échantillonnée uniquement au-delà de 65 500 px). S'il existe déjà dans le dossier, un suffixe ` (1)`, ` (2)`... est ajouté |
 | `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après un export TIFF réussi (voir ci-dessous ; ignoré en JPEG) |
 | `pyramid` | bool | `true` | écrire des niveaux réduits en SubIFD, jusqu'à ce que le grand côté soit inférieur ou égal à 1 024 px |
 | `alpha` | bool | `false` | ajouter le masque 8 bits comme canal alpha 16 bits non prémultiplié; les pixels invalides ont alpha 0 |
@@ -95,6 +97,13 @@ L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/
   "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
+
+## Fonctions libres d'export (utilisées par l'interface)
+
+`include/backend/steps/export_step.h` expose aussi deux fonctions bloc-à-bloc sur une région du TIFF 16 bits produit par `fusion` :
+
+- `StepsNs::exportTiffRegionToEightBitTiff(tiffPath, region, outputPath, errorMessage)` : convertit une région (ou toute l'image si `region` est vide, contenue dans l'image) bloc par bloc (`BLOCK_SIZE`) en TIFF tuilé 8 bits RGB (`/ 257.0`), en conservant le profil ICC et en refusant `outputPath == tiffPath` ;
+- `StepsNs::exportTiffRegionToBaselineJpeg(tiffPath, region, outputPath, errorMessage)` : exporte une région (ou toute l'image si `region` est vide) en JPEG Baseline 8 bits via `libjpeg` avec conservation du profil ICC.
 
 ## Mémoire
 

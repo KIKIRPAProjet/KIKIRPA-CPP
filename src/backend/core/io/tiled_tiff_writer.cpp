@@ -16,10 +16,12 @@
 #include <tiffio.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -127,13 +129,6 @@ namespace IONs {
                 errorMessage = "cannot configure TIFF horizontal predictor";
                 return false;
             }
-            if (options.xResolution > 0.0 && options.yResolution > 0.0 &&
-                (!TIFFSetField(tiffFile, TIFFTAG_XRESOLUTION, static_cast<float>(options.xResolution)) ||
-                 !TIFFSetField(tiffFile, TIFFTAG_YRESOLUTION, static_cast<float>(options.yResolution)) ||
-                 !TIFFSetField(tiffFile, TIFFTAG_RESOLUTIONUNIT, options.resolutionUnit))) {
-                errorMessage = "cannot configure TIFF resolution";
-                return false;
-            }
             const auto setTextTag = [tiffFile](ttag_t tag, const std::string& value) {
                 return value.empty() || TIFFSetField(tiffFile, tag, value.c_str()) != 0;
             };
@@ -158,6 +153,20 @@ namespace IONs {
             return true;
         }
 
+        bool embedResolution(TIFF* file, const TiffResolution& resolution, std::string& error) {
+            if (resolution.horizontal == 0.0 && resolution.vertical == 0.0) return true;
+            if (!std::isfinite(resolution.horizontal) || !std::isfinite(resolution.vertical) ||
+                resolution.horizontal <= 0.0 || resolution.vertical <= 0.0) {
+                error = "invalid TIFF physical resolution";
+                return false;
+            }
+            if (TIFFSetField(file, TIFFTAG_XRESOLUTION, resolution.horizontal) &&
+                TIFFSetField(file, TIFFTAG_YRESOLUTION, resolution.vertical) &&
+                TIFFSetField(file, TIFFTAG_RESOLUTIONUNIT, resolution.unit)) return true;
+            error = "cannot configure TIFF resolution";
+            return false;
+        }
+
         bool validateImageFormat(cv::Size imageSize, int imageType, std::string& errorMessage) {
             if (imageSize.width <= 0 || imageSize.height <= 0) {
                 errorMessage = "TIFF image size must be positive";
@@ -180,6 +189,47 @@ namespace IONs {
             return false;
         }
 
+    }
+
+    namespace {
+
+        bool copyBlocks(const PyramidalTiffReaderClass& reader, TiledTiffWriterClass& writer,
+                        const cv::Rect& region, std::string& errorMessage) {
+            for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
+                for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
+                    const cv::Rect blockInRegion(left, top, std::min(DataNs::BLOCK_SIZE, region.width - left),
+                                                std::min(DataNs::BLOCK_SIZE, region.height - top));
+                    cv::Mat block;
+                    if (!reader.readRegion(0, blockInRegion + region.tl(), block, errorMessage) ||
+                        !writer.writeBlock(blockInRegion.tl(), block, errorMessage)) return false;
+                }
+            }
+            return writer.close(errorMessage);
+        }
+
+    }
+
+    TiffResolution readTiffResolution(const fs::path& path) {
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(path, "r"), &TIFFClose);
+        if (!file) return {};
+        float horizontal = 0.0F, vertical = 0.0F;
+        TiffResolution resolution;
+        if (!TIFFGetField(file.get(), TIFFTAG_XRESOLUTION, &horizontal) ||
+            !TIFFGetField(file.get(), TIFFTAG_YRESOLUTION, &vertical) ||
+            !std::isfinite(horizontal) || !std::isfinite(vertical) || horizontal <= 0.0F || vertical <= 0.0F) return {};
+        TIFFGetFieldDefaulted(file.get(), TIFFTAG_RESOLUTIONUNIT, &resolution.unit);
+        TIFFGetFieldDefaulted(file.get(), TIFFTAG_ORIENTATION, &resolution.orientation);
+        resolution.horizontal = horizontal;
+        resolution.vertical = vertical;
+        return resolution;
+    }
+
+    TiffResolution readDecodedTiffResolution(const fs::path& path) {
+        auto resolution = readTiffResolution(path);
+        if (resolution.orientation >= ORIENTATION_LEFTTOP && resolution.orientation <= ORIENTATION_LEFTBOT)
+            std::swap(resolution.horizontal, resolution.vertical);
+        resolution.orientation = ORIENTATION_TOPLEFT;
+        return resolution;
     }
 
     TiledTiffWriterClass::~TiledTiffWriterClass() { abandon(); }
@@ -208,7 +258,8 @@ namespace IONs {
             return false;
         }
         if (!configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
-            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
+            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage) ||
+            !embedResolution(tiffFile.get(), options.resolution, errorMessage)) {
             abandon();
             return false;
         }
@@ -250,7 +301,8 @@ namespace IONs {
     bool TiledTiffWriterClass::configureDirectory(cv::Size imageSize, int imageType, std::string& errorMessage) {
         if (!validateImageFormat(imageSize, imageType, errorMessage) ||
             !configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
-            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage)) {
+            !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage) ||
+            !embedResolution(tiffFile.get(), options.resolution, errorMessage)) {
             return false;
         }
         if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBFILETYPE, FILETYPE_REDUCEDIMAGE)) {
@@ -325,7 +377,7 @@ namespace IONs {
         block.copyTo(tileBuffer(cv::Rect{0, 0, block.cols, block.rows}));
         const ttile_t tileIndex = TIFFComputeTile(tiffFile.get(), static_cast<std::uint32_t>(blockOrigin.x),
                                                   static_cast<std::uint32_t>(blockOrigin.y), 0, 0);
-        const auto tileBytes = static_cast<tmsize_t>(tileBuffer.total() * tileBuffer.elemSize());
+        const auto tileBytes = static_cast<tmsize_t>(tileBuffer.total()) * static_cast<tmsize_t>(tileBuffer.elemSize());
         if (TIFFWriteEncodedTile(tiffFile.get(), tileIndex, tileBuffer.data, tileBytes) == -1) {
             errorMessage = "cannot write TIFF tile";
             return false;
@@ -390,23 +442,11 @@ namespace IONs {
         TiledTiffWriterClass writer;
         TiledTiffOptions outputOptions = options;
         if (outputOptions.iccProfile.empty()) outputOptions.iccProfile = std::move(iccProfile);
-        if (outputOptions.xResolution == 1.0 && outputOptions.yResolution == 1.0) {
-            outputOptions.xResolution = scaleX;
-            outputOptions.yResolution = scaleY;
-        }
+        if (outputOptions.resolution.horizontal == 0.0 && outputOptions.resolution.vertical == 0.0)
+            outputOptions.resolution = readTiffResolution(sourcePath);
         writer.setOptions(std::move(outputOptions));
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
-        for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
-            for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
-                const cv::Rect blockInRegion(left, top,
-                                             std::min(DataNs::BLOCK_SIZE, region.width - left),
-                                             std::min(DataNs::BLOCK_SIZE, region.height - top));
-                cv::Mat block;
-                if (!reader.readRegion(0, blockInRegion + region.tl(), block, errorMessage)) return false;
-                if (!writer.writeBlock(blockInRegion.tl(), block, errorMessage)) return false;
-            }
-        }
-        return writer.close(errorMessage);
+        return copyBlocks(reader, writer, region, errorMessage);
     }
 
     bool createPyramidalTiledTiffFromTiff(const fs::path& sourcePath, const fs::path& maskPath,  // NOLINT(readability-function-size,bugprone-easily-swappable-parameters)
@@ -432,20 +472,10 @@ namespace IONs {
         double scaleX = 1.0;
         double scaleY = 1.0;
         if (!sourceReader.readMetadata(options.iccProfile, scaleX, scaleY, errorMessage)) return false;
-        const bool inheritResolution = options.xResolution <= 1.0 && options.yResolution <= 1.0;
-        if (inheritResolution) {
-            options.xResolution = scaleX;
-            options.yResolution = scaleY;
-            // TIFF 6.0 defines inches as the effective default when ResolutionUnit is absent.
-            options.resolutionUnit = RESUNIT_INCH;
-        }
+        if (options.resolution.horizontal == 0.0 && options.resolution.vertical == 0.0)
+            options.resolution = readTiffResolution(sourcePath);
         TIFF* sourceTiff = openTiff(sourcePath, "r");
         if (sourceTiff) {
-            if (inheritResolution) {
-                std::uint16_t resolutionUnit = RESUNIT_INCH;
-                TIFFGetField(sourceTiff, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit);
-                options.resolutionUnit = resolutionUnit;
-            }
             const auto readTextTag = [sourceTiff](ttag_t tag, std::string& value) {
                 char* text = nullptr;
                 if (TIFFGetField(sourceTiff, tag, &text) && text) value = text;

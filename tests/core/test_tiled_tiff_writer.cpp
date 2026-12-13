@@ -1,5 +1,6 @@
 // tests/core/test_tiled_tiff_writer.cpp
 #include "core/io/tiled_tiff_writer.h"
+#include "core/io/unicode_path.h"
 
 #include "core/data/tile.h"
 #include "core/io/pyramidal_tiff_reader.h"
@@ -245,7 +246,7 @@ TEST(TiledTiffWriterTest, EstimatesPaddedTilesAcrossEveryPyramidLevel) {
 
 TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path outputPath = temporaryDirectory.path / "pyramid.tif";
+    const fs::path outputPath = temporaryDirectory.path / u8"pyramid_\u4F5C\u54C1.tif";
     std::string errorMessage;
     IONs::TiledTiffOptions options;
     options.pyramidLevelCount = 2;
@@ -259,7 +260,7 @@ TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
         << errorMessage;
     ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
 
-    TIFF* tiff = TIFFOpen(outputPath.string().c_str(), "r");
+    TIFF* tiff = IONs::openTiff(outputPath, "r");
     ASSERT_NE(tiff, nullptr);
     std::uint32_t subfileType = std::numeric_limits<std::uint32_t>::max();
     ASSERT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SUBFILETYPE, &subfileType));

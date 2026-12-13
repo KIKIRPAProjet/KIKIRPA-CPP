@@ -47,6 +47,14 @@ namespace StepsNs {
                                         std::string& errorMessage,
                                         int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE);
 
+    // Exporte une région (ou toute l'image si region est vide) d'un TIFF RGB 16 bits vers un TIFF RGB 8 bits.
+    // La conversion est faite par blocs, uniquement pour l'export ; la source 16 bits reste intacte.
+    // Le profil ICC de la source est conservé. Renvoie false avec la cause dans errorMessage.
+    bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage);
+
     // True when the TIFF path is taken, or when reservePreview is true and its companion JPEG already exists.
     bool isExportPathOccupied(const std::filesystem::path& imagePath, bool reservePreview = false);
 
