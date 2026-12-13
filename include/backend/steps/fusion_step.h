@@ -60,6 +60,10 @@ namespace StepsNs {
         std::filesystem::path metadataSource;    // résolution physique de la première tuile
     };
 
+    // Chemins des trois TIFF que `fusion` écrit dans `directory` : image, provenance et masque. L'interface s'en sert
+    // pour retrouver la provenance et le masque à côté de l'image de la mosaïque.
+    DataNs::Mosaic mosaicCachePaths(const std::filesystem::path& directory, cv::Size canvasSize = {});
+
     // Calcule le bloc `blockRect` de la mosaïque : chaque pixel prend les détails de la tuile dont le territoire le
     // contient, corrigée en intensité et convertie en RGB 16 bits. Dans une bande de 24 pixels de chaque côté des
     // contacts entre territoires, seule la basse fréquence de luminance est fondue. Ne lit, dans le TIFF de chaque
