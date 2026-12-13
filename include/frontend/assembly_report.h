@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QRect>
+#include <QSize>
 #include <QString>
 #include <QJsonObject>
 
@@ -16,11 +17,15 @@ namespace FrontendNs {
         // Rectangle réellement exporté, en pixels dans la mosaïque source.
         // Vide si aucun recadrage n'a été appliqué.
         QRect crop;
+        QSize writtenSize;
+        double exportScale = 1.0;
         QJsonObject tiffMetadata;
     };
 
     // Capture uniquement les données du calcul terminé ; ne consulte pas les réglages UI.
     QString captureAssemblyReport(const PipelineNs::PipelineClass& pipeline);
+
+    bool assemblyReportMatchesMosaic(const QString& snapshotJson, const QString& mosaicPath);
 
     // Lit les caractéristiques du fichier exporté sans charger ses pixels.
     QJsonObject readReportTiffMetadata(const QString& imagePath);

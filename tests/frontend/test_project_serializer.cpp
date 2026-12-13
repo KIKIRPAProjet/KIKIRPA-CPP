@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QtCore/qstringliteral.h>
 
+#include "core/io/file_fingerprint.h"
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 
@@ -362,4 +363,54 @@ TEST(AssemblyReportTest, NonTiffExportsDoNotDisplayATiffReadError) {
     EXPECT_TRUE(info.tiffMetadata.contains(QStringLiteral("error")));
     EXPECT_TRUE(FrontendNs::buildAssemblyReportHtml({}, info).contains(
         QStringLiteral("Caractéristiques du TIFF exporté")));
+}
+
+TEST(AssemblyReportTest, ShowsDifferentLabelsForImportAndExportFormatsAndSurfacesWarnings) {
+    const auto format = [](const char *name, const char *value) {
+        return nlohmann::json{{"name", name}, {"parameters", {{{"name", "format"}, {"value", value}}}}};
+    };
+    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
+        {{"configuration", format("import", "tile_{row}_{column}.tif")}},
+        {{"configuration", format("export", "tiff")}},
+        {{"configuration", {{"name", "fusion"}}}, {"result", {{"warnings", {
+            {{"file", "<tuile>.tif"}, {"reason", "ICC différent"}}}}}}}
+    }}});
+    const auto summary = html.left(html.indexOf(QStringLiteral("<h2>Annexe technique</h2>")));
+    EXPECT_TRUE(summary.contains(QStringLiteral("Motif des noms de fichiers")));
+    EXPECT_TRUE(summary.contains(QStringLiteral("Format de sortie")));
+    EXPECT_TRUE(summary.contains(QStringLiteral("&lt;tuile&gt;.tif : ICC différent")));
+}
+
+TEST(AssemblyReportTest, ResizedExportDistinguishesWrittenSizeFromSourceCrop) {
+    const nlohmann::json report = {{"schemaVersion", 1}, {"tiles", {reportTile()}},
+        {"mosaicPlacements", {{{"tileId", 0}, {"x", 20}, {"y", 30}}}}};
+    FrontendNs::AssemblyReportExport info;
+    info.crop = QRect(10, 10, 80, 90);
+    info.writtenSize = QSize(40, 45);
+    info.exportScale = 0.5;
+    const auto html = FrontendNs::buildAssemblyReportHtml(QString::fromStdString(report.dump()), info);
+    EXPECT_TRUE(html.contains(QStringLiteral("Dimensions du recadrage source : 80 × 90 pixels")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Dimensions exportées : 40 × 45 pixels")));
+    EXPECT_TRUE(html.contains(QStringLiteral("<td>20</td><td>30</td><td>5</td><td>10</td>")));
+}
+
+TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("mosaic.tif"));
+    QFile mosaic(path);
+    ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly));
+    ASSERT_GT(mosaic.write("calculation A"), 0);
+    mosaic.close();
+
+    const auto fingerprint = IONs::computeFileFingerprint(IONs::pathFromUtf8(path.toStdString()));
+    const nlohmann::json report = {{"schemaVersion", 1}, {"mosaic", {{"fingerprint", fingerprint}}}};
+    const QString snapshot = QString::fromStdString(report.dump());
+    EXPECT_TRUE(FrontendNs::assemblyReportMatchesMosaic(snapshot, path));
+
+    ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_GT(mosaic.write("a different calculation B"), 0);
+    mosaic.close();
+    EXPECT_FALSE(FrontendNs::assemblyReportMatchesMosaic(snapshot, path));
+    EXPECT_FALSE(FrontendNs::assemblyReportMatchesMosaic(QStringLiteral(R"({"schemaVersion":1})"), path));
 }

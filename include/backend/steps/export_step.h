@@ -53,6 +53,11 @@ namespace StepsNs {
         bool isBigTiff = false;
     };
 
+    struct JpegExportGeometry {
+        cv::Size writtenSize;
+        double scale = 1.0;
+    };
+
     // Exporte une région (ou toute l'image si region est vide) d'un TIFF tuilé RGB
     // vers un fichier JPEG Baseline 8 bits en streaming par bandes de BLOCK_SIZE lignes.
     // Si la région dépasse 65 500 px de côté, elle est sous-échantillonnée à la volée.
@@ -61,7 +66,8 @@ namespace StepsNs {
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage,
                                         int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE,
-                                        bool replaceExisting = true);
+                                        bool replaceExisting = true,
+                                        JpegExportGeometry *geometry = nullptr);
 
     // Exporte une région (ou toute l'image si region est vide) d'un TIFF RGB 16 bits vers un TIFF RGB 8 bits.
     // La conversion est faite par blocs, uniquement pour l'export ; la source 16 bits reste intacte.

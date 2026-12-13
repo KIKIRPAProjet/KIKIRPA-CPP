@@ -2,6 +2,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/mosaic_corners.h"
 #include "core/data/tile.h"
+#include "core/io/file_fingerprint.h"
 #include "core/io/unicode_path.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/run_state.h"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <nlohmann/json.hpp>
 
@@ -106,6 +108,7 @@ Json collectMosaic(const StepNs::DataStoreClass &store) {
         const auto &mosaic = store.get<DataNs::Mosaic>("mosaic");
 
         result = {{"sourceFile", IONs::pathToUtf8(mosaic.imagePath)},
+                  {"fingerprint", IONs::computeFileFingerprint(mosaic.imagePath)},
                   {"width", mosaic.canvasSize.width},
                   {"height", mosaic.canvasSize.height}};
     }
@@ -201,5 +204,17 @@ QString captureAssemblyReport(const PipelineNs::PipelineClass &pipeline) {
                          {"mosaic", collectMosaic(store)},
                          {"territories", collectTerritories(store)}};
     return QString::fromStdString(report.dump());
+}
+
+bool assemblyReportMatchesMosaic(const QString& snapshotJson, const QString& mosaicPath) {
+    if (snapshotJson.isEmpty() || mosaicPath.isEmpty()) return false;
+    try {
+        const Json report = Json::parse(snapshotJson.toStdString());
+        if (!report.is_object() || report.value("schemaVersion", 0) != 1) return false;
+        const auto fingerprint = IONs::computeFileFingerprint(IONs::pathFromUtf8(mosaicPath.toStdString()));
+        return fingerprint.value("exists", false) && report.at("mosaic").at("fingerprint") == fingerprint;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 } // namespace FrontendNs

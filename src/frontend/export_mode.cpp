@@ -119,12 +119,19 @@ namespace {
         bool includePyramid = true;
     };
 
-    QString runExportJob(const ExportJob &job) {
+    struct ExportJobResult {
+        QString error;
+        StepsNs::JpegExportGeometry jpegGeometry;
+    };
+
+    ExportJobResult runExportJob(const ExportJob &job) {
+        ExportJobResult result;
         std::string error;
         bool exported = false;
         switch (job.formatIndex) {
             case JpegIndex:
-                exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error);
+                exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error,
+                    StepsNs::JPEG_BASELINE_MAXIMUM_SIDE, true, &result.jpegGeometry);
                 break;
             case Tiff8Index:
                 exported = StepsNs::exportTiffRegionToEightBitTiff(job.sourcePath, job.region, job.destinationPath, error);
@@ -144,8 +151,8 @@ namespace {
                     exported = false;
                 }
         }
-        if (exported) return QString();
-        return error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
+        if (!exported) result.error = error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
+        return result;
     }
 
 }
@@ -376,6 +383,7 @@ void MainWindow::showExportDialog()
         job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
         job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
         job.region = cropRegion;
+        const QString assemblyReportJson = m_assemblyReportJson;
         if (isPhotoshopIndex(formatIndex)) {
             IONs::PhotoshopExportRequest &request = job.photoshop;
             request.sourceTiffPath = job.sourcePath;
@@ -431,18 +439,18 @@ void MainWindow::showExportDialog()
         // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée (pas de
         // second export lancé par un double clic) jusqu'à la fin.
         dialog.setEnabled(false);
-        QFutureWatcher<QString> watcher;
+        QFutureWatcher<ExportJobResult> watcher;
         QEventLoop loop(&dialog);
         // La boucle ne s'arrête qu'à la fin de l'export : si l'utilisateur ferme la fenêtre entre-temps, le résultat
         // est quand même signalé, le dossier retenu et le rapport proposé.
-        connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
+        connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
         watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
         loop.exec();
         dialog.setEnabled(true);
-        const QString errorText = watcher.result();
-        if (!errorText.isEmpty()) {
+        const ExportJobResult exportResult = watcher.result();
+        if (!exportResult.error.isEmpty()) {
             QMessageBox::warning(&dialog, tr("Export impossible"),
-                tr("Impossible d'enregistrer l'image : %1").arg(errorText));
+                tr("Impossible d'enregistrer l'image : %1").arg(exportResult.error));
             return;
         }
 
@@ -463,11 +471,16 @@ void MainWindow::showExportDialog()
                 reportExport.imageFile = fileInfo.absoluteFilePath();
                 reportExport.format = format->currentText();
                 reportExport.crop = QRect(cropRegion.x, cropRegion.y, cropRegion.width, cropRegion.height);
+                if (!exportResult.jpegGeometry.writtenSize.empty()) {
+                    reportExport.writtenSize = QSize(exportResult.jpegGeometry.writtenSize.width,
+                                                      exportResult.jpegGeometry.writtenSize.height);
+                    reportExport.exportScale = exportResult.jpegGeometry.scale;
+                }
                 reportExport.tiffMetadata =
                     FrontendNs::readReportTiffMetadata(fileInfo.absoluteFilePath());
 
                 const QString html = FrontendNs::buildAssemblyReportHtml(
-                    m_assemblyReportJson, reportExport);
+                    assemblyReportJson, reportExport);
 
                 const QByteArray reportBytes = html.toUtf8();
 

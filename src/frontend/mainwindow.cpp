@@ -16,6 +16,7 @@
 
 // src/frontend/mainwindow.cpp
 #include "mainwindow.h"
+#include "assembly_report.h"
 
 #include "artworkcanvas.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -567,6 +568,8 @@ void MainWindow::setupSavedResultsConnections()
         validResultStepCount = success ? restoredSteps : 0;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        if (!hasFinalMosaic || !FrontendNs::assemblyReportMatchesMosaic(m_assemblyReportJson, mosaicFilePath))
+            m_assemblyReportJson.clear();
         if (success && load.resultsConfiguration.script.is_object()) {
             appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
             resultsNeedRecalculation =
@@ -1487,7 +1490,8 @@ void MainWindow::applyLoadedProject(const QString &path)
         // d'import (son empreinte en tient compte), et l'import refait du calcul affiche lui-même l'avancement.
         projectGrid->startBackgroundPyramidGeneration();
     }
-    m_assemblyReportJson = projectData.assemblyReportJson;
+    if (summary.usesResultsConfiguration || !projectData.resultsConfiguration.script.is_object())
+        m_assemblyReportJson = projectData.assemblyReportJson;
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();

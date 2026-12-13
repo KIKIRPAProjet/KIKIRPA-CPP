@@ -571,7 +571,7 @@ namespace StepsNs {
             return false;
         }
 
-        bool runJpegExport(const JpegExportRequest& request, cv::Size& exportedSize, std::string& errorMessage) {
+        bool runJpegExport(const JpegExportRequest& request, JpegExportGeometry& geometry, std::string& errorMessage) {
             const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
             JpegStreamPlan plan;
             if (!buildJpegStreamPlan(reader, request.region, plan, errorMessage, request.maximumSide) ||
@@ -593,14 +593,14 @@ namespace StepsNs {
                 FsNs::remove(temporaryPath, removeError);
                 throw;
             }
-            exportedSize = plan.outputSize;
+            geometry = {plan.outputSize, plan.scale};
             return true;
         }
 
-        bool exportTiffRegionToBaselineJpegImpl(const JpegExportRequest& request, cv::Size& exportedSize,
+        bool exportTiffRegionToBaselineJpegImpl(const JpegExportRequest& request, JpegExportGeometry& geometry,
                                                 std::string& errorMessage) {
             try {
-                return runJpegExport(request, exportedSize, errorMessage);
+                return runJpegExport(request, geometry, errorMessage);
             } catch (const std::exception& exception) {
                 errorMessage = exception.what();
                 return false;
@@ -642,10 +642,10 @@ namespace StepsNs {
 
         bool publishJpegMosaic(const FsNs::path& sourcePath, const FsNs::path& imagePath, ExportOutput& output,  // NOLINT(readability-function-size)
                                std::string& errorMessage, int maximumSide = JPEG_MAX_SIDE) {
-            cv::Size exportedSize;
+            JpegExportGeometry geometry;
             const JpegExportRequest request{sourcePath, cv::Rect(), imagePath, maximumSide};
-            if (!exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage)) return false;
-            output = {imagePath, exportedSize, false};
+            if (!exportTiffRegionToBaselineJpegImpl(request, geometry, errorMessage)) return false;
+            output = {imagePath, geometry.writtenSize, false};
             return true;
         }
 
@@ -710,15 +710,15 @@ namespace StepsNs {
 
             if (configuredBool(context.config, "preview", true)) {
                 const FsNs::path previewPath = previewPathFor(imagePath);
-                cv::Size previewSize;
+                JpegExportGeometry preview;
                 if (!exportTiffRegionToBaselineJpegImpl({imagePath, cv::Rect(), previewPath, TIFF_PREVIEW_MAXIMUM_SIDE, false},
-                                                       previewSize, errorMessage)) {
+                                                       preview, errorMessage)) {
                     std::error_code ignored;
                     FsNs::remove(imagePath, ignored);
                     return false;
                 }
                 context.result["preview"] = {{"path", IONs::pathToUtf8(previewPath)},
-                                             {"canvasSize", {previewSize.width, previewSize.height}}};
+                                             {"canvasSize", {preview.writtenSize.width, preview.writtenSize.height}}};
             }
 
             context.output = {imagePath, context.mosaic.canvasSize, isBigTiff};
@@ -821,10 +821,10 @@ namespace StepsNs {
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage,
-                                        int maximumSide, bool replaceExisting) {
-        cv::Size exportedSize;
+                                        int maximumSide, bool replaceExisting, JpegExportGeometry *geometry) {
+        JpegExportGeometry ignored;
         const JpegExportRequest request{tiffPath, region, outputPath, maximumSide, replaceExisting};
-        return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
+        return exportTiffRegionToBaselineJpegImpl(request, geometry ? *geometry : ignored, errorMessage);
     }
 
     bool pathsReferToSameFile(const FsNs::path& firstPath, const FsNs::path& secondPath) {

@@ -283,7 +283,9 @@ constexpr std::pair<const char *, const char *> PARAMETER_LABELS[] = {
     {"tiles", "Tuiles"},
     {"removeMosaicCache", "Suppression du cache de la mosaïque"}};
 
-QString parameterLabel(const QString &name) {
+QString parameterLabel(const QString &stepName, const QString &name) {
+    if (stepName == QStringLiteral("export") && name == QStringLiteral("format"))
+        return QStringLiteral("Format de sortie");
     const auto label = translated(PARAMETER_LABELS, name, "");
     return label.isEmpty() ? name : label;
 }
@@ -355,7 +357,7 @@ QString parameterRows(const QJsonObject &configuration, bool technical) {
         const auto parameter = entry.toObject();
         const QString key = parameter.value(QStringLiteral("name")).toString();
         if (isTechnicalParameter(name, key) == technical)
-            rows += tableRow({parameterLabel(key), parameterText(name, parameter, listed)});
+            rows += tableRow({parameterLabel(name, key), parameterText(name, parameter, listed)});
     }
     return rows;
 }
@@ -544,11 +546,26 @@ QString measuredOverlapsHtml(const QJsonObject &report) {
     return html + QStringLiteral("</tbody></table></div>");
 }
 
+QString warningListHtml(const QJsonArray &warnings) {
+    if (warnings.isEmpty()) return {};
+    QString html = QStringLiteral("<p class=\"notice\">%1 avertissement(s).</p><ul>").arg(warnings.size());
+    for (const auto &entry : warnings) {
+        const auto warning = entry.toObject();
+        const QString file = warning.value(QStringLiteral("file")).toString();
+        const QString reason = warning.value(QStringLiteral("reason")).toString(entry.toString());
+        if (reason.isEmpty()) continue;
+        html += QStringLiteral("<li>") +
+                escaped(file.isEmpty() ? reason : file + QStringLiteral(" : ") + reason) + QStringLiteral("</li>");
+    }
+    return html + QStringLiteral("</ul>");
+}
+
 QString stepWarningsHtml(const QJsonObject &result) {
     QString html;
     const auto error = result.value(QStringLiteral("error")).toString();
     if (!error.isEmpty())
         html += QStringLiteral("<p class=\"notice\">") + escaped(error) + QStringLiteral("</p>");
+    html += warningListHtml(result.value(QStringLiteral("warnings")).toArray());
     const auto failures = result.value(QStringLiteral("failures")).toArray();
     if (failures.isEmpty())
         return html;
@@ -631,11 +648,12 @@ QString correctionText(const QJsonObject &report, qsizetype index) {
     return intensityMethodLabel(reportIntensityMethod(report));
 }
 
-QString exportCoordinate(const QJsonValue &value, int offset) {
-    return value.isDouble() ? number(value.toDouble() - offset, 0) : QStringLiteral("Non disponible");
+QString exportCoordinate(const QJsonValue &value, int offset, double scale) {
+    return value.isDouble() ? number((value.toDouble() - offset) * scale, 0) : QStringLiteral("Non disponible");
 }
 
-QString tileRowHtml(const QJsonObject &report, qsizetype index, const QRect &crop) {
+QString tileRowHtml(const QJsonObject &report, qsizetype index, const FrontendNs::AssemblyReportExport &exportInfo) {
+    const QRect &crop = exportInfo.crop;
     const auto tile = report.value(QStringLiteral("tiles")).toArray().at(index).toObject();
     const auto tileId = tile.value(QStringLiteral("id"));
     const auto position = tileData(report.value(QStringLiteral("positions")).toArray(), tileId);
@@ -652,8 +670,10 @@ QString tileRowHtml(const QJsonObject &report, qsizetype index, const QRect &cro
                      number(position.value(QStringLiteral("rotationRadians")), ROTATION_PRECISION),
                      number(gain, GAIN_PRECISION), correctionText(report, index),
                      number(placement.value(QStringLiteral("x")), 0), number(placement.value(QStringLiteral("y")), 0),
-                     exportCoordinate(placement.value(QStringLiteral("x")), crop.isValid() ? crop.x() : 0),
-                     exportCoordinate(placement.value(QStringLiteral("y")), crop.isValid() ? crop.y() : 0)});
+                     exportCoordinate(placement.value(QStringLiteral("x")), crop.isValid() ? crop.x() : 0,
+                                      exportInfo.exportScale),
+                     exportCoordinate(placement.value(QStringLiteral("y")), crop.isValid() ? crop.y() : 0,
+                                      exportInfo.exportScale)});
 }
 
 QString intensityExplanationHtml(const QJsonObject &intensity) {
@@ -706,7 +726,7 @@ QString tileSourcesHtml(const QJsonArray &tiles) {
     return html;
 }
 
-QString tilesHtml(const QJsonObject &report, const QRect &crop) {
+QString tilesHtml(const QJsonObject &report, const FrontendNs::AssemblyReportExport &exportInfo) {
     const QJsonArray tiles = report.value(QStringLiteral("tiles")).toArray();
     if (tiles.isEmpty())
         return QStringLiteral("<h2>Transformations par tuile</h2><p>Aucune donnée de tuile disponible.</p>");
@@ -718,7 +738,7 @@ QString tilesHtml(const QJsonObject &report, const QRect &crop) {
                                   "radians ; la fusion actuelle applique des translations.</p>"
                                   "<p>Le placement dans la mosaïque soustrait les minima X/Y des positions "
                                   "calculées, puis arrondit au pixel avec la même règle que la fusion. "
-                                  "Le placement dans l’export soustrait ensuite l’origine du recadrage. "
+                                  "Le placement dans le fichier exporté tient compte du recadrage et de la mise à échelle. "
                                   "Des coordonnées négatives indiquent un coin situé hors du recadrage ; "
                                   "elles ne signifient pas que toute la tuile est exclue. Les positions "
                                   "de placement sont indisponibles dans les anciens historiques.</p>"
@@ -731,7 +751,7 @@ QString tilesHtml(const QJsonObject &report, const QRect &crop) {
                                   "</tr></thead><tbody>");
 
     for (qsizetype index = 0; index < tiles.size(); ++index)
-        html += tileRowHtml(report, index, crop);
+        html += tileRowHtml(report, index, exportInfo);
 
     html += QStringLiteral("</tbody></table></div>");
     html += tileSourcesHtml(tiles);
@@ -836,7 +856,7 @@ QString documentStartHtml() {
                           "</style></head><body><main><h1>Rapport d’assemblage</h1>");
 }
 
-QString capturedReportHtml(const QJsonObject &report, const QRect &crop) {
+QString capturedReportHtml(const QJsonObject &report, const AssemblyReportExport &exportInfo) {
     QString html;
 
     const QJsonObject mosaic = report.value(QStringLiteral("mosaic")).toObject();
@@ -857,7 +877,7 @@ QString capturedReportHtml(const QJsonObject &report, const QRect &crop) {
     html += parametersHtml(report.value(QStringLiteral("steps")).toArray());
 
     html += measuredOverlapsHtml(report);
-    html += tilesHtml(report, crop);
+    html += tilesHtml(report, exportInfo);
     html += stepsHtml(report.value(QStringLiteral("steps")).toArray());
     html += territoriesHtml(report);
 
@@ -879,7 +899,7 @@ QString buildAssemblyReportHtml(const QString &snapshotJson, const AssemblyRepor
             escaped(readableDate(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs))) + QStringLiteral("</p>");
 
     if (available) {
-        html += capturedReportHtml(report, exportInfo.crop);
+        html += capturedReportHtml(report, exportInfo);
     } else {
         html += QStringLiteral("<p class=\"notice\">Données de traitement non disponibles. "
                                "Ce rapport ne reconstitue pas l’historique à partir des "
@@ -889,13 +909,18 @@ QString buildAssemblyReportHtml(const QString &snapshotJson, const AssemblyRepor
     html += QStringLiteral("<h2>Recadrage de l’export</h2>");
     if (exportInfo.crop.isValid()) {
         html += QStringLiteral("<p>Origine dans la mosaïque source : X = %1, Y = %2 pixels."
-                               "<br>Dimensions exportées : %3 × %4 pixels.</p>")
+                               "<br>Dimensions du recadrage source : %3 × %4 pixels.</p>")
                     .arg(exportInfo.crop.x())
                     .arg(exportInfo.crop.y())
                     .arg(exportInfo.crop.width())
                     .arg(exportInfo.crop.height());
     } else {
         html += QStringLiteral("<p>Aucun recadrage appliqué lors de cet export.</p>");
+    }
+    const QSize writtenSize = exportInfo.writtenSize.isEmpty() ? exportInfo.crop.size() : exportInfo.writtenSize;
+    if (!writtenSize.isEmpty()) {
+        html += QStringLiteral("<p>Dimensions exportées : %1 × %2 pixels.</p>")
+                    .arg(writtenSize.width()).arg(writtenSize.height());
     }
     if (!exportInfo.tiffMetadata.isEmpty())
         html += tiffMetadataHtml(exportInfo.tiffMetadata);
