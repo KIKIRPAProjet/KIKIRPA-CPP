@@ -485,7 +485,7 @@ TEST(ExportStepTest, PublishesTheExportedFileForLaterSteps) {
     EXPECT_EQ(exported.path, fixture.outputDirectory / "mosaic.tif");
     EXPECT_EQ(exported.format, "tiff");
 
-    fs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
+    FsNs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_TRUE(fixture.dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY).path.empty());
 }
