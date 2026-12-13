@@ -17,6 +17,11 @@ namespace BrightnessEqualizationNs {
         cv::Size tileSize;   // dimensions de la tuile entière
     };
 
+    struct CorrectedRegion {
+        cv::Mat pixels;
+        cv::Mat clippedMask;   // CV_8UC1, 255 si au moins un canal couleur dépasse le maximum avant bornage
+    };
+
     // Étape 3 : application de la correction aux tuiles en pleine résolution, et bilan lisible.
     class OutputClass {
 
@@ -32,6 +37,10 @@ namespace BrightnessEqualizationNs {
             // Sert à l'assemblage, qui ne lit que la partie d'une tuile qui tombe dans un bloc de la mosaïque.
             static cv::Mat correctRegion(const cv::Mat& region, const RegionInTile& placement, double gain,
                                          double fieldStrength);
+
+            // Même correction, avec un masque des pixels écrêtés ; l'alpha n'entre pas dans ce comptage.
+            static CorrectedRegion correctRegionWithClipping(const cv::Mat& region, const RegionInTile& placement,
+                                                             double gain, double fieldStrength);
 
             // Gains, champ et bilan avant / A / B, sur plusieurs lignes (journal)
             static std::string buildReport(const EqualizationResult& result);

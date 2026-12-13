@@ -5,6 +5,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QStatusBar>
 
 
@@ -46,6 +47,23 @@ WorkspaceStatusBar::WorkspaceStatusBar(MainWindow *mainWindow, QWidget *parent)
     m_mainWindow->statusBar()->addPermanentWidget(m_currentStepLabel);
     m_mainWindow->statusBar()->addPermanentWidget(m_progressBar);
     m_mainWindow->statusBar()->addPermanentWidget(progressPercentLabel);
+
+    m_openLogButton = FrontendUtils::makeButton(tr("Journal"), m_mainWindow->statusBar());
+    m_openLogButton->setObjectName(QStringLiteral("openLogButton"));
+    m_openLogButton->setFocusPolicy(Qt::NoFocus);
+    m_openLogButton->setToolTip(tr("Afficher le journal"));
+    m_openLogButton->setAccessibleName(tr("Afficher le journal"));
+    connect(m_openLogButton, &QPushButton::clicked, this, &WorkspaceStatusBar::openLogRequested);
+    m_mainWindow->statusBar()->addPermanentWidget(m_openLogButton);
+}
+
+void WorkspaceStatusBar::setLogOpenButtonVisible(bool visible)
+{
+    if (!m_openLogButton)
+        return;
+    if (!visible && m_openLogButton->hasFocus())
+        m_openLogButton->clearFocus();
+    m_openLogButton->setVisible(visible);
 }
 
 //mise à jour de l'indicateur de position

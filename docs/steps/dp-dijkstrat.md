@@ -1,4 +1,4 @@
-# Step `dynamic-programming-dijkstra`
+# Step `dynamic-programming-dijkstra` (`StepsNs::DynamicProgrammingDijkstraStepClass`)
 
 ## Rôle
 
@@ -12,10 +12,9 @@ Il produit deux sorties complémentaires :
 
 La construction des territoires conserve les coutures originales.
 
-Le step utilise `DynamicProgrammingDijkstraNs::SeamFinderClass` pour calculer
-les chemins et `DynamicProgrammingDijkstraNs::buildTerritories()` pour
-construire les territoires. Il ne réimplémente ni les cartes de coût ni les
-solveurs DP/Dijkstra.
+Le step appelle directement `DynamicProgrammingDijkstraNs::computeCost()`,
+`chooseJunctionPoint()`, `solveEdge()` et `buildTerritories()`. Il ne réimplémente
+ni les cartes de coût ni les solveurs DP/Dijkstra.
 
 Il est enregistré sous le nom `dynamic-programming-dijkstra` dans
 `pipeline_builder.cpp`.
@@ -159,8 +158,9 @@ Le step de couture utilise :
 
 Les autres champs sont conservés dans la donnée :
 
-- `fieldStrength` : coefficient du champ d'éclairage, non appliqué lors du
-  calcul des coutures ; son application est réservée à l'assemblage ;
+- `fieldStrength` : coefficient du champ d'éclairage, appliqué par
+  `OutputClass::correctRegion()` (contrairement à `FusionStep`, il n'est pas sauté
+  pour `isolatedTileIndices`) ;
 - `isolatedTileIndices` : indices des tuiles sans mesure d'égalisation. Le step
   de couture applique leur gain comme celui des autres tuiles ; ce gain vaut
   normalement 1.
@@ -175,21 +175,25 @@ Chaque paire est ainsi traitée une seule fois.
 
 Pour une paire A/B :
 
-1. Les images sources sont lues en pleine résolution avec
-   `IONs::readImage(..., cv::IMREAD_UNCHANGED)`.
-2. Le recouvrement est déterminé à partir de la différence des positions de B
-   et A, avec `OverlapEstimatorClass::computeCommonAreas()`. La translation est
-   arrondie au pixel pour découper deux régions de même taille.
-3. Chaque recouvrement est divisé par le gain de sa tuile. Les images sources
-   restent inchangées. Le type est conservé ; les valeurs des images entières
-   sont saturées par `convertTo()`.
-4. Les images couleur sont converties de BGR en RGB, convention attendue par
-   l'algorithme. Les images en niveaux de gris restent en un canal.
-5. Si B est en dessous de A, les recouvrements sont transposés : le solveur
+1. Les dimensions et les coins de tuiles sont pris dans `computeMosaicCorners()`.
+   L'intersection de ces rectangles entiers donne directement les deux régions
+   locales : le découpage utilise le même arrondi que FusionStep.
+2. `TilePixelReaderClass::readRegion()` ne lit que les régions communes, en RGB
+   (ou en niveaux de gris). Aucune tuile entière n'est chargée.
+3. Chaque région est corrigée par `OutputClass::correctRegion()` avec le gain
+   et `fieldStrength`, en conservant le repère de la tuile entière.
+4. Si B est en dessous de A, les recouvrements sont transposés : le solveur
    cherche toujours un chemin du haut vers le bas.
-6. `SeamFinderClass::computeSeam()` calcule le chemin.
-7. La transposition éventuelle est annulée et les points sont replacés dans
-   le repère absolu de la mosaïque.
+5. Les coûts sont calculés en `CV_32F`. Les points de jonction sont choisis
+   dans les blocs 2×2 complets, puis imposés aux extrémités des coutures qui
+   les partagent.
+6. La transposition éventuelle est annulée et les points sont replacés dans
+   le repère entier normalisé de la mosaïque (`computeMosaicCorners`, origine en `(0, 0)`).
+
+Une paire en échec ne bloque pas les autres : si son recouvrement géométrique
+existe, une couture de repli passe par son milieu, en respectant les jonctions
+disponibles. Sans recouvrement, aucune couture n'est créée. Les paires de repli
+sont listées dans `getOutput().fallbackPairs` et `getResult()["fallbackPairs"]`.
 
 Le type d'image doit être identique pour les deux tuiles de la paire :
 un ou trois canaux, avec une profondeur `CV_8U`, `CV_16U` ou `CV_32F`.
@@ -199,16 +203,16 @@ un ou trois canaux, avec une profondeur `CV_8U`, `CV_16U` ou `CV_32F`.
 ### Repère utilisé
 
 Les territoires utilisent les mêmes coins entiers que FusionStep, calculés
-par `DataNs::computeMosaicCorners()` :
-
-1. soustraire le minimum des positions ;
-2. arrondir chaque coin avec `cvRound`.
+par `DataNs::computeMosaicCorners()` (minimum soustrait, puis un seul `cvRound`).
+Les coutures situées à moins d'un pixel hors du rectangle d'une tuile sont
+rabattues sur son bord.
 
 L'ordre de ces opérations est important. Arrondir les positions absolues avant
 de soustraire le minimum pourrait décaler les territoires d'un pixel.
 
-Les points d'une couture sont convertis dans ce repère relativement au coin
-entier de la tuile A. Les points originaux de `seamlines` restent inchangés.
+Les points d'une couture sont déjà dans ce repère de la mosaïque ; `buildTerritories()`
+leur soustrait donc directement `rectangleA.tl()` pour travailler dans le repère de la tuile A,
+sans modifier les points de `seamlines`.
 
 ### Découpage d'une paire
 
@@ -242,10 +246,8 @@ le propriétaire courant, ce dernier reste prioritaire.
 
 Chaque pixel couvert reçoit ainsi un seul propriétaire.
 
-Cette règle dépend de l'ordre de `tiles`. Elle ne réalise pas une optimisation
-globale des jonctions : dans les recouvrements de plusieurs tuiles, toutes les
-coutures par paire ne deviennent pas nécessairement des frontières visibles
-dans la mosaïque.
+Les coutures des groupes complets de quatre tuiles sont contraintes à partager
+leur point de jonction. Les pixels restent attribués une seule fois.
 
 Les coutures originales restent disponibles dans `seamlines`.
 
@@ -286,7 +288,7 @@ Chaque `DataNs::Seamline` contient :
 - `direction` : `DataNs::Direction::Right` ou
   `DataNs::Direction::Bottom` ;
 - `points` : coordonnées `cv::Point2d` du chemin, en pleine résolution et dans
-  le repère absolu de la mosaïque.
+  le repère entier normalisé de la mosaïque (`computeMosaicCorners`).
 
 Cette sortie est accessible dans le DataStore et via :
 
@@ -305,6 +307,7 @@ Chaque `DataNs::TileTerritory` contient :
 - `polygons` : contours extérieurs en coordonnées entières de la mosaïque ;
 - `holes[i]` : trous du polygone `polygons[i]`.
 
+Le champ `artworkMask` est laissé vide (calculé en secours par `FusionStep`).
 Les listes `polygons` et `holes` ont la même taille. Une tuile sans pixel
 attribué possède des listes vides.
 
@@ -325,6 +328,8 @@ En cas de succès, `getResult()` contient :
 - `territories` : nombre d'entrées de territoire ;
 - `method` : méthode utilisée ;
 - `costFunction` : fonction de coût utilisée.
+- `fallbackPairs` : couples `[tileIdA, tileIdB]` auxquels une couture par défaut a
+  été attribuée (ou qui n'ont pas de recouvrement exploitable).
 
 Les deux sorties sont publiées après réussite du calcul des coutures et des
 territoires.
@@ -362,14 +367,15 @@ Le step échoue notamment si :
 - les positions ne correspondent pas aux identifiants des tuiles ;
 - une position n'est pas finie ;
 - le nombre de gains diffère du nombre de tuiles ;
-- un gain n'est pas fini ou n'est pas strictement positif ;
+- un gain n'est pas fini ou n'est pas strictement positif, ou `fieldStrength` n'est pas fini ;
 - le rayon du corridor est négatif ;
+- des coordonnées de grille sont négatives, dupliquées, ou incohérentes avec les voisines ;
 - une voisine référencée est absente de la liste des tuiles ;
-- deux voisines ne se recouvrent pas ;
-- une image est illisible ou son type n'est pas pris en charge ;
-- le solveur échoue ou renvoie un chemin vide ;
 - les dimensions de la mosaïque dépassent les coordonnées entières acceptées ;
-- une couture fournie au constructeur de territoires est invalide.
+- une couture invalide est fournie au constructeur de territoires.
+
+Une lecture ou un calcul de couture défaillant pour une seule paire est rapporté
+dans `fallbackPairs` et n'interrompt pas les autres paires.
 
 Une voisine nulle est simplement ignorée. Sans paire de voisines, la liste
 `seamlines` peut être vide ; les territoires sont alors attribués selon la
@@ -378,11 +384,9 @@ couverture des tuiles et leur ordre.
 Les tuiles sont supposées alignées sur les axes. `rotationRadians` n'est pas
 appliqué pour découper les recouvrements ou construire les territoires.
 
-Le step relit les images sources. Il ne consomme pas une éventuelle version
-des pixels corrigée par un autre step.
-
-Les coutures sont calculées indépendamment par paire. Ce step n'utilise pas
-le calcul de réseau global et de jonctions disponible dans `junctions.h`.
+Le step relit seulement les régions nécessaires dans les sources. Le mode
+`DP+Dijkstra-local` restreint Dijkstra à un couloir autour de la solution DP ;
+`corridorRadius` en règle la largeur.
 
 La mosaïque finale est construite par FusionStep, pas par ce step.
 
@@ -407,8 +411,9 @@ jonctions entre quatre tuiles.
 - Step :
   `include/backend/steps/dynamic_programming_dijkstra_step.h` et
   `src/backend/steps/dynamic_programming_dijkstra_step.cpp`.
-- Calcul des chemins :
-  `include/backend/algorithms/seamline/dynamic_programming_dijkstra/seam_finder.h`.
+- Calcul des coûts, jonctions et solveurs :
+  `include/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h`,
+  `junctions.h` et `solver.h`.
 - Association des positions et construction des territoires :
   `include/backend/algorithms/seamline/dynamic_programming_dijkstra/territory_builder.h`
   et

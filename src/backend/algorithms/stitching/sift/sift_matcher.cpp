@@ -2,6 +2,9 @@
 #include "algorithms/stitching/sift/sift_matcher.h"
 
 #include "algorithms/stitching/sift/sift_matcher_algorithm.h"
+#include "core/data/algorithm_types.h"
+
+#include <opencv2/core/mat.hpp>
 
 namespace SiftNs {
 
@@ -10,7 +13,9 @@ namespace SiftNs {
 
     bool SiftMatcherClass::match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
                                  DataNs::Matches& matches) {
-        return runSiftMatching(imageA, imageB, context, parameters, matches);
+        // Les images transmises sont déjà les bandes de recouvrement prédécoupées.
+        (void)context;
+        return runSiftMatching(imageA, imageB, parameters, matches);
     }
 
 }
