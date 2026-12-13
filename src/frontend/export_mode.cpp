@@ -22,7 +22,6 @@
 #include "projectgrid.h"
 #include "workspace_ui.h"
 
-#include "core/io/file_replacement.h"
 #include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -54,9 +53,10 @@
 #include <QSaveFile>
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
-#include <QFile>
 
 #include <filesystem>
+#include <limits>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -110,6 +110,11 @@ namespace {
         std::filesystem::path destinationPath;
         cv::Rect region;   // vide : image entière
         IONs::PhotoshopExportRequest photoshop;
+        IONs::TiledTiffOptions tiffOptions;
+        std::filesystem::path maskPath;
+        std::filesystem::path previewPath;
+        bool includeAlpha = false;
+        bool includePyramid = true;
     };
 
     QString runExportJob(const ExportJob &job) {
@@ -127,14 +132,14 @@ namespace {
                 exported = IONs::writePhotoshopDocument(job.photoshop, error);
                 break;
             default:
-                if (!job.region.empty()) {
-                    // Recopie bloc par bloc : lire la zone recadrée d'un seul coup demanderait des dizaines de Go sur
-                    // une grande mosaïque, alors qu'un bloc suffit.
-                    exported = IONs::copyRegionToTiledTiff(job.sourcePath, job.region, job.destinationPath, error);
-                } else {
-                    // Copie exacte par un temporaire : pas de copie partielle sous le nom final, et une destination
-                    // apparue entre-temps n'est pas écrasée.
-                    exported = IONs::copyFileWithoutReplacing(job.sourcePath, job.destinationPath, error);
+                exported = IONs::createPyramidalTiledTiffFromTiff(
+                    job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
+                    job.tiffOptions, error, job.region);
+                if (exported && !job.previewPath.empty() && !StepsNs::exportTiffRegionToBaselineJpeg(
+                        job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
+                    std::error_code ignored;
+                    std::filesystem::remove(job.destinationPath, ignored);
+                    exported = false;
                 }
         }
         if (exported) return QString();
@@ -177,6 +182,22 @@ void MainWindow::showExportDialog()
     format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits"), tr("JPEG, perte de précision"), tr("PSD 16 bits (Photoshop)"),
                       tr("PSB 16 bits (Photoshop, grand format)")});
 
+    auto *pyramidCheck = new QCheckBox(tr("Créer une pyramide TIFF"), &dialog);
+    pyramidCheck->setChecked(true);
+    auto *alphaCheck = new QCheckBox(tr("Ajouter le masque comme canal alpha"), &dialog);
+    auto *previewCheck = new QCheckBox(tr("Créer un aperçu JPEG (max. 4 000 px)"), &dialog);
+    previewCheck->setChecked(true);
+    auto *compression = new QComboBox(&dialog);
+    compression->addItem(tr("Deflate"), QStringLiteral("deflate"));
+    compression->addItem(tr("LZW"), QStringLiteral("lzw"));
+    compression->addItem(tr("Aucune"), QStringLiteral("none"));
+    compression->addItem(tr("ZSTD"), QStringLiteral("zstd"));
+    layout.addWidget(pyramidCheck);
+    layout.addWidget(alphaCheck);
+    layout.addWidget(previewCheck);
+    layout.addWidget(new QLabel(tr("Compression TIFF"), &dialog));
+    layout.addWidget(compression);
+
     connect(browseButton, &QPushButton::clicked, &dialog, [this, &dialog, imagePathEdit, format]() {
         const QString path = QFileDialog::getSaveFileName(
             &dialog,
@@ -200,6 +221,14 @@ void MainWindow::showExportDialog()
             path.chop(info.suffix().size() + 1);
         }
         imagePathEdit->setText(path + extensionForIndex(index));
+    });
+    connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
+            [pyramidCheck, alphaCheck, previewCheck, compression](int index) {
+        const bool tiff = index == Tiff16Index;
+        pyramidCheck->setEnabled(tiff);
+        alphaCheck->setEnabled(tiff);
+        previewCheck->setEnabled(tiff);
+        compression->setEnabled(tiff);
     });
 
     auto *splitLayers = new QCheckBox(tr("Un calque par tuile (suivant les lignes de couture)"), &dialog);
@@ -240,7 +269,8 @@ void MainWindow::showExportDialog()
     layout.addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, splitLayers, report, imagePathEdit]() {
+    connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, splitLayers, report, imagePathEdit,
+             pyramidCheck, alphaCheck, previewCheck, compression]() {
         const int formatIndex = format->currentIndex();
         const QString chosenPath = imagePathEdit->text().trimmed();
         if (chosenPath.isEmpty()) {
@@ -293,15 +323,26 @@ void MainWindow::showExportDialog()
             }
         }
 
-        destination = requestedFile.absoluteFilePath();
-
-        int counter = 1;
-        while (QFileInfo::exists(destination)) {
-            const QString numberedName =
-                requestedFile.completeBaseName() +
-                QStringLiteral(" (%1).").arg(counter) + extension;
-            destination = destinationDirectory.filePath(numberedName);
+        const bool includePreview = formatIndex == Tiff16Index && previewCheck->isChecked();
+        const auto previewPathFor = [&destinationDirectory](const QString& imagePath) {
+            const QFileInfo imageFile(imagePath);
+            return destinationDirectory.filePath(imageFile.completeBaseName() + QStringLiteral("_preview.jpg"));
+        };
+        const auto destinationIsOccupied = [&includePreview](const QString& imagePath) {
+            return StepsNs::isExportPathOccupied(IONs::pathFromUtf8(imagePath.toStdString()), includePreview);
+        };
+        int counter = 0;
+        const QString baseDestination = requestedFile.absoluteFilePath();
+        destination = baseDestination;
+        while (destinationIsOccupied(destination)) {
+            if (counter == std::numeric_limits<int>::max()) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Aucun nom de fichier libre n'est disponible."));
+                return;
+            }
             ++counter;
+            destination = destinationDirectory.filePath(
+                requestedFile.completeBaseName() + QStringLiteral(" (%1).").arg(counter) + extension);
         }
 
         auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
@@ -372,6 +413,16 @@ void MainWindow::showExportDialog()
                 request.provenanceTiffPath = cachePaths.provenancePath;
                 request.maskTiffPath = cachePaths.maskPath;
             }
+        } else if (formatIndex == Tiff16Index) {
+            const QString compressionName = compression->currentData().toString();
+            if (compressionName == QStringLiteral("none")) job.tiffOptions.compression = IONs::TiffCompression::None;
+            else if (compressionName == QStringLiteral("lzw")) job.tiffOptions.compression = IONs::TiffCompression::Lzw;
+            else if (compressionName == QStringLiteral("zstd")) job.tiffOptions.compression = IONs::TiffCompression::Zstd;
+            job.tiffOptions.replaceExisting = false;
+            job.maskPath = StepsNs::mosaicCachePaths(job.sourcePath.parent_path()).maskPath;
+            job.includeAlpha = alphaCheck->isChecked();
+            job.includePyramid = pyramidCheck->isChecked();
+            if (includePreview) job.previewPath = IONs::pathFromUtf8(previewPathFor(destination).toStdString());
         }
 
         // Tous les formats sont écrits hors du fil de l'interface : un PSB ou un JPEG de plusieurs Go prend des

@@ -11,6 +11,9 @@
 
 namespace StepsNs {
 
+    inline constexpr int JPEG_BASELINE_MAXIMUM_SIDE = 65500;
+    inline constexpr int TIFF_PREVIEW_MAXIMUM_SIDE = 4000;
+
     using Json = StepNs::Json;
 
     struct ExportInput {
@@ -26,6 +29,14 @@ namespace StepsNs {
         std::string format = "auto";
         // En PSD/PSB, répartir les pixels dans un calque par tuile source.
         bool splitLayers = true;
+        // Écrire les réductions dans des SubIFD, jusqu'à une largeur et une hauteur sous 1 024 px.
+        bool pyramid = true;
+        // Ajouter le masque 8 bits au TIFF de sortie comme canal alpha 16 bits non prémultiplié.
+        bool alpha = false;
+        // Créer un aperçu JPEG dont le grand côté ne dépasse pas 4 000 px.
+        bool preview = true;
+        // Valeurs : none, lzw, deflate ou zstd. Deflate est la valeur par défaut.
+        std::string compression = "deflate";
     };
 
     // Taille brute (largeur x hauteur x 6 octets, RGB 16 bits) au-delà de laquelle le format "auto" choisit PSB
@@ -51,7 +62,9 @@ namespace StepsNs {
     bool exportTiffRegionToBaselineJpeg(const std::filesystem::path& tiffPath,
                                         const cv::Rect& region,
                                         const std::filesystem::path& outputPath,
-                                        std::string& errorMessage);
+                                        std::string& errorMessage,
+                                        int maximumSide = JPEG_BASELINE_MAXIMUM_SIDE,
+                                        bool replaceExisting = true);
 
     // Exporte une région (ou toute l'image si region est vide) d'un TIFF RGB 16 bits vers un TIFF RGB 8 bits.
     // La conversion est faite par blocs, uniquement pour l'export ; la source 16 bits reste intacte.
@@ -61,9 +74,12 @@ namespace StepsNs {
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage);
 
+    // True when the TIFF path is taken, or when reservePreview is true and its companion JPEG already exists.
+    bool isExportPathOccupied(const std::filesystem::path& imagePath, bool reservePreview = false);
+
     // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename>, après contrôle de son en-tête
     // (dimensions, RGB 16 bits tuilé). Selon le format :
-    //   - TIFF : copie exacte sous un nom temporaire, puis renommage ;
+    //   - TIFF : réécriture tuilée, avec pyramide, alpha et aperçu à la demande ;
     //   - JPEG : conversion Baseline 8 bits en streaming (format "jpeg", ou nom en .jpg/.jpeg) ;
     //   - PSD / PSB : document Photoshop 16 bits (IONs::writePhotoshopDocument), un calque par tuile si splitLayers.
     // Le format "auto" (défaut) choisit PSB dès que l'image dépasse PSB_THRESHOLD_BYTES, sinon TIFF ; un nom de
@@ -84,11 +100,12 @@ namespace StepsNs {
     //
     // Nom : "export". Paramètres : outputDirectory (string, vide = Téléchargements), filename (string, vide =
     // "mosaic" + extension du format), removeMosaicCache (bool, faux par défaut), format ("auto", "tiff", "jpeg",
-    // "psd" ou "psb", défaut "auto"), splitLayers (bool, vrai par défaut ; utilisé en PSD/PSB).
+    // "psd" ou "psb", défaut "auto"), splitLayers (bool, vrai par défaut ; utilisé en PSD/PSB), pyramid, alpha, preview et compression (en TIFF).
     // Entrées : "Mosaic" ("mosaic") et, pour les calques PSD/PSB, "Tiles" ("tiles"). Sortie de fichier : l'image
     // exportée seule (ni provenance ni masque). Sortie de données : "ExportedImage" ("exportedImage"), le fichier
     // publié et son format, lu par final-verification ; vide après un échec.
-    // getResult() : "image" (path, bigTiff, format écrit), "canvasSize" et, avec removeMosaicCache hors JPEG,
+    // getResult() : "image" (path, bigTiff, format écrit), "canvasSize", éventuellement "preview" et, avec
+    // removeMosaicCache hors JPEG,
     // "removedMosaicCacheFiles".
     class ExportStepClass : public StepNs::StepClass {
 
