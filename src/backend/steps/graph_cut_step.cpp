@@ -142,6 +142,22 @@ namespace StepsNs {
             return options;
         }
 
+        // Bilan du calcul : pixels réattribués par les arrondis de la grille réduite, coutures affinées en pleine
+        // résolution et coutures abandonnées, chacune avec sa cause dans `warnings` (son tracé reste en escalier).
+        void publishSeamReport(const GraphCutNs::GraphCutSeamFinderClass& graphCut, StepNs::Json& result) {
+            const GraphCutNs::SeamRefinementReport& report = graphCut.getRefinementReport();
+            result["fallbackPixels"] = graphCut.getFallbackPixelCount();
+            result["refinedSeams"] = report.refinedSeamCount;
+            result["skippedSeams"] = report.skippedSeams.size();
+            StepNs::Json warnings = StepNs::Json::array();
+            for (const GraphCutNs::SkippedSeam& skipped : report.skippedSeams) {
+                warnings.push_back("seam between tiles " + std::to_string(skipped.tileIndexA) + " and " +
+                                   std::to_string(skipped.tileIndexB) + " kept its reduced-grid outline: " +
+                                   skipped.reason);
+            }
+            result["warnings"] = std::move(warnings);
+        }
+
     }
 
     // Déclare l'identité du step : son nom, son paramètre `scale` (valeur par défaut = celle de l'entrée), les données
@@ -216,6 +232,7 @@ namespace StepsNs {
         if (dataStore)
             dataStore->replace("territories", output.territories);
         result["territories"] = output.territories.size();
+        publishSeamReport(graphCut, result);
         return true;
     }
 

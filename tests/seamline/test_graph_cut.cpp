@@ -808,6 +808,80 @@ TEST_F(GraphCutStepTest, LargeConnectedComponentUsesBlockwisePath) {
     EXPECT_EQ(check.differentPixelCount, 0);
 }
 
+// Même composante trop grande pour une carte réduite globale, mais à l'échelle 0.25 : la couture A | B (vallée fine,
+// comme dans RefinesCoarseSeamToSmoothFullResPath) doit être affinée par la branche par blocs. Deux bandes de
+// 16 400 px reliées à A et à B portent la boîte englobante réduite à environ 4160 x 4130 = 17 millions de pixels.
+TEST_F(GraphCutStepTest, LargeConnectedComponentRefinesSeamsBelowFullScale) {
+    constexpr int W = 160;
+    constexpr int H = 120;
+    constexpr int STEP_X = 100;
+    constexpr int OVERLAP_W = W - STEP_X;
+    constexpr int BAND_LENGTH = 16400;
+    constexpr int BAND_WIDTH = 8;
+    constexpr int VALUE_A = 10000;
+    constexpr int VALUE_B = 50000;
+    cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(VALUE_A, VALUE_A, VALUE_A));
+    cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(VALUE_B, VALUE_B, VALUE_B));
+    auto valleyX = [=](int y) { return 20 + (y * 20) / H; };
+    for (int y = 0; y < H; ++y) {
+        const int vx = valleyX(y);
+        for (int ox = std::max(0, vx - 5); ox <= std::min(OVERLAP_W - 1, vx + 5); ++ox) {
+            const int dist = std::abs(ox - vx);
+            tileA.at<cv::Vec3w>(y, STEP_X + ox) = cv::Vec3w(30000 - dist * 400, 30000 - dist * 400, 30000 - dist * 400);
+            tileB.at<cv::Vec3w>(y, ox) = cv::Vec3w(30000 + dist * 400, 30000 + dist * 400, 30000 + dist * 400);
+        }
+    }
+    // Bandes de la couleur de la tuile qu'elles touchent : la bande horizontale part du bord droit de B, la verticale
+    // du bas de A.
+    const cv::Mat bandH(BAND_WIDTH, BAND_LENGTH, CV_16UC3, cv::Scalar(VALUE_B, VALUE_B, VALUE_B));
+    const cv::Mat bandV(BAND_LENGTH, BAND_WIDTH, CV_16UC3, cv::Scalar(VALUE_A, VALUE_A, VALUE_A));
+    const cv::Point bandHPosition(STEP_X + W - 10, 0);
+    const cv::Point bandVPosition(0, H - 8);
+    const std::vector<std::pair<std::string, const cv::Mat*>> files{
+        {"large_A.tif", &tileA}, {"large_B.tif", &tileB}, {"large_H.tif", &bandH}, {"large_V.tif", &bandV}};
+    StepsNs::GraphCutInput input;
+    for (const auto& [name, image] : files) {
+        input.tilePaths.push_back((tileDirectory / name).string());
+        ASSERT_TRUE(cv::imwrite(input.tilePaths.back(), *image));
+    }
+    input.positions = {{0, {0.0, 0.0}, 0.0},
+                       {1, {static_cast<double>(STEP_X), 0.0}, 0.0},
+                       {2, cv::Point2d(bandHPosition), 0.0},
+                       {3, cv::Point2d(bandVPosition), 0.0}};
+    input.scale = StepsNs::DEFAULT_GRAPH_CUT_SCALE;
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const auto& result = step.getResult();
+    EXPECT_GE(result["refinedSeams"].get<int>(), 1) << result.dump();
+    EXPECT_EQ(result["skippedSeams"].get<std::size_t>(), result["warnings"].size()) << result.dump();
+
+    // La couture A | B suit la vallée en pleine résolution, sans l'escalier de 4 px de la grille réduite.
+    const cv::Mat recomposed = rasterizeTerritories(step.getOutput().territories, cv::Size(STEP_X + W, H));
+    int maxDeviation = 0;
+    for (int y = 0; y < H; ++y) {
+        int seamX = -1;
+        for (int x = STEP_X - 1; x < W; ++x) {
+            if (recomposed.at<std::uint16_t>(y, x) == 0 && recomposed.at<std::uint16_t>(y, x + 1) == 1) {
+                seamX = x;
+                break;
+            }
+        }
+        ASSERT_GE(seamX, STEP_X) << "row " << y;
+        maxDeviation = std::max(maxDeviation, std::abs((seamX - STEP_X) - valleyX(y)));
+    }
+    EXPECT_LE(maxDeviation, 2);
+
+    const std::vector<cv::Rect> tileRects{cv::Rect(0, 0, W, H), cv::Rect(STEP_X, 0, W, H),
+                                          cv::Rect(bandHPosition, bandH.size()), cv::Rect(bandVPosition, bandV.size())};
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(step.getOutput().territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+}
+
 TEST_F(GraphCutStepTest, Handles300SyntheticTiles) {
     constexpr int GRID_COLS = 20;
     constexpr int GRID_ROWS = 15;
@@ -884,6 +958,9 @@ TEST_F(GraphCutSeamFinderTest, RefinesCoarseSeamToSmoothFullResPath) {
 
     StepsNs::GraphCutStepClass step(input);
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(step.getResult()["refinedSeams"], 1) << step.getResult().dump();
+    EXPECT_EQ(step.getResult()["skippedSeams"], 0) << step.getResult().dump();
+    EXPECT_TRUE(step.getResult()["warnings"].empty()) << step.getResult().dump();
 
     const cv::Mat recomposed = rasterizeTerritories(step.getOutput().territories, cv::Size(STEP_X + W, H));
     int maxDeviation = 0;

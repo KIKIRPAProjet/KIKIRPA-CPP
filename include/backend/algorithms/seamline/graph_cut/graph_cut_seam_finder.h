@@ -60,6 +60,20 @@ namespace GraphCutNs {
         double gridScale = 1.0;
     };
 
+    // Couture entre deux tuiles dont le raffinement pleine résolution a été abandonné : son tracé reste celui de la
+    // grille réduite (en escalier de 1 / échelle pixels).
+    struct SkippedSeam {
+        int tileIndexA = 0;
+        int tileIndexB = 0;
+        std::string reason;
+    };
+
+    // Bilan du raffinement des coutures du dernier calcul.
+    struct SeamRefinementReport {
+        int refinedSeamCount = 0;
+        std::vector<SkippedSeam> skippedSeams;
+    };
+
     // Résultat de la vérification du pavage
     struct SeamCheck {
         bool isExactTiling = false;      // les polygones redessinés couvrent exactement les tuiles sans chevauchement
@@ -88,7 +102,8 @@ namespace GraphCutNs {
 
             // Affine localement en pleine résolution chaque couture entre tuiles voisines dans un couloir étroit
             // (± 4 px à l'échelle réduite) avec cost_map + Dijkstra, en réutilisant les gains et fieldStrength.
-            std::vector<RefinedPairCut> refineSeams(const SeamRefineRequest& request) const;
+            // Les coutures affinées et celles abandonnées (avec leur cause) sont comptées dans getRefinementReport().
+            std::vector<RefinedPairCut> refineSeams(const SeamRefineRequest& request);
 
             // Calcule directement les territoires sans matérialiser de carte globale (ni pleine résolution, ni
             // carte réduite géante sur les canevas épars). Gère les composantes connexes et les grands canevas
@@ -102,12 +117,12 @@ namespace GraphCutNs {
 
             // Extrait les polygones pleine résolution (trous compris, RETR_CCOMP) par blocs de BLOCK_SIZE directement
             // depuis la carte réduite `smallLabelMap` et le facteur d'échelle `scale`, sans jamais allouer de carte
-            // pleine résolution de la taille de la mosaïque.
+            // pleine résolution de la taille de la mosaïque. Renseigne getFallbackPixelCount().
             std::vector<DataNs::TileTerritory> extractPolygons(
                 const cv::Mat& smallLabelMap,
                 const std::vector<cv::Rect>& tileRects,
                 double scale = 1.0,
-                const std::vector<RefinedPairCut>& refinedCuts = {}) const;
+                const std::vector<RefinedPairCut>& refinedCuts = {});
 
             // Vérifie le pavage des territoires par blocs de DataNs::BLOCK_SIZE (aucune allocation pleine mosaïque).
             SeamCheck verifyTiling(const std::vector<DataNs::TileTerritory>& territories,
@@ -118,9 +133,22 @@ namespace GraphCutNs {
                 return errorMessage;
             }
 
+            // Pixels pleine résolution dont la tuile lue sur la grille réduite ne les couvre pas, réattribués à la
+            // tuile couvrante la plus proche (arrondis de la grille réduite). Renseigné par extractPolygons() et
+            // computeTerritories().
+            std::int64_t getFallbackPixelCount() const {
+                return fallbackPixelCount;
+            }
+
+            // Coutures affinées et abandonnées par refineSeams() ou computeTerritories() (indices de tuiles de l'appel).
+            const SeamRefinementReport& getRefinementReport() const {
+                return refinementReport;
+            }
+
         private:
             TileSourceOptions sourceOptions;
-            std::int64_t fallbackPixelCount = 0;   // renseigné par computeSeamline
+            std::int64_t fallbackPixelCount = 0;
+            SeamRefinementReport refinementReport;
             std::string errorMessage;
 
     };
