@@ -6,18 +6,18 @@ Une fiche par step. Chacune commence par **Entrées et sorties** : les clés que
 |---|---|---|---|
 | `import` | les images du dossier `path` | `tiles` | [ImportStep.md](ImportStep.md) |
 | `overlap-estimation` | `tiles` | `overlapEstimates` | [OverlapEstimationStep.md](OverlapEstimationStep.md) |
-| `phase-correlation` | `tiles` | `matches` | [PhaseCorrelationStep.md](PhaseCorrelationStep.md) |
-| `sift` | `tiles` | `matches` | [SiftStep.md](SiftStep.md) |
-| `lightglue` | `tiles`, le modèle ONNX `modelPath` | `matches` | [LightGlueStep.md](LightGlueStep.md) |
+| `phase-correlation` | `tiles` (+ `overlapEstimates` si présente) | `matches` | [PhaseCorrelationStep.md](PhaseCorrelationStep.md) |
+| `sift` | `tiles` (+ `overlapEstimates` si présente) | `matches` | [SiftStep.md](SiftStep.md) |
+| `lightglue` | `tiles` (+ `overlapEstimates` si présente), le modèle ONNX `modelPath` | `matches` | [LightGlueStep.md](LightGlueStep.md) |
 | `vote-2d` | `matches` | `matches` | [Vote2DStep.md](Vote2DStep.md) |
 | `manual-matches` | `tiles`, `matches`, les corrections `corrections` | `matches` | [ManualMatchesStep.md](ManualMatchesStep.md) |
-| `absolute-pos` | `tiles`, `matches` | `positions` | [AbsolutePosStep.md](AbsolutePosStep.md) |
-| `intensity-correction` | `tiles`, `matches` | `intensityCorrection` | [IntensityCorrectionStep.md](IntensityCorrectionStep.md) |
+| `absolute-pos` | `tiles`, `matches` | `positions`, `pairResiduals` | [AbsolutePosStep.md](AbsolutePosStep.md) |
+| `intensity-correction` | `tiles`, `matches`, `positions` | `intensityCorrection` | [IntensityCorrectionStep.md](IntensityCorrectionStep.md) |
 | `graphcut` | `tiles`, `positions` | `territories` | [GraphCutStep.md](GraphCutStep.md) |
 | `final-verification` | chemins TIFF/JPEG configurés | `verificationReport` | [FinalVerificationStep.md](FinalVerificationStep.md) |
-| `dynamic-programming-dijkstra` | `tiles`, `positions`, `intensityCorrection` | `seamlines` | [dp-dijkstrat.md](dp-dijkstrat.md) |
-| `fusion` | `tiles` (TIFF pyramidaux, région par région), `positions`, `territories`, `intensityCorrection` si présente | `mosaic` (trois TIFF écrits bloc par bloc) | [FusionStep.md](FusionStep.md) |
-| `export` | `mosaic` | `mosaic.tif` dans `outputDirectory` | [ExportStep.md](ExportStep.md) |
+| `dynamic-programming-dijkstra` | `tiles`, `positions`, `intensityCorrection` | `seamlines`, `territories` | [dp-dijkstrat.md](dp-dijkstrat.md) |
+| `fusion` | `tiles` (source ou TIFF pyramidaux, par blocs), `positions`, `territories`, `intensityCorrection` si présente | `mosaic` (trois TIFF écrits bloc par bloc) | [FusionStep.md](FusionStep.md) |
+| `export` | `mosaic` | `.tif` ou `.jpg`/`.jpeg` dans `outputDirectory` | [ExportStep.md](ExportStep.md) |
 
 `overlap-estimation` mesure le recouvrement réel de chaque paire : c'est la première passe commune aux trois méthodes d'appariement. Placé avant elles, il leur donne leur point de départ ; sans lui, chacune la fait elle-même. `phase-correlation`, `sift` et `lightglue` sont trois façons de produire `matches` : un pipeline en utilise une seule. `graphcut` et `dynamic-programming-dijkstra` sont deux méthodes de couture.
 

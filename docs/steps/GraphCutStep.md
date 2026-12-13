@@ -14,7 +14,7 @@ Calcule les **lignes de raccord** (seamlines) entre les tuiles déjà placées, 
 
 - **Lit** dans `tiles` le chemin de chaque image source, relue deux à la fois puis réduite de `scale`.
 - **Lit** dans `positions` la position de chaque tuile, retrouvée par l'identifiant de la tuile (`tileId` = `TileClass::getId()`). Le nom du fichier n'est pas lu. La rotation est ignorée.
-- **Écrit** dans `territories` une entrée par tuile : `tileIndex` (sa place dans `tiles`), `polygons` et `holes`, en pixels entiers de la mosaïque pleine résolution (voir « Ce qui est écrit dans le checkpoint »).
+- **Écrit** dans `territories` une entrée par tuile : `tileIndex` (sa place dans `tiles`), `polygons`, `holes`, en pixels entiers de la mosaïque pleine résolution, et `artworkMask` (masque réduit calculé par `DataNs::computeArtworkMask`) (voir « Ce qui est écrit dans le checkpoint »).
 
 `getResult()` : `territories` (nombre de territoires) ou `error`. Les messages d'erreur sont en anglais et ne sont pas écrits sur la console : ils passent uniquement par `result`.
 
@@ -33,7 +33,7 @@ Calcule les **lignes de raccord** (seamlines) entre les tuiles déjà placées, 
    - les coins sont **décalés puis arrondis au pixel** par `DataNs::computeMosaicCorners` ([mosaic_corners.h](../../include/backend/core/data/mosaic_corners.h)) : le minimum des positions est soustrait **sans être arrondi**, puis chaque coin est arrondi (`cvRound`). La tuile la plus à gauche est donc en x = 0 et la plus haute en y = 0 : les positions de `absolute-pos` peuvent être négatives, celles de la mosaïque ne le sont pas. `fusion` place ses pixels avec la même fonction, ce qui garantit que les territoires tombent sur les tuiles ;
    - **la rotation (`rotationRadians`) est ignorée.**
 4. **Coupe de graphe** (`computeSeamline`) : la coupe de graphe d'OpenCV (`COST_COLOR`) est appliquée paire par paire, sur les images réduites de `scale`. Chaque tuile est lue et réduite une seule fois, à sa première paire, puis libérée dès qu'aucune paire suivante ne l'utilise. Elle produit une **carte de provenance**, une image 8 bits de la taille de la mosaïque en pleine résolution, où chaque pixel porte le numéro de la tuile choisie (255 = aucune). D'où la limite : **moins de 255 tuiles**.
-5. **Polygones** (`extractPolygons`) : les contours de chaque territoire, trous compris, sont extraits de la carte de provenance.
+5. **Polygones et masques** (`extractPolygons`, `attachArtworkMasks`) : les contours de chaque territoire, trous compris, sont extraits de la carte de provenance, puis chaque tuile est lue au niveau pyramidal adapté via `IONs::readTileLevel` pour calculer son `artworkMask` (`DataNs::computeArtworkMask`).
 
 ## Ce qui est écrit dans le checkpoint (`territories.json`)
 
@@ -41,10 +41,12 @@ Calcule les **lignes de raccord** (seamlines) entre les tuiles déjà placées, 
 [
   { "tileIndex": 0,
     "polygons": [ [ [0, 0], [8650, 0], [8641, 6800], [0, 6800] ] ],
-    "holes": [ [] ] },
+    "holes": [ [] ],
+    "artworkMask": "territories_0_artwork.png" },
   { "tileIndex": 1,
     "polygons": [ [ [8651, 0], [17400, 12], [17400, 6810], [8642, 6800] ] ],
-    "holes": [ [] ] }
+    "holes": [ [] ],
+    "artworkMask": "territories_1_artwork.png" }
 ]
 ```
 
@@ -53,12 +55,13 @@ Les valeurs de cet exemple sont inventées ; la forme est celle de `saveTerritor
 - `tileIndex` : place de la tuile dans `tiles`. Comme `import` numérote les tuiles dans l'ordre de `tiles`, c'est aussi son identifiant (`TileClass::getId()`).
 - `polygons[i]` : contour extérieur, en **pixels entiers de la mosaïque, pleine résolution**, dans le repère décalé de l'étape 3.
 - `holes[i]` : trous du polygone `i`.
+- `artworkMask` : nom du PNG écrit à côté de `territories.json` (`<clé>_<tileIndex>_artwork.png`).
 
 Les territoires sont conçus pour former un **pavage exact** : chaque pixel couvert par au moins une tuile appartient à une seule tuile, et un pixel couvert par aucune tuile reste sans territoire (`NO_TILE`). Les tests `TerritoriesTileTheMosaicExactly` et `EveryPixelGoesToATileThatCoversIt` le contrôlent à plusieurs valeurs de `scale`.
 
 ## Mémoire
 
-Chaque tuile est lue depuis son fichier source et réduite de `scale` **une seule fois**, à sa première paire, puis gardée tant qu'une paire à venir en a besoin et libérée après sa dernière paire. Les paires sont traitées dans l'ordre des tuiles (`i`, puis `j > i`) ; avec le format par défaut d'`import` (`img_C…_R…`, trié par nom, donc colonne par colonne), il reste en mémoire environ une colonne de tuiles réduites, plus deux. Une tuile qui ne chevauche aucune autre n'est jamais lue.
+Chaque tuile est lue depuis son fichier source et réduite de `scale` **une seule fois**, à sa première paire, puis gardée tant qu'une paire à venir en a besoin et libérée après sa dernière paire. Les paires sont traitées dans l'ordre des tuiles (`i`, puis `j > i`) ; `import` triant les tuiles ligne par ligne puis colonne par colonne, il reste en mémoire environ une ligne de tuiles réduites, plus deux. Une tuile qui ne chevauche aucune autre n'est jamais lue.
 
 ## Qui utilise les territoires
 
@@ -72,7 +75,7 @@ Chaque tuile est lue depuis son fichier source et réduite de `scale` **une seul
 - il n'y a aucune tuile ;
 - le nombre de positions diffère du nombre de tuiles ;
 - `scale` est hors de ]0, 1] ;
-- une tuile n'a pas de position, ou le prétraitement échoue (image illisible) ;
+- une tuile n'a pas de position, le prétraitement échoue (image illisible) ou le niveau réduit pour `artworkMask` ne peut pas être lu ;
 - la coupe échoue (255 tuiles ou plus, image illisible).
 
 ## Tests

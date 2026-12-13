@@ -1,22 +1,32 @@
 // src/backend/steps/sift_step.cpp
 #include "steps/sift_step.h"
 
+#include "algorithms/stitching/match_refinement.h"
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "algorithms/stitching/sift/sift_matcher.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/tile_pixel_reader.h"
+#include "core/io/unicode_path.h"
 #include "steps/matching_step_utils.h"
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace StepsNs {
@@ -24,7 +34,258 @@ namespace StepsNs {
     namespace {
 
         constexpr int MINIMUM_SIFT_MATCH_COUNT = 4;
-        constexpr const char* SIFT_MATCH_FAILURE_MESSAGE = "SIFT found fewer than four correspondences";
+        constexpr int MAX_DETECTION_LEVEL = 2;
+        constexpr int MIN_REDUCED_SIDE = 128;
+        constexpr int REFINEMENT_HALF_WINDOW = StitchingNs::REFINEMENT_WINDOW_SIZE / 2;
+        constexpr int REFINEMENT_RADIUS_MULTIPLIER = 2;
+        constexpr double PIXEL_CENTER_OFFSET = 0.5;
+        constexpr double COORDINATE_EPSILON = 1e-3;
+
+        struct PairProcessingContext {
+            const SiftInput& input;
+            SiftNs::SiftMatcherClass& matcher;
+            OverlapEstimationNs::OverlapEstimatorClass& estimator;
+            const DataNs::OverlapEstimates* overlapEstimates = nullptr;   // sortie de overlap-estimation, si présente
+        };
+
+        struct ScaleMapping {
+            cv::Rect reducedRegion;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            cv::Size fullSize;
+        };
+
+        cv::Mat readTileAtLevel(const DataNs::TileClass& tile, int level) {
+            if (level == 0) return readImage(tile);
+            cv::Mat image = IONs::readTileLevel(tile.getSource(), tile.getTiff(), level);
+            if (image.empty()) throw std::runtime_error("cannot read " + IONs::pathToUtf8(tile.getSource()));
+            if (image.dims != 2 || (image.depth() != CV_8U && image.depth() != CV_16U) ||
+                (image.channels() != 1 && image.channels() != 3 && image.channels() != 4)) {
+                throw std::invalid_argument("expected a 2D 8/16-bit image with 1, 3 or 4 channels");
+            }
+            return image;
+        }
+
+        // Choisit le niveau pyramidal (0, 1 ou 2) le plus rapide qui garde chaque côté de la bande commune >= 128 px.
+        int chooseDetectionLevel(cv::Size commonAreaSize) {
+            const int maxLevel = std::min(MAX_DETECTION_LEVEL, DataNs::LEVEL_COUNT - 1);
+            for (int level = maxLevel; level > 0; --level) {
+                const int factor = 1 << level;
+                if (commonAreaSize.width / factor >= MIN_REDUCED_SIDE &&
+                    commonAreaSize.height / factor >= MIN_REDUCED_SIDE) {
+                    return level;
+                }
+            }
+            return 0;
+        }
+
+        cv::Rect scaleRegionToLevel(const cv::Rect& fullRegion, double scaleX, double scaleY, cv::Size reducedSize) {
+            const int x0 = std::clamp(static_cast<int>(std::floor(fullRegion.x / scaleX)), 0, reducedSize.width);
+            const int y0 = std::clamp(static_cast<int>(std::floor(fullRegion.y / scaleY)), 0, reducedSize.height);
+            const int x1 = std::clamp(static_cast<int>(std::ceil((fullRegion.x + fullRegion.width) / scaleX)),
+                                      x0, reducedSize.width);
+            const int y1 = std::clamp(static_cast<int>(std::ceil((fullRegion.y + fullRegion.height) / scaleY)),
+                                      y0, reducedSize.height);
+            return {x0, y0, x1 - x0, y1 - y0};
+        }
+
+        void mapPointsToFullResolution(std::vector<cv::Point2f>& points, const ScaleMapping& mapping) {
+            const double maxX = std::max(0.0, static_cast<double>(mapping.fullSize.width) - COORDINATE_EPSILON);
+            const double maxY = std::max(0.0, static_cast<double>(mapping.fullSize.height) - COORDINATE_EPSILON);
+            for (auto& point : points) {
+                const double fullX = (static_cast<double>(point.x) + mapping.reducedRegion.x + PIXEL_CENTER_OFFSET)
+                                     * mapping.scaleX - PIXEL_CENTER_OFFSET;
+                const double fullY = (static_cast<double>(point.y) + mapping.reducedRegion.y + PIXEL_CENTER_OFFSET)
+                                     * mapping.scaleY - PIXEL_CENTER_OFFSET;
+                point.x = static_cast<float>(std::clamp(fullX, 0.0, maxX));
+                point.y = static_cast<float>(std::clamp(fullY, 0.0, maxY));
+            }
+        }
+
+        void recomputeMedianTranslation(DataNs::Matches& matches) {
+            if (matches.pointsInA.empty()) return;
+            std::vector<float> deltasX;
+            std::vector<float> deltasY;
+            deltasX.reserve(matches.pointsInA.size());
+            deltasY.reserve(matches.pointsInA.size());
+            for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
+                deltasX.push_back(matches.pointsInA[index].x - matches.pointsInB[index].x);
+                deltasY.push_back(matches.pointsInA[index].y - matches.pointsInB[index].y);
+            }
+            const auto medianOf = [](std::vector<float>& values) {
+                const auto mid = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
+                std::nth_element(values.begin(), mid, values.end());
+                return *mid;
+            };
+            matches.translationX = medianOf(deltasX);
+            matches.translationY = medianOf(deltasY);
+        }
+
+        cv::Rect computePaddedBoundingRect(const std::vector<cv::Point2f>& points, int padding, cv::Size imageSize) {
+            int minX = imageSize.width;
+            int minY = imageSize.height;
+            int maxX = 0;
+            int maxY = 0;
+            for (const auto& point : points) {
+                const int px = static_cast<int>(std::lround(point.x));
+                const int py = static_cast<int>(std::lround(point.y));
+                minX = std::min(minX, px - padding);
+                minY = std::min(minY, py - padding);
+                maxX = std::max(maxX, px + padding + 1);
+                maxY = std::max(maxY, py + padding + 1);
+            }
+            const cv::Rect raw(minX, minY, std::max(0, maxX - minX), std::max(0, maxY - minY));
+            return raw & cv::Rect(0, 0, imageSize.width, imageSize.height);
+        }
+
+        struct FullResPairData {
+            cv::Size sizeA;
+            cv::Size sizeB;
+            cv::Point2d translation;
+            MatchingReadCache& cache;
+        };
+
+        void refinePairInFullResolution(const NeighborPair& pair, const FullResPairData& fullData,
+                                        int detectionLevel, DataNs::Matches& matches) {
+            const int searchRadius = REFINEMENT_RADIUS_MULTIPLIER * (1 << detectionLevel);
+            const cv::Rect boundsA = computePaddedBoundingRect(
+                matches.pointsInA, REFINEMENT_HALF_WINDOW + 1, fullData.sizeA);
+            const cv::Rect boundsB = computePaddedBoundingRect(
+                matches.pointsInB, REFINEMENT_HALF_WINDOW + searchRadius + 1, fullData.sizeB);
+            if (boundsA.empty() || boundsB.empty()) return;
+
+            const StitchingNs::RefinementRegion regionA{
+                readMatchingRegion(*pair.tileA, boundsA, fullData.cache.first), boundsA.tl()};
+            const StitchingNs::RefinementRegion regionB{
+                readMatchingRegion(*pair.tileB, boundsB, fullData.cache.second), boundsB.tl()};
+            StitchingNs::refineMatchesInRegions(regionA, regionB, searchRadius, matches);
+        }
+
+        ScaleMapping buildScaleMapping(const cv::Rect& fullRegion, cv::Size fullSize, cv::Size reducedSize) {
+            const double scaleX = static_cast<double>(fullSize.width) / static_cast<double>(reducedSize.width);
+            const double scaleY = static_cast<double>(fullSize.height) / static_cast<double>(reducedSize.height);
+            return {scaleRegionToLevel(fullRegion, scaleX, scaleY, reducedSize), scaleX, scaleY, fullSize};
+        }
+
+        struct DetectionScale {
+            ScaleMapping mapA;
+            ScaleMapping mapB;
+            int level = 0;
+        };
+
+        void restoreAndRefineMatches(const NeighborPair& pair, const FullResPairData& fullData,
+                                     const DetectionScale& detection, DataNs::Matches& matches) {
+            if (detection.level == 0) {
+                restoreCoordinates(matches, detection.mapA.reducedRegion, detection.mapB.reducedRegion);
+                return;
+            }
+            mapPointsToFullResolution(matches.pointsInA, detection.mapA);
+            mapPointsToFullResolution(matches.pointsInB, detection.mapB);
+            recomputeMedianTranslation(matches);
+            refinePairInFullResolution(pair, fullData, detection.level, matches);
+        }
+
+        cv::Size fullSize(const DataNs::TileClass& tile, const FullTileCache& cache) {
+            if (cache.tileId == tile.getId()) return cache.pixels.size();
+            return {tile.getLevel(0).width, tile.getLevel(0).height};
+        }
+
+        struct DetectionRegion {
+            cv::Mat pixels;
+            ScaleMapping mapping;
+        };
+
+        // Au niveau réduit, lire la zone depuis le cache quand il existe. La géométrie réelle du niveau
+        // conserve la conversion des centres de pixels même pour les dimensions impaires.
+        DetectionRegion loadDetectionRegion(const DataNs::TileClass& tile, const cv::Rect& fullRegion,
+                                             int level, FullTileCache& cache) {
+            const cv::Size size = fullSize(tile, cache);
+            if (level == 0) return {readMatchingRegion(tile, fullRegion, cache), {fullRegion, 1.0, 1.0, size}};
+            if (!tile.getTiff().empty()) {
+                const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
+                cv::Size reducedSize;
+                std::string error;
+                if (reader.getLevelDimensions(level, reducedSize.width, reducedSize.height, error) && !reducedSize.empty()) {
+                    auto mapping = buildScaleMapping(fullRegion, size, reducedSize);
+                    cv::Mat pixels;
+                    if (!mapping.reducedRegion.empty() && reader.readRegion(level, mapping.reducedRegion, pixels, error) &&
+                        !pixels.empty()) return {std::move(pixels), mapping};
+                }
+            }
+            const cv::Mat reduced = readTileAtLevel(tile, level);
+            const auto mapping = buildScaleMapping(fullRegion, size, reduced.size());
+            return {reduced(mapping.reducedRegion), mapping};
+        }
+
+        PairMeasurement matchAtLevel(const NeighborPair& pair, const FullResPairData& fullData,
+                                     const PairProcessingContext& context) {
+            const double margin = context.estimator.searchMargin(fullData.sizeA, pair.direction);
+            const auto fullRegions = computeMatchingAreas(fullData.sizeA, fullData.sizeB, {fullData.translation, margin});
+            if (fullRegions.first.empty() || fullRegions.second.empty()) return {std::nullopt, "tiles have no common region"};
+
+            const int level = chooseDetectionLevel(fullRegions.first.size());
+            const auto regionA = loadDetectionRegion(*pair.tileA, fullRegions.first, level, fullData.cache.first);
+            const auto regionB = loadDetectionRegion(*pair.tileB, fullRegions.second, level, fullData.cache.second);
+
+            const float overlap = overlapForDirection(pair.direction, context.input.overlap, context.input.verticalOverlap);
+            DataNs::PairMatches pairOutput{pair.tileA->getId(), pair.tileB->getId(), pair.direction, {}};
+            auto& matches = pairOutput.featureMatches;
+            if (!context.matcher.match(regionA.pixels, regionB.pixels, {pair.direction, overlap, std::nullopt}, matches)) {
+                return {std::nullopt, "SIFT found fewer than four correspondences"};
+            }
+            std::size_t removed = filterInvalidMatches(matches, regionA.pixels.size(), regionB.pixels.size());
+            std::string error = checkMatchesSufficiency(matches, context.input.minMatches);
+            if (!error.empty()) return {std::nullopt, std::move(error), removed};
+
+            restoreAndRefineMatches(pair, fullData, {regionA.mapping, regionB.mapping, level}, matches);
+            removed += filterInvalidMatches(matches, fullData.sizeA, fullData.sizeB);
+            error = checkMatchesSufficiency(matches, context.input.minMatches);
+            if (!error.empty()) return {std::nullopt, std::move(error), removed};
+            return {std::move(pairOutput), {}, removed};
+        }
+
+        PairMeasurement measurePairImpl(const NeighborPair& pair, const PairProcessingContext& context,
+                                        MatchingReadCache& cache) {
+            auto translation = findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
+            if (!translation) {
+                const float overlap = overlapForDirection(pair.direction, context.input.overlap, context.input.verticalOverlap);
+                const auto estimate = estimateMatchingOverlap(pair, {pair.direction, overlap, std::nullopt}, context.estimator, cache);
+                if (!estimate)
+                    return {std::nullopt, "overlap estimation failed: " + context.estimator.getFailureReason()};
+                translation = estimate->translationBInA;
+            }
+            return matchAtLevel(pair, {fullSize(*pair.tileA, cache.first), fullSize(*pair.tileB, cache.second),
+                                      translation.value(), cache}, context);
+        }
+
+        PairMeasurement tryMeasurePair(const NeighborPair& pair, const PairProcessingContext& context,
+                                       MatchingReadCache& cache) {
+            try {
+                return measurePairImpl(pair, context, cache);
+            } catch (const std::exception& exception) {
+                return {std::nullopt, exception.what()};
+            }
+        }
+
+        void measurePairs(const std::vector<NeighborPair>& pairs, const PairProcessingContext& context,
+                          SiftOutput& output, nlohmann::json& result) {
+            MatchingReadCache cache;
+            std::size_t removed = 0;
+            for (const auto& pair : pairs) {
+                if (cache.first.tileId != pair.tileA->getId()) cache.first = {};
+                cache.second = {};
+                auto measurement = tryMeasurePair(pair, context, cache);
+                removed += measurement.removedMatches;
+                if (measurement.value) {
+                    output.value.push_back(std::move(*measurement.value));
+                } else {
+                    result["failures"].push_back({{"idA", pair.tileA->getId()}, {"idB", pair.tileB->getId()},
+                                                  {"reason", measurement.error}});
+                }
+            }
+            result["removedMatches"] = removed;
+        }
+
 
     }
 
@@ -91,9 +352,8 @@ namespace StepsNs {
             PhaseCorrelationNs::Parameters firstPassParameters;
             firstPassParameters.railMargin = input.railMargin;
             OverlapEstimationNs::OverlapEstimatorClass estimator(firstPassParameters);
-            const PairMatchingConfig config{input.overlap, input.verticalOverlap, input.minMatches, SIFT_MATCH_FAILURE_MESSAGE};
-            const PairMatchingContext context{config, matcher, estimator, findOverlapEstimates(*dataStore)};
-            measurePairs(pairs, context, output.value, result);
+            const PairProcessingContext context{input, matcher, estimator, findOverlapEstimates(*dataStore)};
+            measurePairs(pairs, context, output, result);
             result["pairs"] = output.value.size();
             if (output.value.empty()) {
                 result["error"] = "no pair could be measured";

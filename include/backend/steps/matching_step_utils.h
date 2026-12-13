@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace StepsNs {
@@ -24,6 +25,33 @@ namespace StepsNs {
         const DataNs::TileClass* tileB;
         DataNs::Direction direction;
     };
+
+
+    struct FullTileCache {
+        cv::Mat pixels;
+        int tileId = -1;
+    };
+
+    struct MatchingReadCache {
+        FullTileCache first;
+        FullTileCache second;
+    };
+
+    struct MatchingCrop {
+        cv::Point2d translation;
+        double margin;
+    };
+
+    // Les deux régions ont la même taille et contiennent la zone commune avec la marge disponible.
+    std::pair<cv::Rect, cv::Rect> computeMatchingAreas(cv::Size sizeA, cv::Size sizeB, const MatchingCrop& crop);
+
+    std::optional<DataNs::OverlapEstimate> estimateMatchingOverlap(
+        const NeighborPair& pair, const DataNs::PairContext& context,
+        OverlapEstimationNs::OverlapEstimatorClass& estimator, MatchingReadCache& cache);
+
+    cv::Mat readMatchingRegion(const DataNs::TileClass& tile, const cv::Rect& region, FullTileCache& cache);
+
+    std::string checkMatchesSufficiency(const DataNs::Matches& matches, int minMatches);
 
     // Collecte chaque voisine droite/bas une fois. Lève std::invalid_argument si le graphe
     // contient des tuiles nulles, des identifiants dupliqués ou des voisinages incohérents.

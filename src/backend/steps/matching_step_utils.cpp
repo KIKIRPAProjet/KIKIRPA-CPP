@@ -2,6 +2,8 @@
 #include "steps/matching_step_utils.h"
 
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/preparation.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
 #include "core/io/tile_pixel_reader.h"
@@ -30,14 +32,6 @@ namespace StepsNs {
     namespace {
 
         constexpr float MEDIAN_PAIR_DIVISOR = 2.0f;
-        constexpr int NO_CACHED_TILE = -1;   // collectPairs refuse les identifiants négatifs
-
-        // Cache par exécution, utilisé uniquement quand le chemin doit décoder une tuile entière (première passe sans
-        // overlap-estimation, ou repli après échec de lecture directe par région). Jamais rempli en lecture directe.
-        struct FullTileCache {
-            cv::Mat pixels;
-            int tileId = NO_CACHED_TILE;
-        };
 
         void validateImageFormat(const cv::Mat& image) {
             if (image.dims != 2 || (image.depth() != CV_8U && image.depth() != CV_16U) ||
@@ -114,43 +108,23 @@ namespace StepsNs {
             bool usedDirectRead = false;
         };
 
-        CommonRegions loadFromFullTiles(const NeighborPair& pair, cv::Point2d translation, FullTileCache& cache) {
-            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache);
-            const cv::Mat fullB = readImage(*pair.tileB);
-            const auto [rectA, rectB] =
-                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(fullA.size(), fullB.size(), translation);
+        CommonRegions loadFromFullTiles(const NeighborPair& pair, const MatchingCrop& crop, MatchingReadCache& cache) {
+            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache.first);
+            const cv::Mat fullB = readCachedFullTile(*pair.tileB, cache.second);
+            const auto [rectA, rectB] = computeMatchingAreas(fullA.size(), fullB.size(), crop);
             if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
             return {fullA.size(), fullB.size(), rectA, rectB, fullA(rectA), fullB(rectB), {}, false};
         }
 
-        // Première passe quand overlap-estimation n'a pas mesuré la paire.
-        // Une fois #320 mergée, remplacer ce repli par nominalBandRects + OverlapEstimatorClass::estimateBands
-        // afin de ne lire que les bandes nominales sans charger les tuiles entières.
-        CommonRegions loadFromFirstPass(const NeighborPair& pair, const DataNs::PairContext& pairContext,
-                                        const PairMatchingContext& context, FullTileCache& cache) {
-            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache);
-            const cv::Mat fullB = readImage(*pair.tileB);
-            const auto firstPass = context.estimator.estimate(fullA, fullB, pairContext);
-            if (!firstPass) {
-                return {{}, {}, {}, {}, {}, {},
-                        "overlap estimation failed: " + context.estimator.getFailureReason(), false};
-            }
-            const auto [rectA, rectB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
-                fullA.size(), fullB.size(), firstPass->translationBInA);
-            if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
-            return {fullA.size(), fullB.size(), rectA, rectB, fullA(rectA), fullB(rectB), {}, false};
-        }
-
-        CommonRegions completeWithFullB(const NeighborPair& pair, cv::Point2d translation, cv::Mat& regionA,
-                                        FullTileCache& cache) {
+        CommonRegions completeWithFullB(const NeighborPair& pair, const MatchingCrop& crop, cv::Mat& regionA,
+                                        MatchingReadCache& cache) {
             const cv::Size sizeA = levelZeroSize(*pair.tileA);
-            const cv::Mat fullB = readImage(*pair.tileB);
+            const cv::Mat fullB = readCachedFullTile(*pair.tileB, cache.second);
             const auto [rectA, rectB] =
-                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(sizeA, fullB.size(), translation);
+                computeMatchingAreas(sizeA, fullB.size(), crop);
             if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
 
-            const auto [expectedRectA, expectedRectB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
-                sizeA, levelZeroSize(*pair.tileB), translation);
+            const auto [expectedRectA, expectedRectB] = computeMatchingAreas(sizeA, levelZeroSize(*pair.tileB), crop);
             (void)expectedRectB;
             if (rectA == expectedRectA) {
                 validateImageFormat(regionA);
@@ -161,19 +135,18 @@ namespace StepsNs {
                 validateImageFormat(regionA);
                 return {sizeA, fullB.size(), rectA, rectB, std::move(regionA), fullB(rectB), {}, false};
             }
-            return loadFromFullTiles(pair, translation, cache);
+            return loadFromFullTiles(pair, crop, cache);
         }
 
-        CommonRegions completeWithFullA(const NeighborPair& pair, cv::Point2d translation, cv::Mat& regionB,
-                                        FullTileCache& cache) {
+        CommonRegions completeWithFullA(const NeighborPair& pair, const MatchingCrop& crop, cv::Mat& regionB,
+                                        MatchingReadCache& cache) {
             const cv::Size sizeB = levelZeroSize(*pair.tileB);
-            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache);
+            const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache.first);
             const auto [rectA, rectB] =
-                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(fullA.size(), sizeB, translation);
+                computeMatchingAreas(fullA.size(), sizeB, crop);
             if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
 
-            const auto [expectedRectA, expectedRectB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
-                levelZeroSize(*pair.tileA), sizeB, translation);
+            const auto [expectedRectA, expectedRectB] = computeMatchingAreas(levelZeroSize(*pair.tileA), sizeB, crop);
             (void)expectedRectA;
             if (rectB == expectedRectB) {
                 validateImageFormat(regionB);
@@ -184,15 +157,15 @@ namespace StepsNs {
                 validateImageFormat(regionB);
                 return {fullA.size(), sizeB, rectA, rectB, fullA(rectA), std::move(regionB), {}, false};
             }
-            return loadFromFullTiles(pair, translation, cache);
+            return loadFromFullTiles(pair, crop, cache);
         }
 
-        CommonRegions loadFromEstimatedTranslation(const NeighborPair& pair, cv::Point2d translation,
-                                                   FullTileCache& cache) {
+        CommonRegions loadFromEstimatedTranslation(const NeighborPair& pair, const MatchingCrop& crop,
+                                                   MatchingReadCache& cache) {
             const cv::Size sizeA = levelZeroSize(*pair.tileA);
             const cv::Size sizeB = levelZeroSize(*pair.tileB);
             const auto [rectA, rectB] =
-                OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(sizeA, sizeB, translation);
+                computeMatchingAreas(sizeA, sizeB, crop);
             if (rectA.empty() || rectB.empty()) return {{}, {}, {}, {}, {}, {}, "tiles have no common region", false};
 
             cv::Mat regionA;
@@ -204,25 +177,25 @@ namespace StepsNs {
                 validateImageFormat(regionB);
                 return {sizeA, sizeB, rectA, rectB, std::move(regionA), std::move(regionB), {}, true};
             }
-            if (directA) return completeWithFullB(pair, translation, regionA, cache);
-            if (directB) return completeWithFullA(pair, translation, regionB, cache);
-            return loadFromFullTiles(pair, translation, cache);
+            if (directA) return completeWithFullB(pair, crop, regionA, cache);
+            if (directB) return completeWithFullA(pair, crop, regionB, cache);
+            return loadFromFullTiles(pair, crop, cache);
         }
 
         CommonRegions loadCommonRegions(const NeighborPair& pair, const DataNs::PairContext& pairContext,
-                                        const PairMatchingContext& context, FullTileCache& cache) {
-            const auto translation =
-                findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
-            if (translation) return loadFromEstimatedTranslation(pair, *translation, cache);
-            return loadFromFirstPass(pair, pairContext, context, cache);
-        }
-
-        std::string checkMatchesSufficiency(const DataNs::Matches& matches, int minMatches) {
-            if (matches.pointsInA.size() < static_cast<std::size_t>(minMatches))
-                return "insufficient valid correspondences";
-            if (!std::isfinite(matches.translationX) || !std::isfinite(matches.translationY))
-                return "non-finite translation";
-            return {};
+                                        const PairMatchingContext& context, MatchingReadCache& cache) {
+            const double margin = context.estimator.searchMargin(levelZeroSize(*pair.tileA), pair.direction);
+            if (const auto translation =
+                    findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId())) {
+                return loadFromEstimatedTranslation(pair, {*translation, margin}, cache);
+            }
+            const auto estimate = estimateMatchingOverlap(pair, pairContext, context.estimator, cache);
+            if (!estimate)
+                return {{}, {}, {}, {}, {}, {}, "overlap estimation failed: " + context.estimator.getFailureReason(), false};
+            const MatchingCrop crop{estimate->translationBInA, margin};
+            if (cache.first.tileId == pair.tileA->getId() && cache.second.tileId == pair.tileB->getId())
+                return loadFromFullTiles(pair, crop, cache);
+            return loadFromEstimatedTranslation(pair, crop, cache);
         }
 
         PairMeasurement finalizeMatches(DataNs::PairMatches& pairOutput, const CommonRegions& regions, int minMatches) {
@@ -240,7 +213,7 @@ namespace StepsNs {
         }
 
         PairMeasurement measurePairWithCache(const NeighborPair& pair, const PairMatchingContext& context,
-                                             FullTileCache& cache) {
+                                             MatchingReadCache& cache) {
             const float overlap =
                 overlapForDirection(pair.direction, context.config.overlap, context.config.verticalOverlap);
             const DataNs::PairContext pairContext{pair.direction, overlap, std::nullopt};
@@ -254,7 +227,7 @@ namespace StepsNs {
         }
 
         PairMeasurement tryMeasurePair(const NeighborPair& pair, const PairMatchingContext& context,
-                                       FullTileCache& cache) {
+                                       MatchingReadCache& cache) {
             try {
                 return measurePairWithCache(pair, context, cache);
             } catch (const std::exception& exception) {
@@ -321,6 +294,76 @@ namespace StepsNs {
     }
 
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : tailles de A puis de B, ordre fixé par l'API des paires
+    std::pair<cv::Rect, cv::Rect> computeMatchingAreas(cv::Size sizeA, cv::Size sizeB, const MatchingCrop& crop) {
+        const auto [commonA, commonB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
+            sizeA, sizeB, crop.translation);
+        if (commonA.empty() || commonB.empty()) return {};
+
+        const auto grow = [margin = crop.margin](const cv::Rect& region, cv::Size size) {
+            const int dx = static_cast<int>(std::ceil(std::clamp(margin, 0.0, static_cast<double>(size.width))));
+            const int dy = static_cast<int>(std::ceil(std::clamp(margin, 0.0, static_cast<double>(size.height))));
+            const cv::Point begin(region.x - std::min(region.x, dx), region.y - std::min(region.y, dy));
+            const cv::Point end(region.br().x + std::min(size.width - region.br().x, dx),
+                                region.br().y + std::min(size.height - region.br().y, dy));
+            return cv::Rect(begin, end);
+        };
+        const cv::Rect expandedA = grow(commonA, sizeA);
+        const cv::Rect expandedB = grow(commonB, sizeB);
+        const cv::Size equalSize(std::min(expandedA.width, expandedB.width), std::min(expandedA.height, expandedB.height));
+        const auto fit = [equalSize](const cv::Rect& common, const cv::Rect& expanded) {
+            return cv::Rect(cv::Point(std::max(expanded.x, common.br().x - equalSize.width),
+                                      std::max(expanded.y, common.br().y - equalSize.height)), equalSize);
+        };
+        return {fit(commonA, expandedA), fit(commonB, expandedB)};
+    }
+
+    std::optional<DataNs::OverlapEstimate> estimateMatchingOverlap(
+        const NeighborPair& pair, const DataNs::PairContext& context,
+        OverlapEstimationNs::OverlapEstimatorClass& estimator, MatchingReadCache& cache) {
+        const cv::Size sizeA = levelZeroSize(*pair.tileA);
+        const cv::Size sizeB = levelZeroSize(*pair.tileB);
+        if (sizeA == sizeB) {
+            const auto rectangles = PhaseCorrelationNs::PreparationClass::nominalBandRects(
+                context.direction, sizeA, context.overlapFraction, estimator.searchMargin(sizeA, context.direction));
+            cv::Mat bandA;
+            cv::Mat bandB;
+            if (!rectangles.readA.empty() && !rectangles.readB.empty() &&
+                tryReadRegionDirect(*pair.tileA, rectangles.readA, bandA) &&
+                tryReadRegionDirect(*pair.tileB, rectangles.readB, bandB)) {
+                validateImageFormat(bandA);
+                validateImageFormat(bandB);
+                const auto estimate = estimator.estimateBands({bandA, bandB, sizeA, rectangles}, context);
+                if (!estimator.requiresFullTiles()) return estimate;
+            }
+        }
+        const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache.first);
+        const cv::Mat fullB = readCachedFullTile(*pair.tileB, cache.second);
+        return estimator.estimate(fullA, fullB, context);
+    }
+
+    cv::Mat readMatchingRegion(const DataNs::TileClass& tile, const cv::Rect& region, FullTileCache& cache) {
+        if (cache.tileId != tile.getId()) {
+            cv::Mat pixels;
+            if (tryReadRegionDirect(tile, region, pixels)) {
+                validateImageFormat(pixels);
+                return pixels;
+            }
+        }
+        const cv::Mat image = readCachedFullTile(tile, cache);
+        if ((region & cv::Rect(cv::Point(), image.size())) != region)
+            throw std::out_of_range("requested tile region is outside the image");
+        return image(region);
+    }
+
+    std::string checkMatchesSufficiency(const DataNs::Matches& matches, int minMatches) {
+        if (matches.pointsInA.size() < static_cast<std::size_t>(minMatches))
+            return "insufficient valid correspondences";
+        if (!std::isfinite(matches.translationX) || !std::isfinite(matches.translationY))
+            return "non-finite translation";
+        return {};
+    }
+
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : tailles de A puis de B, ordre fixé par l'API des paires
     std::size_t filterInvalidMatches(DataNs::Matches& matches, cv::Size imageSizeA, cv::Size imageSizeB) {
         const std::size_t matchCount = matches.pointsInA.size();
         if (matchCount != matches.pointsInB.size() || matchCount != matches.confidenceScores.size())
@@ -365,20 +408,18 @@ namespace StepsNs {
     }
 
     PairMeasurement measurePair(const NeighborPair& pair, const PairMatchingContext& context) {
-        FullTileCache cache;
+        MatchingReadCache cache;
         return measurePairWithCache(pair, context, cache);
     }
 
     void measurePairs(const std::vector<NeighborPair>& pairs, const PairMatchingContext& context,
                       std::vector<DataNs::PairMatches>& output, nlohmann::json& result) {
-        FullTileCache fullTileCache;
+        MatchingReadCache fullTileCache;
         std::size_t totalRemoved = 0;
         for (const auto& pair : pairs) {
             // Libère le cache dès qu'on change de tuile A pour ne jamais garder une tuile pleine résolue inutilement.
-            if (fullTileCache.tileId != pair.tileA->getId()) {
-                fullTileCache.pixels.release();
-                fullTileCache.tileId = NO_CACHED_TILE;
-            }
+            if (fullTileCache.first.tileId != pair.tileA->getId()) fullTileCache.first = {};
+            fullTileCache.second = {};
             PairMeasurement measurement = tryMeasurePair(pair, context, fullTileCache);
             totalRemoved += measurement.removedMatches;
             if (measurement.value) {

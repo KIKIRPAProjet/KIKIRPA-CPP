@@ -3,8 +3,9 @@
 
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -31,8 +32,16 @@
 //     // maps.treated se passe ensuite à findDynamicProgrammingPath(...)
 namespace DynamicProgrammingDijkstraNs {
 
+    struct HighlightPenaltyParameters {
+        double threshold = 0.92;
+        double weight = 1.0;
+    };
+
+    inline constexpr double DEFAULT_GRAIN_BLUR_SIGMA = 1.5;
+    inline constexpr double DEFAULT_CENTER_PRIOR_WEIGHT = 0.15;
+
     // Les sept fonctions du catalogue, dans l'ordre du dict Python COST_FUNCTIONS.
-    enum class CostFunction {
+    enum class CostFunction : std::uint8_t {
         ColorGradient,        // "color_gradient"    : référence, w·couleur + (1−w)·gradient, réglée par CostMapParameters
         ColorOnly,            // "color_only"        : référence avec colorWeight = 1 (couleur seule)
         GradientOnly,         // "gradient_only"     : référence avec colorWeight = 0 (écart de gradient seul)
@@ -59,14 +68,15 @@ namespace DynamicProgrammingDijkstraNs {
     CostMaps computeColorOnlyCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters);
     CostMaps computeGradientOnlyCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters);
     CostMaps computeGrainRobustCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
-                                    double blurSigma = 1.5);
+                                    double blurSigma = DEFAULT_GRAIN_BLUR_SIGMA);
     // Note : comme en Python, local_norm n'utilise que colorWeight. Elle ignore normalization, colorNorm,
     // treatment et recall, et ses cartes sont ramenées sur [0, 1] par min-max.
     CostMaps computeLocalNormalizationCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
                                            const CostMapParameters& parameters);
-    CostMaps computeHighlightPenaltyCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
-                                         double threshold = 0.92, double weight = 1.0);
+    CostMaps computeHighlightPenaltyCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                         const CostMapParameters& parameters,
+                                         const HighlightPenaltyParameters& highlightParameters = HighlightPenaltyParameters());
     CostMaps computeCenterPriorCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
-                                    double weight = 0.15);
+                                    double weight = DEFAULT_CENTER_PRIOR_WEIGHT);
 
 }

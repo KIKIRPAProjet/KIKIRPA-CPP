@@ -74,6 +74,7 @@ private:
     void handleAnchorClicked(const QUrl &link);
     void updateFilterLabels();
     void refreshLog();
+    void confirmClearLog();
 
     QCheckBox *infoCheckBox = nullptr;
     QCheckBox *successCheckBox = nullptr;

@@ -1,6 +1,7 @@
 // src/frontend/image_layer_loader.cpp
 #include "image_layer_loader.h"
 
+#include "algorithms/brightness_equalization/output.h"
 #include "core/data/algorithm_types.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
@@ -23,7 +24,7 @@ namespace {
 // Mémoire gardée par les calques (comme le cache d'images du canvas) : la pyramide s'arrête au niveau 3, donc au-delà
 // chaque image lue est réduite. Le dessin la remet à la taille de son worldRect, qui ne change pas.
 constexpr double MAX_LAYER_BYTES = 256.0 * 1024 * 1024;
-constexpr double BYTES_PER_PIXEL = 4.0;   // pire cas de matToQImage (RGBA8888) ; RGB888 et gris prennent moins
+constexpr double BYTES_PER_PIXEL = 8.0;   // images originales et corrigées ; le pire cas de matToQImage est RGBA8888
 
 // Facteur de réduction (1 : aucune) pour que toutes les tuiles lues au niveau tiennent dans MAX_LAYER_BYTES.
 double layerShrinkFactor(const DataNs::TileList& tiles, int level)
@@ -47,7 +48,10 @@ QRectF layerWorldRect(const DataNs::TileClass& tile, const DataNs::TilePositionD
 ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
                                   const DataNs::TilePositionData& position,
                                   int level,
-                                  double shrink)
+                                  double shrink,
+                                  double gain,
+                                  double fieldStrength,
+                                  bool applyCorrection)
 {
     const int tileId = tile.getId();
     const std::string context = "Tile ID " + std::to_string(tileId) +
@@ -79,6 +83,9 @@ ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
         cv::resize(pixels, pixels, reduced, 0.0, 0.0, cv::INTER_AREA);
     }
 
+    cv::Mat correctedPixels;
+    if (applyCorrection)
+        correctedPixels = BrightnessEqualizationNs::OutputClass::correctTile(pixels, gain, fieldStrength);
     const QImage preview = FrontendUtils::matToQImage(pixels);
     if (preview.isNull())
         throw std::runtime_error(context + ": cannot convert TIFF pixels to a preview");
@@ -87,6 +94,11 @@ ImageLayer loadLowResolutionLayer(const DataNs::TileClass& tile,
     layer.id = QString::number(tileId);
     layer.name = QString::fromStdString(IONs::pathToUtf8(tile.getSource().filename()));
     layer.image = preview;
+    if (applyCorrection) {
+        layer.correctedImage = FrontendUtils::matToQImage(correctedPixels);
+        if (layer.correctedImage.isNull())
+            throw std::runtime_error(context + ": cannot convert the corrected TIFF pixels to a preview");
+    }
     layer.worldRect = layerWorldRect(tile, position, level);
     return layer;
 }
@@ -95,8 +107,11 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
                                      const std::vector<DataNs::TilePositionData>& positions,
                                      int level,
                                      QRectF* bounds,
-                                     const std::function<bool()>& stopRequested)
+                                     const std::function<bool()>& stopRequested,
+                                     const DataNs::IntensityCorrection* correction)
 {
+    if (correction && correction->tileGains.size() != tiles.size())
+        throw std::invalid_argument("Intensity correction does not match the tile list");
     std::map<int, const DataNs::TilePositionData*> positionsById;
     for (const auto& position : positions) {
         if (!positionsById.emplace(position.tileId, &position).second)
@@ -124,7 +139,8 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
     const double shrink = (level >= 0 && level < DataNs::LEVEL_COUNT) ? layerShrinkFactor(tiles, level) : 1.0;
     QVector<ImageLayer> layers;
     QRectF worldBounds;
-    for (const auto& tile : tiles) {
+    for (std::size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex) {
+        const auto& tile = tiles[tileIndex];
         // Annulation entre deux tuiles : sans attendre la fin du lot.
         if (stopRequested && stopRequested()) {
             if (bounds)
@@ -132,7 +148,13 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
             return {};
         }
         const auto& position = *positionsById.at(tile->getId());
-        ImageLayer layer = loadLowResolutionLayer(*tile, position, level, shrink);
+        const bool isolated = correction &&
+            std::find(correction->isolatedTileIndices.begin(), correction->isolatedTileIndices.end(),
+                      static_cast<int>(tileIndex)) != correction->isolatedTileIndices.end();
+        const bool applyCorrection = correction && !isolated;
+        ImageLayer layer = loadLowResolutionLayer(
+            *tile, position, level, shrink, applyCorrection ? correction->tileGains[tileIndex] : 1.0,
+            applyCorrection ? correction->fieldStrength : 0.0, applyCorrection);
         if (bounds)
             worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
         if (!layer.image.isNull())

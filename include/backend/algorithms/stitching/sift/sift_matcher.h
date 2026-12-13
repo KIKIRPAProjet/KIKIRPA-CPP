@@ -4,14 +4,17 @@
 #include "algorithms/stitching/feature_matcher.h"
 #include "core/data/algorithm_types.h"
 
-#include <nlohmann/json.hpp>
-#include <opencv2/core.hpp>
+#include <nlohmann/json.hpp>   // IWYU pragma: keep (type complet de SiftMatcherClass::parameters)
+#include <nlohmann/json_fwd.hpp>
+#include <opencv2/core/mat.hpp>
 
 namespace SiftNs {
 
     using Json = nlohmann::json;
 
-    // Appariement par SIFT (OpenCV) + filtre de Lowe, sur des bandes de recouvrement déjà découpées.
+    // Appariement par SIFT (OpenCV) avec répartition sur grille 4×4, normalisation robuste par percentiles,
+    // CLAHE 8 bits, filtre de Lowe et vérification croisée bidirectionnelle, sur des bandes de recouvrement
+    // déjà découpées.
     //
     // Réglages, lus dans le JSON du constructeur (valeur par défaut si absent) :
     //   max_features (500), lowe_ratio (0.75), contrast_threshold (0.01), clahe_clip_limit (2.0 ; 0 = sans CLAHE).
