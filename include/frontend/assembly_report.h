@@ -6,6 +6,8 @@
 #include <QString>
 #include <QJsonObject>
 
+#include <cstdint>
+
 namespace PipelineNs { class PipelineClass; }
 
 namespace FrontendNs {
@@ -25,7 +27,7 @@ namespace FrontendNs {
     // Capture uniquement les données du calcul terminé ; ne consulte pas les réglages UI.
     QString captureAssemblyReport(const PipelineNs::PipelineClass& pipeline);
 
-    enum class AssemblyReportMatch { Unverified, Match, Mismatch };
+    enum class AssemblyReportMatch : std::uint8_t { Unverified, Match, Mismatch };
 
     AssemblyReportMatch matchAssemblyReport(const QString& snapshotJson, const QString& mosaicPath,
                                             const QString& scriptJson = {});
