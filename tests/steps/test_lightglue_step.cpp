@@ -1,6 +1,7 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/match_refinement.h"
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/data_store.h"
@@ -19,6 +20,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -63,7 +65,11 @@ constexpr double FRACTIONAL_COUNT = 2.5;
 constexpr double NOMINAL_OVERLAP = 0.2;
 constexpr double ALTERNATE_OVERLAP = 0.3;
 constexpr double INVALID_OVERLAP_MAGNITUDE = 0.1;
-constexpr unsigned LIGHTGLUE_PARAMETER_COUNT = 5;
+constexpr int LIGHTGLUE_PARAMETER_COUNT = 6;
+constexpr float ALTERNATE_MIN_CONFIDENCE = 0.65f;
+constexpr float CONFIDENCE_EPSILON = 1e-6f;
+constexpr double INVALID_HIGH_CONFIDENCE = 1.1;
+constexpr double INVALID_LOW_CONFIDENCE = -0.1;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -104,6 +110,7 @@ struct State {
     int calls = 0, creations = 0;
     Mode mode = Mode::Valid;
     float score = LOW_CONFIDENCE;
+    float lastMinConfidence = -1.f;
 };
 class TestMatcherClass : public StitchingNs::FeatureMatcherClass {
     std::shared_ptr<State> state;
@@ -133,6 +140,8 @@ public:
 StepsNs::LightGlueStepClass::MatcherFactory factory(const std::shared_ptr<State>& state) {
     return [state](const Json& params) {
         require(params.at("model_path").is_string(), "adapter to matcher model_path");
+        require(params.at("min_confidence").is_number(), "adapter to matcher min_confidence");
+        state->lastMinConfidence = params.at("min_confidence").get<float>();
         ++state->creations;
         return std::make_unique<TestMatcherClass>(state);
     };
@@ -171,8 +180,13 @@ void cropsAndCoordinates(Fixtures& fixtures) {
         checkCoordinates(pairs);
         checkOutput(step, data);
         require(step.execute() && state->creations == 1, "reuse model session");
+        require(std::abs(state->lastMinConfidence - StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE) < CONFIDENCE_EPSILON,
+                "default minConfidence forwarded");
         step.importConfig({{"parameters", {{{"name", "modelPath"}, {"valueType", "string"}, {"value", "other.onnx"}}}}});
         require(step.execute() && state->creations == 2, "reload changed model");
+        step.importConfig({{"parameters", {{{"name", "minConfidence"}, {"valueType", "float"}, {"value", ALTERNATE_MIN_CONFIDENCE}}}}});
+        require(step.execute() && state->creations == 3, "reload changed minConfidence");
+        require(std::abs(state->lastMinConfidence - ALTERNATE_MIN_CONFIDENCE) < CONFIDENCE_EPSILON, "updated minConfidence forwarded");
     }
 }
 void checkMatcherFailures(StepsNs::LightGlueStepClass& step, const std::shared_ptr<State>& state,
@@ -237,6 +251,11 @@ void checkInvalidDomain(Fixtures& fixtures) {
     for (double overlap : {0.0, 1.0, -INVALID_OVERLAP_MAGNITUDE}) {
         tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", overlap}}}}});
         require(!tested.execute() && tested.getResult().contains("error"), "domain validation");
+    }
+    tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", NOMINAL_OVERLAP}}}}});
+    for (double confidence : {INVALID_LOW_CONFIDENCE, INVALID_HIGH_CONFIDENCE}) {
+        tested.importConfig({{"parameters", {{{"valueType", "float"}, {"name", "minConfidence"}, {"value", confidence}}}}});
+        require(!tested.execute() && tested.getResult().contains("error"), "minConfidence domain validation");
     }
     StepsNs::LightGlueStepClass invalid({"fixture.onnx", 0}, factory(state));
     invalid.setDataStore(data);
@@ -307,4 +326,41 @@ TEST(LightGlueStepTest, LegacyCheckpointWithoutDownscaleFactorIsInvalidated) {
     { std::ofstream out(manifestPath); out << manifest.dump(2); }
 
     EXPECT_FALSE(checkpoint.valid(0, step));
+}
+
+TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
+    constexpr double TRUE_DX = 42.35;   // décalage fractionnaire : impose l'interpolation parabolique sous-pixel
+    constexpr double TRUE_DY = 7.4;
+    constexpr double SIMULATED_SCALE = 2.5;
+    constexpr float COARSE_ERROR_X = 2.f;
+    constexpr float COARSE_ERROR_Y = -2.f;
+    constexpr float SUBPIXEL_TOLERANCE = 0.25f;
+    constexpr int ROW_START = 60;
+    constexpr int ROW_END = 220;
+    constexpr int ROW_STEP = 40;
+    constexpr int COL_START = 90;
+    constexpr int COL_END = 310;
+    constexpr int COL_STEP = 55;
+    constexpr float MATCH_CONFIDENCE = 0.95f;
+
+    Fixtures fixtures;
+    const cv::Mat stripA = fixtures.source(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).clone();
+    const cv::Mat shiftMatrix = (cv::Mat_<double>(2, 3) << 1.0, 0.0, TRUE_DX, 0.0, 1.0, TRUE_DY);
+    cv::Mat stripB;
+    cv::warpAffine(fixtures.source, stripB, shiftMatrix, cv::Size(TILE_WIDTH, TILE_HEIGHT),
+                   cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);
+
+    DataNs::Matches matches;
+    for (int row = ROW_START; row <= ROW_END; row += ROW_STEP) {
+        for (int col = COL_START; col <= COL_END; col += COL_STEP) {
+            matches.pointsInA.emplace_back(static_cast<float>(col), static_cast<float>(row));
+            matches.pointsInB.emplace_back(static_cast<float>(col - TRUE_DX) + COARSE_ERROR_X,
+                                           static_cast<float>(row - TRUE_DY) + COARSE_ERROR_Y);
+            matches.confidenceScores.push_back(MATCH_CONFIDENCE);
+        }
+    }
+
+    StitchingNs::refineMatchesAtFullResolution(stripA, stripB, matches, SIMULATED_SCALE);
+    EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), SUBPIXEL_TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), SUBPIXEL_TOLERANCE);
 }

@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/types.hpp>
 
 #include <array>
@@ -44,6 +45,8 @@ namespace {
     constexpr float RELAXED_THRESHOLD = 3.5f;
     constexpr float INVALID_NEGATIVE = -1.0f;
     constexpr double TOLERANCE = 1e-4;
+    constexpr int PIPELINE_TILE_WIDTH = 400;    // tuiles du test de bout en bout avec absolute-pos
+    constexpr int PIPELINE_TILE_HEIGHT = 300;
     constexpr int PERIODIC_MODE_COUNT = 8;
     constexpr float PERIODIC_SHIFT_X = 150.0f;
     constexpr float CLOSE_PERIODIC_SHIFT_X = 54.0f;
@@ -504,8 +507,11 @@ namespace {
 
     // Test 19 : Bout en bout sur 2 tuiles — une paire ambiguë rejetée par Vote2D peut être sauvée par manual-matches.
     TEST(Vote2DStep, AmbiguousTwoTilePairIsSavedByManualMatchesInPipeline) {
-        auto tile0 = std::make_shared<DataNs::TileClass>(0, std::filesystem::path("tile0.tif"), std::filesystem::path(), 0, 0, 0);
-        auto tile1 = std::make_shared<DataNs::TileClass>(1, std::filesystem::path("tile1.tif"), std::filesystem::path(), 0, 0, 0);
+        // Noms _C_R : absolute-pos en tire la case de grille pour poser une tuile isolée à sa position nominale.
+        auto tile0 = std::make_shared<DataNs::TileClass>(0, std::filesystem::path("tile_C01_R01.tif"), std::filesystem::path(),
+                                                         PIPELINE_TILE_WIDTH, PIPELINE_TILE_HEIGHT, CV_8UC1);
+        auto tile1 = std::make_shared<DataNs::TileClass>(1, std::filesystem::path("tile_C02_R01.tif"), std::filesystem::path(),
+                                                         PIPELINE_TILE_WIDTH, PIPELINE_TILE_HEIGHT, CV_8UC1);
         tile0->setNeighbours(nullptr, tile1.get(), nullptr, nullptr);
         tile1->setNeighbours(tile0.get(), nullptr, nullptr, nullptr);
 
@@ -534,9 +540,11 @@ namespace {
         EXPECT_EQ(voteStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
                   "ambiguous second peak (repetitive pattern)");
 
+        // Sans paire, absolute-pos réussit depuis #327 mais pose la tuile 1 à sa position nominale (tuile isolée).
         StepsNs::AbsolutePosStepClass posBeforeManual;
         posBeforeManual.setDataStore(store);
-        EXPECT_FALSE(posBeforeManual.execute());
+        ASSERT_TRUE(posBeforeManual.execute()) << posBeforeManual.getResult().dump();
+        EXPECT_EQ(posBeforeManual.getResult().at("isolatedTiles"), nlohmann::json::array({1}));
 
         StepsNs::ManualMatchesStepClass manualStep(StepsNs::ManualMatchesInput{manualCorrections});
         manualStep.setDataStore(store);
@@ -545,6 +553,7 @@ namespace {
         StepsNs::AbsolutePosStepClass posAfterManual;
         posAfterManual.setDataStore(store);
         ASSERT_TRUE(posAfterManual.execute()) << posAfterManual.getResult().dump();
+        EXPECT_TRUE(posAfterManual.getResult().at("isolatedTiles").empty());
         const auto& positions = store.get<std::vector<DataNs::TilePositionData>>("positions");
         ASSERT_EQ(positions.size(), 2U);
         EXPECT_NEAR(positions.at(1).position.x, TRUE_SHIFT_X, TOLERANCE);

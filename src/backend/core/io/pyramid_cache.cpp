@@ -11,13 +11,19 @@
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <tiff.h>
+#include <tiffio.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +32,8 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 
@@ -34,6 +42,7 @@ namespace IONs {
     namespace fs = std::filesystem;
 
     namespace {
+        double computeObservedMaximum(const cv::Mat& image);
 
         // Version du format du fichier produit, écrite dans la provenance et comparée à la relecture. À incrémenter
         // dès qu'un cache écrit par une version antérieure ne peut plus être relu tel quel.
@@ -44,7 +53,8 @@ namespace IONs {
         //   1 : BGR déclaré RGB, compression LZW. Ces provenances n'ont pas de champ "formatVersion" : l'empreinte
         //       y est à la racine du JSON, donc elles n'ont pas de champ "source" non plus et sont invalides
         //       d'elles-mêmes. Il n'y a rien à migrer : elles sont réécrites au prochain import.
-        constexpr int PYRAMID_FORMAT_VERSION = 3;
+        //   4 : provenance contenant le maximum observé à pleine résolution, hors canal alpha ;
+        constexpr int PYRAMID_FORMAT_VERSION = 4;
 
         // FNV-1a sur 32 bits : assez pour distinguer les images d'un même dossier, le nom de l'image restant lisible.
         constexpr std::uint32_t FNV_OFFSET_BASIS = 2166136261U;
@@ -113,10 +123,15 @@ namespace IONs {
         // Contenu du .source.json : voir la règle dans core/io/pyramid_cache.h. Seuls `source` et `formatVersion`
         // sont comparés par isPyramidCacheValid ; `lastRead`, comme tout champ ajouté ici plus tard, reste hors
         // de cette comparaison. Une pyramide qui vient d'être écrite compte comme employée maintenant.
-        nlohmann::json makeProvenance(const nlohmann::json& fingerprint) {
-            return nlohmann::json::object({{"source", fingerprint},
-                                           {"formatVersion", PYRAMID_FORMAT_VERSION},
-                                           {"lastRead", nowInSeconds()}});
+        nlohmann::json makeProvenance(
+            const nlohmann::json& fingerprint,
+            double observedMaximum) {
+            return nlohmann::json::object({
+                {"source", fingerprint},
+                {"formatVersion", PYRAMID_FORMAT_VERSION},
+                {"lastRead", nowInSeconds()},
+                {"observedMaximum", observedMaximum}
+                });
         }
 
         // Lecture défensive : la provenance est un fichier sur disque, un champ peut manquer ou avoir le mauvais
@@ -126,23 +141,17 @@ namespace IONs {
             return field != provenance.end() && field->is_number_integer() ? field->get<int>() : 0;
         }
 
-        // Canaux dans l'ordre que le TIFF déclare : OpenCV lit en BGR (BGRA avec alpha), le writer déclare
-        // PHOTOMETRIC_RGB. Sans cet échange, le fichier mentirait sur ses canaux et chaque lecteur devrait défaire
-        // l'erreur de son côté (dette T6/T7). En place : une seconde image pleine résolution ferait 578 Mio de plus
-        // sur une tuile du KIKIRPA, et l'échange est local à chaque pixel.
-        void swapToDeclaredChannelOrder(cv::Mat& image) {
-            if (image.channels() == 3) cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
-            if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
-        }
-
-        bool writeProvenance(const fs::path& pyramidPath, const nlohmann::json& fingerprint,
-                             std::string& errorMessage) {
+        bool writeProvenance(
+            const fs::path& pyramidPath,
+            const nlohmann::json& fingerprint,
+            double observedMaximum,
+            std::string& errorMessage) {
             const fs::path destination = provenancePath(pyramidPath);
             const fs::path temporary = makeTemporaryPath(destination);
             bool written = false;
             {
                 std::ofstream stream(temporary, std::ios::binary);   // ouverture en écriture : contenu remplacé
-                stream << makeProvenance(fingerprint).dump();
+                stream << makeProvenance(fingerprint, observedMaximum).dump();
                 written = static_cast<bool>(stream);
             }
             if (written && replaceFile(temporary, destination, errorMessage)) return true;
@@ -189,22 +198,92 @@ namespace IONs {
             return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, reducedOptions);
         }
 
+        // Canaux dans l'ordre que le TIFF déclare : OpenCV lit en BGR (BGRA avec alpha), le writer déclare
+        // PHOTOMETRIC_RGB. Sans cet échange, le fichier mentirait sur ses canaux et chaque lecteur devrait défaire
+        // l'erreur de son côté (dette T6/T7). En place : une seconde image pleine résolution ferait 578 Mio de plus
+        // sur une tuile du KIKIRPA, et l'échange est local à chaque pixel.
+        void swapToDeclaredChannelOrder(cv::Mat& image) {
+            if (image.channels() == 3) cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
+            if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
+        }
+
+        // Orientation déclarée par la source ; TOPLEFT si ce n'est pas un TIFF ou si le tag manque. Les deux
+        // premiers octets sont lus d'abord : libtiff refuse un JPEG ou un PNG en écrivant sur la sortie d'erreur.
+        std::uint16_t tiffOrientation(const fs::path& sourcePath) {
+            std::uint16_t orientation = ORIENTATION_TOPLEFT;
+            std::array<char, 2> magic{};
+            std::ifstream stream(sourcePath, std::ios::binary);
+            if (!stream.read(magic.data(), static_cast<std::streamsize>(magic.size())) ||
+                magic[0] != magic[1] || (magic[0] != 'I' && magic[0] != 'M'))
+                return orientation;
+            stream.close();
+            TIFF* tiffFile = openTiff(sourcePath, "r");
+            if (tiffFile == nullptr) return orientation;
+            TIFFGetFieldDefaulted(tiffFile, TIFFTAG_ORIENTATION, &orientation);
+            TIFFClose(tiffFile);
+            return orientation;
+        }
+
+        // Le décodeur TIFF d'OpenCV échoue sur les orientations transposées (5 à 8) : « original_ptr ==
+        // real_mat.data » avec OpenCV 4.14. Ces fichiers sont lus par libtiff, canaux déjà dans l'ordre déclaré,
+        // puis remis à l'endroit. Pour la ligne r et la colonne c du raster stocké (H lignes, W colonnes) :
+        //   5 LEFTTOP  : (x = r, y = c)                 -> transposée ;
+        //   6 RIGHTTOP : (x = H - 1 - r, y = c)         -> quart de tour horaire ;
+        //   7 RIGHTBOT : (x = H - 1 - r, y = W - 1 - c) -> transposée puis demi-tour ;
+        //   8 LEFTBOT  : (x = r, y = W - 1 - c)         -> quart de tour antihoraire.
+        cv::Mat readTransposedTiff(const fs::path& sourcePath, std::uint16_t orientation) {
+            cv::Mat stored;
+            std::string errorMessage;
+            if (!PyramidalTiffReaderClass(sourcePath).readLevel(0, stored, errorMessage)) return {};
+
+            cv::Mat oriented;
+            switch (orientation) {
+            case ORIENTATION_LEFTTOP:
+                cv::transpose(stored, oriented);
+                break;
+            case ORIENTATION_RIGHTTOP:
+                cv::rotate(stored, oriented, cv::ROTATE_90_CLOCKWISE);
+                break;
+            case ORIENTATION_RIGHTBOT:
+                cv::transpose(stored, oriented);
+                cv::flip(oriented, oriented, -1);
+                break;
+            case ORIENTATION_LEFTBOT:
+                cv::rotate(stored, oriented, cv::ROTATE_90_COUNTERCLOCKWISE);
+                break;
+            default:
+                return {};
+            }
+            return oriented;
+        }
+
+        // Image de l'œuvre à pleine résolution, canaux dans l'ordre déclaré (RGB / RGBA), orientation TIFF
+        // appliquée : entry garde les dimensions et le type de l'image telle qu'elle s'affiche.
+        cv::Mat readSourceImage(const fs::path& sourcePath) {
+            const std::uint16_t orientation = tiffOrientation(sourcePath);
+            if (orientation >= ORIENTATION_LEFTTOP && orientation <= ORIENTATION_LEFTBOT)
+                return readTransposedTiff(sourcePath, orientation);
+
+            cv::Mat image = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
+            swapToDeclaredChannelOrder(image);
+            return image;
+        }
+
         // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
         // celle de l'ancienne version, et le cache sera refait au prochain passage.
         // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
         // bloquant : la pyramide est alors écrite sans profil.
+        // NOLINTNEXTLINE(readability-function-size) -- Conserve ensemble le décodage, la mesure et la publication de la pyramide.
         bool createPyramid(const fs::path& sourcePath, PyramidCacheEntry& entry, std::string& errorMessage) {
             const nlohmann::json fingerprint = sourceFingerprint(sourcePath);
             // La sonde décide, image par image, si le niveau 0 peut rester dans l'œuvre : voir
             // core/io/tile_pixel_reader.h.
             const SourceRegionSupport support = probeSource(sourcePath);
-            cv::Mat image = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
+            cv::Mat image = readSourceImage(sourcePath);   // RGB déclaré, orientation TIFF appliquée
             if (image.empty()) {
                 errorMessage = "cannot read " + pathToUtf8(sourcePath);
                 return false;
             }
-            swapToDeclaredChannelOrder(image);   // BGR d'OpenCV -> RGB déclaré par le TIFF ; les dimensions et le
-                                                 // type ne changent pas, entry les garde tels quels.
 
             PyramidalTiffOptions options;
             double scaleX = 1.0;
@@ -215,13 +294,16 @@ namespace IONs {
             entry.width = image.cols;
             entry.height = image.rows;
             entry.type = image.type();
+            entry.observedMaximum = computeObservedMaximum(image);
             entry.reused = false;
             entry.levelZeroInSource = support.servesRegionsCheaply;
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
             if (!writePyramidFile(image, entry, options, errorMessage)) return false;
-            return writeProvenance(entry.pyramidPath, fingerprint, errorMessage);
+            return writeProvenance(
+                entry.pyramidPath, fingerprint,
+                entry.observedMaximum, errorMessage);
         }
 
         // Rafraîchit `lastRead` sans toucher au reste de la provenance : lire, modifier, réécrire par le
@@ -314,6 +396,72 @@ namespace IONs {
             return removedCount;
         }
 
+        double computeObservedMaximum(const cv::Mat& image) {
+            const int depth = image.depth();
+            const int channels = image.channels();
+
+            if ((depth != CV_8U && depth != CV_16U) ||
+                (channels != 1 && channels != 3 && channels != 4))
+                throw std::invalid_argument(
+                    "unsupported image type for intensity statistics");
+
+            double maximum = 0.0;
+            const int imageChannels = std::min(channels, 3);
+
+            for (int channelIndex = 0; channelIndex < imageChannels; ++channelIndex) {
+                cv::Mat channel;
+                cv::extractChannel(image, channel, channelIndex);
+
+                double channelMaximum = 0.0;
+                cv::minMaxLoc(channel, nullptr, &channelMaximum);
+                maximum = std::max(maximum, channelMaximum);
+            }
+
+            return maximum;
+        }
+
+        bool readObservedMaximum(
+            const nlohmann::json& provenance,
+            double& maximum) {
+            if (!provenance.is_object())
+                return false;
+
+            const auto field = provenance.find("observedMaximum");
+            if (field == provenance.end() || !field->is_number())
+                return false;
+
+            maximum = field->get<double>();
+            return std::isfinite(maximum) &&
+                maximum >= 0.0 &&
+                maximum <= DataNs::storageMaximumOf(CV_16U);
+        }
+
+        constexpr std::size_t CACHE_LOCK_COUNT = 64;
+
+        std::mutex& cacheMutex(const fs::path& pyramidPath) {
+            static std::array<std::mutex, CACHE_LOCK_COUNT> mutexes;
+            const std::size_t index =
+                std::hash<std::string>{}(pathToUtf8(pyramidPath)) % mutexes.size();
+            return mutexes[index];
+        }
+
+        // L'appelant détient le verrou associé à entry.pyramidPath.
+        bool reusePyramidCache(
+            const fs::path& sourcePath,
+            PyramidCacheEntry& entry,
+            std::string& errorMessage) {
+            if (!isPyramidCacheValid(sourcePath, entry.pyramidPath) ||
+                !readPyramidShape(sourcePath, entry, errorMessage) ||
+                !readObservedMaximum(
+                    readProvenance(entry.pyramidPath), entry.observedMaximum) ||
+                entry.observedMaximum > DataNs::storageMaximumOf(entry.type))
+                return false;
+
+            touchProvenance(entry.pyramidPath);
+            entry.reused = true;
+            return true;
+        }
+
     }
 
     fs::path pyramidCacheDirectory(const fs::path& cacheDirectory) {
@@ -340,8 +488,31 @@ namespace IONs {
             // La version d'abord : un entier contre trois appels système, et un cache d'un autre format n'a pas à
             // être comparé à sa source pour être refusé.
             if (provenanceFormatVersion(provenance) != PYRAMID_FORMAT_VERSION) return false;
+            double observedMaximum = 0.0;
+            if (!readObservedMaximum(provenance, observedMaximum))
+                return false;
             return provenance.value("source", nlohmann::json()) == sourceFingerprint(sourcePath);
         } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    bool tryReusePyramidCache(
+        const fs::path& sourcePath,
+        const fs::path& cacheDirectory,
+        PyramidCacheEntry& entry,
+        std::string& errorMessage) {
+        entry = {};
+        errorMessage.clear();
+
+        try {
+            entry.pyramidPath = pyramidCachePath(cacheDirectory, sourcePath);
+            const std::lock_guard<std::mutex> cacheLock(
+                cacheMutex(entry.pyramidPath));
+            return reusePyramidCache(sourcePath, entry, errorMessage);
+        }
+        catch (const std::exception& exception) {
+            errorMessage = exception.what();
             return false;
         }
     }
@@ -353,17 +524,15 @@ namespace IONs {
         errorMessage.clear();
         try {
             std::error_code errorCode;
+            const std::lock_guard<std::mutex> cacheLock(
+                cacheMutex(entry.pyramidPath));
             fs::create_directories(cacheDirectory, errorCode);
             if (errorCode) {
                 errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();
                 return false;
             }
-            if (isPyramidCacheValid(sourcePath, entry.pyramidPath) &&
-                readPyramidShape(sourcePath, entry, errorMessage)) {
-                touchProvenance(entry.pyramidPath);
-                entry.reused = true;
+            if (reusePyramidCache(sourcePath, entry, errorMessage))
                 return true;
-            }
             errorMessage.clear();   // cache illisible : on le refait
             return createPyramid(sourcePath, entry, errorMessage);
         } catch (const std::exception& exception) {

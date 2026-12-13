@@ -97,6 +97,7 @@ namespace StepsNs {
             pair.confidence = 1.f;
             pair.featureMatches.pointsInA = std::move(correction.pointsInA);
             pair.featureMatches.pointsInB = std::move(correction.pointsInB);
+            pair.source = DataNs::MatchSource::Manual;
         }
 
         // "(idA, idB)", pour les messages d'erreur.

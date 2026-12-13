@@ -90,10 +90,18 @@ public:
     void setState(const State &state);
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
+    struct ValidationResult {
+        bool valid = false;
+        int activeTileCount = 0;
+        QStringList errors;
+    };
+
     void initializeGridFromPaths();
     void importTiles(const QString &directoryPath);
     void importReferenceImage(const QString &path);
     void compareReferenceImage();
+    // Vérifie la grille, met à jour son état validé et renvoie le résultat sans émettre gridValidationCompleted.
+    ValidationResult checkAndMarkGridValidated();
     void validateGrid();
     // Annule la validation, par exemple quand le script backend n'a pas pu être écrit.
     void invalidateGrid();
@@ -118,6 +126,12 @@ public:
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
     // l'import du backend crée lui-même les pyramides manquantes, sans deux lectures d'image en même temps.
     void cancelBackgroundPyramidGeneration();
+    // Avant de vider un cache : annule la préparation en cours et attend qu'aucune tâche, écartée comprise, ne puisse
+    // plus y écrire. Chacune finit l'image commencée : l'interface est bloquée au plus le temps d'une image.
+    void stopBackgroundPyramidGeneration();
+    // Même attente, pour les seules tâches déjà annulées : la préparation du projet ouvert continue. Avant de vider
+    // le cache d'un autre projet, qu'une tâche écartée à son changement peut encore être en train d'écrire.
+    void waitForCancelledPyramidTasks();
     // Une tâche de fond écrit-elle dans .cache/pyramids en ce moment ? Tout ce qui touche à ce dossier doit le
     // demander : la tâche écrit des fichiers que le pipeline n'a pas lancés, donc le seul état du runner ne dit
     // pas si le cache est au repos. Vrai tant qu'une tâche **annulée** peut encore publier un fichier.
@@ -149,6 +163,7 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
+    void resizeGrid(int rows, int columns);
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);
     void handlePyramidGenerationFinished();

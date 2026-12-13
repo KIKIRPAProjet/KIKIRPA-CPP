@@ -45,13 +45,16 @@ est en LZW avec 25 lignes par bande.
 ## `TilePixelReaderClass`
 
 Elle donne les mêmes méthodes que `PyramidalTiffReaderClass` (`readRegion`, `readLevel`, `getLevelDimensions`,
-`getLevelCount`) et **numérote les niveaux comme ceux de la pyramide** : 0 = pleine résolution, 1 = moitié, etc.,
-que le fichier de cache les contienne tous ou non. Elle lit le niveau 0 dans l'image de l'œuvre ou dans le cache, et
-décale d'un les niveaux réduits quand le cache commence au niveau 1.
+`getLevelCount`), plus `readsLevelZeroFromSource()`, et **numérote les niveaux comme ceux de la pyramide** : 0 = pleine résolution, 1 = moitié, etc.,
+que le fichier de cache les contienne tous ou non. Elle lit le niveau 0 dans l'image de l'œuvre ou dans le cache,
+décale d'un les niveaux réduits quand le cache commence au niveau 1, et vérifie avec `cacheLayoutMatched` que le
+nombre de niveaux du cache n'a pas changé en cours de lecture lors d'une réécriture concurrente.
 
-C'est sa seule raison d'être, et c'est pour ça que **tout code qui compte des niveaux à la main doit passer par
-elle** : `fusion`, et les trois aperçus de l'interface (`readPyramidalPreview`, `drawTileOnCanvas`,
-`renderFallbackPreview`).
+C'est sa seule raison d'être, et c'est pour ça que **tout code qui compte des niveaux ou lit des régions doit passer par
+elle** : `dynamic-programming-dijkstra`, `intensity-correction`, `sift` (affinage pleine résolution), `pyramid_cache`,
+`image_layer_loader`, et les aperçus de l'interface (`readPyramidalPreview`, `drawTileOnCanvas`, `renderFallbackPreview`).
+De son côté, `fusion` appelle `readsLevelZeroFromSource()` une fois par tuile puis lit les blocs via `IONs::CachedTiffReaderClass`
+(`core/io/cached_tiff_reader.h`).
 
 ```cpp
 #include "core/io/tile_pixel_reader.h"
@@ -62,8 +65,7 @@ std::string errorMessage;
 reader.readRegion(0, cv::Rect(100, 50, 400, 300), region, errorMessage);   // la pleine résolution, où qu'elle soit
 ```
 
-Un second constructeur prend la réponse déjà connue (`levelZeroInSource`), pour ne pas rouvrir le cache à chaque
-région : `fusion` décide une fois par tuile, puis lit bloc par bloc.
+Un second constructeur prend la réponse déjà connue (`levelZeroInSource`), pour éviter de relire le nombre de niveaux du cache à chaque région.
 
 ## Où la mise en page est écrite : dans le fichier
 
@@ -89,17 +91,17 @@ fait échouer le test de concurrence une fois sur deux.
 
 `readTileLevel(sourcePath, pyramidPath, level)` rend **tous** les pixels d'un niveau, **en RGB**, pris au meilleur
 endroit : dans le cache quand la tuile en a un et qu'il contient le niveau demandé (au niveau 0 un cache réduit n'a rien à servir, et les pixels viennent alors de l'image de l'œuvre), sinon dans l'image de l'œuvre, réduite autant de fois que
-nécessaire. C'est ce qu'appellent les steps qui travaillent sur un niveau entier plutôt que sur des régions :
-`phase-correlation` (par `readPixels`), `sift` et `lightglue` (par `matching_step_utils::readImage`),
-`overlap-estimation`, `intensity-correction` et `dynamic-programming-dijkstra`.
+nécessaire. C'est ce qu'appellent `phase-correlation` (par `readPixels`), `sift` (niveaux 0, 1 ou 2 selon `chooseDetectionLevel`),
+`lightglue` (par `matching_step_utils::readImage`), `overlap-estimation`, `graphcut` (masques `artworkMask`), `fusion` (masques `artworkMask`)
+et le repli sans cache d'`intensity-correction`.
 
 Le gain est proportionnel au niveau :
 
 | Niveau | Lu avant (source + réductions) | Lu maintenant | Qui |
 |---|---|---|---|
-| 0 | 578 Mio | 578 Mio | `sift`, `lightglue`, `overlap-estimation`, `dp-dijkstra` |
-| 1 | 578 Mio + une réduction | 145 Mio | `phase-correlation` avec `niveau` = 1 |
-| 3 | 578 Mio + trois réductions | ~10 Mio | `intensity-correction` |
+| 0 (entier) | 578 Mio | 578 Mio | `lightglue`, `overlap-estimation`, `sift` (sans `overlapEstimates`) |
+| 0 (par bandes / régions) | 578 Mio | bandes ou recouvrements seuls | `intensity-correction` (bandes), `dp-dijkstra` (recouvrements), `sift` (affinage) via `TilePixelReaderClass::readRegion` |
+| 1 ou 2 | 578 Mio + réduction(s) | 145 Mio ou 36 Mio | `phase-correlation` (`level` = 1 ou 2), `sift` (`chooseDetectionLevel`), `graphcut` / `fusion` (`artworkMask`) |
 
 Le repli sans cache donne **exactement les mêmes pixels** : réduire puis échanger les canaux, ou l'inverse, revient
 au même, `INTER_AREA` moyennant canal par canal. Un test le vérifie niveau par niveau.

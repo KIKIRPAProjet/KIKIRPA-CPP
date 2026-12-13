@@ -36,14 +36,21 @@
 #include <system_error>
 #include <vector>
 
+#include <QAbstractSpinBox>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QLabel>
+#include <QLineEdit>
 #include <QObject>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QStyle>
+#include <QWidget>
 #include <QtMath>
 
 namespace {
@@ -51,6 +58,45 @@ namespace {
 // de calcul (aperçus) : protégé par un verrou.
 std::mutex projectCacheMutex;
 std::filesystem::path currentProjectCacheDirectory;
+
+void setScrollBarHoverState(QWidget *container, bool hovered)
+{
+    for (QScrollBar *scrollBar : container->findChildren<QScrollBar *>()) {
+        const bool wasAutoHide = scrollBar->property("autoHide").toBool();
+        const bool wasHovered = scrollBar->property("hostHovered").toBool();
+        if (wasAutoHide && wasHovered == hovered)
+            continue;
+        scrollBar->setProperty("autoHide", true);
+        scrollBar->setProperty("hostHovered", hovered);
+        scrollBar->style()->unpolish(scrollBar);
+        scrollBar->style()->polish(scrollBar);
+        scrollBar->update();
+    }
+}
+
+// Filtre d'événements lié au conteneur : Qt ne rafraîchit pas de manière fiable `:hover` d'un parent sur ses QScrollBar enfants.
+class AutoHideScrollBarFilterClass : public QObject
+{
+    public:
+        explicit AutoHideScrollBarFilterClass(QWidget *container)
+            : QObject(container), m_container(container) {}
+
+    protected:
+        bool eventFilter(QObject *watched, QEvent *event) override
+        {
+            if (watched == m_container) {
+                if (event->type() == QEvent::Enter) {
+                    setScrollBarHoverState(m_container, true);
+                } else if (event->type() == QEvent::Leave) {
+                    setScrollBarHoverState(m_container, false);
+                }
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        QWidget *m_container = nullptr;
+};
 }
 
 namespace FrontendUtils {
@@ -110,6 +156,53 @@ QLabel *mutedLabel(const QString &text, QWidget *parent)
     auto *label = new QLabel(text, parent);
     label->setProperty("muted", true);
     return label;
+}
+
+QFormLayout *makePanelFormLayout(QWidget *parent)
+{
+    auto *form = new QFormLayout(parent);
+    // Sous macOS, QMacStyle centre les QFormLayout et ferre les labels à droite par défaut.
+    form->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    return form;
+}
+
+void installAutoHideScrollBars(QWidget *container)
+{
+    if (!container)
+        return;
+    setScrollBarHoverState(container, container->underMouse());
+    container->installEventFilter(new AutoHideScrollBarFilterClass(container));
+}
+
+void applySpinBoxTextMargins(QAbstractSpinBox *spinBox)
+{
+    if (!spinBox)
+        return;
+    constexpr int kSpinBoxLeftTextMarginPx = 6;
+    constexpr int kSpinBoxRightTextMarginPx = 4;
+    if (auto *edit = spinBox->findChild<QLineEdit *>())
+        edit->setTextMargins(kSpinBoxLeftTextMarginPx, 0, kSpinBoxRightTextMarginPx, 0);
+}
+
+int boundedPanelWidth(int contentWidth, int minimumWidth, int maximumWidth)
+{
+    // Le plancher est appliqué en dernier : si la police rend le minimum plus large que le plafond, c'est le
+    // minimum qui gagne, sinon le panneau deviendrait illisible sur un écran à forte mise à l'échelle.
+    return qMax(minimumWidth, qMin(contentWidth, maximumWidth));
+}
+
+QString elideMiddle(const QString &text, int maximumCharacters)
+{
+    const QString ellipsis = QStringLiteral("…");
+    if (maximumCharacters <= ellipsis.size() || text.size() <= maximumCharacters)
+        return text;
+    const int keptCharacters = maximumCharacters - ellipsis.size();
+    // Le début porte le caractère en trop d'une longueur impaire : il situe le fichier, la fin le distingue.
+    const int headCharacters = (keptCharacters + 1) / 2;
+    const int tailCharacters = keptCharacters - headCharacters;
+    return text.left(headCharacters) + ellipsis + text.right(tailCharacters);
 }
 
 QLabel *logoLabel(int sideInPixels, QWidget *parent, const QString &resourcePath)
@@ -310,7 +403,12 @@ std::size_t clearProjectCache(const std::filesystem::path &cacheDirectory, bool 
     // Les pyramides d'abord, par la fonction du cache, qui retire chaque pyramide avec sa provenance.
     const std::filesystem::path pyramids = IONs::pyramidCacheDirectory(cacheDirectory);
     bool anyFailure = false;
-    std::size_t removed = IONs::removeAllPyramids(pyramids, &anyFailure);
+    // Un lien ou une jonction à la place de pyramids/ n'est pas suivi : removeAllPyramids viderait le dossier visé,
+    // hors du cache. Le lien lui-même part plus bas avec le reste (remove_all ne suit pas les liens).
+    std::error_code statusError;
+    const bool pyramidsIsDirectory =
+        std::filesystem::symlink_status(pyramids, statusError).type() == std::filesystem::file_type::directory;
+    std::size_t removed = pyramidsIsDirectory ? IONs::removeAllPyramids(pyramids, &anyFailure) : 0;
 
     // Puis tout le reste : mosaïque intermédiaire, mosaic.tif, checkpoints, script. Les entrées sont d'abord listées :
     // supprimer pendant le parcours invaliderait l'itérateur.

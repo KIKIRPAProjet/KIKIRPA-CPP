@@ -20,10 +20,12 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,20 +37,20 @@ namespace FrontendNs {
         using FrontendUtils::PairAlignmentInfo;
         using FrontendUtils::PairStatus;
 
-        // Tolérance de simplification des coutures, en pixels de l'aperçu : efface les marches d'escalier du tracé
-        // au pixel sans déplacer la ligne de façon visible.
-        constexpr double SEAM_SIMPLIFICATION_PX = 0.75;
-
         // Verdict de l'appariement pour une paire, lu dans le résultat d'un step.
         struct PairVerdict {
             std::string state;   // "fiable", "ambigu", "non_verifie" ou "rejete" (phase-correlation)
             double ncc = -1.0;   // -1 : non mesuré
+            bool ambiguityTestSkipped = false;   // second pic non contrôlé : marge du rail trop étroite
         };
 
         struct StepFindings {
             std::map<PairKey, PairVerdict> verdicts;
             std::map<PairKey, std::string> failureReasons;
             std::set<PairKey> correctedPairs;   // corrigées à la main (manual-matches)
+            std::map<PairKey, double> rejectedResiduals;   // écartées par absolute-pos : résidu en px
+            std::map<PairKey, double> manualConflictResiduals;   // corrections manuelles contredites (absolute-pos) : résidu en px
+            std::set<int> isolatedTiles;   // posées sur la grille nominale par absolute-pos, faute de paire fiable
         };
 
         PairKey pairKey(const nlohmann::json &entry) { return {entry.at("idA").get<int>(), entry.at("idB").get<int>()}; }
@@ -64,6 +66,8 @@ namespace FrontendNs {
                 if (!hasPairIds(entry) || !entry.value("etat", nlohmann::json()).is_string()) continue;
                 PairVerdict verdict{entry.at("etat").get<std::string>()};
                 if (entry.value("ncc", nlohmann::json()).is_number()) verdict.ncc = entry.at("ncc").get<double>();
+                if (entry.value("ambiguityTestSkipped", nlohmann::json()).is_boolean())
+                    verdict.ambiguityTestSkipped = entry.at("ambiguityTestSkipped").get<bool>();
                 findings.verdicts[pairKey(entry)] = verdict;
             }
         }
@@ -84,6 +88,21 @@ namespace FrontendNs {
                 if (hasPairIds(entry)) findings.correctedPairs.insert(pairKey(entry));
         }
 
+        // Paires d'absolute-pos avec leur résidu : retirées (rejectedPairs, leur mesure contredit les autres, elle n'a
+        // pas servi) ou corrections manuelles contredites (manualPairsInConflict, gardées).
+        void readPairResiduals(const nlohmann::json &result, const char *key, std::map<PairKey, double> &residuals) {
+            if (!result.contains(key) || !result.at(key).is_array()) return;
+            for (const nlohmann::json &entry : result.at(key))
+                if (hasPairIds(entry) && entry.value("residual", nlohmann::json()).is_number())
+                    residuals[pairKey(entry)] = entry.at("residual").get<double>();
+        }
+
+        void readIsolatedTiles(const nlohmann::json &result, StepFindings &findings) {
+            if (!result.contains("isolatedTiles") || !result.at("isolatedTiles").is_array()) return;
+            for (const nlohmann::json &tileId : result.at("isolatedTiles"))
+                if (tileId.is_number_integer()) findings.isolatedTiles.insert(tileId.get<int>());
+        }
+
         // Rempli en place plutôt que renvoyé : déplacer des std::map peut lever selon la bibliothèque standard (MSVC),
         // ce que bugprone-exception-escape signale.
         void readStepFindings(const std::vector<nlohmann::json> &stepResults, StepFindings &findings) {
@@ -92,6 +111,9 @@ namespace FrontendNs {
                 readVerdicts(result, findings);
                 readFailures(result, findings);
                 readCorrectedPairs(result, findings);
+                readPairResiduals(result, "rejectedPairs", findings.rejectedResiduals);
+                readPairResiduals(result, "manualPairsInConflict", findings.manualConflictResiduals);
+                readIsolatedTiles(result, findings);
             }
         }
 
@@ -130,6 +152,9 @@ namespace FrontendNs {
                 info.statusReason = verdict.state == "ambigu" ? QObject::tr("pic de corrélation ambigu")
                                                               : QObject::tr("contrôle de confiance impossible");
             }
+            // La paire peut être fausse d'une période sans que rien ne le signale
+            if (verdict.ambiguityTestSkipped)
+                info.statusReason += QObject::tr(" (test du second pic non fait : marge du rail trop étroite)");
         }
 
         // Sans verdict (SIFT, LightGlue, ou step repris depuis un checkpoint) : une paire présente dans `matches` a servi
@@ -138,6 +163,41 @@ namespace FrontendNs {
             if (info.status != PairStatus::Failed || info.totalMatches == 0) return;
             info.status = PairStatus::Dubious;
             info.statusReason = QObject::tr("peu de points (%1) : à vérifier").arg(info.totalMatches);
+        }
+
+        QString formatPixels(double value) { return QString::number(value, 'f', 1).replace('.', ','); }
+
+        // Une des deux tuiles a été posée sur la grille nominale (isolatedTiles) : la paire est à vérifier, ou reste en
+        // échec, et sa raison le dit. C'est en reliant cette paire à la main que l'opérateur replace la tuile.
+        void markIsolation(PairAlignmentInfo &info, const StepFindings &findings) {
+            for (const int tileId : {info.tileIndexA, info.tileIndexB}) {
+                if (findings.isolatedTiles.count(tileId) == 0) continue;
+                if (info.status != PairStatus::Failed) info.status = PairStatus::Dubious;
+                const QString isolation = QObject::tr("%1 placée à sa position nominale : aucune paire fiable ne la relie aux autres")
+                                              .arg(tileId == info.tileIndexA ? info.tileA : info.tileB);
+                info.statusReason = info.statusReason.isEmpty() ? isolation : info.statusReason + QStringLiteral(" ; ") + isolation;
+                return;
+            }
+        }
+
+        // Ce que le positionnement global (absolute-pos) dit de la paire : retirée, correction manuelle contredite par
+        // une autre, ou tuile posée sur la grille nominale.
+        void applyPositioningFindings(PairAlignmentInfo &info, const StepFindings &findings) {
+            const PairKey key{info.tileIndexA, info.tileIndexB};
+            // Retirée, correction comprise : la tuile a été placée sans cette mesure.
+            const auto rejected = findings.rejectedResiduals.find(key);
+            if (rejected != findings.rejectedResiduals.end()) {
+                info.status = PairStatus::Dubious;
+                info.statusReason = QObject::tr("écartée par le positionnement global : écart de %1 px avec les autres paires")
+                                        .arg(formatPixels(rejected->second));
+            }
+            const auto conflict = findings.manualConflictResiduals.find(key);
+            if (conflict != findings.manualConflictResiduals.end()) {
+                info.status = PairStatus::Dubious;
+                info.statusReason = QObject::tr("correction manuelle en conflit : écart de %1 px avec une autre correction manuelle")
+                                        .arg(formatPixels(conflict->second));
+            }
+            markIsolation(info, findings);
         }
 
         // NCC ou écart absents (SIFT, LightGlue, reprise) : laissés vides, affichés « non disponible ».
@@ -162,6 +222,7 @@ namespace FrontendNs {
                 info.statusReason = QObject::tr("corrigée à la main");
                 info.intervention = QObject::tr("manuelle (%1 point(s))").arg(info.totalMatches);
             }
+            applyPositioningFindings(info, findings);
             return info;
         }
 
@@ -187,6 +248,38 @@ namespace FrontendNs {
             return info;
         }
 
+        bool isListed(const QVector<PairAlignmentInfo> &pairs, const PairKey &key) {
+            return std::any_of(pairs.begin(), pairs.end(), [&key](const PairAlignmentInfo &pair) {
+                return pair.tileIndexA == key.first && pair.tileIndexB == key.second;
+            });
+        }
+
+        // Paires d'une tuile avec ses voisines de grille, dans le sens de matches (A à gauche ou au-dessus de B).
+        std::vector<PairKey> gridPairsOf(const DataNs::TileClass &tile) {
+            std::vector<PairKey> keys;
+            if (tile.getLeft() != nullptr) keys.emplace_back(tile.getLeft()->getId(), tile.getId());
+            if (tile.getTop() != nullptr) keys.emplace_back(tile.getTop()->getId(), tile.getId());
+            if (tile.getRight() != nullptr) keys.emplace_back(tile.getId(), tile.getRight()->getId());
+            if (tile.getBottom() != nullptr) keys.emplace_back(tile.getId(), tile.getBottom()->getId());
+            return keys;
+        }
+
+        // Une tuile isolée dont une paire de grille n'apparaît nulle part (écartée sans raison enregistrée, par vote-2d
+        // par exemple) : la paire est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile.
+        void appendIsolatedTilePairs(QVector<PairAlignmentInfo> &pairs, const DataNs::TileList &tiles, const StepFindings &findings) {
+            for (const int tileId : findings.isolatedTiles) {
+                const DataNs::TileClass *tile = findTile(tiles, tileId);
+                if (tile == nullptr) continue;
+                for (const PairKey &key : gridPairsOf(*tile)) {
+                    if (isListed(pairs, key)) continue;
+                    PairAlignmentInfo info = failedPair(static_cast<int>(pairs.size()), key, std::string(), tiles);
+                    info.statusReason.clear();
+                    markIsolation(info, findings);
+                    pairs.append(info);
+                }
+            }
+        }
+
         std::map<PairKey, double> residualNorms(const std::vector<DataNs::PairResidual> &residuals) {
             std::map<PairKey, double> norms;
             for (const DataNs::PairResidual &residual : residuals) norms[{residual.tileIdA, residual.tileIdB}] = residual.residualNorm;
@@ -194,17 +287,17 @@ namespace FrontendNs {
         }
 
         struct SeamEdge {
-            int first = 0;
-            int second = 0;
+            std::int64_t first = 0;
+            std::int64_t second = 0;
             bool used = false;
         };
 
         struct SeamGraph {
-            int stride = 0;
+            std::int64_t stride = 0;
             std::vector<SeamEdge> edges;
-            std::map<int, std::vector<std::size_t>> incident;
+            std::unordered_map<std::int64_t, std::vector<std::size_t>> incident;
 
-            void addEdge(int first, int second) {
+            void addEdge(std::int64_t first, std::int64_t second) {
                 const std::size_t index = edges.size();
                 edges.push_back({first, second, false});
                 incident[first].push_back(index);
@@ -212,45 +305,111 @@ namespace FrontendNs {
             }
         };
 
-        // Arêtes entre deux pixels voisins appartenant à des tuiles différentes (sommets de la grille).
-        SeamGraph buildSeamGraph(const cv::Mat &labels) {
-            SeamGraph graph{labels.cols + 1, {}, {}};
-            for (int row = 0; row < labels.rows; ++row) {
-                for (int column = 0; column < labels.cols; ++column) {
+        struct TerritoryPolygonRef {
+            int tileIndex = 0;
+            const DataNs::TileTerritory *territory = nullptr;
+            std::size_t polygonIndex = 0;
+            cv::Rect bounds;
+        };
+
+        void addBlockSeamEdges(const cv::Mat &labels, int blockX, int blockY, int blockWidth, int blockHeight,
+                               SeamGraph &graph) {
+            for (int row = 0; row < blockHeight; ++row) {
+                const int globalY = blockY + row;
+                for (int column = 0; column < blockWidth; ++column) {
                     const int label = labels.at<int>(row, column);
                     if (label < 0) continue;
-                    const int bottomRight = (row + 1) * graph.stride + (column + 1);
+                    const int globalX = blockX + column;
+                    const std::int64_t bottomRight =
+                        static_cast<std::int64_t>(globalY + 1) * graph.stride + (globalX + 1);
                     if (column + 1 < labels.cols && labels.at<int>(row, column + 1) >= 0 &&
-                        labels.at<int>(row, column + 1) != label)
-                        graph.addEdge(row * graph.stride + (column + 1), bottomRight);
+                        labels.at<int>(row, column + 1) != label) {
+                        graph.addEdge(static_cast<std::int64_t>(globalY) * graph.stride + (globalX + 1), bottomRight);
+                    }
                     if (row + 1 < labels.rows && labels.at<int>(row + 1, column) >= 0 &&
-                        labels.at<int>(row + 1, column) != label)
-                        graph.addEdge((row + 1) * graph.stride + column, bottomRight);
+                        labels.at<int>(row + 1, column) != label) {
+                        graph.addEdge(static_cast<std::int64_t>(globalY + 1) * graph.stride + globalX, bottomRight);
+                    }
                 }
+            }
+        }
+
+        // Arêtes pleine résolution entre deux tuiles différentes, calculées bloc par bloc (DataNs::BLOCK_SIZE)
+        // uniquement sur les blocs touchés par au moins deux tuiles.
+        SeamGraph buildFullResSeamGraph(const std::vector<DataNs::TileTerritory> &territories) {
+            std::vector<TerritoryPolygonRef> polygons;
+            int maxX = 0;
+            int maxY = 0;
+            for (const DataNs::TileTerritory &territory : territories) {
+                for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex) {
+                    if (territory.polygons[polygonIndex].empty()) continue;
+                    const cv::Rect bounds = cv::boundingRect(territory.polygons[polygonIndex]);
+                    if (bounds.empty()) continue;
+                    maxX = std::max(maxX, bounds.x + bounds.width);
+                    maxY = std::max(maxY, bounds.y + bounds.height);
+                    polygons.push_back({territory.tileIndex, &territory, polygonIndex, bounds});
+                }
+            }
+            if (polygons.empty() || maxX <= 0 || maxY <= 0) return {};
+
+            std::map<PairKey, std::vector<std::size_t>> blocks;
+            for (std::size_t i = 0; i < polygons.size(); ++i) {
+                const cv::Rect &bounds = polygons[i].bounds;
+                // -1 pour inclure un polygone commençant juste sur la bordure droite/basse du bloc voisin.
+                const int minBx = bounds.x > 0 ? (bounds.x - 1) / DataNs::BLOCK_SIZE : 0;
+                const int minBy = bounds.y > 0 ? (bounds.y - 1) / DataNs::BLOCK_SIZE : 0;
+                const int maxBx = std::max(0, (bounds.x + bounds.width - 1) / DataNs::BLOCK_SIZE);
+                const int maxBy = std::max(0, (bounds.y + bounds.height - 1) / DataNs::BLOCK_SIZE);
+                for (int by = minBy; by <= maxBy; ++by)
+                    for (int bx = minBx; bx <= maxBx; ++bx) blocks[{bx, by}].push_back(i);
+            }
+
+            SeamGraph graph{static_cast<std::int64_t>(maxX) + 1, {}, {}};
+            cv::Mat labels;
+            for (const auto &[blockKey, refs] : blocks) {
+                const int firstTile = polygons[refs.front()].tileIndex;
+                const bool multiTile = std::any_of(refs.begin(), refs.end(), [&](std::size_t index) {
+                    return polygons[index].tileIndex != firstTile;
+                });
+                if (!multiTile) continue;
+
+                const int blockX = blockKey.first * DataNs::BLOCK_SIZE;
+                const int blockY = blockKey.second * DataNs::BLOCK_SIZE;
+                const int blockWidth = std::min(DataNs::BLOCK_SIZE, maxX - blockX);
+                const int blockHeight = std::min(DataNs::BLOCK_SIZE, maxY - blockY);
+                if (blockWidth <= 0 || blockHeight <= 0) continue;
+
+                const int labelCols = blockWidth + (blockX + blockWidth < maxX ? 1 : 0);
+                const int labelRows = blockHeight + (blockY + blockHeight < maxY ? 1 : 0);
+                labels.create(labelRows, labelCols, CV_32SC1);
+                labels.setTo(cv::Scalar(-1));
+
+                for (std::size_t index : refs) {
+                    const TerritoryPolygonRef &ref = polygons[index];
+                    std::vector<std::vector<cv::Point>> contours{ref.territory->polygons[ref.polygonIndex]};
+                    if (ref.polygonIndex < ref.territory->holes.size()) {
+                        const auto &holes = ref.territory->holes[ref.polygonIndex];
+                        contours.insert(contours.end(), holes.begin(), holes.end());
+                    }
+                    cv::fillPoly(labels, contours, cv::Scalar(ref.tileIndex), cv::LINE_8, 0,
+                                 cv::Point(-blockX, -blockY));
+                }
+                addBlockSeamEdges(labels, blockX, blockY, blockWidth, blockHeight, graph);
             }
             return graph;
         }
 
-        // Contour extérieur et trous ensemble : fillPoly remplit en pair-impair, les trous restent vides.
-        std::vector<std::vector<cv::Point>> scaledContours(const DataNs::TileTerritory &territory, std::size_t polygonIndex,
-                                                           double scale) {
-            std::vector<std::vector<cv::Point>> contours{territory.polygons[polygonIndex]};
-            if (polygonIndex < territory.holes.size())
-                contours.insert(contours.end(), territory.holes[polygonIndex].begin(), territory.holes[polygonIndex].end());
-            for (auto &contour : contours)
-                for (cv::Point &point : contour) point = cv::Point(cvRound(point.x * scale), cvRound(point.y * scale));
-            return contours;
-        }
-
-        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, int startVertex, std::size_t firstEdge) {
-            std::vector<cv::Point> chain{{startVertex % graph.stride, startVertex / graph.stride}};
-            int current = startVertex;
+        std::vector<cv::Point> traceSeamChain(SeamGraph &graph, std::int64_t startVertex, std::size_t firstEdge) {
+            std::vector<cv::Point> chain{
+                {static_cast<int>(startVertex % graph.stride), static_cast<int>(startVertex / graph.stride)}};
+            std::int64_t current = startVertex;
             std::size_t edgeIndex = firstEdge;
             while (true) {
                 SeamEdge &edge = graph.edges[edgeIndex];
                 edge.used = true;
                 current = (edge.first == current) ? edge.second : edge.first;
-                chain.emplace_back(current % graph.stride, current / graph.stride);
+                chain.emplace_back(static_cast<int>(current % graph.stride),
+                                   static_cast<int>(current / graph.stride));
                 const auto &neighbours = graph.incident[current];
                 if (neighbours.size() != 2) break;
                 const std::size_t nextEdge = (neighbours[0] == edgeIndex) ? neighbours[1] : neighbours[0];
@@ -260,12 +419,22 @@ namespace FrontendNs {
             return chain;
         }
 
-        void appendSeamLine(const std::vector<cv::Point> &chain, QVector<QPolygonF> &lines) {
+        bool isCollinear(const cv::Point &a, const cv::Point &b, const cv::Point &c) {
+            const std::int64_t dx1 = static_cast<std::int64_t>(b.x) - a.x;
+            const std::int64_t dy1 = static_cast<std::int64_t>(b.y) - a.y;
+            const std::int64_t dx2 = static_cast<std::int64_t>(c.x) - b.x;
+            const std::int64_t dy2 = static_cast<std::int64_t>(c.y) - b.y;
+            return dx1 * dy2 == dy1 * dx2;
+        }
+
+        void appendSeamLine(const std::vector<cv::Point> &chain, double scale, QVector<QPolygonF> &lines) {
             if (chain.size() < 2) return;
-            std::vector<cv::Point> simplified;
-            cv::approxPolyDP(chain, simplified, SEAM_SIMPLIFICATION_PX, false);
             QPolygonF line;
-            for (const cv::Point &point : simplified) line << QPointF(point.x, point.y);
+            line << QPointF(chain.front().x * scale, chain.front().y * scale);
+            for (std::size_t i = 1; i + 1 < chain.size(); ++i)
+                if (!isCollinear(chain[i - 1], chain[i], chain[i + 1]))
+                    line << QPointF(chain[i].x * scale, chain[i].y * scale);
+            line << QPointF(chain.back().x * scale, chain.back().y * scale);
             lines.append(line);
         }
 
@@ -305,11 +474,11 @@ namespace FrontendNs {
                                      norm != norms.end() ? std::optional<double>(norm->second) : std::nullopt));
         }
         for (const auto &[key, reason] : findings.failureReasons) {
-            const bool alreadyListed = std::any_of(pairs.begin(), pairs.end(), [&key = key](const PairAlignmentInfo &pair) {
-                return pair.tileIndexA == key.first && pair.tileIndexB == key.second;
-            });
-            if (!alreadyListed) pairs.append(failedPair(static_cast<int>(pairs.size()), key, reason, tiles));
+            if (isListed(pairs, key)) continue;
+            pairs.append(failedPair(static_cast<int>(pairs.size()), key, reason, tiles));
+            markIsolation(pairs.back(), findings);
         }
+        appendIsolatedTilePairs(pairs, tiles, findings);
         return pairs;
     }
 
@@ -336,7 +505,10 @@ namespace FrontendNs {
             const char *keyword;
             const char *sentence;
         };
-        constexpr std::array<ReasonText, 16> REASON_TEXTS = {{
+        constexpr std::array<ReasonText, 19> REASON_TEXTS = {{
+            {"position nominale", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux tuiles est placée à sa position nominale : aucune paire fiable ne la relie aux autres. Ajoutez des correspondances manuelles pour la replacer.")},
+            {"correction manuelle en conflit", QT_TRANSLATE_NOOP("PairOperatorText", "Cette correction manuelle contredit une autre correction manuelle : la position retenue est un compromis entre les deux.")},
+            {"positionnement global", QT_TRANSLATE_NOOP("PairOperatorText", "Ce décalage contredit celui des autres paires : il a été écarté du placement des tuiles.")},
             {"different sizes", QT_TRANSLATE_NOOP("PairOperatorText", "Les deux tuiles n'ont pas la même taille : elles ne peuvent pas être comparées.")},
             {"cannot read", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux images n'a pas pu être lue.")},
             {"not enough common content", QT_TRANSLATE_NOOP("PairOperatorText", "La zone commune contient trop peu de détails (fond noir, reflets, zone uniforme) ou elle est trop petite.")},
@@ -436,24 +608,22 @@ namespace FrontendNs {
         return corrections;
     }
 
-    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, de jonction en jonction (sans aller-retour).
+    // Chaque arête entre deux tuiles différentes est parcourue une seule fois, en pleine résolution, sans aller-retour.
     SeamLines buildSeamLines(const std::vector<DataNs::TileTerritory> &territories, const QSize &previewSize,
                              double previewScale) {
         if (territories.empty() || previewSize.isEmpty() || !(previewScale > 0.0)) return {};
-        cv::Mat labels(previewSize.height(), previewSize.width(), CV_32SC1, cv::Scalar(-1));
-        for (const DataNs::TileTerritory &territory : territories)
-            for (std::size_t polygonIndex = 0; polygonIndex < territory.polygons.size(); ++polygonIndex)
-                cv::fillPoly(labels, scaledContours(territory, polygonIndex, previewScale), cv::Scalar(territory.tileIndex));
-        SeamGraph graph = buildSeamGraph(labels);
+        SeamGraph graph = buildFullResSeamGraph(territories);
         SeamLines seams{previewSize, {}};
         for (const auto &[vertex, edges] : graph.incident) {
             if (edges.size() == 2) continue;
             for (std::size_t edgeIndex : edges)
-                if (!graph.edges[edgeIndex].used) appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), seams.lines);
+                if (!graph.edges[edgeIndex].used)
+                    appendSeamLine(traceSeamChain(graph, vertex, edgeIndex), previewScale, seams.lines);
         }
         for (std::size_t edgeIndex = 0; edgeIndex < graph.edges.size(); ++edgeIndex)
             if (!graph.edges[edgeIndex].used)
-                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), seams.lines);
+                appendSeamLine(traceSeamChain(graph, graph.edges[edgeIndex].first, edgeIndex), previewScale,
+                               seams.lines);
         return seams;
     }
 

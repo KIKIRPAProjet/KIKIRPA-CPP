@@ -1,5 +1,6 @@
 // src/frontend/artworkcanvas_grid.cpp
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 
 #include <QApplication>
 #include <QCursor>
@@ -50,6 +51,7 @@ void ArtworkCanvas::initializeGridNavigation()
             [this](int) { update(); });
     }
 
+    FrontendUtils::installAutoHideScrollBars(this);
     updateGridNavigation();
 }
 
@@ -133,7 +135,11 @@ void ArtworkCanvas::updateGridNavigation()
 
 void ArtworkCanvas::updateGridScrollBars()
 {
-    const int extent = style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    // Utilise la largeur QSS réelle de la barre plutôt que PM_ScrollBarExtent (plus large sous macOS).
+    const int hintExtent = gridVerticalScrollBar->sizeHint().width();
+    const int extent = hintExtent > 0
+        ? hintExtent
+        : style()->pixelMetric(QStyle::PM_ScrollBarExtent);
     const int top = GRID_SUMMARY_HEIGHT;
     const QSize contentSize = getGridContentSize();
     bool horizontalVisible = false;

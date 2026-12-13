@@ -66,6 +66,20 @@ namespace DataNs {
             const std::filesystem::path& getTiff() const { return tiff; }
             int getType() const { return type; }
 
+            // -1 : maximum inconnu, notamment pour les anciens checkpoints.
+            double getObservedMaximum() const { return observedMaximum; }
+
+            // 0 : profondeur utile non déclarée.
+            int getEffectiveBitDepth() const { return effectiveBitDepth; }
+
+            // Estimation à partir du maximum observé ; 0 si inconnue ou image noire.
+            // Cette estimation ne prouve pas la profondeur du capteur.
+            int getEstimatedBitDepth() const;
+
+            // Contrôle la cohérence avec le type de stockage de la tuile.
+            // declaredBitDepth = 0 : aucune profondeur utile explicitement déclarée.
+            void setIntensityMetadata(double maximum, int declaredBitDepth = 0);
+
             // Dimensions du niveau `level` (0 = pleine résolution). Lève std::out_of_range si le niveau n'existe pas.
             const Level& getLevel(int level) const { return pyramid.at(level); }
 
@@ -80,6 +94,8 @@ namespace DataNs {
             std::filesystem::path tiff;     // TIFF tuilé pyramidal créé à l'import
             int type = 0;                   // type OpenCV de la pleine résolution (ex. CV_16UC3)
 
+            double observedMaximum = -1.0;
+            int effectiveBitDepth = 0;
             // Voisines dans la grille de tuiles, nulles si absentes. Non propriétaires : valides tant que la TileList vit.
             TileClass* left = nullptr;
             TileClass* right = nullptr;
@@ -93,4 +109,10 @@ namespace DataNs {
     // partagent les mêmes TileClass, donc les pointeurs vers les voisines restent valides.
     using TileList = std::vector<std::shared_ptr<TileClass>>;
 
+    // Maximum du type de stockage, pour les types pris en charge à l'import.
+    double storageMaximumOf(int imageType);
+
+    // Maximum utile déclaré, sinon maximum du type de stockage.
+    // Une estimation fondée sur une image sombre n'est pas appliquée implicitement.
+    double effectiveMaximumOf(const TileClass& tile);
 }
