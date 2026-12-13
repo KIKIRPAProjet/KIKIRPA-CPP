@@ -53,11 +53,20 @@ namespace IONs {
         int type = 0;
         bool reused = false;
         bool levelZeroInSource = false;   // le cache ne contient que les niveaux réduits
+        // Maximum des canaux image à pleine résolution, hors alpha. Calculé avant toute réduction ; -1 si inconnu.
+        double observedMaximum = -1.0;
     };
 
-    // Demande de préparation de cache avec annulation coopérative : `isCanceled`, s'il est fourni, est vérifié
-    // après la prise du verrou de sérialisation pour éviter de lancer un décodage si l'appelant a été annulé
-    // pendant l'attente.
+    // Réutilise uniquement un cache existant et valide.
+    // Ne crée jamais de pyramide et ne décode jamais la source complète.
+    // false : cache absent, invalide ou illisible ; l'appelant décide du recalcul.
+    bool tryReusePyramidCache(
+        const std::filesystem::path& sourcePath,
+        const std::filesystem::path& cacheDirectory,
+        PyramidCacheEntry& entry,
+        std::string& errorMessage);
+
+    // Annulation coopérative vérifiée après la prise du verrou du cache, avant le décodage.
     struct PyramidPreparationRequest {
         std::filesystem::path sourcePath;
         std::filesystem::path cacheDirectory;
@@ -67,13 +76,11 @@ namespace IONs {
     // Réutilise la pyramide de `sourcePath` si elle est valide (sans lire la source), sinon lit la source et la
     // (re)crée, puis écrit sa provenance. Le TIFF est publié d'un coup (fichier temporaire puis renommage) et la
     // provenance est retirée avant, puis écrite après : un lecteur ne voit jamais une pyramide neuve avec une
-    // ancienne provenance. Les appels concurrents sont sérialisés dans le processus : une seule image pleine
-    // résolution est décodée à la fois, et un second appel sur la même source réutilise le cache tout juste publié.
-    // Crée `cacheDirectory` si besoin. Renvoie false avec la cause dans errorMessage.
+    // ancienne provenance. Crée `cacheDirectory` si besoin. Renvoie false avec la cause dans errorMessage.
+    // entry.observedMaximum est conservé dans la provenance, donc connu aussi lors d'une réutilisation du cache.
     bool preparePyramidCache(const std::filesystem::path& sourcePath, const std::filesystem::path& cacheDirectory,
                              PyramidCacheEntry& entry, std::string& errorMessage);
 
-    // Variante avec annulation vérifiée une fois le verrou acquis, avant tout décodage pleine résolution.
     bool preparePyramidCache(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
                              std::string& errorMessage);
 

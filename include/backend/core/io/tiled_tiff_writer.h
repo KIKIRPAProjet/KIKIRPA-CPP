@@ -3,7 +3,7 @@
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
-
+#include <tiff.h>
 #include <tiffio.h>
 
 #include <cstddef>
@@ -15,6 +15,18 @@
 #include <vector>
 
 namespace IONs {
+
+    struct TiffResolution {
+        double horizontal = 0.0;
+        double vertical = 0.0;
+        std::uint16_t unit = RESUNIT_NONE;
+        std::uint16_t orientation = ORIENTATION_TOPLEFT;
+    };
+
+    // Tags physiques inchangés par un recadrage ; aucune résolution inventée si le fichier n'en porte pas.
+    TiffResolution readTiffResolution(const std::filesystem::path& path);
+    // Pour les pixels réorientés à l'import : les orientations 5–8 échangent les axes physiques.
+    TiffResolution readDecodedTiffResolution(const std::filesystem::path& path);
 
     // Écrit une image pleine résolution dans un TIFF tuilé, bloc par bloc, sans jamais l'avoir entière en mémoire.
     // Blocs de DataNs::BLOCK_SIZE pixels de côté, compression Deflate avec prédicteur horizontal, TIFF classique
@@ -46,6 +58,7 @@ namespace IONs {
 
             // Profil ICC à embarquer dans le fichier : à appeler avant open(). Vide (par défaut) : aucun profil.
             void setIccProfile(std::vector<std::uint8_t> profile) { iccProfile = std::move(profile); }
+            void setResolution(const TiffResolution& value) { resolution = value; }
 
             // Écrit le bloc dont le coin haut-gauche est `blockOrigin` (multiple de BLOCK_SIZE, dans l'image).
             // `block` a le type donné à open() et la taille du bloc : BLOCK_SIZE, ou moins sur les bords droit et bas.
@@ -74,6 +87,7 @@ namespace IONs {
             cv::Mat tileBuffer;               // un bloc complet : libtiff n'écrit que des blocs entiers
             std::vector<bool> writtenBlocks;  // un indicateur par bloc de la grille, ligne par ligne
             std::vector<std::uint8_t> iccProfile;   // profil ICC à embarquer ; vide : aucun
+            TiffResolution resolution;
 
     };
 

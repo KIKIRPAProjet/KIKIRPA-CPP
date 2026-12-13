@@ -36,6 +36,14 @@ namespace StepsNs {
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage);
 
+    // Exporte une région (ou toute l'image si region est vide) d'un TIFF RGB 16 bits vers un TIFF RGB 8 bits.
+    // La conversion est faite par blocs, uniquement pour l'export ; la source 16 bits reste intacte.
+    // Le profil ICC de la source est conservé. Renvoie false avec la cause dans errorMessage.
+    bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage);
+
     // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : contrôle de son
     // en-tête (dimensions, RGB 16 bits tuilé), puis copie sous un nom temporaire et renommage (ou conversion en JPEG
     // Baseline 8 bits en streaming si filename se termine par .jpg / .jpeg). Les pixels ne sont jamais chargés en entier

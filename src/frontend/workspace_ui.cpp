@@ -15,6 +15,7 @@
 //  gere les pages et les controles de espace de travail
 #include "workspace_ui.h"
 #include "artworkcanvas.h"
+#include "frontendutils.h"
 #include "homepage.h"
 #include "logpanel.h"
 #include "mainwindow.h"
@@ -36,6 +37,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
@@ -72,6 +74,7 @@ constexpr int kCenterWidth = 760;
 constexpr int kRightPanelWidth = 280;
 constexpr int kBodyHeight = 560;
 constexpr int kBottomTabsHeight = 165;
+constexpr int RIGHT_PANEL_MAX_WIDTH_DIVISOR = 3;
 }
 
 WorkspaceUI::WorkspaceUI(MainWindow *mainWindow, HomePage *homePage,
@@ -146,6 +149,10 @@ void WorkspaceUI::updateFromGridState(const QString &projectName,
 
     if (m_rightPanel) {
         m_rightPanel->updateGridState(gridState);
+        // Le contenu des onglets vient de changer (résumé de la grille, nom de la référence, cases vides) :
+        // sans ce recalcul, la largeur restait celle de la construction et rognait jusqu'au prochain
+        // redimensionnement de la fenêtre.
+        refreshRightPanelWidthBounds();
     }
 
     // Le titre de la fenêtre principale est géré par MainWindow (avec setWindowModified).
@@ -247,6 +254,9 @@ void WorkspaceUI::createWorkspace()
     root->addWidget(m_statusBar);
 
     m_pages->addWidget(m_workspace);
+
+    m_workspace->installEventFilter(this);
+    refreshRightPanelWidthBounds();
 }
 
 void WorkspaceUI::appendLog(const QString &message, const QString &level)
@@ -261,4 +271,32 @@ void WorkspaceUI::setActiveStep(int stepNumber)
     if (m_rightPanel) {
         m_rightPanel->setActiveStep(stepNumber);
     }
+}
+
+void WorkspaceUI::updateRightPanelMaxWidth()
+{
+    if (!m_workspace || !m_rightPanel)
+        return;
+    // Borne le panneau latéral à un tiers de la largeur utile (plafonné par RightPanel::kMaximumPanelWidthPx),
+    // sans jamais descendre sous sa largeur minimale sur petit écran.
+    const int thirdOfWorkspace = m_workspace->width() / RIGHT_PANEL_MAX_WIDTH_DIVISOR;
+    m_rightPanel->setMaximumWidth(FrontendUtils::boundedPanelWidth(
+        thirdOfWorkspace, m_rightPanel->minimumWidth(), RightPanel::kMaximumPanelWidthPx));
+}
+
+void WorkspaceUI::refreshRightPanelWidthBounds()
+{
+    if (!m_rightPanel)
+        return;
+    // Le minimum dépend du contenu des onglets : il ne se recalcule qu'ici, et pas à chaque redimensionnement,
+    // où minimumSizeHint() relancerait la mise en page des quatre onglets à chaque pixel glissé.
+    m_rightPanel->updateMinimumWidthFromContent();
+    updateRightPanelMaxWidth();
+}
+
+bool WorkspaceUI::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_workspace && event->type() == QEvent::Resize)
+        updateRightPanelMaxWidth();
+    return QObject::eventFilter(watched, event);
 }

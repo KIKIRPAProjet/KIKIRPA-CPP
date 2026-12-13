@@ -16,6 +16,7 @@
 #include <QFuture>
 #include <QMetaObject>
 #include <QProgressBar>
+#include <QPromise>
 #include <QSemaphore>
 #include <QThread>
 #include <QThreadPool>
@@ -190,6 +191,117 @@ TEST(MainWindowResumeTest, RunScheduledCancelsQueuedBackgroundPyramidGeneration)
 
     EXPECT_FALSE(grid->isGeneratingPyramids());
     EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(IONs::pyramidCacheDirectory(cache), tile)));
+}
+
+class MainWindowPyramidWaitTest : public ::testing::Test {
+protected:
+    static void watchDecoding(ProjectGrid& grid, const QFuture<PyramidGenerationResult>& future, bool retired) {
+        grid.pyramidWatcher.setFuture(future);
+        grid.pyramidTaskStarted = true;
+        if (retired) {
+            grid.pyramidWatcher.cancel();
+            grid.retireCurrentPyramidTask();
+            grid.pyramidWatcher.setFuture(QFuture<PyramidGenerationResult>{});
+            grid.pyramidTaskStarted = false;
+        }
+    }
+
+    static bool resumeSavedPipeline(MainWindow& window) {
+        // La première étape à exécuter est après l'import. Un step inconnu évite tout IO pendant le test.
+        const QString script = QStringLiteral(
+            R"({"pipeline":{"steps":[{"name":"unknown-test-step"}]},"run":{"completedSteps":["import"],"startFromStep":"unknown-test-step"}})");
+        return QMetaObject::invokeMethod(&window, "resumeLoadedProject", Qt::DirectConnection,
+                                        Q_ARG(QString, script), Q_ARG(bool, true));
+    }
+};
+
+namespace {
+
+constexpr int ASYNC_TEST_TIMEOUT_MS = 5000;
+
+struct ScopedPyramidDecode {
+    QSemaphore entered;
+    QSemaphore release;
+    QFuture<PyramidGenerationResult> future = QtConcurrent::run([this](QPromise<PyramidGenerationResult>&) {
+        entered.release();
+        // Une régression synchrone ne doit pas bloquer indéfiniment la suite de tests.
+        (void)release.tryAcquire(1, ASYNC_TEST_TIMEOUT_MS);
+    });
+
+    ~ScopedPyramidDecode() {
+        release.release();
+        future.waitForFinished();
+    }
+};
+
+}
+
+TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished) {
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* grid = window.findChild<ProjectGrid*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+
+    ScopedPyramidDecode decode;
+    ASSERT_TRUE(decode.entered.tryAcquire(1, ASYNC_TEST_TIMEOUT_MS));
+    watchDecoding(*grid, decode.future, true);
+    ASSERT_TRUE(grid->isGeneratingPyramids());
+
+    QEventLoop completion;
+    bool finished = false;
+    bool responsive = false;
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &completion, [&] {
+        finished = true;
+        EXPECT_TRUE(decode.future.isFinished());
+        completion.quit();
+    });
+    QTimer::singleShot(0, &completion, [&] {
+        responsive = true;
+        EXPECT_TRUE(runner->isBusy());
+        EXPECT_FALSE(finished);
+        auto* thread = runner->findChild<QThread*>();
+        EXPECT_NE(thread, nullptr);
+        if (thread) EXPECT_FALSE(thread->isRunning());
+        EXPECT_FALSE(decode.future.isFinished());
+        decode.release.release();
+    });
+
+    ASSERT_TRUE(resumeSavedPipeline(window));
+    EXPECT_FALSE(finished);
+    QTimer::singleShot(ASYNC_TEST_TIMEOUT_MS, &completion, &QEventLoop::quit);
+    QTimer closeAlert;
+    QObject::connect(&closeAlert, &QTimer::timeout, [] {
+        if (QWidget* modal = QApplication::activeModalWidget()) modal->close();
+    });
+    closeAlert.start(50);
+    completion.exec();
+    EXPECT_TRUE(responsive);
+    EXPECT_TRUE(finished);
+    EXPECT_FALSE(runner->isBusy());
+}
+
+TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* grid = window.findChild<ProjectGrid*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+
+    ScopedPyramidDecode decode;
+    ASSERT_TRUE(decode.entered.tryAcquire(1, ASYNC_TEST_TIMEOUT_MS));
+    watchDecoding(*grid, decode.future, false);
+    bool finished = false;
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &window, [&finished] { finished = true; });
+    ASSERT_TRUE(resumeSavedPipeline(window));
+    ASSERT_TRUE(runner->isBusy());
+    runner->cancelRun();
+    EXPECT_FALSE(runner->isBusy());
+    decode.release.release();
+    decode.future.waitForFinished();
+    QCoreApplication::processEvents(QEventLoop::AllEvents);
+    EXPECT_FALSE(finished);
+    EXPECT_FALSE(runner->isBusy());
 }
 
 int main(int argc, char **argv)
