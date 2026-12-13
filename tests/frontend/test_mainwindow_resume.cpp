@@ -2,6 +2,7 @@
 #include "mainwindow.h"
 #include "pipeline_runner.h"
 #include "projectgrid.h"
+#include "workspace_ui.h"
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
@@ -10,6 +11,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/core/mat.hpp>
 
+#include <QAction>
 #include <QApplication>
 #include <QDeadlineTimer>
 #include <QEventLoop>
@@ -19,9 +21,11 @@
 #include <QPromise>
 #include <QPushButton>
 #include <QSemaphore>
+#include <QStackedWidget>
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <QUndoStack>
 #include <QWidget>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -217,6 +221,17 @@ protected:
         EXPECT_EQ(window.validResultStepCount, 2);
     }
 
+    static void expectInvalidatedResults(const MainWindow& window) {
+        EXPECT_TRUE(window.pipelineResultsStale);
+        EXPECT_TRUE(window.resultsConfiguration.script.is_null());
+    }
+
+    static QAction* prepareUndo(MainWindow& window) {
+        window.workspaceUI->pages()->setCurrentWidget(window.workspaceUI->workspace());
+        window.m_projectUndoStack->push(new QUndoCommand);
+        return window.m_undoAction;
+    }
+
     static bool resumeSavedPipeline(MainWindow& window) {
         // La première étape à exécuter est après l'import. Un step inconnu évite tout IO pendant le test.
         const QString script = QStringLiteral(
@@ -262,6 +277,9 @@ TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished
     QEventLoop completion;
     bool finished = false;
     bool responsive = false;
+    QObject::connect(runner, &PipelineRunnerClass::runDispatched, &completion, [&] {
+        expectInvalidatedResults(window);
+    });
     QObject::connect(runner, &PipelineRunnerClass::runFinished, &completion, [&] {
         finished = true;
         EXPECT_TRUE(decode.future.isFinished());
@@ -275,6 +293,7 @@ TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished
         EXPECT_NE(thread, nullptr);
         if (thread) EXPECT_FALSE(thread->isRunning());
         EXPECT_FALSE(decode.future.isFinished());
+        Q_EMIT grid->gridChanged();
         decode.release.release();
     });
 
@@ -306,6 +325,8 @@ TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {
     QObject::connect(runner, &PipelineRunnerClass::runFinished, &window, [&finished] { finished = true; });
     const QString previousScript = QStringLiteral("previous results");
     setPreviousResults(window, previousScript);
+    auto* undo = prepareUndo(window);
+    ASSERT_TRUE(undo->isEnabled());
     auto* stop = window.findChild<QPushButton*>(QStringLiteral("stopPipelineButton"));
     auto* run = window.findChild<QPushButton*>(QStringLiteral("runPipelineButton"));
     ASSERT_NE(stop, nullptr);
@@ -313,10 +334,12 @@ TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {
     ASSERT_TRUE(resumeSavedPipeline(window));
     ASSERT_TRUE(runner->isBusy());
     EXPECT_FALSE(stop->isHidden());
+    EXPECT_FALSE(undo->isEnabled());
     EXPECT_EQ(run->text(), QStringLiteral("En attente…"));
     expectPreviousResults(window, previousScript);
     stop->click();
     EXPECT_TRUE(stop->isHidden());
+    EXPECT_TRUE(undo->isEnabled());
     expectPreviousResults(window, previousScript);
     EXPECT_FALSE(runner->isBusy());
     decode.release.release();

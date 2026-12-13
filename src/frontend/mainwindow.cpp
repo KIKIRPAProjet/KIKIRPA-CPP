@@ -400,14 +400,16 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runDispatched, this, [this]() {
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
-        pipelineResultsStale = false;
-        // Le calcul réécrit run.json et les checkpoints du cache avec ce script : c'est lui que l'enregistrement du
-        // projet doit garder pour que la réouverture relise ces résultats, même interrompus.
-        resultsConfiguration = {runScript, runPipelineChoices};
-        validResultStepCount = 0;   // ses checkpoints sont réécrits au fil du calcul : connus seulement à sa fin
+        if (!pipelineResultsStale) {
+            // Le projet doit conserver le script qui réécrit les checkpoints du cache, même si le calcul est interrompu.
+            resultsConfiguration = {runScript, runPipelineChoices};
+            validResultStepCount = 0;
+        }
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+        pipelineResultsStale = false;
+        updateActiveUndoStack();
         if (projectGrid->isGeneratingPyramids())
             pipelineRunner->deferScheduledRun();
         projectGrid->cancelBackgroundPyramidGeneration();
