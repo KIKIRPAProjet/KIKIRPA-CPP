@@ -26,7 +26,8 @@ namespace IONs {
         std::filesystem::path destinationPath;
         bool isLargeDocument = false;               // PSB plutôt que PSD
         bool splitLayers = true;                    // un calque par tuile en plus du composite
-        // Faux : la publication échoue si la destination existe au moment de la publier, au lieu de l'écraser.
+        // Faux : la publication échoue si la destination existe, au lieu de l'écraser ; contrôle et renommage sont une
+        // seule opération du système (IONs::renameWithoutReplacing).
         bool replaceExisting = true;
     };
 

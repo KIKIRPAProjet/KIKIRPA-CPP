@@ -100,6 +100,9 @@ namespace IONs {
         constexpr std::uint32_t UTF8_FOUR_BYTE_MASK = 0xf8;
         constexpr std::uint32_t UTF8_FOUR_BYTE_PREFIX = 0xf0;
         constexpr std::uint32_t UTF8_FOUR_BYTE_PAYLOAD_MASK = 0x07;
+        constexpr std::uint32_t UTF8_TWO_BYTE_MINIMUM = 0x80;
+        constexpr std::uint32_t UTF8_THREE_BYTE_MINIMUM = 0x800;
+        constexpr std::uint32_t UTF8_FOUR_BYTE_MINIMUM = 0x10000;
         constexpr std::uint32_t UTF16_SURROGATE_START = 0xd800;
         constexpr std::uint32_t UTF16_SURROGATE_END = 0xdfff;
         constexpr std::uint32_t UTF16_LOW_SURROGATE_START = 0xdc00;
@@ -185,6 +188,13 @@ namespace IONs {
             return UTF8_FOUR_BYTE_PAYLOAD_MASK;
         }
 
+        // Plus petit point de code qu'une séquence de cette longueur peut encoder sans être trop longue.
+        std::uint32_t utf8MinimumValue(std::size_t byteCount) {
+            if (byteCount == 2) return UTF8_TWO_BYTE_MINIMUM;
+            if (byteCount == 3) return UTF8_THREE_BYTE_MINIMUM;
+            return UTF8_FOUR_BYTE_MINIMUM;
+        }
+
         bool appendContinuationBytes(Utf8CodePoint& decoded, const std::string& value, std::size_t index) {
             for (std::size_t offset = 1; offset < decoded.byteCount; ++offset) {
                 const auto next = static_cast<std::uint32_t>(static_cast<std::uint8_t>(value[index + offset]));
@@ -201,9 +211,12 @@ namespace IONs {
             decoded.byteCount = utf8SequenceLength(first, value.size() - index);
             if (decoded.byteCount == 0) return {UNICODE_REPLACEMENT_CHARACTER, 1};
             decoded.value = first & utf8PayloadMask(decoded.byteCount);
+            if (!appendContinuationBytes(decoded, value, index)) return {UNICODE_REPLACEMENT_CHARACTER, 1};
+            // Contrôles sur le point de code complet : une demi-paire UTF-16 (ED A0 80 = U+D800), une valeur hors
+            // d'Unicode ou un encodage trop long (C0 80 pour U+0000) deviennent un caractère de remplacement.
             const bool isSurrogate = decoded.value >= UTF16_SURROGATE_START && decoded.value <= UTF16_SURROGATE_END;
-            if (!appendContinuationBytes(decoded, value, index) || decoded.value > UNICODE_MAXIMUM || isSurrogate)
-                return {UNICODE_REPLACEMENT_CHARACTER, 1};
+            const bool isOverlong = decoded.value < utf8MinimumValue(decoded.byteCount);
+            if (decoded.value > UNICODE_MAXIMUM || isSurrogate || isOverlong) return {UNICODE_REPLACEMENT_CHARACTER, 1};
             return decoded;
         }
 
@@ -781,28 +794,11 @@ namespace IONs {
             fs::remove(path, ignored);
         }
 
-        // Sans remplacement : un lien physique ne se crée que si la destination n'existe pas, ce qui rend le contrôle
-        // et la publication atomiques. Un volume sans liens physiques (FAT, exFAT) se contente d'un contrôle juste
-        // avant le renommage.
-        bool publishWithoutReplacing(const fs::path& temporaryPath, const fs::path& destinationPath,
-                                     std::string& errorMessage) {
-            std::error_code linkError;
-            fs::create_hard_link(temporaryPath, destinationPath, linkError);
-            if (!linkError) {
-                removeTemporaryFile(temporaryPath);
-                return true;
-            }
-            std::error_code existsError;
-            if (fs::exists(destinationPath, existsError)) {
-                errorMessage = "destination already exists: '" + pathToUtf8(destinationPath) + "'";
-                return false;
-            }
-            return replaceFile(temporaryPath, destinationPath, errorMessage);
-        }
-
+        // Sans remplacement, le contrôle de la destination et le renommage sont une seule opération du système : un
+        // fichier créé par un autre processus pendant l'écriture n'est jamais écrasé.
         bool publish(const fs::path& temporaryPath, const PhotoshopExportRequest& request, std::string& errorMessage) {
             if (request.replaceExisting) return replaceFile(temporaryPath, request.destinationPath, errorMessage);
-            return publishWithoutReplacing(temporaryPath, request.destinationPath, errorMessage);
+            return renameWithoutReplacing(temporaryPath, request.destinationPath, errorMessage);
         }
 
         bool writeAndPublish(const PhotoshopExportRequest& request, std::string& errorMessage,

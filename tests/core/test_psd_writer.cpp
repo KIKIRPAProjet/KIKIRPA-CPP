@@ -277,6 +277,20 @@ TEST(PsdWriterTest, KeepsUnicodeLayerNamesAndWritesAsciiPascalNames) {
     EXPECT_EQ(document.layers[1].pascalName, "_.tif");
 }
 
+// UTF-8 invalide : une demi-paire UTF-16 encodée (ED A0 80 = U+D800) ou un encodage trop long (C0 80) ne passe
+// jamais dans `luni` ; chaque octet fautif devient un caractère de remplacement, et un `_` dans le nom Pascal.
+TEST(PsdWriterTest, ReplacesInvalidUtf8InLayerNames) {
+    const PsdFixture fixture;
+    IONs::PhotoshopExportRequest request = fixture.request("invalid.psd", false);
+    request.layers = {{LEFT_TILE_ID, "a\xED\xA0\x80" "b"}, {RIGHT_TILE_ID, "c\xC0\x80" "d"}};
+    const PhotoshopTestNs::Document document = writeAndParse(request);
+    ASSERT_EQ(document.layers.size(), 2U);
+    EXPECT_EQ(document.layers[0].unicodeName, u"a\uFFFD\uFFFD\uFFFDb");
+    EXPECT_EQ(document.layers[0].pascalName, "a___b");
+    EXPECT_EQ(document.layers[1].unicodeName, u"c\uFFFD\uFFFDd");
+    EXPECT_EQ(document.layers[1].pascalName, "c__d");
+}
+
 TEST(PsdWriterTest, RejectsAProvenanceWithAnUnknownTileId) {
     const PsdFixture fixture;
     IONs::PhotoshopExportRequest request = fixture.request("unknown.psd", false);

@@ -652,6 +652,9 @@ namespace StepsNs {
             request.region = cv::Rect({0, 0}, context.mosaic.canvasSize);
             request.destinationPath = imagePath;
             request.isLargeDocument = isLargeDocument;
+            // Le nom vient d'être choisi libre ; un autre run qui le prendrait entre-temps n'est pas écrasé : la
+            // collision est signalée (« destination already exists »).
+            request.replaceExisting = false;
             request.splitLayers = configuredBool(context.config, "splitLayers", true);
             if (request.splitLayers) {
                 request.provenanceTiffPath = context.mosaic.provenancePath;

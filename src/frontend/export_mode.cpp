@@ -22,6 +22,7 @@
 #include "projectgrid.h"
 #include "workspace_ui.h"
 
+#include "core/io/file_replacement.h"
 #include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -56,7 +57,6 @@
 #include <QFile>
 
 #include <filesystem>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -132,10 +132,9 @@ namespace {
                     // une grande mosaïque, alors qu'un bloc suffit.
                     exported = IONs::copyRegionToTiledTiff(job.sourcePath, job.region, job.destinationPath, error);
                 } else {
-                    // Copie exacte, qui refuse d'écraser une destination apparue entre-temps.
-                    std::error_code copyError;
-                    exported = std::filesystem::copy_file(job.sourcePath, job.destinationPath, copyError);
-                    if (copyError) error = copyError.message();
+                    // Copie exacte par un temporaire : pas de copie partielle sous le nom final, et une destination
+                    // apparue entre-temps n'est pas écrasée.
+                    exported = IONs::copyFileWithoutReplacing(job.sourcePath, job.destinationPath, error);
                 }
         }
         if (exported) return QString();
@@ -381,14 +380,11 @@ void MainWindow::showExportDialog()
         dialog.setEnabled(false);
         QFutureWatcher<QString> watcher;
         QEventLoop loop(&dialog);
+        // La boucle ne s'arrête qu'à la fin de l'export : si l'utilisateur ferme la fenêtre entre-temps, le résultat
+        // est quand même signalé, le dossier retenu et le rapport proposé.
         connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
-        connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
         watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
         loop.exec();
-        if (!watcher.isFinished()) {
-            watcher.waitForFinished();
-            return;
-        }
         dialog.setEnabled(true);
         const QString errorText = watcher.result();
         if (!errorText.isEmpty()) {
