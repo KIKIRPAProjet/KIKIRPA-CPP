@@ -37,14 +37,16 @@ grille des blocs. Seuils dans `VerificationNs::QualityThresholds` (valeurs initi
 
 | Critère | Mesure | Verdict |
 |---|---|---|
-| Couverture | Zones invalides du masque, en pleine résolution, reliées d'un bloc à l'autre. Celles qui touchent le bord du canevas sont hors de l'œuvre ; les autres sont des trous. Couverture = valides / (valides + trous) | Échec : un trou d'au moins `minHolePixels` (100) ; à vérifier : couverture < 99 % |
-| Positionnement | Résidus médian et maximum de `pairResiduals` ; paires voisines non reliées ; tuiles isolées, situées sur la mosaïque | Échec : résidu > 5 px ou tuile isolée ; à vérifier : résidu > 2 px ou paire non reliée |
-| Coutures | Transitions d'identifiant dans la provenance, hors des 2 % extérieurs. Par tronçon (couture dans une case de la grille des blocs ; un tronçon trop court rejoint son voisin) : luminance et gradient moyens sur 3 px de chaque côté | À vérifier : écart de luminance > 0,08 ou de gradient > 0,10 |
+| Couverture | Zones invalides du masque, en pleine résolution, reliées d'un bloc à l'autre. Celles qui touchent le bord du canevas sont hors de l'œuvre ; les autres sont des trous. Couverture = valides / (valides + trous). Une zone terminée (absente de la dernière ligne d'une rangée de blocs) est comptée puis oubliée : la mémoire suit une rangée de blocs, pas le nombre de zones | Échec : un trou d'au moins `minHolePixels` (100) ; à vérifier : couverture < 99 % |
+| Positionnement | Résidus médian et maximum de `pairResiduals` ; paires voisines non reliées ; tuiles isolées, situées sur la mosaïque. Sans résidus, mesuré seulement pour une tuile unique connue (`tiles`) | Échec : résidu > 5 px ou tuile isolée ; à vérifier : résidu > 2 px ou paire non reliée |
+| Coutures | Transitions d'identifiant dans la provenance, hors des 2 % extérieurs. Par tronçon (couture dans une case de la grille des blocs ; un tronçon trop court rejoint le tronçon voisin qui le prolonge) : luminance et gradient moyens sur 3 px de chaque côté | À vérifier : écart de luminance > 0,08 ou de gradient > 0,10 |
 | Saturation | Pixels valides dont un canal vaut 0 ou le maximum | À vérifier : plus de 1 % |
 
 Un critère que les fichiers ne permettent pas de mesurer vaut « à vérifier » (`measured: false`), sans faire
 échouer le step : c'est le cas quand `export` a supprimé le cache de la fusion (`removeMosaicCache`). Les coutures
-demandent aussi le masque : la provenance vaut 0 à la fois pour le vide et pour la tuile 0. Le verdict global est le
+demandent aussi le masque : la provenance vaut 0 à la fois pour le vide et pour la tuile 0 ; sans masque, elle n'est
+pas ouverte. Un fichier d'un autre type que celui de fusion (image 8 ou 16 bits, masque `CV_8UC1`, provenance
+`CV_16UC1`) fait échouer le step, en le nommant. Le verdict global est le
 pire des quatre. La vignette (1024 px de côté au plus) marque les trous en rouge et les coutures en orange.
 
 ## Rapport de comparaison
@@ -90,13 +92,14 @@ aucun verdict de qualité ou de conformité.
 ```
 
 `details.metadataComparison` dit si la comparaison a été faite (`done`, avec `comparedImagePath`), non demandée
-(`not_requested`) ou sautée (`skipped`, avec la raison : pas de fichier exporté, ou un PSD/PSB que `compareImages`
-ne lit pas). Sans mosaïque, une comparaison impossible fait échouer le step. `details.status` vaut `report_ready`
+(`not_requested`) ou sautée (`skipped`, avec la raison : pas de fichier exporté, ou un JPEG, PSD ou PSB : `compareImages`
+ne lit qu'une sortie TIFF). Sans mosaïque, une comparaison impossible fait échouer le step. `details.status` vaut `report_ready`
 après un succès ; l'audit est dans `details.quality` (`status`, `overallVerdict`, `coverage`, `positioning`, `seams`,
 `saturation`).
 
 Le step ne tente pas de décoder des tags propriétaires arbitraires. Le rapport est sauvegardé dans les checkpoints
-sous `verificationReport.json` (`details` et `quality`) et `verificationReport_thumbnail.png`. `externalInputsFingerprint()`
+sous `verificationReport.json` (`details` et `quality`) et `verificationReport_thumbnail.png`, au format 1
+(`checkpointFormatVersion`) : un checkpoint antérieur à l'audit est refait. `externalInputsFingerprint()`
 suit l'existence, la taille et la date de modification de `inputImagePath` et `outputImagePath`, sans dépendre du
 DataStore : la mosaïque et le fichier exporté sont suivis par les checkpoints de `fusion` et `export`.
 

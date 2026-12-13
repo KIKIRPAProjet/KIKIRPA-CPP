@@ -217,10 +217,11 @@ void VerificationTab::fillIssues(const PipelineResults &results)
                  hole.center);
     for (const DataNs::SeamIssue &seam : report.problematicSeams)
         addIssue(m_issuesList,
-                 tr("Couture %1-%2 : écart %3 % %4")
+                 tr("Couture %1-%2 : luminance %3 %, gradient %4 % %5")
                      .arg(seam.tileIdA)
                      .arg(seam.tileIdB)
                      .arg(seam.meanIntensityDiff * 100.0, 0, 'f', 1)
+                     .arg(seam.gradientDiff * 100.0, 0, 'f', 1)
                      .arg(locationText(seam.center)),
                  seam.center);
     for (const DataNs::RejectedPairIssue &pair : report.rejectedPairs)

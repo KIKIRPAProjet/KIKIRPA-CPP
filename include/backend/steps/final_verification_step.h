@@ -45,6 +45,8 @@ namespace StepsNs {
 
             // Empreinte des deux fichiers désignés par les paramètres, indépendante du DataStore.
             Json externalInputsFingerprint() const override;
+            // 1 : le rapport porte l'audit qualité ; un checkpoint antérieur (comparaison seule) est refait.
+            int checkpointFormatVersion() const override { return 1; }
 
             // Retourne le même objet rapport que celui placé dans le DataStore.
             const FinalVerificationOutput& getOutput() const { return output; }

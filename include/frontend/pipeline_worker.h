@@ -20,6 +20,10 @@ namespace PipelineNs {
     struct StepProgress;
 }
 
+namespace StepNs {
+    class DataStoreClass;
+}
+
 // Exécuteur asynchrone du pipeline backend, destiné à vivre dans un QThread dédié.
 class PipelineWorkerClass : public QObject {
     Q_OBJECT
@@ -80,6 +84,11 @@ class PipelineWorkerClass : public QObject {
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        // Rapport de vérification et taille du canevas, indépendants des fichiers de la mosaïque.
+        static void attachVerification(PipelineResults& results, const StepNs::DataStoreClass& dataStore);
+        // Calque du masque d'exclusion ; un échec n'empêche pas d'afficher le reste.
+        void attachExcludedMaskOverlay(PipelineResults& results, const StepNs::DataStoreClass& dataStore,
+                                       const QSize& previewSize);
         std::size_t restoreResults();
         void publishRestoredResults();
 

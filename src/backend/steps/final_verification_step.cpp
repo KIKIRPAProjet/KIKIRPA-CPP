@@ -47,12 +47,13 @@ namespace StepsNs {
             return inputs;
         }
 
-        // compareImages lit les en-têtes TIFF et JPEG ; un PSD/PSB exporté ne se compare pas.
+        // compareImages accepte une référence TIFF ou JPEG, mais une sortie TIFF seulement : un JPEG, un PSD ou un PSB
+        // exporté ne se compare pas.
         bool isComparableImage(const fs::path& path) {
             std::string extension = IONs::pathToUtf8(path.extension());
             std::transform(extension.begin(), extension.end(), extension.begin(),
                            [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-            return extension == ".tif" || extension == ".tiff" || extension == ".jpg" || extension == ".jpeg";
+            return extension == ".tif" || extension == ".tiff";
         }
 
         // Fichier comparé à la référence : outputImagePath s'il est donné, sinon celui que l'export vient de publier.
@@ -66,7 +67,7 @@ namespace StepsNs {
                 return {};
             }
             if (!isComparableImage(exported->path)) {
-                reason = "exported " + exported->format + " file cannot be compared (TIFF or JPEG only)";
+                reason = "exported " + exported->format + " file cannot be compared (TIFF only)";
                 return {};
             }
             return exported->path;

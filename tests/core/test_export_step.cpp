@@ -488,6 +488,8 @@ TEST(ExportStepTest, PublishesTheExportedFileForLaterSteps) {
     FsNs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_TRUE(fixture.dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY).path.empty());
+    // Un checkpoint d'export écrit sans exportedImage n'est pas repris : l'export est refait et le publie.
+    EXPECT_EQ(fixture.step.checkpointFormatVersion(), 1);
 }
 
 TEST(ExportStepTest, RejectsAnImageThatIsNotRgb16) {

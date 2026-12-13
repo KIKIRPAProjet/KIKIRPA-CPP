@@ -4,6 +4,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/exported_image.h"
 #include "core/data/quality_report.h"
+#include "core/data/tile.h"
 #include "core/data/verification_report.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/step/data_store.h"
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -128,7 +130,7 @@ namespace {
 
     // Écrit exactement les octets fournis pour créer des entrées JPEG invalides ou tronquées.
     void writeBytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        std::ofstream output(path, std::ios::binary);   // ofstream tronque par défaut
         output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         ASSERT_TRUE(output.good());
     }
@@ -143,7 +145,7 @@ namespace {
         ASSERT_GE(jpegBytes.size(), 2u);
 
         const std::uint16_t segmentLength = static_cast<std::uint16_t>(payload.size() + 2);
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        std::ofstream output(path, std::ios::binary);   // ofstream tronque par défaut
         output.write(jpegBytes.data(), 2);
         const std::uint8_t markerAndLength[] = {
             JPEG_APP2_MARKER_PREFIX, marker,
@@ -169,11 +171,13 @@ namespace {
         addJpegSegment(path, JPEG_APP2_MARKER, payload);
     }
 
-    // Ajoute un entier au payload EXIF dans l'ordre des octets annoncé par son en-tête TIFF.
-    void appendExifInteger(std::vector<std::uint8_t>& payload, std::size_t byteCount, std::uint32_t value,
-                           bool littleEndian) {
-        for (std::size_t index = 0; index < byteCount; ++index) {
-            const std::size_t shiftIndex = littleEndian ? index : byteCount - index - 1;
+    enum class ByteOrder : std::uint8_t { LittleEndian, BigEndian };
+
+    // Ajoute un entier de ByteCount octets au payload EXIF dans l'ordre annoncé par son en-tête TIFF.
+    template <std::size_t ByteCount>
+    void appendExifInteger(std::vector<std::uint8_t>& payload, std::uint32_t value, ByteOrder order) {
+        for (std::size_t index = 0; index < ByteCount; ++index) {
+            const std::size_t shiftIndex = order == ByteOrder::LittleEndian ? index : ByteCount - index - 1;
             payload.push_back(static_cast<std::uint8_t>(value >> (shiftIndex * BYTE_SHIFT)));
         }
     }
@@ -183,22 +187,23 @@ namespace {
         std::vector<std::uint8_t> payload{'E', 'x', 'i', 'f', 0, 0};
         payload.push_back(littleEndian ? 'I' : 'M');
         payload.push_back(littleEndian ? 'I' : 'M');
-        appendExifInteger(payload, 2, TEST_EXIF_TIFF_MAGIC, littleEndian);
-        appendExifInteger(payload, 4, TEST_EXIF_FIRST_IFD_OFFSET, littleEndian);
-        appendExifInteger(payload, 2, truncated ? 1 : 2, littleEndian);
+        const ByteOrder order = littleEndian ? ByteOrder::LittleEndian : ByteOrder::BigEndian;
+        appendExifInteger<2>(payload, TEST_EXIF_TIFF_MAGIC, order);
+        appendExifInteger<4>(payload, TEST_EXIF_FIRST_IFD_OFFSET, order);
+        appendExifInteger<2>(payload, truncated ? 1 : 2, order);
         if (truncated) return payload;
 
-        appendExifInteger(payload, 2, TEST_EXIF_ORIENTATION_TAG, littleEndian);
-        appendExifInteger(payload, 2, 3, littleEndian);
-        appendExifInteger(payload, 4, 1, littleEndian);
-        appendExifInteger(payload, 2, TEST_EXIF_ORIENTATION, littleEndian);
-        appendExifInteger(payload, 2, 0, littleEndian);
+        appendExifInteger<2>(payload, TEST_EXIF_ORIENTATION_TAG, order);
+        appendExifInteger<2>(payload, 3, order);
+        appendExifInteger<4>(payload, 1, order);
+        appendExifInteger<2>(payload, TEST_EXIF_ORIENTATION, order);
+        appendExifInteger<2>(payload, 0, order);
 
-        appendExifInteger(payload, 2, TEST_EXIF_MAKE_TAG, littleEndian);
-        appendExifInteger(payload, 2, 2, littleEndian);
-        appendExifInteger(payload, 4, 4, littleEndian);
+        appendExifInteger<2>(payload, TEST_EXIF_MAKE_TAG, order);
+        appendExifInteger<2>(payload, 2, order);
+        appendExifInteger<4>(payload, 4, order);
         payload.insert(payload.end(), {'K', 'I', 'K', 0});
-        appendExifInteger(payload, 4, 0, littleEndian);
+        appendExifInteger<4>(payload, 0, order);
         return payload;
     }
 
@@ -500,6 +505,9 @@ namespace {
             writeTiff(referencePath, {MOSAIC_SIDE, MOSAIC_SIDE});
             writeTiff(exportedPath, {MOSAIC_SIDE, MOSAIC_SIDE});
             store.replace(StepsNs::EXPORTED_IMAGE_KEY, DataNs::ExportedImage{exportedPath, "tiff"});
+            // Une seule tuile : le positionnement est mesuré, sans résidu à attendre.
+            store.replace("tiles", DataNs::TileList{std::make_shared<DataNs::TileClass>(
+                                       0, "tile.tif", "tile_cache.tif", MOSAIC_SIDE, MOSAIC_SIDE, CV_16UC3)});
         }
     };
 
@@ -555,6 +563,23 @@ namespace {
         ASSERT_TRUE(step.execute()) << step.getResult().dump();
         EXPECT_EQ(step.getResult().at("metadataComparison").at("status"), "skipped");
         EXPECT_EQ(step.getResult().at("quality").at("status"), "completed");
+    }
+
+    // compareImages ne lit qu'une sortie TIFF : un JPEG exporté n'est pas comparé, et le step n'échoue pas pour autant.
+    TEST(FinalVerificationStep, SkipsComparisonWithExportedJpeg) {
+        MosaicStore fixture;
+        fixture.store.replace(StepsNs::EXPORTED_IMAGE_KEY,
+                              DataNs::ExportedImage{fixture.directory.path / "mosaic.jpg", "jpeg"});
+        StepsNs::FinalVerificationStepClass step({fixture.referencePath.string(), ""});
+        step.setDataStore(fixture.store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_EQ(step.getResult().at("metadataComparison").at("status"), "skipped");
+    }
+
+    // Le rapport a changé de forme : un checkpoint écrit avant l'audit qualité n'est pas repris.
+    TEST(FinalVerificationStep, CheckpointFormatIncludesQualityAudit) {
+        EXPECT_EQ(StepsNs::FinalVerificationStepClass().checkpointFormatVersion(), 1);
     }
 
     TEST(FinalVerificationStep, FailsWithNothingToVerify) {

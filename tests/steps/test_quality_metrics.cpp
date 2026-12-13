@@ -18,7 +18,10 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -56,6 +59,16 @@ namespace {
     constexpr int SMALL_HOLE_X = 800;
     constexpr int SMALL_HOLE_Y = 200;
     constexpr int SMALL_HOLE_SIDE = 5;
+    // Trou de 30 x 30 px à cheval sur la ligne et la colonne de blocs (512, 512).
+    constexpr int CORNER_HOLE_ORIGIN = 500;
+    constexpr int CORNER_HOLE_SIDE = 30;
+    // Petites zones de la tuile 1 (périmètre < 20 frontières) au milieu de la tuile 0, à y = 300.
+    constexpr int PATCH_Y = 300;
+    constexpr int PATCH_HEIGHT = 3;
+    constexpr int PATCH_HALF_WIDTH = 4;          // 4 colonnes de chaque côté de x = 512 : 11 + 11 frontières
+    constexpr int SEPARATE_PATCH_LEFT_X = 500;   // 4 x 3 : 14 frontières, loin du bord de case
+    constexpr int SEPARATE_PATCH_RIGHT_X = 520;
+    constexpr int SEPARATE_PATCH_WIDTH = 4;
 
     cv::Rect bigHole() { return {BIG_HOLE_X, BIG_HOLE_Y, BIG_HOLE_WIDTH, BIG_HOLE_HEIGHT}; }
 
@@ -142,18 +155,25 @@ namespace {
         }
     };
 
-    VerificationNs::QualityInputs inputsFor(const DataNs::Mosaic& mosaic) {
-        VerificationNs::QualityInputs inputs;
-        inputs.mosaic = mosaic;
-        return inputs;
-    }
-
     DataNs::TileList makeTiles(int count) {
         DataNs::TileList tiles;
         for (int tileId = 0; tileId < count; ++tileId)
             tiles.push_back(std::make_shared<DataNs::TileClass>(tileId, "tile.tif", "tile_cache.tif", TILE_SIZE,
                                                                 TILE_SIZE, CV_16UC3));
         return tiles;
+    }
+
+    // Une seule tuile connue : le positionnement est mesuré et n'a rien à signaler ; seule la mosaïque compte.
+    const DataNs::TileList& singleTile() {
+        static const DataNs::TileList tiles = makeTiles(1);
+        return tiles;
+    }
+
+    VerificationNs::QualityInputs inputsFor(const DataNs::Mosaic& mosaic) {
+        VerificationNs::QualityInputs inputs;
+        inputs.mosaic = mosaic;
+        inputs.tiles = &singleTile();
+        return inputs;
     }
 
     // Grille 2 x 2 : 0 1 / 2 3.
@@ -324,6 +344,78 @@ TEST(QualityMetricsTest, IsolatedTileOrLargeResidualFailsPositioning) {
     report = VerificationNs::computeQualityMetrics(inputs);
     EXPECT_TRUE(report.isolatedTiles.empty());
     EXPECT_EQ(report.positioningVerdict, DataNs::QualityVerdict::Failed);
+}
+
+// Un trou à cheval sur deux rangées de blocs reste un seul trou après la fin de la première rangée.
+TEST(QualityMetricsTest, HoleAcrossBlockRowsIsOneHole) {
+    const TemporaryDirectory directory;
+    SyntheticMosaic synthetic(SEAM_ON_BLOCK_EDGE_X);
+    const cv::Rect hole(CORNER_HOLE_ORIGIN, CORNER_HOLE_ORIGIN, CORNER_HOLE_SIDE, CORNER_HOLE_SIDE);
+    synthetic.invalidate(hole);
+    synthetic.invalidate(smallHole());
+    const DataNs::Mosaic mosaic = synthetic.write(directory.path);
+
+    const DataNs::QualityReport report = VerificationNs::computeQualityMetrics(inputsFor(mosaic));
+
+    ASSERT_EQ(report.holes.size(), 1U);
+    EXPECT_EQ(report.holes[0].boundingBox, hole);
+    EXPECT_EQ(report.holes[0].pixelCount, hole.area());
+    const double valid = CANVAS_WIDTH * CANVAS_HEIGHT - hole.area() - smallHole().area();
+    EXPECT_DOUBLE_EQ(report.validCoveragePercent, 100.0 * valid / (valid + hole.area() + smallHole().area()));
+}
+
+// Une couture courte coupée par la grille des blocs est recollée et mesurée ; deux tronçons courts de la même
+// paire qui ne se touchent pas ne le sont pas.
+TEST(QualityMetricsTest, ShortSeamPiecesAreJoinedOnlyWhenConnected) {
+    const TemporaryDirectory directory;
+    SyntheticMosaic connected(SEAM_ON_BLOCK_EDGE_X);
+    connected.provenance.setTo(cv::Scalar(0));
+    const cv::Rect straddling(SEAM_ON_BLOCK_EDGE_X - PATCH_HALF_WIDTH, PATCH_Y, 2 * PATCH_HALF_WIDTH, PATCH_HEIGHT);
+    connected.provenance(straddling).setTo(cv::Scalar(1));
+    connected.image(straddling).setTo(cv::Scalar::all(BRIGHTER_VALUE));
+    DataNs::QualityReport report =
+        VerificationNs::computeQualityMetrics(inputsFor(connected.write(directory.path / "connected")));
+    EXPECT_EQ(report.problematicSeams.size(), 1U);
+
+    SyntheticMosaic separate(SEAM_ON_BLOCK_EDGE_X);
+    separate.provenance.setTo(cv::Scalar(0));
+    for (const int left : {SEPARATE_PATCH_LEFT_X, SEPARATE_PATCH_RIGHT_X}) {
+        const cv::Rect patch(left, PATCH_Y, SEPARATE_PATCH_WIDTH, PATCH_HEIGHT);
+        separate.provenance(patch).setTo(cv::Scalar(1));
+        separate.image(patch).setTo(cv::Scalar::all(BRIGHTER_VALUE));
+    }
+    report = VerificationNs::computeQualityMetrics(inputsFor(separate.write(directory.path / "separate")));
+    EXPECT_TRUE(report.problematicSeams.empty());
+}
+
+// La provenance doit être en 16 bits (identifiants de tuile) : un autre type est refusé, avec le fichier en cause.
+TEST(QualityMetricsTest, RejectsProvenanceWithAnotherPixelType) {
+    const TemporaryDirectory directory;
+    const DataNs::Mosaic mosaic = SyntheticMosaic(SEAM_ON_BLOCK_EDGE_X).write(directory.path);
+    writeTiled(mosaic.provenancePath, cv::Mat(CANVAS_HEIGHT, CANVAS_WIDTH, CV_8UC1, cv::Scalar(0)));
+
+    EXPECT_THROW(static_cast<void>(VerificationNs::computeQualityMetrics(inputsFor(mosaic))), std::runtime_error);
+}
+
+// Sans masque, la provenance ne sert à rien : elle n'est pas lue, même illisible.
+TEST(QualityMetricsTest, IgnoresProvenanceWithoutMask) {
+    const TemporaryDirectory directory;
+    const DataNs::Mosaic mosaic = SyntheticMosaic(SEAM_ON_BLOCK_EDGE_X).write(directory.path);
+    fs::remove(mosaic.maskPath);
+    std::ofstream(mosaic.provenancePath, std::ios::binary) << "not a tiff";
+
+    const DataNs::QualityReport report = VerificationNs::computeQualityMetrics(inputsFor(mosaic));
+    EXPECT_EQ(report.status, DataNs::QualityStatus::Completed);
+    EXPECT_FALSE(report.seamsMeasured);
+}
+
+TEST(QualityMetricsTest, PositioningWithoutTileListIsNotMeasured) {
+    const VerificationNs::QualityInputs inputs;
+
+    const DataNs::QualityReport report = VerificationNs::computeQualityMetrics(inputs);
+
+    EXPECT_FALSE(report.positioningMeasured);
+    EXPECT_EQ(report.positioningVerdict, DataNs::QualityVerdict::ToCheck);
 }
 
 TEST(QualityMetricsTest, SeveralTilesWithoutResidualsAreNotMeasured) {

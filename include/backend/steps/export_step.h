@@ -114,6 +114,8 @@ namespace StepsNs {
             bool execute() override;
             // Empreinte du fichier exporté, pour refaire ce step si le résultat a disparu ou changé.
             Json externalInputsFingerprint() const override;
+            // 1 : le step publie exportedImage ; un checkpoint antérieur, qui ne l'a pas, est refait.
+            int checkpointFormatVersion() const override { return 1; }
             // Chemin et dimensions renseignés après une exécution réussie.
             const ExportOutput& getOutput() const { return output; }
 

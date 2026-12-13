@@ -10,6 +10,7 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
+#include <opencv2/core/cvdef.h>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -156,11 +158,13 @@ namespace VerificationNs {
             }
         }
 
-        // Le positionnement se mesure avec les résidus d'absolute-pos ; une seule tuile n'a rien à positionner.
+        // Le positionnement se mesure avec les résidus d'absolute-pos ; une seule tuile, connue comme telle, n'a rien à
+        // positionner. Sans liste de tuiles ni résidus, il n'est pas mesuré.
         void evaluatePositioning(const QualityInputs& inputs, const QualityThresholds& thresholds,
                                  QualityReport& report) {
             const bool hasSeveralTiles = inputs.tiles != nullptr && inputs.tiles->size() > 1;
-            report.positioningMeasured = inputs.pairResiduals != nullptr || !hasSeveralTiles;
+            const bool hasSingleTile = inputs.tiles != nullptr && !hasSeveralTiles;
+            report.positioningMeasured = inputs.pairResiduals != nullptr || hasSingleTile;
             if (inputs.pairResiduals != nullptr) computeResidualStats(*inputs.pairResiduals, report);
             if (hasSeveralTiles && (inputs.pairResiduals != nullptr || inputs.matches != nullptr)) {
                 const std::set<std::pair<int, int>> pairs = connectedPairs(inputs);
@@ -188,17 +192,32 @@ namespace VerificationNs {
             bool touchesCanvasBorder = false;
         };
 
-        // Union-find sur les composantes de chaque bloc. Pour relier un bloc à ses voisins, on garde seulement la
-        // dernière ligne de la rangée de blocs précédente (largeur du canevas) et la dernière colonne du bloc de
-        // gauche. -1 : pixel valide.
+        // Union-find sur les composantes de chaque bloc ; la racine porte l'agrégat de sa composante. Pour relier un
+        // bloc à ses voisins, on garde seulement la dernière ligne de la rangée de blocs précédente (largeur du
+        // canevas) et la dernière colonne du bloc de gauche. -1 : pixel valide. À la fin de chaque rangée, les
+        // composantes absentes de sa dernière ligne sont terminées : seuls leur bilan et les trous à lister restent.
         struct InvalidRegionTracker {
             cv::Size canvasSize;
+            std::int64_t minHolePixels = 0;
             std::vector<int> parent;
             std::vector<InvalidRegion> regions;
             std::vector<int> previousRowBottom;
             std::vector<int> currentRowBottom;
             std::vector<int> leftColumn;
+            std::int64_t holePixels = 0;            // pixels des trous terminés, listés ou non
+            std::vector<InvalidRegion> holes;       // trous terminés d'au moins minHolePixels
         };
+
+        void mergeRegionInto(InvalidRegion& target, const InvalidRegion& source) {
+            target.area += source.area;
+            target.minCorner = {std::min(target.minCorner.x, source.minCorner.x),
+                                std::min(target.minCorner.y, source.minCorner.y)};
+            target.maxCorner = {std::max(target.maxCorner.x, source.maxCorner.x),
+                                std::max(target.maxCorner.y, source.maxCorner.y)};
+            target.sumX += source.sumX;
+            target.sumY += source.sumY;
+            target.touchesCanvasBorder = target.touchesCanvasBorder || source.touchesCanvasBorder;
+        }
 
         int findRoot(InvalidRegionTracker& tracker, int regionId) {
             while (tracker.parent[regionId] != regionId) {
@@ -211,7 +230,48 @@ namespace VerificationNs {
         void unite(InvalidRegionTracker& tracker, int first, int second) {
             const int firstRoot = findRoot(tracker, first);
             const int secondRoot = findRoot(tracker, second);
-            if (firstRoot != secondRoot) tracker.parent[secondRoot] = firstRoot;
+            if (firstRoot == secondRoot) return;
+            tracker.parent[secondRoot] = firstRoot;
+            mergeRegionInto(tracker.regions[firstRoot], tracker.regions[secondRoot]);
+        }
+
+        // Composante terminée : un vide relié au bord du canevas est hors de l'œuvre, les autres sont des trous.
+        void finishRegion(InvalidRegionTracker& tracker, const InvalidRegion& region) {
+            if (region.touchesCanvasBorder) return;
+            tracker.holePixels += region.area;
+            if (region.area >= tracker.minHolePixels) tracker.holes.push_back(region);
+        }
+
+        // Fin d'une rangée de blocs : seule sa dernière ligne touche encore la rangée suivante. Les composantes qui
+        // n'y figurent pas sont terminées ; les autres sont renumérotées et seules gardées.
+        void closeBlockRow(InvalidRegionTracker& tracker) {
+            std::vector<int> newIndex(tracker.regions.size(), -1);
+            for (int& regionId : tracker.currentRowBottom) {
+                if (regionId < 0) continue;
+                regionId = findRoot(tracker, regionId);
+                newIndex[static_cast<std::size_t>(regionId)] = 0;
+            }
+            std::vector<InvalidRegion> live;
+            for (std::size_t regionId = 0; regionId < tracker.regions.size(); ++regionId) {
+                if (tracker.parent[regionId] != static_cast<int>(regionId)) continue;
+                if (newIndex[regionId] < 0) {
+                    finishRegion(tracker, tracker.regions[regionId]);
+                    continue;
+                }
+                newIndex[regionId] = static_cast<int>(live.size());
+                live.push_back(tracker.regions[regionId]);
+            }
+            for (int& regionId : tracker.currentRowBottom)
+                if (regionId >= 0) regionId = newIndex[static_cast<std::size_t>(regionId)];
+            tracker.regions = std::move(live);
+            tracker.parent.resize(tracker.regions.size());
+            std::iota(tracker.parent.begin(), tracker.parent.end(), 0);
+        }
+
+        // Fin du canevas : tout ce qui reste est terminé.
+        void closeTracker(InvalidRegionTracker& tracker) {
+            std::fill(tracker.currentRowBottom.begin(), tracker.currentRowBottom.end(), -1);
+            closeBlockRow(tracker);
         }
 
         void initTracker(InvalidRegionTracker& tracker, cv::Size canvasSize) {
@@ -311,31 +371,6 @@ namespace VerificationNs {
             rememberBlockEdges(tracker, components, blockRect.x);
         }
 
-        void mergeRegionInto(InvalidRegion& target, const InvalidRegion& source) {
-            target.area += source.area;
-            target.minCorner = {std::min(target.minCorner.x, source.minCorner.x),
-                                std::min(target.minCorner.y, source.minCorner.y)};
-            target.maxCorner = {std::max(target.maxCorner.x, source.maxCorner.x),
-                                std::max(target.maxCorner.y, source.maxCorner.y)};
-            target.sumX += source.sumX;
-            target.sumY += source.sumY;
-            target.touchesCanvasBorder = target.touchesCanvasBorder || source.touchesCanvasBorder;
-        }
-
-        // Regroupe les morceaux par composante ; seules restent celles qui ne touchent pas le bord (les trous).
-        std::vector<InvalidRegion> collectInteriorRegions(InvalidRegionTracker& tracker) {
-            std::map<int, InvalidRegion> merged;
-            for (int regionId = 0; regionId < static_cast<int>(tracker.regions.size()); ++regionId) {
-                const int root = findRoot(tracker, regionId);
-                const auto [entry, isNew] = merged.try_emplace(root, tracker.regions[regionId]);
-                if (!isNew) mergeRegionInto(entry->second, tracker.regions[regionId]);
-            }
-            std::vector<InvalidRegion> interior;
-            for (const auto& [root, region] : merged)
-                if (!region.touchesCanvasBorder) interior.push_back(region);
-            return interior;
-        }
-
         // ---- Coutures ----
 
         // Tronçon de couture : une paire de tuiles dans une case de la grille des blocs.
@@ -361,6 +396,7 @@ namespace VerificationNs {
             double sumX = 0.0;
             double sumY = 0.0;
             std::uint64_t borderCount = 0;
+            std::vector<cv::Point> edgePoints;   // frontières posées sur le bord de la case : de quoi la raccorder
         };
 
         using SeamMap = std::map<SeamKey, SeamAccumulator>;
@@ -399,6 +435,12 @@ namespace VerificationNs {
             ++side.count;
         }
 
+        bool isOnCellEdge(const cv::Point& canvasPoint) {
+            const int cellX = canvasPoint.x % DataNs::BLOCK_SIZE;
+            const int cellY = canvasPoint.y % DataNs::BLOCK_SIZE;
+            return cellX == 0 || cellY == 0 || cellX == DataNs::BLOCK_SIZE - 1 || cellY == DataNs::BLOCK_SIZE - 1;
+        }
+
         // Frontière entre `local` (tuile currentId) et `local + step` (tuile neighbourId) : SEAM_SIDE_PX pixels de
         // chaque côté, perpendiculairement à la frontière, donc autant de pixels pour les deux tuiles.
         void recordBorder(const SeamBlock& block, const cv::Point& local, const cv::Point& step, SeamMap& seams) {
@@ -411,6 +453,7 @@ namespace VerificationNs {
             seam.sumX += canvasPoint.x + HALF * step.x;
             seam.sumY += canvasPoint.y + HALF * step.y;
             ++seam.borderCount;
+            if (isOnCellEdge(canvasPoint)) seam.edgePoints.push_back(canvasPoint);
             SeamSide& currentSide = currentId == minId ? seam.minSide : seam.maxSide;
             SeamSide& neighbourSide = currentId == minId ? seam.maxSide : seam.minSide;
             for (int offset = 0; offset < SEAM_SIDE_PX; ++offset) {
@@ -445,15 +488,27 @@ namespace VerificationNs {
             target.sumX += source.sumX;
             target.sumY += source.sumY;
             target.borderCount += source.borderCount;
+            target.edgePoints.insert(target.edgePoints.end(), source.edgePoints.begin(), source.edgePoints.end());
         }
 
-        // Le plus long tronçon de la même paire dans une case voisine (8-connexité) ; end() s'il n'y en a pas.
+        // Deux tronçons de cases voisines se prolongent si une de leurs frontières de bord se touche (8-connexité).
+        bool seamsConnect(const SeamAccumulator& first, const SeamAccumulator& second) {
+            return std::any_of(first.edgePoints.begin(), first.edgePoints.end(), [&second](const cv::Point& point) {
+                return std::any_of(second.edgePoints.begin(), second.edgePoints.end(), [&point](const cv::Point& other) {
+                    return std::abs(point.x - other.x) <= 1 && std::abs(point.y - other.y) <= 1;
+                });
+            });
+        }
+
+        // Le plus long tronçon de la même paire, dans une case voisine, qui prolonge celui-ci ; end() s'il n'y en a pas.
         SeamMap::iterator largestNeighbour(SeamMap& seams, const SeamKey& key) {
+            const SeamAccumulator& current = seams.at(key);
             auto best = seams.end();
             for (int deltaY = -1; deltaY <= 1; ++deltaY) {
                 for (int deltaX = -1; deltaX <= 1; ++deltaX) {
                     const auto found = seams.find({key.minId, key.maxId, key.cellX + deltaX, key.cellY + deltaY});
                     if (found == seams.end() || (deltaX == 0 && deltaY == 0)) continue;
+                    if (!seamsConnect(current, found->second)) continue;
                     if (best == seams.end() || found->second.borderCount > best->second.borderCount) best = found;
                 }
             }
@@ -461,7 +516,7 @@ namespace VerificationNs {
         }
 
         // Un tronçon trop court pour être mesuré seul (couture coupée par la grille des blocs) rejoint le plus long
-        // tronçon voisin de la même paire ; un tronçon isolé trop court reste ignoré.
+        // tronçon voisin de la même paire qui le prolonge ; un tronçon isolé trop court reste ignoré.
         void mergeShortSeams(SeamMap& seams) {
             std::vector<SeamKey> keys;
             for (const auto& [key, seam] : seams) keys.push_back(key);
@@ -571,13 +626,32 @@ namespace VerificationNs {
             return reader;
         }
 
+        bool isImageType(int type) {
+            const int depth = CV_MAT_DEPTH(type);
+            const int channels = CV_MAT_CN(type);
+            return (depth == CV_8U || depth == CV_16U) && (channels == 1 || channels == 3 || channels == 4);
+        }
+
+        // Le contrat de fusion : image 8 ou 16 bits, masque CV_8UC1, provenance CV_16UC1 (identifiant de tuile).
+        void requireType(const IONs::CachedTiffReaderClass* reader, const std::filesystem::path& path, bool accepted) {
+            if (reader && !accepted)
+                throw std::runtime_error("quality_metrics: unexpected pixel type " + std::to_string(reader->getType()) +
+                                         " in " + path.u8string());
+        }
+
+        // La provenance ne sert qu'aux coutures, qui demandent aussi le masque : sans masque, elle n'est pas ouverte.
         MosaicReaders openMosaicReaders(const DataNs::Mosaic& mosaic) {
             MosaicReaders readers;
             readers.image = openMosaicFile(mosaic.imagePath, {});
             if (!readers.image) return readers;
+            requireType(readers.image.get(), mosaic.imagePath, isImageType(readers.image->getType()));
             readers.canvasSize = readers.image->getSize();
             readers.mask = openMosaicFile(mosaic.maskPath, readers.canvasSize);
+            if (!readers.mask) return readers;
+            requireType(readers.mask.get(), mosaic.maskPath, readers.mask->getType() == CV_8UC1);
             readers.provenance = openMosaicFile(mosaic.provenancePath, readers.canvasSize);
+            requireType(readers.provenance.get(), mosaic.provenancePath,
+                        readers.provenance && readers.provenance->getType() == CV_16UC1);
             return readers;
         }
 
@@ -656,16 +730,16 @@ namespace VerificationNs {
                 for (int blockX = 0; blockX < canvasSize.width; blockX += DataNs::BLOCK_SIZE)
                     processBlock(readers, {blockX, blockY, std::min(DataNs::BLOCK_SIZE, canvasSize.width - blockX),
                                            height}, state);
+                closeBlockRow(state.invalidRegions);
             }
+            closeTracker(state.invalidRegions);
         }
 
         // ---- Résultat ----
 
         void reportCoverage(AuditState& state, const QualityThresholds& thresholds, QualityReport& report) {
-            std::int64_t holePixels = 0;
-            for (const InvalidRegion& region : collectInteriorRegions(state.invalidRegions)) {
-                holePixels += region.area;
-                if (region.area < thresholds.minHolePixels) continue;
+            const std::int64_t holePixels = state.invalidRegions.holePixels;
+            for (const InvalidRegion& region : state.invalidRegions.holes) {
                 const double area = static_cast<double>(region.area);
                 report.holes.push_back({{region.sumX / area, region.sumY / area},
                                         cv::Rect(region.minCorner, region.maxCorner + cv::Point(1, 1)), region.area});
@@ -728,6 +802,7 @@ namespace VerificationNs {
         MosaicReaders readers = openMosaicReaders(inputs.mosaic);
         if (readers.image && !readers.canvasSize.empty()) {
             AuditState state;
+            state.invalidRegions.minHolePixels = thresholds.minHolePixels;
             scanMosaic(readers, state);
             if (readers.mask) {
                 reportCoverage(state, thresholds, report);
