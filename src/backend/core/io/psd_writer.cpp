@@ -217,7 +217,8 @@ namespace IONs {
             output.push_back(static_cast<std::uint16_t>(UTF16_LOW_SURROGATE_START + (codePoint & UTF16_SURROGATE_PAYLOAD_MASK)));
         }
 
-        // Nom en UTF-16, terminé par un nul comme ceux qu'écrit Photoshop.
+        // Nom en UTF-16, sans nul final : la longueur du bloc `luni` compte les caractères du nom seulement (un nul
+        // compté apparaîtrait dans le nom chez les lecteurs qui ne le retirent pas, comme psd-tools).
         std::vector<std::uint16_t> utf16Name(const std::string& value) {
             std::vector<std::uint16_t> result;
             for (std::size_t index = 0; index < value.size();) {
@@ -225,7 +226,6 @@ namespace IONs {
                 appendUtf16(result, decoded.value);
                 index += decoded.byteCount;
             }
-            result.push_back(0);
             return result;
         }
 
@@ -247,8 +247,11 @@ namespace IONs {
             return (unpadded + PASCAL_NAME_ALIGNMENT - 1) & ~(PASCAL_NAME_ALIGNMENT - 1);
         }
 
+        // Données du bloc `luni` : nombre de caractères, caractères, puis un mot nul de bourrage, hors du compte, si
+        // nécessaire pour finir sur un multiple de 4 octets (comme Photoshop).
         std::uint64_t unicodeNameBytes(const std::string& name) {
-            return UNICODE_LENGTH_BYTES + checkedMultiply(utf16Name(name).size(), BYTES_PER_SAMPLE);
+            const std::uint64_t unpadded = UNICODE_LENGTH_BYTES + checkedMultiply(utf16Name(name).size(), BYTES_PER_SAMPLE);
+            return (unpadded + PASCAL_NAME_ALIGNMENT - 1) & ~(PASCAL_NAME_ALIGNMENT - 1);
         }
 
         // Données supplémentaires d'un calque : longueurs du masque et des plages de fusion, nom Pascal, bloc `luni`.
@@ -293,6 +296,7 @@ namespace IONs {
             writeU32(output, static_cast<std::uint32_t>(unicodeNameBytes(name)));
             writeU32(output, static_cast<std::uint32_t>(value.size()));
             for (const std::uint16_t character : value) writeU16(output, character);
+            if (value.size() % 2 != 0) writeU16(output, 0);   // bourrage, hors du nombre de caractères
         }
 
         void writeLayerChannelRecords(std::ostream& output, bool isLargeDocument, const LayerBounds& bounds) {

@@ -33,8 +33,7 @@ namespace PhotoshopTestNs {
         int bottom = 0;
         int right = 0;
         std::string pascalName;
-        std::u16string unicodeName;   // sans le nul final
-        bool unicodeNameTerminated = false;   // Photoshop compte un nul final dans `luni`
+        std::u16string unicodeName;   // tel quel : un nul compté dans la longueur y resterait, comme chez psd-tools
         std::vector<std::int16_t> channelIds;
         std::vector<std::vector<std::uint16_t>> channels;   // un plan par canal, ligne par ligne
     };
@@ -144,13 +143,16 @@ namespace PhotoshopTestNs {
             if (extra.text(4) != "8BIM") throw std::runtime_error("bad tagged block signature");
             const std::string key = extra.text(4);
             CursorClass block = extra.section(extra.u32());
+            const std::size_t blockStart = block.offset();
             if (key != "luni") continue;
             const std::uint32_t characterCount = block.u32();
             for (std::uint32_t index = 0; index < characterCount; ++index)
                 layer.unicodeName.push_back(static_cast<char16_t>(block.u16()));
+            // Après les caractères, seul un mot nul de bourrage peut suivre, pour un bloc multiple de 4 octets.
+            if (block.remaining() == 2 && block.u16() != 0) throw std::runtime_error("luni padding is not zero");
             if (block.remaining() != 0) throw std::runtime_error("luni length does not match its character count");
-            layer.unicodeNameTerminated = !layer.unicodeName.empty() && layer.unicodeName.back() == u'\0';
-            if (layer.unicodeNameTerminated) layer.unicodeName.pop_back();
+            if ((block.offset() - blockStart) % PASCAL_NAME_ALIGNMENT != 0)
+                throw std::runtime_error("luni block is not a multiple of 4 bytes");
         }
     }
 
