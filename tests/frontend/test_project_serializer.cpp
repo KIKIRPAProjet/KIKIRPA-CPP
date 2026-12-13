@@ -406,11 +406,15 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
     const auto fingerprint = IONs::computeFileFingerprint(IONs::pathFromUtf8(path.toStdString()));
     const nlohmann::json report = {{"schemaVersion", 1}, {"mosaic", {{"fingerprint", fingerprint}}}};
     const QString snapshot = QString::fromStdString(report.dump());
-    EXPECT_TRUE(FrontendNs::assemblyReportMatchesMosaic(snapshot, path));
+    EXPECT_EQ(FrontendNs::matchAssemblyReport(snapshot, path), FrontendNs::AssemblyReportMatch::Match);
 
     ASSERT_TRUE(mosaic.open(QIODevice::WriteOnly | QIODevice::Truncate));
     ASSERT_GT(mosaic.write("a different calculation B"), 0);
     mosaic.close();
-    EXPECT_FALSE(FrontendNs::assemblyReportMatchesMosaic(snapshot, path));
-    EXPECT_FALSE(FrontendNs::assemblyReportMatchesMosaic(QStringLiteral(R"({"schemaVersion":1})"), path));
+    EXPECT_EQ(FrontendNs::matchAssemblyReport(snapshot, path), FrontendNs::AssemblyReportMatch::Mismatch);
+    EXPECT_EQ(FrontendNs::matchAssemblyReport(snapshot, {}), FrontendNs::AssemblyReportMatch::Unverified);
+    for (const QString &unverified : {QStringLiteral(R"({"schemaVersion":1})"),
+                                      QStringLiteral(R"({"schemaVersion":999})")}) {
+        EXPECT_EQ(FrontendNs::matchAssemblyReport(unverified, path), FrontendNs::AssemblyReportMatch::Unverified);
+    }
 }

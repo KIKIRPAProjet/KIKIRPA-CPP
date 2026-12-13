@@ -18,6 +18,7 @@
 // NOLINTBEGIN
 #include "assembly_report.h"
 #include "mainwindow.h"
+#include "pipeline_runner.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "projectgrid.h"
@@ -52,6 +53,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QRect>
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
@@ -294,6 +296,12 @@ void MainWindow::showExportDialog()
             return;
         }
 
+        if (m_exportInProgress || (pipelineRunner->isRunning() && !pipelineRunner->isWaitingForPyramids())) {
+            QMessageBox::information(&dialog, tr("Export indisponible"),
+                tr("Attendez la fin du calcul ou de l’export en cours."));
+            return;
+        }
+
         QString destination = chosenPath;
         if (QFileInfo(destination).suffix().isEmpty()) {
             destination += extensionForIndex(formatIndex);
@@ -383,7 +391,9 @@ void MainWindow::showExportDialog()
         job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
         job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
         job.region = cropRegion;
-        const QString assemblyReportJson = m_assemblyReportJson;
+        const QString assemblyReportJson =
+            FrontendNs::matchAssemblyReport(m_assemblyReportJson, mosaicFilePath) == FrontendNs::AssemblyReportMatch::Match
+                ? m_assemblyReportJson : QString();
         if (isPhotoshopIndex(formatIndex)) {
             IONs::PhotoshopExportRequest &request = job.photoshop;
             request.sourceTiffPath = job.sourcePath;
@@ -439,15 +449,17 @@ void MainWindow::showExportDialog()
         // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée (pas de
         // second export lancé par un double clic) jusqu'à la fin.
         dialog.setEnabled(false);
-        QFutureWatcher<ExportJobResult> watcher;
-        QEventLoop loop(&dialog);
-        // La boucle ne s'arrête qu'à la fin de l'export : si l'utilisateur ferme la fenêtre entre-temps, le résultat
-        // est quand même signalé, le dossier retenu et le rapport proposé.
-        connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
-        watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
-        loop.exec();
+        const ExportJobResult exportResult = [this, &job, &dialog]() {
+            setExportInProgress(true);
+            const auto releaseExport = qScopeGuard([this]() { setExportInProgress(false); });
+            QFutureWatcher<ExportJobResult> watcher;
+            QEventLoop loop(&dialog);
+            connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
+            watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
+            if (!watcher.isFinished()) loop.exec();
+            return watcher.result();
+        }();
         dialog.setEnabled(true);
-        const ExportJobResult exportResult = watcher.result();
         if (!exportResult.error.isEmpty()) {
             QMessageBox::warning(&dialog, tr("Export impossible"),
                 tr("Impossible d'enregistrer l'image : %1").arg(exportResult.error));

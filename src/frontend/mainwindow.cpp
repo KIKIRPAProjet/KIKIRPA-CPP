@@ -397,6 +397,19 @@ void MainWindow::setupProjectGridConnections()
             this, &MainWindow::handleGridValidation);
 }
 
+void MainWindow::tryStartDeferredRun()
+{
+    if (!m_exportInProgress && !projectGrid->isGeneratingPyramids())
+        pipelineRunner->startDeferredRun();
+}
+
+void MainWindow::setExportInProgress(bool inProgress)
+{
+    m_exportInProgress = inProgress;
+    if (!inProgress)
+        tryStartDeferredRun();
+}
+
 void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
@@ -413,14 +426,11 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
         pipelineResultsStale = false;
         updateActiveUndoStack();
-        if (projectGrid->isGeneratingPyramids())
+        if (projectGrid->isGeneratingPyramids() || m_exportInProgress)
             pipelineRunner->deferScheduledRun();
         projectGrid->cancelBackgroundPyramidGeneration();
     });
-    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
-        if (!projectGrid->isGeneratingPyramids())
-            pipelineRunner->startDeferredRun();
-    });
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &MainWindow::tryStartDeferredRun);
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
                 if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
@@ -568,7 +578,8 @@ void MainWindow::setupSavedResultsConnections()
         validResultStepCount = success ? restoredSteps : 0;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
-        if (!hasFinalMosaic || !FrontendNs::assemblyReportMatchesMosaic(m_assemblyReportJson, mosaicFilePath))
+        if (hasFinalMosaic && FrontendNs::matchAssemblyReport(m_assemblyReportJson, mosaicFilePath, load.scriptJson) ==
+                                  FrontendNs::AssemblyReportMatch::Mismatch)
             m_assemblyReportJson.clear();
         if (success && load.resultsConfiguration.script.is_object()) {
             appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
@@ -1490,8 +1501,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         // d'import (son empreinte en tient compte), et l'import refait du calcul affiche lui-même l'avancement.
         projectGrid->startBackgroundPyramidGeneration();
     }
-    if (summary.usesResultsConfiguration || !projectData.resultsConfiguration.script.is_object())
-        m_assemblyReportJson = projectData.assemblyReportJson;
+    m_assemblyReportJson = projectData.assemblyReportJson;
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();

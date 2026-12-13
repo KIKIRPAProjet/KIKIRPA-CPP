@@ -5,6 +5,7 @@
 #include "core/io/file_fingerprint.h"
 #include "core/io/unicode_path.h"
 #include "core/pipeline/pipeline.h"
+#include "core/pipeline/pipeline_builder.h"
 #include "core/pipeline/run_state.h"
 #include "core/step/data_store.h"
 #include "core/step/step.h"
@@ -206,15 +207,22 @@ QString captureAssemblyReport(const PipelineNs::PipelineClass &pipeline) {
     return QString::fromStdString(report.dump());
 }
 
-bool assemblyReportMatchesMosaic(const QString& snapshotJson, const QString& mosaicPath) {
-    if (snapshotJson.isEmpty() || mosaicPath.isEmpty()) return false;
+AssemblyReportMatch matchAssemblyReport(const QString& snapshotJson, const QString& mosaicPath,
+                                        const QString& scriptJson) {
+    if (snapshotJson.isEmpty() || mosaicPath.isEmpty()) return AssemblyReportMatch::Unverified;
     try {
         const Json report = Json::parse(snapshotJson.toStdString());
-        if (!report.is_object() || report.value("schemaVersion", 0) != 1) return false;
+        if (!report.is_object() || report.value("schemaVersion", 0) != 1) return AssemblyReportMatch::Unverified;
         const auto fingerprint = IONs::computeFileFingerprint(IONs::pathFromUtf8(mosaicPath.toStdString()));
-        return fingerprint.value("exists", false) && report.at("mosaic").at("fingerprint") == fingerprint;
+        if (!fingerprint.value("exists", false)) return AssemblyReportMatch::Unverified;
+        if (report.at("mosaic").at("fingerprint") != fingerprint) return AssemblyReportMatch::Mismatch;
+        if (!scriptJson.isEmpty()) {
+            const auto pipeline = PipelineNs::buildPipeline(Json::parse(scriptJson.toStdString()));
+            if (report.at("configuration") != pipeline.exportConfig()) return AssemblyReportMatch::Mismatch;
+        }
+        return AssemblyReportMatch::Match;
     } catch (const std::exception&) {
-        return false;
+        return AssemblyReportMatch::Unverified;
     }
 }
 } // namespace FrontendNs

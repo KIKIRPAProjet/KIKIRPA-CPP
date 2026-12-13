@@ -25,7 +25,10 @@ namespace FrontendNs {
     // Capture uniquement les données du calcul terminé ; ne consulte pas les réglages UI.
     QString captureAssemblyReport(const PipelineNs::PipelineClass& pipeline);
 
-    bool assemblyReportMatchesMosaic(const QString& snapshotJson, const QString& mosaicPath);
+    enum class AssemblyReportMatch { Unverified, Match, Mismatch };
+
+    AssemblyReportMatch matchAssemblyReport(const QString& snapshotJson, const QString& mosaicPath,
+                                            const QString& scriptJson = {});
 
     // Lit les caractéristiques du fichier exporté sans charger ses pixels.
     QJsonObject readReportTiffMetadata(const QString& imagePath);
