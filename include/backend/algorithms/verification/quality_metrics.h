@@ -1,16 +1,11 @@
+// include/backend/algorithms/verification/quality_metrics.h
 #pragma once
 
 #include "core/data/algorithm_types.h"
 #include "core/data/pair_residual.h"
+#include "core/data/quality_report.h"
 #include "core/data/tile.h"
 
-#include <nlohmann/json_fwd.hpp>
-#include <opencv2/core/mat.hpp>
-#include <opencv2/core/types.hpp>
-
-#include <cstdint>
-#include <string>
-#include <utility>
 #include <vector>
 
 namespace VerificationNs {
@@ -23,84 +18,36 @@ namespace VerificationNs {
     constexpr double DEFAULT_MAX_RESIDUAL_FAILED_PX = 5.0;
     constexpr double DEFAULT_MIN_COVERAGE_PERCENT = 99.0;
 
-    // Verdict commun à chaque critère et au résultat global.
-    enum class QualityVerdict : std::uint8_t {
-        Ok,
-        ToCheck,   // "à vérifier"
-        Failed     // "échec"
-    };
-
-    // État d'exécution de l'analyse qualité.
-    enum class QualityStatus : std::uint8_t {
-        NotComputed,
-        Completed,
-        Failed
-    };
-
-    // Un trou détecté dans mask.tif (zone de pixels à 0 de taille > N px).
-    struct HoleIssue {
-        cv::Point2d center;   // position (x, y) en pixels pleine résolution (pour centrer la vue)
-        cv::Rect boundingBox;
-        int pixelCount = 0;
-    };
-
-    // Une couture problématique repérée dans provenance.tif.
-    struct SeamIssue {
-        int tileIdA = 0;
-        int tileIdB = 0;
-        cv::Point2d center;          // position (x, y) pour centrer la vue
-        double meanIntensityDiff = 0.0; // écart moyen d'intensité (normalisé 0..1 ou %)
-        double gradientDiff = 0.0;      // différence de gradient de part et d'autre
-    };
-
-    // Résultat complet de l'audit qualité d'une mosaïque.
-    // Champs ordonnés par taille/alignement décroissant pour éviter le padding.
-    struct QualityReport {
-        cv::Mat annotatedThumbnail; // BGR 8 bits réduite avec trous/coutures marqués
-        std::vector<HoleIssue> holes;
-        std::vector<std::pair<int, int>> rejectedPairs; // (tileIdA, tileIdB)
-        std::vector<int> isolatedTileIds;
-        std::vector<SeamIssue> problematicSeams;
-
-        double validCoveragePercent = 0.0;
-        double medianResidualPx = 0.0;
-        double maxResidualPx = 0.0;
-        double clippedPixelRate = 0.0; // fraction [0..1] de pixels à 0 ou 65535
-
-        QualityStatus status = QualityStatus::NotComputed;
-        QualityVerdict coverageVerdict = QualityVerdict::Ok;
-        QualityVerdict positioningVerdict = QualityVerdict::Ok;
-        QualityVerdict seamVerdict = QualityVerdict::Ok;
-        QualityVerdict saturationVerdict = QualityVerdict::Ok;
-        QualityVerdict overallVerdict = QualityVerdict::Ok;
-    };
-
-    // Seuils configurables (avec valeurs par défaut).
+    // Seuils de l'audit. Valeurs initiales, à calibrer avec le KIK-IRPA.
     struct QualityThresholds {
-        int minHolePixels = DEFAULT_MIN_HOLE_PIXELS;             // taille min d'un trou signalé
-        double maxSeamIntensityDiff = DEFAULT_MAX_SEAM_INTENSITY_DIFF;  // 8 % d'écart d'intensité locale sur la bande de 3 px
-        double maxSeamGradientDiff = DEFAULT_MAX_SEAM_GRADIENT_DIFF;
-        double maxClippedRate = DEFAULT_MAX_CLIPPED_RATE;        // 1 % de saturation
+        int minHolePixels = DEFAULT_MIN_HOLE_PIXELS;                    // un trou plus petit n'est pas listé
+        double maxSeamIntensityDiff = DEFAULT_MAX_SEAM_INTENSITY_DIFF;  // écart de luminance normalisée (0..1)
+        double maxSeamGradientDiff = DEFAULT_MAX_SEAM_GRADIENT_DIFF;    // écart de module de gradient normalisé
+        double maxClippedRate = DEFAULT_MAX_CLIPPED_RATE;               // fraction de pixels écrêtés
         double maxResidualToCheckPx = DEFAULT_MAX_RESIDUAL_TO_CHECK_PX;
         double maxResidualFailedPx = DEFAULT_MAX_RESIDUAL_FAILED_PX;
         double minCoveragePercent = DEFAULT_MIN_COVERAGE_PERCENT;
     };
 
-    // Entrées provenant du DataStore.
+    // Entrées lues dans le DataStore. Seule la mosaïque est obligatoire ; ses fichiers peuvent manquer (cache
+    // supprimé par l'export) : les critères qui en dépendent sont alors non mesurés, sans exception.
     struct QualityInputs {
         DataNs::Mosaic mosaic;
         const DataNs::TileList* tiles = nullptr;
+        const std::vector<DataNs::TilePositionData>* positions = nullptr;   // pour situer paires et tuiles
         const std::vector<DataNs::PairMatches>* matches = nullptr;
         const std::vector<DataNs::PairResidual>* pairResiduals = nullptr;
-        const DataNs::IntensityCorrection* intensityCorrection = nullptr;
     };
 
-    QualityReport computeQualityMetrics(const QualityInputs& inputs,
-                                        const QualityThresholds& thresholds = {});
-
-    std::string verdictToString(QualityVerdict verdict);
-    QualityVerdict verdictFromString(const std::string& text);
-    nlohmann::json qualityReportToJson(const QualityReport& report);
-    QualityReport qualityReportFromJson(const nlohmann::json& json);
+    // Audit de la mosaïque, lue par blocs de DataNs::BLOCK_SIZE (mémoire bornée, hors une ligne de canevas pour
+    // relier les zones invalides d'une rangée de blocs à la suivante) :
+    //   - couverture : les zones invalides de mask.tif reliées au bord du canevas sont hors de l'œuvre ; les autres
+    //     sont des trous. Couverture = pixels valides / (pixels valides + pixels des trous) ; trous listés au-delà de
+    //     minHolePixels, mesurés en pleine résolution ;
+    //   - positionnement : résidus de pairResiduals, paires voisines non reliées, tuiles isolées ;
+    //   - coutures : transitions d'identifiant dans provenance.tif, hors des 2 % extérieurs du canevas ; pour chaque
+    //     tronçon (une couture coupée par la grille des blocs), luminance et gradient moyens sur 3 px de chaque côté ;
+    //   - saturation : pixels valides dont un canal vaut 0 ou le maximum.
+    DataNs::QualityReport computeQualityMetrics(const QualityInputs& inputs, const QualityThresholds& thresholds = {});
 
 }

@@ -2,6 +2,7 @@
 #include "steps/export_step.h"
 
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -283,6 +284,19 @@ TEST(ExportStepTest, RejectsAnImageThatDoesNotMatchTheCanvasSize) {
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_NE(fixture.step.getResult().value("error", "").find("canvas size"), std::string::npos);
     EXPECT_FALSE(fs::exists(fixture.outputDirectory / "mosaic.tif"));
+}
+
+// final-verification lit le fichier publié dans le DataStore ; après un échec, il n'y reste rien d'un run précédent.
+TEST(ExportStepTest, PublishesTheExportedFileForLaterSteps) {
+    ExportFixture fixture(CV_16UC3);
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const auto& exported = fixture.dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY);
+    EXPECT_EQ(exported.path, fixture.outputDirectory / "mosaic.tif");
+    EXPECT_EQ(exported.format, "tiff");
+
+    fs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
+    EXPECT_FALSE(fixture.step.execute());
+    EXPECT_TRUE(fixture.dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY).path.empty());
 }
 
 TEST(ExportStepTest, RejectsAnImageThatIsNotRgb16) {

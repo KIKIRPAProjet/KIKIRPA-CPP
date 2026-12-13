@@ -1,8 +1,8 @@
 // src/backend/core/checkpoint/final_verification_checkpoint.cpp
 #include "core/checkpoint/final_verification_checkpoint.h"
 
-#include "algorithms/verification/quality_metrics.h"
 #include "core/checkpoint/checkpoint.h"
+#include "core/data/quality_report.h"
 #include "core/data/verification_report.h"
 #include "core/step/data_store.h"
 
@@ -30,7 +30,7 @@ namespace CheckpointNs {
             const auto& report = dataStore.get<DataNs::VerificationReport>(key);
             const nlohmann::json payload = {
                 {"details", report.details.is_object() ? report.details : nlohmann::json::object()},
-                {"quality", VerificationNs::qualityReportToJson(report.quality)}
+                {"quality", DataNs::qualityReportToJson(report.quality)}
             };
 
             std::ofstream output(directory / (key + ".json"), std::ios::binary);
@@ -55,13 +55,11 @@ namespace CheckpointNs {
 
             nlohmann::json payload = nlohmann::json::parse(input);
             DataNs::VerificationReport report;
-            if (payload.contains("details")) {
-                report.details = payload["details"];
-            } else {
-                report.details = payload;
-            }
-            if (payload.contains("quality")) {
-                report.quality = VerificationNs::qualityReportFromJson(payload["quality"]);
+            // Un checkpoint écrit avant l'audit qualité ne contient que le JSON de la comparaison de métadonnées.
+            const bool hasQualityLayout = payload.is_object() && payload.contains("details") && payload.contains("quality");
+            report.details = hasQualityLayout ? payload["details"] : payload;
+            if (hasQualityLayout) {
+                report.quality = DataNs::qualityReportFromJson(payload["quality"]);
             }
 
             const std::filesystem::path thumbPath = directory / (key + "_thumbnail.png");
@@ -70,10 +68,7 @@ namespace CheckpointNs {
                 std::ifstream thumbIn(thumbPath, std::ios::binary);
                 const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(thumbIn)),
                                                       std::istreambuf_iterator<char>());
-                if (!bytes.empty()) {
-                    report.quality.annotatedThumbnail = cv::imdecode(bytes, cv::IMREAD_COLOR);
-                    report.thumbnailPath = thumbPath;
-                }
+                if (!bytes.empty()) report.quality.annotatedThumbnail = cv::imdecode(bytes, cv::IMREAD_COLOR);
             }
 
             dataStore.replace(key, std::move(report));

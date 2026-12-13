@@ -10,7 +10,7 @@ Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite 
 |---|---|---|---|---|
 | Entrée | `mosaic` | `Mosaic` | `DataNs::Mosaic` | `fusion` |
 | Entrée | `tiles` | `TileList` | `DataNs::TileList` | `import` ; lue seulement pour un PSD/PSB en calques (identifiant et nom de chaque calque) |
-| Sortie | — | — | — | aucune : ce step termine le pipeline ; il écrit `mosaic.tif` (ou nom incrémenté) |
+| Sortie | `exportedImage` | `ExportedImage` | `DataNs::ExportedImage` | fichier publié (`mosaic.tif` ou nom incrémenté) et son format, lu par `final-verification` ; vide après un échec |
 
 `DataNs::Mosaic` est défini dans `core/data/algorithm_types.h`. C'est une description légère : les chemins de trois TIFF tuilés (image, provenance, masque) et `canvasSize`, les dimensions de la mosaïque. L'export lit seulement :
 
@@ -105,7 +105,7 @@ Une suppression qui échoue ne fait pas échouer l'export : le compte réel est 
 
 ## Checkpoint
 
-L'export n'a pas de sortie dans le DataStore. Son empreinte de reprise (`externalInputsFingerprint`) suit l'existence, la taille et la date de modification du dernier fichier publié. Après `execute()`, c'est le fichier qui vient d'être écrit ; à la reprise d'un run, avant `execute()`, le step le retrouve sur le disque (numéro maximal). Avec `auto` et sans mosaïque dans le DataStore, l'extension n'est pas connue d'avance : le step cherche le dernier `.tif` et le dernier `.psb`, et garde le plus récent. Tant que ce fichier est là, inchangé, le checkpoint reste valable et la reprise ne crée pas de copie de plus ; s'il est supprimé ou modifié, l'export est refait.
+Dans le DataStore, l'export ne publie que la description du fichier écrit (`exportedImage`, sauvegardée dans son checkpoint). Son empreinte de reprise (`externalInputsFingerprint`) suit l'existence, la taille et la date de modification du dernier fichier publié. Après `execute()`, c'est le fichier qui vient d'être écrit ; à la reprise d'un run, avant `execute()`, le step le retrouve sur le disque (numéro maximal). Avec `auto` et sans mosaïque dans le DataStore, l'extension n'est pas connue d'avance : le step cherche le dernier `.tif` et le dernier `.psb`, et garde le plus récent. Tant que ce fichier est là, inchangé, le checkpoint reste valable et la reprise ne crée pas de copie de plus ; s'il est supprimé ou modifié, l'export est refait.
 
 L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/checkpoint_types.cpp`) : seuls les chemins et les dimensions sont écrits, les pixels restent dans les TIFF.
 

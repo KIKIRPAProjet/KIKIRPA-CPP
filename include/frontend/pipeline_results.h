@@ -4,9 +4,9 @@
 #include "frontendutils.h"
 #include "project_setup_model.h"
 
-#include "algorithms/verification/quality_metrics.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/pair_residual.h"
+#include "core/data/quality_report.h"
 #include "core/data/tile.h"
 
 #include <nlohmann/json_fwd.hpp>
@@ -49,9 +49,9 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
-    bool hasVerification = false;
-    QSize mosaicCanvasSize;
-    VerificationNs::QualityReport verificationQuality;
+    bool hasVerification = false;   // le step final-verification a publié un rapport pendant ce calcul
+    QSize mosaicCanvasSize;         // taille pleine résolution de la mosaïque, pour centrer la vue sur une zone
+    DataNs::QualityReport verificationQuality;
     QImage excludedMaskOverlay;   // zones sans pixel source valide, à la taille de l'aperçu final
 };
 Q_DECLARE_METATYPE(PipelineResults)

@@ -1667,7 +1667,8 @@ void MainWindow::setMode(int mode)
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
         // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques, 4 Vérification) : Tuiles -> Grille et Chaîne,
-        // Alignement -> Paire, Image finale -> Calques et Vérification. Projet et Ligne de couture n'ont pas de panneau de droite.
+        // Alignement -> Paire, Image finale -> Calques et Vérification. Projet et Ligne de couture n'ont pas de
+        // panneau de droite.
         const auto isShown = [this](int index) {
             if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
@@ -2159,12 +2160,6 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     model.setSetup(buildCurrentProjectSetup());
 
     nlohmann::json script = model.createBackendScript();
-    if (script.contains("pipeline") && script["pipeline"].contains("steps") &&
-        script["pipeline"]["steps"].is_array()) {
-        if (auto verifStep = PipelineNs::createStep("final-verification")) {
-            script["pipeline"]["steps"].push_back(verifStep->getConfigJson());
-        }
-    }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     if (firstStep > 1 && firstStep <= static_cast<int>(steps.size())) {

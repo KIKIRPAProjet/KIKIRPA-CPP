@@ -2,12 +2,12 @@
 #include "algorithms/verification/quality_metrics.h"
 
 #include "core/data/algorithm_types.h"
+#include "core/data/mosaic_corners.h"
 #include "core/data/pair_residual.h"
+#include "core/data/quality_report.h"
 #include "core/data/tile.h"
-#include "core/io/tile_pixel_reader.h"
+#include "core/io/cached_tiff_reader.h"
 
-#include <nlohmann/json.hpp>
-#include <nlohmann/json_fwd.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -21,9 +21,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -31,712 +34,711 @@ namespace VerificationNs {
 
     namespace {
 
-        constexpr int SEAM_BAND_RADIUS_PX = 3;
-        constexpr int THUMBNAIL_MAX_DIM = 1024;
+        using DataNs::QualityReport;
+        using DataNs::QualityVerdict;
+
+        constexpr int SEAM_SIDE_PX = 3;                                  // bande mesurée de chaque côté d'une couture
+        constexpr int SOBEL_MARGIN_PX = 1;                               // voisin dont le Sobel 3x3 a besoin
+        constexpr int BLOCK_PADDING_PX = SEAM_SIDE_PX + SOBEL_MARGIN_PX;  // lecture autour de chaque bloc
         constexpr int SOBEL_KSIZE = 3;
-        constexpr double SOBEL_NORMALIZE_SCALE = 1.0 / 8.0;
+        constexpr double SOBEL_NORMALIZE_SCALE = 1.0 / 8.0;               // gradient d'une marche unité : 1
         constexpr double MAX_8U = 255.0;
         constexpr double MAX_16U = 65535.0;
         constexpr std::uint8_t MAX_8U_INT = 255;
-        constexpr std::uint16_t MAX_16U_INT = 65535;
         constexpr double PERCENT_FACTOR = 100.0;
-        constexpr double HALF_FACTOR = 0.5;
-        constexpr std::uint8_t VALID_MASK_VALUE = 255;
-        constexpr std::uint64_t MIN_SEAM_BORDER_PIXELS = 20;
+        constexpr double HALF = 0.5;
+        constexpr std::uint64_t MIN_SEAM_BORDER_PIXELS = 20;   // tronçon plus court (après recollage) : ignoré
         constexpr double OUTER_BORDER_IGNORE_FRACTION = 0.02;
-        constexpr int CONNECTED_COMPONENTS_8 = 8;
+        constexpr int CONNECTIVITY_8 = 8;
+        constexpr int THUMBNAIL_MAX_DIM = 1024;
         constexpr int HOLE_MIN_BOX_PX = 4;
         constexpr int SEAM_MARKER_RADIUS_PX = 8;
+        constexpr int MARK_THICKNESS_PX = 2;
         constexpr int ORANGE_GREEN_CHANNEL = 165;
-        constexpr int BOX_COORDS_COUNT = 4;
+        // Deux blocs RGB 16 bits : les lectures sont calées sur la grille des blocs, comme l'export Photoshop.
+        constexpr std::size_t READER_CACHE_BYTES = 2ULL * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE * 3 * 2;
+        // Position d'une paire ou d'une tuile que les positions d'absolute-pos ne situent pas.
+        cv::Point2d unknownPosition() {
+            return {-1.0, -1.0};
+        }
 
-        struct SeamKey {
-            int blockX = 0;
-            int blockY = 0;
-            int minId = 0;
-            int maxId = 0;
-            bool operator<(const SeamKey& other) const {
-                if (blockX != other.blockX) return blockX < other.blockX;
-                if (blockY != other.blockY) return blockY < other.blockY;
-                if (minId != other.minId) return minId < other.minId;
-                return maxId < other.maxId;
+        // ---- Positionnement ----
+
+        // Centre de chaque tuile dans le repère de la mosaïque (celui de fusion : DataNs::computeMosaicCorners).
+        std::map<int, cv::Point2d> tileCenters(const QualityInputs& inputs) {
+            std::map<int, cv::Point2d> centers;
+            if (inputs.tiles == nullptr || inputs.positions == nullptr) return centers;
+            std::map<int, const DataNs::TileClass*> tileById;
+            for (const auto& tile : *inputs.tiles)
+                if (tile) tileById[tile->getId()] = tile.get();
+            std::vector<cv::Point2d> rawPositions;
+            std::vector<const DataNs::TileClass*> placedTiles;
+            for (const DataNs::TilePositionData& entry : *inputs.positions) {
+                const auto found = tileById.find(entry.tileId);
+                if (found == tileById.end()) continue;
+                rawPositions.push_back(entry.position);
+                placedTiles.push_back(found->second);
             }
-        };
-
-        struct SeamAccumulator {
-            double sumIntensityA = 0.0;
-            double sumIntensityB = 0.0;
-            double sumGradientA = 0.0;
-            double sumGradientB = 0.0;
-            std::uint64_t countA = 0;
-            std::uint64_t countB = 0;
-            double sumX = 0.0;
-            double sumY = 0.0;
-            std::uint64_t borderCount = 0;
-        };
-
-        struct SeamMeasurementContext {
-            cv::Mat paddedProv;
-            cv::Mat paddedMask;
-            cv::Mat paddedLum;
-            cv::Mat paddedGrad;
-            cv::Rect innerInPadded;
-            cv::Point paddedOrigin;
-            cv::Size canvasSize;
-            int blockX = 0;
-            int blockY = 0;
-        };
-
-        struct BlockAccumulatorState {
-            cv::Mat thumbnail;
-            cv::Mat maskThumb;
-            double thumbScale = 1.0;
-            std::uint64_t validPixels = 0;
-            std::uint64_t totalPixels = 0;
-            std::uint64_t clippedPixels = 0;
-            bool hasMask = false;
-            bool hasProvenance = false;
-            std::vector<SeamIssue> problematicSeams;
-        };
-
-        struct BlockReaders {
-            const IONs::TilePixelReaderClass& imageReader;
-            const IONs::TilePixelReaderClass* provReader = nullptr;
-            const IONs::TilePixelReaderClass* maskReader = nullptr;
-            cv::Size canvasSize;
-            QualityThresholds thresholds;
-        };
-
-        struct HoleSearchContext {
-            cv::Mat stats;
-            cv::Mat centroids;
-            double invScale = 1.0;
-            cv::Size thumbSize;
-            cv::Size canvasSize;
-            int minHolePixels = DEFAULT_MIN_HOLE_PIXELS;
-        };
-
-        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : opération symétrique
-        QualityVerdict worstVerdict(QualityVerdict a, QualityVerdict b) {
-            return static_cast<std::uint8_t>(a) >= static_cast<std::uint8_t>(b) ? a : b;
-        }
-
-        cv::Mat toNormalizedLuminance(const cv::Mat& image) {
-            const double maxVal = (image.depth() == CV_16U) ? MAX_16U : MAX_8U;
-            cv::Mat floatImg;
-            image.convertTo(floatImg, CV_32F, 1.0 / maxVal);
-            if (floatImg.channels() == 1) return floatImg;
-            cv::Mat gray;
-            cv::cvtColor(floatImg, gray, cv::COLOR_RGB2GRAY);
-            return gray;
-        }
-
-        cv::Mat toBgr8U(const cv::Mat& image) {
-            cv::Mat img8U = image;
-            if (image.depth() == CV_16U) {
-                image.convertTo(img8U, CV_8U, MAX_8U / MAX_16U);
+            const std::vector<cv::Point> corners = DataNs::computeMosaicCorners(rawPositions);
+            for (std::size_t index = 0; index < corners.size(); ++index) {
+                const DataNs::Level& level = placedTiles[index]->getLevel(0);
+                centers[placedTiles[index]->getId()] = {corners[index].x + HALF * level.width,
+                                                        corners[index].y + HALF * level.height};
             }
-            cv::Mat bgr;
-            cv::cvtColor(img8U, bgr, img8U.channels() == 1 ? cv::COLOR_GRAY2BGR : cv::COLOR_RGB2BGR);
-            return bgr;
+            return centers;
         }
 
-        template <typename SampleT>
-        bool isPixelClipped(const SampleT* row, int x, int channels, SampleT maxVal) {
-            for (int c = 0; c < channels; ++c) {
-                const SampleT val = row[x * channels + c];
-                if (val == 0 || val == maxVal) return true;
-            }
-            return false;
-        }
-
-        template <typename SampleT>
-        std::uint64_t countClippedTyped(const cv::Mat& image, const cv::Mat* mask, SampleT maxVal) {
-            std::uint64_t clipped = 0;
-            const int channels = image.channels();
-            for (int y = 0; y < image.rows; ++y) {
-                const std::uint8_t* maskRow = (mask && !mask->empty()) ? mask->ptr<std::uint8_t>(y) : nullptr;
-                const auto* row = image.ptr<SampleT>(y);
-                for (int x = 0; x < image.cols; ++x) {
-                    if (maskRow && maskRow[x] == 0) continue;
-                    if (isPixelClipped(row, x, channels, maxVal)) ++clipped;
-                }
-            }
-            return clipped;
-        }
-
-        std::uint64_t countClippedPixels(const cv::Mat& image, const cv::Mat* mask) {
-            if (image.depth() == CV_16U) return countClippedTyped<std::uint16_t>(image, mask, MAX_16U_INT);
-            return countClippedTyped<std::uint8_t>(image, mask, MAX_8U_INT);
-        }
-
-        bool isPixelValidForSeam(const SeamMeasurementContext& ctx, const cv::Point& pos, std::uint16_t provId) {
-            if (!ctx.paddedMask.empty()) return ctx.paddedMask.at<std::uint8_t>(pos.y, pos.x) != 0;
-            return provId != 0;
-        }
-
-        void accumulateSamplePixel(const SeamMeasurementContext& ctx, const cv::Point& samplePos,
-                                   const std::pair<int, int>& ids, SeamAccumulator& acc) {
-            const std::uint16_t pid = ctx.paddedProv.at<std::uint16_t>(samplePos.y, samplePos.x);
-            if (!isPixelValidForSeam(ctx, samplePos, pid)) return;
-            const float lum = ctx.paddedLum.at<float>(samplePos.y, samplePos.x);
-            const float grad = ctx.paddedGrad.at<float>(samplePos.y, samplePos.x);
-            if (pid == ids.first) {
-                acc.sumIntensityA += lum;
-                acc.sumGradientA += grad;
-                ++acc.countA;
-            } else if (pid == ids.second) {
-                acc.sumIntensityB += lum;
-                acc.sumGradientB += grad;
-                ++acc.countB;
-            }
-        }
-
-        struct SeamBorderSample {
-            cv::Point centerPx;
-            cv::Point step;
-            std::pair<int, int> ids;
-        };
-
-        void accumulateBandSamples(const SeamMeasurementContext& ctx, const SeamBorderSample& border,
-                                   SeamAccumulator& acc) {
-            const int leftSpan = (border.step.x > 0) ? (SEAM_BAND_RADIUS_PX - 1) : SEAM_BAND_RADIUS_PX;
-            const int topSpan = (border.step.y > 0) ? (SEAM_BAND_RADIUS_PX - 1) : SEAM_BAND_RADIUS_PX;
-            const int y0 = std::max(0, border.centerPx.y - topSpan);
-            const int y1 = std::min(ctx.paddedProv.rows - 1, border.centerPx.y + SEAM_BAND_RADIUS_PX);
-            const int x0 = std::max(0, border.centerPx.x - leftSpan);
-            const int x1 = std::min(ctx.paddedProv.cols - 1, border.centerPx.x + SEAM_BAND_RADIUS_PX);
-
-            for (int wy = y0; wy <= y1; ++wy) {
-                for (int wx = x0; wx <= x1; ++wx) {
-                    accumulateSamplePixel(ctx, {wx, wy}, border.ids, acc);
-                }
-            }
-        }
-
-        void recordSeamBorder(const SeamMeasurementContext& ctx, const SeamBorderSample& rawBorder,
-                              std::map<SeamKey, SeamAccumulator>& seams) {
-            if (rawBorder.ids.first == rawBorder.ids.second) return;
-            const std::pair<int, int> ids{std::min(rawBorder.ids.first, rawBorder.ids.second),
-                                          std::max(rawBorder.ids.first, rawBorder.ids.second)};
-            auto& acc = seams[{ctx.blockX, ctx.blockY, ids.first, ids.second}];
-            acc.sumX += static_cast<double>(ctx.paddedOrigin.x + rawBorder.centerPx.x);
-            acc.sumY += static_cast<double>(ctx.paddedOrigin.y + rawBorder.centerPx.y);
-            ++acc.borderCount;
-            accumulateBandSamples(ctx, {rawBorder.centerPx, rawBorder.step, ids}, acc);
-        }
-
-        bool isInsideSeamMargin(const SeamMeasurementContext& ctx, const cv::Point& pos) {
-            const double gx = static_cast<double>(ctx.paddedOrigin.x + pos.x);
-            const double gy = static_cast<double>(ctx.paddedOrigin.y + pos.y);
-            const double marginX = static_cast<double>(ctx.canvasSize.width) * OUTER_BORDER_IGNORE_FRACTION;
-            const double marginY = static_cast<double>(ctx.canvasSize.height) * OUTER_BORDER_IGNORE_FRACTION;
-            return gx >= marginX && gx <= static_cast<double>(ctx.canvasSize.width) - marginX &&
-                   gy >= marginY && gy <= static_cast<double>(ctx.canvasSize.height) - marginY;
-        }
-
-        void scanSeamPixel(const SeamMeasurementContext& ctx, const cv::Point& pos,
-                           std::map<SeamKey, SeamAccumulator>& seams) {
-            if (!isInsideSeamMargin(ctx, pos)) return;
-            const std::uint16_t current = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x);
-            if (!isPixelValidForSeam(ctx, pos, current)) return;
-
-            if (pos.x + 1 < ctx.paddedProv.cols) {
-                const std::uint16_t rightId = ctx.paddedProv.at<std::uint16_t>(pos.y, pos.x + 1);
-                if (rightId != current && isPixelValidForSeam(ctx, {pos.x + 1, pos.y}, rightId)) {
-                    recordSeamBorder(ctx, {pos, {1, 0}, {current, rightId}}, seams);
-                }
-            }
-            if (pos.y + 1 < ctx.paddedProv.rows) {
-                const std::uint16_t bottomId = ctx.paddedProv.at<std::uint16_t>(pos.y + 1, pos.x);
-                if (bottomId != current && isPixelValidForSeam(ctx, {pos.x, pos.y + 1}, bottomId)) {
-                    recordSeamBorder(ctx, {pos, {0, 1}, {current, bottomId}}, seams);
-                }
-            }
-        }
-
-        void accumulateSeamMetrics(const SeamMeasurementContext& ctx,
-                                   std::map<SeamKey, SeamAccumulator>& seams) {
-            const int yEnd = ctx.innerInPadded.y + ctx.innerInPadded.height;
-            const int xEnd = ctx.innerInPadded.x + ctx.innerInPadded.width;
-            for (int py = ctx.innerInPadded.y; py < yEnd; ++py) {
-                for (int px = ctx.innerInPadded.x; px < xEnd; ++px) {
-                    scanSeamPixel(ctx, {px, py}, seams);
-                }
-            }
+        cv::Point2d centerOf(const std::map<int, cv::Point2d>& centers, int tileId) {
+            const auto found = centers.find(tileId);
+            return found == centers.end() ? unknownPosition() : found->second;
         }
 
         void computeResidualStats(const std::vector<DataNs::PairResidual>& residuals, QualityReport& report) {
             if (residuals.empty()) return;
             std::vector<double> norms;
             norms.reserve(residuals.size());
-            for (const auto& res : residuals) {
-                norms.push_back(res.residualNorm);
-                report.maxResidualPx = std::max(report.maxResidualPx, res.residualNorm);
-            }
+            for (const DataNs::PairResidual& residual : residuals) norms.push_back(residual.residualNorm);
             std::sort(norms.begin(), norms.end());
-            const std::size_t mid = norms.size() / 2;
-            report.medianResidualPx = (norms.size() % 2 == 1)
-                ? norms[mid]
-                : HALF_FACTOR * (norms[mid - 1] + norms[mid]);
+            const std::size_t middle = norms.size() / 2;
+            report.maxResidualPx = norms.back();
+            report.medianResidualPx = norms.size() % 2 == 1 ? norms[middle] : HALF * (norms[middle - 1] + norms[middle]);
         }
 
-        void collectConnectedPairs(const QualityInputs& inputs, std::set<std::pair<int, int>>& matchedPairs,
-                                   std::set<int>& connectedTileIds) {
-            if (inputs.pairResiduals && !inputs.pairResiduals->empty()) {
-                for (const auto& res : *inputs.pairResiduals) {
-                    const int a = std::min(res.tileIdA, res.tileIdB);
-                    const int b = std::max(res.tileIdA, res.tileIdB);
-                    matchedPairs.insert({a, b});
-                    connectedTileIds.insert(a);
-                    connectedTileIds.insert(b);
-                }
-                return;
-            }
-            if (!inputs.matches) return;
-            for (const auto& m : *inputs.matches) {
-                if (!std::isfinite(m.featureMatches.translationX) ||
-                    !std::isfinite(m.featureMatches.translationY)) {
-                    continue;
-                }
-                const int a = std::min(m.tileIdA, m.tileIdB);
-                const int b = std::max(m.tileIdA, m.tileIdB);
-                matchedPairs.insert({a, b});
-                connectedTileIds.insert(a);
-                connectedTileIds.insert(b);
-            }
+        std::pair<int, int> orderedPair(int first, int second) {
+            return {std::min(first, second), std::max(first, second)};
         }
 
-        void collectRejectedPairs(const DataNs::TileList& tiles, const std::set<std::pair<int, int>>& matchedPairs,
-                                  QualityReport& report) {
-            auto checkNeighbor = [&](int id, const DataNs::TileClass* neighbor) {
-                if (!neighbor) return;
-                const std::pair<int, int> key{std::min(id, neighbor->getId()), std::max(id, neighbor->getId())};
-                if (matchedPairs.find(key) == matchedPairs.end()) {
-                    report.rejectedPairs.push_back(key);
-                }
+        // Paires reliées : celles d'absolute-pos (pairResiduals) ou, à défaut, les appariements valides.
+        std::set<std::pair<int, int>> connectedPairs(const QualityInputs& inputs) {
+            std::set<std::pair<int, int>> pairs;
+            if (inputs.pairResiduals != nullptr) {
+                for (const DataNs::PairResidual& residual : *inputs.pairResiduals)
+                    pairs.insert(orderedPair(residual.tileIdA, residual.tileIdB));
+                return pairs;
+            }
+            if (inputs.matches == nullptr) return pairs;
+            for (const DataNs::PairMatches& match : *inputs.matches) {
+                if (std::isfinite(match.featureMatches.translationX) && std::isfinite(match.featureMatches.translationY))
+                    pairs.insert(orderedPair(match.tileIdA, match.tileIdB));
+            }
+            return pairs;
+        }
+
+        void collectRejectedPairs(const DataNs::TileList& tiles, const std::set<std::pair<int, int>>& pairs,
+                                  const std::map<int, cv::Point2d>& centers, QualityReport& report) {
+            const auto checkNeighbour = [&](int tileId, const DataNs::TileClass* neighbour) {
+                if (neighbour == nullptr) return;
+                const std::pair<int, int> key = orderedPair(tileId, neighbour->getId());
+                if (pairs.count(key) != 0) return;
+                const cv::Point2d first = centerOf(centers, key.first);
+                const cv::Point2d second = centerOf(centers, key.second);
+                const bool isKnown = first != unknownPosition() && second != unknownPosition();
+                report.rejectedPairs.push_back(
+                    {key.first, key.second, isKnown ? (first + second) * HALF : unknownPosition()});
             };
             for (const auto& tile : tiles) {
                 if (!tile) continue;
-                checkNeighbor(tile->getId(), tile->getRight());
-                checkNeighbor(tile->getId(), tile->getBottom());
+                checkNeighbour(tile->getId(), tile->getRight());
+                checkNeighbour(tile->getId(), tile->getBottom());
             }
         }
 
-        void collectIsolatedTiles(const QualityInputs& inputs, const std::set<int>& connectedTileIds,
-                                  QualityReport& report) {
-            if (!inputs.tiles || inputs.tiles->size() <= 1) return;
-            const bool hasGraph = (inputs.pairResiduals && !inputs.pairResiduals->empty()) ||
-                                  (inputs.matches && !inputs.matches->empty());
-            if (!hasGraph) return;
-            for (const auto& tile : *inputs.tiles) {
-                if (!tile) continue;
-                if (connectedTileIds.find(tile->getId()) == connectedTileIds.end()) {
-                    report.isolatedTileIds.push_back(tile->getId());
-                }
+        void collectIsolatedTiles(const DataNs::TileList& tiles, const std::set<std::pair<int, int>>& pairs,
+                                  const std::map<int, cv::Point2d>& centers, QualityReport& report) {
+            std::set<int> connected;
+            for (const auto& [first, second] : pairs) {
+                connected.insert(first);
+                connected.insert(second);
+            }
+            for (const auto& tile : tiles) {
+                if (tile && connected.count(tile->getId()) == 0)
+                    report.isolatedTiles.push_back({tile->getId(), centerOf(centers, tile->getId())});
             }
         }
 
+        // Le positionnement se mesure avec les résidus d'absolute-pos ; une seule tuile n'a rien à positionner.
         void evaluatePositioning(const QualityInputs& inputs, const QualityThresholds& thresholds,
                                  QualityReport& report) {
-            if (inputs.pairResiduals) computeResidualStats(*inputs.pairResiduals, report);
-
-            std::set<std::pair<int, int>> matchedPairs;
-            std::set<int> connectedTileIds;
-            collectConnectedPairs(inputs, matchedPairs, connectedTileIds);
-
-            if (inputs.tiles && inputs.tiles->size() > 1) {
-                collectRejectedPairs(*inputs.tiles, matchedPairs, report);
+            const bool hasSeveralTiles = inputs.tiles != nullptr && inputs.tiles->size() > 1;
+            report.positioningMeasured = inputs.pairResiduals != nullptr || !hasSeveralTiles;
+            if (inputs.pairResiduals != nullptr) computeResidualStats(*inputs.pairResiduals, report);
+            if (hasSeveralTiles && (inputs.pairResiduals != nullptr || inputs.matches != nullptr)) {
+                const std::set<std::pair<int, int>> pairs = connectedPairs(inputs);
+                const std::map<int, cv::Point2d> centers = tileCenters(inputs);
+                collectRejectedPairs(*inputs.tiles, pairs, centers, report);
+                collectIsolatedTiles(*inputs.tiles, pairs, centers, report);
             }
-            collectIsolatedTiles(inputs, connectedTileIds, report);
-
-            if (report.maxResidualPx > thresholds.maxResidualFailedPx || !report.isolatedTileIds.empty()) {
+            if (report.maxResidualPx > thresholds.maxResidualFailedPx || !report.isolatedTiles.empty())
                 report.positioningVerdict = QualityVerdict::Failed;
-            } else if (report.maxResidualPx > thresholds.maxResidualToCheckPx || !report.rejectedPairs.empty()) {
+            else if (!report.positioningMeasured || report.maxResidualPx > thresholds.maxResidualToCheckPx ||
+                     !report.rejectedPairs.empty())
                 report.positioningVerdict = QualityVerdict::ToCheck;
-            }
+            else
+                report.positioningVerdict = QualityVerdict::Ok;
         }
 
-        void tryAddHoleIssue(const HoleSearchContext& ctx, int label, QualityReport& report) {
-            const int left = ctx.stats.at<int>(label, cv::CC_STAT_LEFT);
-            const int top = ctx.stats.at<int>(label, cv::CC_STAT_TOP);
-            const int width = ctx.stats.at<int>(label, cv::CC_STAT_WIDTH);
-            const int height = ctx.stats.at<int>(label, cv::CC_STAT_HEIGHT);
-            if (left <= 0 || top <= 0 || left + width >= ctx.thumbSize.width || top + height >= ctx.thumbSize.height) {
-                return;
-            }
-            const int fullArea = static_cast<int>(std::llround(
-                static_cast<double>(ctx.stats.at<int>(label, cv::CC_STAT_AREA)) * ctx.invScale * ctx.invScale));
-            if (fullArea < ctx.minHolePixels) return;
+        // ---- Zones invalides : composantes connexes de mask.tif reliées d'un bloc à l'autre ----
 
-            const cv::Rect box(
-                static_cast<int>(std::floor(left * ctx.invScale)),
-                static_cast<int>(std::floor(top * ctx.invScale)),
-                std::max(1, static_cast<int>(std::ceil(width * ctx.invScale))),
-                std::max(1, static_cast<int>(std::ceil(height * ctx.invScale))));
-            report.holes.push_back({{ctx.centroids.at<double>(label, 0) * ctx.invScale,
-                                     ctx.centroids.at<double>(label, 1) * ctx.invScale},
-                                    box & cv::Rect(0, 0, ctx.canvasSize.width, ctx.canvasSize.height), fullArea});
+        struct InvalidRegion {
+            std::int64_t area = 0;
+            cv::Point minCorner{0, 0};
+            cv::Point maxCorner{0, 0};
+            double sumX = 0.0;
+            double sumY = 0.0;
+            bool touchesCanvasBorder = false;
+        };
+
+        // Union-find sur les composantes de chaque bloc. Pour relier un bloc à ses voisins, on garde seulement la
+        // dernière ligne de la rangée de blocs précédente (largeur du canevas) et la dernière colonne du bloc de
+        // gauche. -1 : pixel valide.
+        struct InvalidRegionTracker {
+            cv::Size canvasSize;
+            std::vector<int> parent;
+            std::vector<InvalidRegion> regions;
+            std::vector<int> previousRowBottom;
+            std::vector<int> currentRowBottom;
+            std::vector<int> leftColumn;
+        };
+
+        int findRoot(InvalidRegionTracker& tracker, int regionId) {
+            while (tracker.parent[regionId] != regionId) {
+                tracker.parent[regionId] = tracker.parent[tracker.parent[regionId]];
+                regionId = tracker.parent[regionId];
+            }
+            return regionId;
         }
 
-        void detectHolesFromMaskThumbnail(const BlockAccumulatorState& state, const cv::Size& canvasSize,
-                                          const QualityThresholds& thresholds, QualityReport& report) {
-            if (state.maskThumb.empty() || state.thumbScale <= 0.0) return;
+        void unite(InvalidRegionTracker& tracker, int first, int second) {
+            const int firstRoot = findRoot(tracker, first);
+            const int secondRoot = findRoot(tracker, second);
+            if (firstRoot != secondRoot) tracker.parent[secondRoot] = firstRoot;
+        }
 
-            cv::Mat holeMask;
-            cv::compare(state.maskThumb, VALID_MASK_VALUE, holeMask, cv::CMP_NE);
+        void initTracker(InvalidRegionTracker& tracker, cv::Size canvasSize) {
+            tracker.canvasSize = canvasSize;
+            tracker.previousRowBottom.assign(static_cast<std::size_t>(canvasSize.width), -1);
+            tracker.currentRowBottom.assign(static_cast<std::size_t>(canvasSize.width), -1);
+        }
+
+        void startBlockRow(InvalidRegionTracker& tracker) {
+            std::swap(tracker.previousRowBottom, tracker.currentRowBottom);
+            std::fill(tracker.currentRowBottom.begin(), tracker.currentRowBottom.end(), -1);
+            tracker.leftColumn.assign(DataNs::BLOCK_SIZE, -1);
+        }
+
+        // Composantes invalides d'un bloc ; l'étiquette 1 porte l'identifiant global firstId.
+        struct BlockComponents {
             cv::Mat labels;
-            HoleSearchContext ctx;
-            const int count = cv::connectedComponentsWithStats(holeMask, labels, ctx.stats, ctx.centroids,
-                                                               CONNECTED_COMPONENTS_8, CV_32S);
-            ctx.invScale = 1.0 / state.thumbScale;
-            ctx.thumbSize = state.maskThumb.size();
-            ctx.canvasSize = canvasSize;
-            ctx.minHolePixels = thresholds.minHolePixels;
-            for (int label = 1; label < count; ++label) {
-                tryAddHoleIssue(ctx, label, report);
+            cv::Mat stats;
+            cv::Mat centroids;
+            int firstId = 0;
+        };
+
+        // Ajoute une région par composante du bloc et fixe components.firstId.
+        void registerBlockRegions(InvalidRegionTracker& tracker, BlockComponents& components,
+                                  const cv::Rect& blockRect) {
+            components.firstId = static_cast<int>(tracker.regions.size());
+            const cv::Mat& stats = components.stats;
+            const cv::Mat& centroids = components.centroids;
+            for (int label = 1; label < stats.rows; ++label) {
+                InvalidRegion region;
+                region.area = stats.at<int>(label, cv::CC_STAT_AREA);
+                region.minCorner = {blockRect.x + stats.at<int>(label, cv::CC_STAT_LEFT),
+                                    blockRect.y + stats.at<int>(label, cv::CC_STAT_TOP)};
+                region.maxCorner = region.minCorner + cv::Point(stats.at<int>(label, cv::CC_STAT_WIDTH) - 1,
+                                                                stats.at<int>(label, cv::CC_STAT_HEIGHT) - 1);
+                region.sumX = (blockRect.x + centroids.at<double>(label, 0)) * static_cast<double>(region.area);
+                region.sumY = (blockRect.y + centroids.at<double>(label, 1)) * static_cast<double>(region.area);
+                region.touchesCanvasBorder = region.minCorner.x == 0 || region.minCorner.y == 0 ||
+                                             region.maxCorner.x == tracker.canvasSize.width - 1 ||
+                                             region.maxCorner.y == tracker.canvasSize.height - 1;
+                tracker.parent.push_back(static_cast<int>(tracker.regions.size()));
+                tracker.regions.push_back(region);
             }
         }
 
-        void annotateThumbnail(cv::Mat& thumbnail, double thumbScale, const QualityReport& report) {
-            if (thumbnail.empty() || thumbScale <= 0.0) return;
-            const cv::Scalar holeColor(0, 0, static_cast<int>(MAX_8U_INT));
-            const cv::Scalar seamColor(0, ORANGE_GREEN_CHANNEL, static_cast<int>(MAX_8U_INT));
-
-            for (const auto& hole : report.holes) {
-                const cv::Rect scaledBox(
-                    static_cast<int>(std::floor(hole.boundingBox.x * thumbScale)),
-                    static_cast<int>(std::floor(hole.boundingBox.y * thumbScale)),
-                    std::max(HOLE_MIN_BOX_PX, static_cast<int>(std::ceil(hole.boundingBox.width * thumbScale))),
-                    std::max(HOLE_MIN_BOX_PX, static_cast<int>(std::ceil(hole.boundingBox.height * thumbScale))));
-                cv::rectangle(thumbnail, scaledBox, holeColor, 2);
-            }
-            for (const auto& seam : report.problematicSeams) {
-                const cv::Point center(static_cast<int>(std::llround(seam.center.x * thumbScale)),
-                                       static_cast<int>(std::llround(seam.center.y * thumbScale)));
-                cv::circle(thumbnail, center, SEAM_MARKER_RADIUS_PX, seamColor, 2);
+        // Relie la première colonne du bloc à la dernière du bloc de gauche (8-connexité).
+        void linkLeft(InvalidRegionTracker& tracker, const BlockComponents& components) {
+            const cv::Mat& labels = components.labels;
+            const int firstId = components.firstId;
+            for (int row = 0; row < labels.rows; ++row) {
+                const int label = labels.at<int>(row, 0);
+                if (label == 0) continue;
+                for (int neighbourRow = std::max(0, row - 1); neighbourRow <= std::min(labels.rows - 1, row + 1);
+                     ++neighbourRow) {
+                    const int neighbour = tracker.leftColumn[static_cast<std::size_t>(neighbourRow)];
+                    if (neighbour >= 0) unite(tracker, firstId + label - 1, neighbour);
+                }
             }
         }
 
-        cv::Rect computeThumbRect(const cv::Rect& blockRect, const cv::Size& thumbSize, double thumbScale) {
-            const int tx0 = std::min(thumbSize.width - 1, static_cast<int>(std::floor(blockRect.x * thumbScale)));
-            const int ty0 = std::min(thumbSize.height - 1, static_cast<int>(std::floor(blockRect.y * thumbScale)));
-            const int tx1 = std::min(thumbSize.width,
-                std::max(tx0 + 1, static_cast<int>(std::ceil((blockRect.x + blockRect.width) * thumbScale))));
-            const int ty1 = std::min(thumbSize.height,
-                std::max(ty0 + 1, static_cast<int>(std::ceil((blockRect.y + blockRect.height) * thumbScale))));
-            return {tx0, ty0, tx1 - tx0, ty1 - ty0};
-        }
-
-        void updateThumbnailsForBlock(const cv::Rect& blockRect, const cv::Mat& imageBlock,
-                                      const cv::Mat* maskBlock, BlockAccumulatorState& state) {
-            const cv::Rect thumbRect = computeThumbRect(blockRect, state.thumbnail.size(), state.thumbScale);
-            cv::Mat resizedRgb;
-            cv::resize(toBgr8U(imageBlock), resizedRgb, thumbRect.size(), 0.0, 0.0, cv::INTER_AREA);
-            resizedRgb.copyTo(state.thumbnail(thumbRect));
-
-            if (maskBlock && !maskBlock->empty()) {
-                cv::Mat resizedMask;
-                cv::resize(*maskBlock, resizedMask, thumbRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
-                resizedMask.copyTo(state.maskThumb(thumbRect));
+        // Relie la première ligne du bloc à la dernière ligne de la rangée de blocs du dessus (8-connexité).
+        void linkTop(InvalidRegionTracker& tracker, const BlockComponents& components, int blockX) {
+            const cv::Mat& labels = components.labels;
+            const int firstId = components.firstId;
+            for (int column = 0; column < labels.cols; ++column) {
+                const int label = labels.at<int>(0, column);
+                if (label == 0) continue;
+                const int first = std::max(0, blockX + column - 1);
+                const int last = std::min(tracker.canvasSize.width - 1, blockX + column + 1);
+                for (int canvasX = first; canvasX <= last; ++canvasX) {
+                    const int neighbour = tracker.previousRowBottom[static_cast<std::size_t>(canvasX)];
+                    if (neighbour >= 0) unite(tracker, firstId + label - 1, neighbour);
+                }
             }
         }
 
-        void finalizeSeamIssues(const std::map<SeamKey, SeamAccumulator>& seamAccumulators,
-                                const cv::Size& canvasSize, const QualityThresholds& thresholds,
-                                std::vector<SeamIssue>& problematicSeams) {
-            const double edgeMarginX = static_cast<double>(canvasSize.width) * OUTER_BORDER_IGNORE_FRACTION;
-            const double edgeMarginY = static_cast<double>(canvasSize.height) * OUTER_BORDER_IGNORE_FRACTION;
+        void rememberBlockEdges(InvalidRegionTracker& tracker, const BlockComponents& components, int blockX) {
+            const cv::Mat& labels = components.labels;
+            const int firstId = components.firstId;
+            const auto globalId = [firstId](int label) { return label == 0 ? -1 : firstId + label - 1; };
+            for (int row = 0; row < labels.rows; ++row)
+                tracker.leftColumn[static_cast<std::size_t>(row)] = globalId(labels.at<int>(row, labels.cols - 1));
+            for (int column = 0; column < labels.cols; ++column)
+                tracker.currentRowBottom[static_cast<std::size_t>(blockX) + static_cast<std::size_t>(column)] =
+                    globalId(labels.at<int>(labels.rows - 1, column));
+        }
 
-            for (const auto& [seamKey, acc] : seamAccumulators) {
-                if (acc.countA == 0 || acc.countB == 0 || acc.borderCount < MIN_SEAM_BORDER_PIXELS) continue;
-                const double cx = acc.sumX / static_cast<double>(acc.borderCount);
-                const double cy = acc.sumY / static_cast<double>(acc.borderCount);
-                if (cx < edgeMarginX || cx > static_cast<double>(canvasSize.width) - edgeMarginX ||
-                    cy < edgeMarginY || cy > static_cast<double>(canvasSize.height) - edgeMarginY) {
+        void addMaskBlock(InvalidRegionTracker& tracker, const cv::Mat& maskBlock, const cv::Rect& blockRect) {
+            cv::Mat invalid;
+            cv::compare(maskBlock, cv::Scalar(0), invalid, cv::CMP_EQ);
+            BlockComponents components;
+            cv::connectedComponentsWithStats(invalid, components.labels, components.stats, components.centroids,
+                                             CONNECTIVITY_8, CV_32S);
+            registerBlockRegions(tracker, components, blockRect);
+            if (blockRect.x > 0) linkLeft(tracker, components);
+            if (blockRect.y > 0) linkTop(tracker, components, blockRect.x);
+            rememberBlockEdges(tracker, components, blockRect.x);
+        }
+
+        void mergeRegionInto(InvalidRegion& target, const InvalidRegion& source) {
+            target.area += source.area;
+            target.minCorner = {std::min(target.minCorner.x, source.minCorner.x),
+                                std::min(target.minCorner.y, source.minCorner.y)};
+            target.maxCorner = {std::max(target.maxCorner.x, source.maxCorner.x),
+                                std::max(target.maxCorner.y, source.maxCorner.y)};
+            target.sumX += source.sumX;
+            target.sumY += source.sumY;
+            target.touchesCanvasBorder = target.touchesCanvasBorder || source.touchesCanvasBorder;
+        }
+
+        // Regroupe les morceaux par composante ; seules restent celles qui ne touchent pas le bord (les trous).
+        std::vector<InvalidRegion> collectInteriorRegions(InvalidRegionTracker& tracker) {
+            std::map<int, InvalidRegion> merged;
+            for (int regionId = 0; regionId < static_cast<int>(tracker.regions.size()); ++regionId) {
+                const int root = findRoot(tracker, regionId);
+                const auto [entry, isNew] = merged.try_emplace(root, tracker.regions[regionId]);
+                if (!isNew) mergeRegionInto(entry->second, tracker.regions[regionId]);
+            }
+            std::vector<InvalidRegion> interior;
+            for (const auto& [root, region] : merged)
+                if (!region.touchesCanvasBorder) interior.push_back(region);
+            return interior;
+        }
+
+        // ---- Coutures ----
+
+        // Tronçon de couture : une paire de tuiles dans une case de la grille des blocs.
+        struct SeamKey {
+            int minId = 0;
+            int maxId = 0;
+            int cellX = 0;
+            int cellY = 0;
+            bool operator<(const SeamKey& other) const {
+                return std::tie(minId, maxId, cellX, cellY) < std::tie(other.minId, other.maxId, other.cellX, other.cellY);
+            }
+        };
+
+        struct SeamSide {
+            double sumIntensity = 0.0;
+            double sumGradient = 0.0;
+            std::uint64_t count = 0;
+        };
+
+        struct SeamAccumulator {
+            SeamSide minSide;   // côté de la tuile minId
+            SeamSide maxSide;
+            double sumX = 0.0;
+            double sumY = 0.0;
+            std::uint64_t borderCount = 0;
+        };
+
+        using SeamMap = std::map<SeamKey, SeamAccumulator>;
+
+        // Bloc lu avec BLOCK_PADDING_PX de marge : les bandes et le Sobel ne dépendent pas de la grille des blocs.
+        struct SeamBlock {
+            cv::Mat provenance;   // CV_16UC1
+            cv::Mat mask;         // CV_8UC1
+            cv::Mat luminance;    // CV_32F, 0..1
+            cv::Mat gradient;     // CV_32F, module normalisé
+            cv::Rect inner;       // bloc dans le repère du bloc lu
+            cv::Point origin;     // coin du bloc lu dans le canevas
+            cv::Size canvasSize;
+        };
+
+        bool isInsideSeamMargin(const SeamBlock& block, const cv::Point& local) {
+            const double canvasX = block.origin.x + local.x;
+            const double canvasY = block.origin.y + local.y;
+            const double marginX = block.canvasSize.width * OUTER_BORDER_IGNORE_FRACTION;
+            const double marginY = block.canvasSize.height * OUTER_BORDER_IGNORE_FRACTION;
+            return canvasX >= marginX && canvasX < block.canvasSize.width - marginX && canvasY >= marginY &&
+                   canvasY < block.canvasSize.height - marginY;
+        }
+
+        bool isValidPixel(const SeamBlock& block, const cv::Point& local) {
+            return local.x >= 0 && local.y >= 0 && local.x < block.mask.cols && local.y < block.mask.rows &&
+                   block.mask.at<std::uint8_t>(local) != 0;
+        }
+
+        // Ajoute un échantillon s'il est valide, dans la marge utile et pris dans la tuile attendue.
+        void addSample(const SeamBlock& block, const cv::Point& local, int expectedId, SeamSide& side) {
+            if (!isValidPixel(block, local) || !isInsideSeamMargin(block, local)) return;
+            if (block.provenance.at<std::uint16_t>(local) != expectedId) return;
+            side.sumIntensity += block.luminance.at<float>(local);
+            side.sumGradient += block.gradient.at<float>(local);
+            ++side.count;
+        }
+
+        // Frontière entre `local` (tuile currentId) et `local + step` (tuile neighbourId) : SEAM_SIDE_PX pixels de
+        // chaque côté, perpendiculairement à la frontière, donc autant de pixels pour les deux tuiles.
+        void recordBorder(const SeamBlock& block, const cv::Point& local, const cv::Point& step, SeamMap& seams) {
+            const int currentId = block.provenance.at<std::uint16_t>(local);
+            const int neighbourId = block.provenance.at<std::uint16_t>(local + step);
+            const cv::Point canvasPoint = block.origin + local;
+            const auto [minId, maxId] = orderedPair(currentId, neighbourId);
+            SeamAccumulator& seam = seams[{minId, maxId, canvasPoint.x / DataNs::BLOCK_SIZE,
+                                           canvasPoint.y / DataNs::BLOCK_SIZE}];
+            seam.sumX += canvasPoint.x + HALF * step.x;
+            seam.sumY += canvasPoint.y + HALF * step.y;
+            ++seam.borderCount;
+            SeamSide& currentSide = currentId == minId ? seam.minSide : seam.maxSide;
+            SeamSide& neighbourSide = currentId == minId ? seam.maxSide : seam.minSide;
+            for (int offset = 0; offset < SEAM_SIDE_PX; ++offset) {
+                addSample(block, local - step * offset, currentId, currentSide);
+                addSample(block, local + step * (offset + 1), neighbourId, neighbourSide);
+            }
+        }
+
+        void scanBorderPixel(const SeamBlock& block, const cv::Point& local, SeamMap& seams) {
+            if (!isValidPixel(block, local) || !isInsideSeamMargin(block, local)) return;
+            const std::uint16_t currentId = block.provenance.at<std::uint16_t>(local);
+            for (const cv::Point step : {cv::Point(1, 0), cv::Point(0, 1)}) {
+                const cv::Point neighbour = local + step;
+                if (isValidPixel(block, neighbour) && block.provenance.at<std::uint16_t>(neighbour) != currentId)
+                    recordBorder(block, local, step, seams);
+            }
+        }
+
+        void accumulateSeams(const SeamBlock& block, SeamMap& seams) {
+            for (int row = block.inner.y; row < block.inner.y + block.inner.height; ++row)
+                for (int column = block.inner.x; column < block.inner.x + block.inner.width; ++column)
+                    scanBorderPixel(block, {column, row}, seams);
+        }
+
+        void addSeamInto(SeamAccumulator& target, const SeamAccumulator& source) {
+            for (auto [targetSide, sourceSide] : {std::pair{&target.minSide, &source.minSide},
+                                                  std::pair{&target.maxSide, &source.maxSide}}) {
+                targetSide->sumIntensity += sourceSide->sumIntensity;
+                targetSide->sumGradient += sourceSide->sumGradient;
+                targetSide->count += sourceSide->count;
+            }
+            target.sumX += source.sumX;
+            target.sumY += source.sumY;
+            target.borderCount += source.borderCount;
+        }
+
+        // Le plus long tronçon de la même paire dans une case voisine (8-connexité) ; end() s'il n'y en a pas.
+        SeamMap::iterator largestNeighbour(SeamMap& seams, const SeamKey& key) {
+            auto best = seams.end();
+            for (int deltaY = -1; deltaY <= 1; ++deltaY) {
+                for (int deltaX = -1; deltaX <= 1; ++deltaX) {
+                    const auto found = seams.find({key.minId, key.maxId, key.cellX + deltaX, key.cellY + deltaY});
+                    if (found == seams.end() || (deltaX == 0 && deltaY == 0)) continue;
+                    if (best == seams.end() || found->second.borderCount > best->second.borderCount) best = found;
+                }
+            }
+            return best;
+        }
+
+        // Un tronçon trop court pour être mesuré seul (couture coupée par la grille des blocs) rejoint le plus long
+        // tronçon voisin de la même paire ; un tronçon isolé trop court reste ignoré.
+        void mergeShortSeams(SeamMap& seams) {
+            std::vector<SeamKey> keys;
+            for (const auto& [key, seam] : seams) keys.push_back(key);
+            std::stable_sort(keys.begin(), keys.end(), [&seams](const SeamKey& first, const SeamKey& second) {
+                return seams.at(first).borderCount < seams.at(second).borderCount;
+            });
+            for (const SeamKey& key : keys) {
+                const auto current = seams.find(key);
+                if (current->second.borderCount >= MIN_SEAM_BORDER_PIXELS) continue;
+                const auto target = largestNeighbour(seams, key);
+                if (target == seams.end()) continue;
+                addSeamInto(target->second, current->second);
+                seams.erase(current);
+            }
+        }
+
+        double sideMean(double sum, std::uint64_t count) {
+            return sum / static_cast<double>(count);
+        }
+
+        std::vector<DataNs::SeamIssue> findProblematicSeams(SeamMap& seams, const QualityThresholds& thresholds) {
+            mergeShortSeams(seams);
+            std::vector<DataNs::SeamIssue> issues;
+            for (const auto& [key, seam] : seams) {
+                if (seam.borderCount < MIN_SEAM_BORDER_PIXELS || seam.minSide.count == 0 || seam.maxSide.count == 0)
                     continue;
-                }
-                const double intDiff = std::abs((acc.sumIntensityA / static_cast<double>(acc.countA)) -
-                                                (acc.sumIntensityB / static_cast<double>(acc.countB)));
-                const double gradDiff = std::abs((acc.sumGradientA / static_cast<double>(acc.countA)) -
-                                                 (acc.sumGradientB / static_cast<double>(acc.countB)));
-                if (intDiff > thresholds.maxSeamIntensityDiff || gradDiff > thresholds.maxSeamGradientDiff) {
-                    problematicSeams.push_back({seamKey.minId, seamKey.maxId, {cx, cy}, intDiff, gradDiff});
-                }
+                const double intensityDiff = std::abs(sideMean(seam.minSide.sumIntensity, seam.minSide.count) -
+                                                      sideMean(seam.maxSide.sumIntensity, seam.maxSide.count));
+                const double gradientDiff = std::abs(sideMean(seam.minSide.sumGradient, seam.minSide.count) -
+                                                     sideMean(seam.maxSide.sumGradient, seam.maxSide.count));
+                if (intensityDiff <= thresholds.maxSeamIntensityDiff && gradientDiff <= thresholds.maxSeamGradientDiff)
+                    continue;
+                const double borders = static_cast<double>(seam.borderCount);
+                issues.push_back({key.minId, key.maxId, {seam.sumX / borders, seam.sumY / borders}, intensityDiff,
+                                  gradientDiff});
             }
+            return issues;
         }
 
-        void processSeamBlock(const cv::Mat& paddedImage, const BlockReaders& readers,
-                              SeamMeasurementContext& ctx, BlockAccumulatorState& state) {
-            ctx.paddedLum = toNormalizedLuminance(paddedImage);
-            cv::Mat gradX;
-            cv::Mat gradY;
-            cv::Sobel(ctx.paddedLum, gradX, CV_32F, 1, 0, SOBEL_KSIZE, SOBEL_NORMALIZE_SCALE);
-            cv::Sobel(ctx.paddedLum, gradY, CV_32F, 0, 1, SOBEL_KSIZE, SOBEL_NORMALIZE_SCALE);
-            cv::magnitude(gradX, gradY, ctx.paddedGrad);
+        // ---- Lecture par blocs ----
 
-            std::map<SeamKey, SeamAccumulator> blockSeams;
-            accumulateSeamMetrics(ctx, blockSeams);
-            finalizeSeamIssues(blockSeams, readers.canvasSize, readers.thresholds, state.problematicSeams);
+        cv::Mat toNormalizedLuminance(const cv::Mat& image) {
+            cv::Mat normalized;
+            image.convertTo(normalized, CV_32F, 1.0 / (image.depth() == CV_16U ? MAX_16U : MAX_8U));
+            if (normalized.channels() == 1) return normalized;
+            cv::Mat gray;
+            cv::cvtColor(normalized, gray, normalized.channels() == 4 ? cv::COLOR_RGBA2GRAY : cv::COLOR_RGB2GRAY);
+            return gray;
         }
 
-        void updateBlockStats(const cv::Rect& blockRect, const cv::Mat& imageBlock,
-                              const cv::Mat* maskBlock, BlockAccumulatorState& state) {
-            const std::uint64_t blockPixels = static_cast<std::uint64_t>(blockRect.width) *
-                                              static_cast<std::uint64_t>(blockRect.height);
-            state.totalPixels += blockPixels;
-            state.validPixels += (!maskBlock || maskBlock->empty())
-                ? blockPixels
-                : static_cast<std::uint64_t>(cv::countNonZero(*maskBlock));
-            state.clippedPixels += countClippedPixels(imageBlock, maskBlock);
-            updateThumbnailsForBlock(blockRect, imageBlock, maskBlock, state);
+        cv::Mat toBgr8U(const cv::Mat& image) {
+            cv::Mat eightBit = image;
+            if (image.depth() == CV_16U) image.convertTo(eightBit, CV_8U, MAX_8U / MAX_16U);
+            cv::Mat bgr;
+            const int channels = eightBit.channels();
+            cv::cvtColor(eightBit, bgr, channels == 1 ? cv::COLOR_GRAY2BGR
+                                                      : (channels == 4 ? cv::COLOR_RGBA2BGR : cv::COLOR_RGB2BGR));
+            return bgr;
         }
 
-        cv::Rect computePaddedRect(const cv::Rect& blockRect, const cv::Size& canvasSize) {
-            return cv::Rect(blockRect.x - SEAM_BAND_RADIUS_PX, blockRect.y - SEAM_BAND_RADIUS_PX,
-                            blockRect.width + 2 * SEAM_BAND_RADIUS_PX,
-                            blockRect.height + 2 * SEAM_BAND_RADIUS_PX) &
-                   cv::Rect(0, 0, canvasSize.width, canvasSize.height);
+        // 255 là où un canal vaut 0 ou le maximum du type.
+        cv::Mat clippedMap(const cv::Mat& image) {
+            const double maxValue = image.depth() == CV_16U ? MAX_16U : MAX_8U;
+            std::vector<cv::Mat> channels;
+            cv::split(image, channels);
+            cv::Mat clipped(image.size(), CV_8UC1, cv::Scalar(0));
+            for (const cv::Mat& channel : channels) {
+                clipped |= channel == 0.0;
+                clipped |= channel == maxValue;
+            }
+            return clipped;
         }
 
-        void processMosaicBlock(const cv::Rect& blockRect, const BlockReaders& readers,
-                                BlockAccumulatorState& state) {
-            const cv::Rect paddedRect = computePaddedRect(blockRect, readers.canvasSize);
-            cv::Mat paddedImage;
-            std::string readError;
-            if (!readers.imageReader.readRegion(0, paddedRect, paddedImage, readError)) {
-                throw std::runtime_error("quality_metrics: failed reading mosaic block: " + readError);
-            }
-            cv::Mat paddedMask;
-            if (readers.maskReader && !readers.maskReader->readRegion(0, paddedRect, paddedMask, readError)) {
-                throw std::runtime_error("quality_metrics: failed reading mask block: " + readError);
-            }
-            const cv::Rect innerInPadded(blockRect.x - paddedRect.x, blockRect.y - paddedRect.y,
-                                         blockRect.width, blockRect.height);
-            const cv::Mat maskBlock = paddedMask.empty() ? cv::Mat() : paddedMask(innerInPadded);
-            updateBlockStats(blockRect, paddedImage(innerInPadded),
-                             maskBlock.empty() ? nullptr : &maskBlock, state);
-            if (!readers.provReader) return;
+        struct MosaicReaders {
+            std::unique_ptr<IONs::CachedTiffReaderClass> image;
+            std::unique_ptr<IONs::CachedTiffReaderClass> mask;         // nul si mask.tif manque
+            std::unique_ptr<IONs::CachedTiffReaderClass> provenance;   // nul si provenance.tif manque
+            cv::Size canvasSize;
+        };
 
-            SeamMeasurementContext ctx;
-            if (!readers.provReader->readRegion(0, paddedRect, ctx.paddedProv, readError)) {
-                throw std::runtime_error("quality_metrics: failed reading provenance block: " + readError);
-            }
-            ctx.paddedMask = paddedMask;
-            ctx.innerInPadded = innerInPadded;
-            ctx.paddedOrigin = paddedRect.tl();
-            ctx.canvasSize = readers.canvasSize;
-            ctx.blockX = blockRect.x / DataNs::BLOCK_SIZE;
-            ctx.blockY = blockRect.y / DataNs::BLOCK_SIZE;
-            processSeamBlock(paddedImage, readers, ctx, state);
+        struct AuditState {
+            cv::Mat thumbnail;
+            double thumbScale = 1.0;
+            std::uint64_t validPixels = 0;
+            std::uint64_t clippedPixels = 0;
+            InvalidRegionTracker invalidRegions;
+            SeamMap seams;
+        };
+
+        bool isRegularFile(const std::filesystem::path& path) {
+            std::error_code errorCode;
+            return !path.empty() && std::filesystem::is_regular_file(path, errorCode) && !errorCode;
         }
 
-        void finalizeVerdicts(const QualityThresholds& thresholds, const BlockAccumulatorState& state,
-                              QualityReport& report) {
-            if (!state.hasMask) {
-                report.coverageVerdict = QualityVerdict::ToCheck;
-            } else if (!report.holes.empty() || report.validCoveragePercent < thresholds.minCoveragePercent) {
-                report.coverageVerdict = report.holes.empty() ? QualityVerdict::ToCheck : QualityVerdict::Failed;
-            }
-            if (!state.hasMask || !state.hasProvenance || !report.problematicSeams.empty()) {
-                report.seamVerdict = QualityVerdict::ToCheck;
-            }
-            if (report.clippedPixelRate > thresholds.maxClippedRate) report.saturationVerdict = QualityVerdict::ToCheck;
-
-            report.overallVerdict = worstVerdict(
-                worstVerdict(report.coverageVerdict, report.positioningVerdict),
-                worstVerdict(report.seamVerdict, report.saturationVerdict));
+        // Ouvre un TIFF de la mosaïque ; nul s'il manque. Un fichier présent mais illisible ou d'une autre taille que
+        // l'image est une erreur : ce n'est plus la mosaïque que fusion a écrite.
+        std::unique_ptr<IONs::CachedTiffReaderClass> openMosaicFile(const std::filesystem::path& path,
+                                                                    const cv::Size& expectedSize) {
+            if (!isRegularFile(path)) return nullptr;
+            auto reader = std::make_unique<IONs::CachedTiffReaderClass>(path, READER_CACHE_BYTES);
+            std::string errorMessage;
+            if (!reader->open(errorMessage))
+                throw std::runtime_error("quality_metrics: cannot open " + path.u8string() + ": " + errorMessage);
+            reader->reserveForRows(DataNs::BLOCK_SIZE + 2 * BLOCK_PADDING_PX);
+            if (!expectedSize.empty() && reader->getSize() != expectedSize)
+                throw std::runtime_error("quality_metrics: unexpected dimensions for " + path.u8string());
+            return reader;
         }
 
-        cv::Size resolveCanvasSize(const DataNs::Mosaic& mosaic, const IONs::TilePixelReaderClass& imageReader) {
-            if (mosaic.canvasSize.width > 0 && mosaic.canvasSize.height > 0) return mosaic.canvasSize;
-            cv::Size size;
-            std::string dimError;
-            if (!imageReader.getLevelDimensions(0, size.width, size.height, dimError)) {
-                throw std::runtime_error("quality_metrics: cannot read mosaic dimensions: " + dimError);
-            }
-            return size;
+        MosaicReaders openMosaicReaders(const DataNs::Mosaic& mosaic) {
+            MosaicReaders readers;
+            readers.image = openMosaicFile(mosaic.imagePath, {});
+            if (!readers.image) return readers;
+            readers.canvasSize = readers.image->getSize();
+            readers.mask = openMosaicFile(mosaic.maskPath, readers.canvasSize);
+            readers.provenance = openMosaicFile(mosaic.provenancePath, readers.canvasSize);
+            return readers;
         }
 
-        void parseCoverageFromJson(const nlohmann::json& json, QualityReport& report) {
-            if (!json.contains("coverage") || !json["coverage"].is_object()) return;
-            const auto& cov = json["coverage"];
-            report.coverageVerdict = verdictFromString(cov.value("verdict", std::string("ok")));
-            report.validCoveragePercent = cov.value("validPercent", 0.0);
-            if (!cov.contains("holes") || !cov["holes"].is_array()) return;
-            for (const auto& h : cov["holes"]) {
-                HoleIssue issue;
-                issue.center = {h.value("x", 0.0), h.value("y", 0.0)};
-                issue.pixelCount = h.value("pixels", 0);
-                if (h.contains("box") && h["box"].is_array() && h["box"].size() == BOX_COORDS_COUNT) {
-                    issue.boundingBox = cv::Rect(h["box"][0].get<int>(), h["box"][1].get<int>(),
-                                                 h["box"][2].get<int>(), h["box"][3].get<int>());
-                }
-                report.holes.push_back(issue);
-            }
+        cv::Mat readRegion(IONs::CachedTiffReaderClass& reader, const cv::Rect& region) {
+            cv::Mat pixels;
+            std::string errorMessage;
+            if (!reader.readRegion(region, pixels, errorMessage))
+                throw std::runtime_error("quality_metrics: cannot read mosaic region: " + errorMessage);
+            return pixels;
         }
 
-        void parsePositioningFromJson(const nlohmann::json& json, QualityReport& report) {
-            if (!json.contains("positioning") || !json["positioning"].is_object()) return;
-            const auto& pos = json["positioning"];
-            report.positioningVerdict = verdictFromString(pos.value("verdict", std::string("ok")));
-            report.medianResidualPx = pos.value("medianResidualPx", 0.0);
-            report.maxResidualPx = pos.value("maxResidualPx", 0.0);
-            if (pos.contains("rejectedPairs") && pos["rejectedPairs"].is_array()) {
-                for (const auto& p : pos["rejectedPairs"]) {
-                    if (p.is_array() && p.size() == 2) report.rejectedPairs.emplace_back(p[0].get<int>(), p[1].get<int>());
-                }
-            }
-            if (pos.contains("isolatedTileIds") && pos["isolatedTileIds"].is_array()) {
-                for (const auto& id : pos["isolatedTileIds"]) report.isolatedTileIds.push_back(id.get<int>());
-            }
-        }
-
-        void parseSeamsFromJson(const nlohmann::json& json, QualityReport& report) {
-            if (!json.contains("seams") || !json["seams"].is_object()) return;
-            const auto& seams = json["seams"];
-            report.seamVerdict = verdictFromString(seams.value("verdict", std::string("ok")));
-            if (!seams.contains("problematicSeams") || !seams["problematicSeams"].is_array()) return;
-            for (const auto& s : seams["problematicSeams"]) {
-                report.problematicSeams.push_back({s.value("tileIdA", 0), s.value("tileIdB", 0),
-                                                   {s.value("x", 0.0), s.value("y", 0.0)},
-                                                   s.value("meanIntensityDiff", 0.0), s.value("gradientDiff", 0.0)});
-            }
-        }
-
-        nlohmann::json holesToJson(const std::vector<HoleIssue>& holes) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& h : holes) {
-                arr.push_back({{"x", h.center.x}, {"y", h.center.y},
-                               {"box", {h.boundingBox.x, h.boundingBox.y, h.boundingBox.width, h.boundingBox.height}},
-                               {"pixels", h.pixelCount}});
-            }
-            return arr;
-        }
-
-        nlohmann::json seamsToJson(const std::vector<SeamIssue>& seams) {
-            nlohmann::json arr = nlohmann::json::array();
-            for (const auto& s : seams) {
-                arr.push_back({{"tileIdA", s.tileIdA}, {"tileIdB", s.tileIdB}, {"x", s.center.x}, {"y", s.center.y},
-                               {"meanIntensityDiff", s.meanIntensityDiff}, {"gradientDiff", s.gradientDiff}});
-            }
-            return arr;
-        }
-
-        std::string statusToString(QualityStatus status) {
-            switch (status) {
-                case QualityStatus::Completed: return "completed";
-                case QualityStatus::Failed: return "failed";
-                case QualityStatus::NotComputed: return "not_computed";
-            }
-            return "not_computed";
-        }
-
-        BlockAccumulatorState initBlockState(const cv::Size& canvasSize) {
-            BlockAccumulatorState state;
+        void initThumbnail(AuditState& state, const cv::Size& canvasSize) {
             state.thumbScale = std::min(1.0, static_cast<double>(THUMBNAIL_MAX_DIM) /
-                                             static_cast<double>(std::max(canvasSize.width, canvasSize.height)));
-            const cv::Size thumbSize(std::max(1, static_cast<int>(std::llround(canvasSize.width * state.thumbScale))),
-                                     std::max(1, static_cast<int>(std::llround(canvasSize.height * state.thumbScale))));
+                                                 static_cast<double>(std::max(canvasSize.width, canvasSize.height)));
+            const cv::Size thumbSize(std::max(1, static_cast<int>(std::lround(canvasSize.width * state.thumbScale))),
+                                     std::max(1, static_cast<int>(std::lround(canvasSize.height * state.thumbScale))));
             state.thumbnail = cv::Mat::zeros(thumbSize, CV_8UC3);
-            state.maskThumb = cv::Mat(thumbSize, CV_8UC1, cv::Scalar(VALID_MASK_VALUE));
-            return state;
         }
 
-        QualityReport buildQualityReport(const QualityInputs& inputs, const QualityThresholds& thresholds,
-                                         const cv::Size& canvasSize, BlockAccumulatorState& state) {
-            QualityReport report;
-            report.status = QualityStatus::Completed;
-            report.validCoveragePercent = state.totalPixels > 0
-                ? (PERCENT_FACTOR * static_cast<double>(state.validPixels) / static_cast<double>(state.totalPixels))
-                : 0.0;
+        void addToThumbnail(AuditState& state, const cv::Rect& blockRect, const cv::Mat& imageBlock) {
+            const cv::Size thumbSize = state.thumbnail.size();
+            const int left = std::min(thumbSize.width - 1, static_cast<int>(std::floor(blockRect.x * state.thumbScale)));
+            const int top = std::min(thumbSize.height - 1, static_cast<int>(std::floor(blockRect.y * state.thumbScale)));
+            const int right = std::min(thumbSize.width, std::max(left + 1, static_cast<int>(std::ceil(
+                                                                                blockRect.br().x * state.thumbScale))));
+            const int bottom = std::min(thumbSize.height, std::max(top + 1, static_cast<int>(std::ceil(
+                                                                                  blockRect.br().y * state.thumbScale))));
+            const cv::Rect target(left, top, right - left, bottom - top);
+            cv::Mat resized;
+            cv::resize(toBgr8U(imageBlock), resized, target.size(), 0.0, 0.0, cv::INTER_AREA);
+            resized.copyTo(state.thumbnail(target));
+        }
+
+        // Luminance et norme du gradient du bloc élargi.
+        void computeSeamSignals(SeamBlock& block, const cv::Mat& paddedImage) {
+            block.luminance = toNormalizedLuminance(paddedImage);
+            cv::Mat gradientX;
+            cv::Mat gradientY;
+            cv::Sobel(block.luminance, gradientX, CV_32F, 1, 0, SOBEL_KSIZE, SOBEL_NORMALIZE_SCALE);
+            cv::Sobel(block.luminance, gradientY, CV_32F, 0, 1, SOBEL_KSIZE, SOBEL_NORMALIZE_SCALE);
+            cv::magnitude(gradientX, gradientY, block.gradient);
+        }
+
+        void processBlock(MosaicReaders& readers, const cv::Rect& blockRect, AuditState& state) {
+            const cv::Rect canvasRect({0, 0}, readers.canvasSize);
+            const cv::Rect paddedRect = (blockRect + cv::Point(-BLOCK_PADDING_PX, -BLOCK_PADDING_PX) +
+                                         cv::Size(2 * BLOCK_PADDING_PX, 2 * BLOCK_PADDING_PX)) & canvasRect;
+            const cv::Rect inner(blockRect.tl() - paddedRect.tl(), blockRect.size());
+            const cv::Mat paddedImage = readRegion(*readers.image, paddedRect);
+            addToThumbnail(state, blockRect, paddedImage(inner));
+            if (!readers.mask) return;
+            const cv::Mat paddedMask = readRegion(*readers.mask, paddedRect);
+            state.validPixels += static_cast<std::uint64_t>(cv::countNonZero(paddedMask(inner)));
+            cv::Mat validClipped;
+            cv::bitwise_and(clippedMap(paddedImage(inner)), paddedMask(inner), validClipped);
+            state.clippedPixels += static_cast<std::uint64_t>(cv::countNonZero(validClipped));
+            addMaskBlock(state.invalidRegions, paddedMask(inner), blockRect);
+            if (!readers.provenance) return;
+            SeamBlock block;
+            block.provenance = readRegion(*readers.provenance, paddedRect);
+            block.mask = paddedMask;
+            block.inner = inner;
+            computeSeamSignals(block, paddedImage);
+            block.origin = paddedRect.tl();
+            block.canvasSize = readers.canvasSize;
+            accumulateSeams(block, state.seams);
+        }
+
+        void scanMosaic(MosaicReaders& readers, AuditState& state) {
+            const cv::Size canvasSize = readers.canvasSize;
+            initThumbnail(state, canvasSize);
+            initTracker(state.invalidRegions, canvasSize);
+            for (int blockY = 0; blockY < canvasSize.height; blockY += DataNs::BLOCK_SIZE) {
+                startBlockRow(state.invalidRegions);
+                const int height = std::min(DataNs::BLOCK_SIZE, canvasSize.height - blockY);
+                for (int blockX = 0; blockX < canvasSize.width; blockX += DataNs::BLOCK_SIZE)
+                    processBlock(readers, {blockX, blockY, std::min(DataNs::BLOCK_SIZE, canvasSize.width - blockX),
+                                           height}, state);
+            }
+        }
+
+        // ---- Résultat ----
+
+        void reportCoverage(AuditState& state, const QualityThresholds& thresholds, QualityReport& report) {
+            std::int64_t holePixels = 0;
+            for (const InvalidRegion& region : collectInteriorRegions(state.invalidRegions)) {
+                holePixels += region.area;
+                if (region.area < thresholds.minHolePixels) continue;
+                const double area = static_cast<double>(region.area);
+                report.holes.push_back({{region.sumX / area, region.sumY / area},
+                                        cv::Rect(region.minCorner, region.maxCorner + cv::Point(1, 1)), region.area});
+            }
+            const double valid = static_cast<double>(state.validPixels);
+            const double envelope = valid + static_cast<double>(holePixels);
+            report.validCoveragePercent = envelope > 0.0 ? PERCENT_FACTOR * valid / envelope : 0.0;
+            report.coverageMeasured = true;
+            if (!report.holes.empty())
+                report.coverageVerdict = QualityVerdict::Failed;
+            else if (report.validCoveragePercent < thresholds.minCoveragePercent)
+                report.coverageVerdict = QualityVerdict::ToCheck;
+            else
+                report.coverageVerdict = QualityVerdict::Ok;
+        }
+
+        void reportSaturation(const AuditState& state, const QualityThresholds& thresholds, QualityReport& report) {
             report.clippedPixelRate = state.validPixels > 0
-                ? (static_cast<double>(state.clippedPixels) / static_cast<double>(state.validPixels))
-                : 0.0;
-            report.problematicSeams = std::move(state.problematicSeams);
-            detectHolesFromMaskThumbnail(state, canvasSize, thresholds, report);
-            evaluatePositioning(inputs, thresholds, report);
-            finalizeVerdicts(thresholds, state, report);
+                ? static_cast<double>(state.clippedPixels) / static_cast<double>(state.validPixels) : 0.0;
+            report.saturationMeasured = true;
+            report.saturationVerdict = report.clippedPixelRate > thresholds.maxClippedRate ? QualityVerdict::ToCheck
+                                                                                            : QualityVerdict::Ok;
+        }
+
+        void reportSeams(AuditState& state, const QualityThresholds& thresholds, QualityReport& report) {
+            report.problematicSeams = findProblematicSeams(state.seams, thresholds);
+            report.seamsMeasured = true;
+            report.seamVerdict = report.problematicSeams.empty() ? QualityVerdict::Ok : QualityVerdict::ToCheck;
+        }
+
+        void annotateThumbnail(cv::Mat& thumbnail, double scale, const QualityReport& report) {
+            const cv::Scalar holeColor(0, 0, MAX_8U_INT);
+            const cv::Scalar seamColor(0, ORANGE_GREEN_CHANNEL, MAX_8U_INT);
+            for (const DataNs::HoleIssue& hole : report.holes) {
+                const cv::Rect box(static_cast<int>(std::floor(hole.boundingBox.x * scale)),
+                                   static_cast<int>(std::floor(hole.boundingBox.y * scale)),
+                                   std::max(HOLE_MIN_BOX_PX, static_cast<int>(std::ceil(hole.boundingBox.width * scale))),
+                                   std::max(HOLE_MIN_BOX_PX, static_cast<int>(std::ceil(hole.boundingBox.height * scale))));
+                cv::rectangle(thumbnail, box, holeColor, MARK_THICKNESS_PX);
+            }
+            for (const DataNs::SeamIssue& seam : report.problematicSeams) {
+                const cv::Point center(static_cast<int>(std::lround(seam.center.x * scale)),
+                                       static_cast<int>(std::lround(seam.center.y * scale)));
+                cv::circle(thumbnail, center, SEAM_MARKER_RADIUS_PX, seamColor, MARK_THICKNESS_PX);
+            }
+        }
+
+        void finalizeVerdict(QualityReport& report) {
+            report.overallVerdict = DataNs::worstVerdict(
+                DataNs::worstVerdict(report.coverageVerdict, report.positioningVerdict),
+                DataNs::worstVerdict(report.seamVerdict, report.saturationVerdict));
+        }
+
+    }
+
+    DataNs::QualityReport computeQualityMetrics(const QualityInputs& inputs, const QualityThresholds& thresholds) {
+        QualityReport report;
+        report.status = DataNs::QualityStatus::Completed;
+        evaluatePositioning(inputs, thresholds, report);
+        MosaicReaders readers = openMosaicReaders(inputs.mosaic);
+        if (readers.image && !readers.canvasSize.empty()) {
+            AuditState state;
+            scanMosaic(readers, state);
+            if (readers.mask) {
+                reportCoverage(state, thresholds, report);
+                reportSaturation(state, thresholds, report);
+                if (readers.provenance) reportSeams(state, thresholds, report);
+            }
             annotateThumbnail(state.thumbnail, state.thumbScale, report);
             report.annotatedThumbnail = std::move(state.thumbnail);
-            return report;
         }
-
-    } // namespace
-
-    QualityReport computeQualityMetrics(const QualityInputs& inputs, const QualityThresholds& thresholds) {
-        if (inputs.mosaic.imagePath.empty()) throw std::runtime_error("quality_metrics: mosaic image path is empty");
-
-        const IONs::TilePixelReaderClass imageReader(inputs.mosaic.imagePath, {});
-        const cv::Size canvasSize = resolveCanvasSize(inputs.mosaic, imageReader);
-        const bool hasProv = !inputs.mosaic.provenancePath.empty() &&
-                             std::filesystem::exists(inputs.mosaic.provenancePath);
-        const bool hasMask = !inputs.mosaic.maskPath.empty() && std::filesystem::exists(inputs.mosaic.maskPath);
-        const IONs::TilePixelReaderClass provReader(hasProv ? inputs.mosaic.provenancePath : std::filesystem::path{}, {});
-        const IONs::TilePixelReaderClass maskReader(hasMask ? inputs.mosaic.maskPath : std::filesystem::path{}, {});
-
-        BlockAccumulatorState state = initBlockState(canvasSize);
-        state.hasMask = hasMask;
-        state.hasProvenance = hasProv;
-        const BlockReaders readers{imageReader, hasProv ? &provReader : nullptr,
-                                   hasMask ? &maskReader : nullptr, canvasSize, thresholds};
-        for (int y = 0; y < canvasSize.height; y += DataNs::BLOCK_SIZE) {
-            const int blockH = std::min(DataNs::BLOCK_SIZE, canvasSize.height - y);
-            for (int x = 0; x < canvasSize.width; x += DataNs::BLOCK_SIZE) {
-                processMosaicBlock({x, y, std::min(DataNs::BLOCK_SIZE, canvasSize.width - x), blockH}, readers, state);
-            }
-        }
-        return buildQualityReport(inputs, thresholds, canvasSize, state);
-    }
-
-    std::string verdictToString(QualityVerdict verdict) {
-        switch (verdict) {
-            case QualityVerdict::Ok: return "ok";
-            case QualityVerdict::ToCheck: return "a_verifier";
-            case QualityVerdict::Failed: return "echec";
-        }
-        return "ok";
-    }
-
-    QualityVerdict verdictFromString(const std::string& text) {
-        if (text == "echec") return QualityVerdict::Failed;
-        if (text == "a_verifier") return QualityVerdict::ToCheck;
-        return QualityVerdict::Ok;
-    }
-
-    nlohmann::json qualityReportToJson(const QualityReport& report) {
-        nlohmann::json rejectedJson = nlohmann::json::array();
-        for (const auto& p : report.rejectedPairs) rejectedJson.push_back({p.first, p.second});
-
-        return {{"status", statusToString(report.status)},
-                {"overallVerdict", verdictToString(report.overallVerdict)},
-                {"coverage", {{"verdict", verdictToString(report.coverageVerdict)},
-                              {"validPercent", report.validCoveragePercent},
-                              {"holes", holesToJson(report.holes)}}},
-                {"positioning", {{"verdict", verdictToString(report.positioningVerdict)},
-                                 {"medianResidualPx", report.medianResidualPx}, {"maxResidualPx", report.maxResidualPx},
-                                 {"rejectedPairs", rejectedJson}, {"isolatedTileIds", report.isolatedTileIds}}},
-                {"seams", {{"verdict", verdictToString(report.seamVerdict)},
-                           {"problematicSeams", seamsToJson(report.problematicSeams)}}},
-                {"saturation", {{"verdict", verdictToString(report.saturationVerdict)},
-                                {"clippedRate", report.clippedPixelRate}}}};
-    }
-
-    QualityReport qualityReportFromJson(const nlohmann::json& json) {
-        QualityReport report;
-        if (!json.is_object()) return report;
-        const std::string statusStr = json.value("status", std::string("not_computed"));
-        if (statusStr == "completed") report.status = QualityStatus::Completed;
-        else if (statusStr == "failed") report.status = QualityStatus::Failed;
-        report.overallVerdict = verdictFromString(json.value("overallVerdict", std::string("ok")));
-        parseCoverageFromJson(json, report);
-        parsePositioningFromJson(json, report);
-        parseSeamsFromJson(json, report);
-        if (json.contains("saturation") && json["saturation"].is_object()) {
-            report.saturationVerdict = verdictFromString(json["saturation"].value("verdict", std::string("ok")));
-            report.clippedPixelRate = json["saturation"].value("clippedRate", 0.0);
-        }
+        finalizeVerdict(report);
         return report;
     }
 
-} // namespace VerificationNs
+}

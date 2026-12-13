@@ -30,6 +30,9 @@ namespace StepsNs {
 
     // Taille brute (largeur x hauteur x 6 octets, RGB 16 bits) au-delà de laquelle le format "auto" choisit PSB
     // plutôt que TIFF : 4 Gio, la limite d'un TIFF classique, au-delà de laquelle il faudrait un BigTIFF (issue 297).
+    // Clé DataStore du fichier publié (type "ExportedImage").
+    inline constexpr const char* EXPORTED_IMAGE_KEY = "exportedImage";
+
     constexpr std::uint64_t PSB_THRESHOLD_BYTES = 4ULL * 1024 * 1024 * 1024;
 
     // Vrai si une mosaïque de cette taille doit être exportée en PSB plutôt qu'en TIFF. Partagé par le step (format
@@ -83,10 +86,10 @@ namespace StepsNs {
     // "mosaic" + extension du format), removeMosaicCache (bool, faux par défaut), format ("auto", "tiff", "jpeg",
     // "psd" ou "psb", défaut "auto"), splitLayers (bool, vrai par défaut ; utilisé en PSD/PSB).
     // Entrées : "Mosaic" ("mosaic") et, pour les calques PSD/PSB, "Tiles" ("tiles"). Sortie de fichier : l'image
-    // exportée seule (ni provenance ni masque).
+    // exportée seule (ni provenance ni masque). Sortie de données : "ExportedImage" ("exportedImage"), le fichier
+    // publié et son format, lu par final-verification ; vide après un échec.
     // getResult() : "image" (path, bigTiff, format écrit), "canvasSize" et, avec removeMosaicCache hors JPEG,
     // "removedMosaicCacheFiles".
-    // Ce step est terminal : il ne publie pas de donnée pour un step suivant.
     class ExportStepClass : public StepNs::StepClass {
 
         public:

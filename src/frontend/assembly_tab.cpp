@@ -146,7 +146,11 @@ void AssemblyTab::setupMethodControls(QVBoxLayout *layout)
 
     m_verificationCombo = addStage(tr("Vérification"));
     addMethod(m_verificationCombo, tr("Aucune"), QString());
-    addUnavailableMethod(m_verificationCombo, tr("Image de référence"), QStringLiteral("final-verification"),
+    addMethod(m_verificationCombo, tr("Contrôle qualité"), QStringLiteral("final-verification"));
+    m_verificationCombo->setItemData(m_verificationCombo->count() - 1,
+                                     tr("Couverture, positionnement, coutures et saturation de l'image finale."),
+                                     Qt::ToolTipRole);
+    addUnavailableMethod(m_verificationCombo, tr("Image de référence"), QStringLiteral("final-verification-reference"),
                          tr("Demande une image de référence, pas encore réglable ici."));
 
     // Le menu ouvert montre les entrées en entier, même si le menu fermé est étroit.
@@ -157,7 +161,7 @@ void AssemblyTab::setupMethodControls(QVBoxLayout *layout)
         combo->view()->parentWidget()->setMinimumWidth(widest + 40);   // conteneur du menu ouvert
     }
     // Connectés une fois tous les menus remplis : ajouter une entrée change l'index courant.
-    for (QComboBox *combo : {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo})
+    for (QComboBox *combo : {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo, m_verificationCombo})
         connect(combo, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
                 &AssemblyTab::applyChoices);
 }
@@ -192,6 +196,7 @@ void AssemblyTab::applyChoices()
     choices.matchingStep = selectedData(m_matchingCombo);
     choices.intensityMethod = selectedData(m_intensityCombo);
     choices.seamStep = selectedData(m_seamCombo);
+    choices.verificationStep = selectedData(m_verificationCombo);
     if (choices == m_projectGrid->state().pipelineChoices)
         return;
     // Les résultats sont gardés, à recalculer (#404) : pas de confirmation. Avec une image finale, la fenêtre indique
@@ -217,10 +222,12 @@ void AssemblyTab::updateChoices(const FrontendNs::PipelineChoices &requestedChoi
     const QSignalBlocker matchingBlocker(m_matchingCombo);
     const QSignalBlocker intensityBlocker(m_intensityCombo);
     const QSignalBlocker seamBlocker(m_seamCombo);
+    const QSignalBlocker verificationBlocker(m_verificationCombo);
     selectData(m_overlapCombo, choices.estimateOverlap ? "overlap-estimation" : "");
     selectData(m_matchingCombo, choices.matchingStep);
     selectData(m_intensityCombo, choices.intensityMethod);
     selectData(m_seamCombo, choices.seamStep);
+    selectData(m_verificationCombo, choices.verificationStep);
     refreshVoteNote(choices);
     refreshStepList(choices);
     // La note du Vote 2D ou une étape a pu apparaître : la zone de défilement du panneau (RightPanel) recalcule la

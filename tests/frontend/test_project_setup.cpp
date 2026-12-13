@@ -355,6 +355,27 @@ TEST_F(ProjectSetupTestClass, DynamicProgrammingReplacesGraphCut) {
   EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
 }
 
+// « Contrôle qualité » (onglet Chaîne) ajoute final-verification après l'export ; le backend accepte le script.
+TEST_F(ProjectSetupTestClass, QualityControlAddsFinalVerificationAfterExport) {
+  FrontendNs::ProjectSetup setup = model.getSetup();
+  setup.pipelineChoices.verificationStep = "final-verification";
+  model.setSetup(setup);
+
+  const FrontendNs::Json script = model.createBackendScript();
+  const std::vector<std::string> names = stepNames(script);
+  ASSERT_GE(names.size(), 2U);
+  EXPECT_EQ(names.at(names.size() - 2), "export");
+  EXPECT_EQ(names.back(), "final-verification");
+  EXPECT_EQ(FrontendNs::pipelineStepNames(setup.pipelineChoices), names);
+  EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
+}
+
+TEST_F(ProjectSetupTestClass, UnknownVerificationStepFallsBackToNone) {
+  FrontendNs::PipelineChoices choices;
+  choices.verificationStep = "final-verification-reference";   // entrée indisponible du menu
+  EXPECT_EQ(FrontendNs::validatedChoices(choices).verificationStep, "");
+}
+
 // Le chemin du modèle fixé par l'interface (absolu, tiré du dossier de l'exécutable) est celui du script.
 TEST_F(ProjectSetupTestClass, LightGlueUsesTheModelPathOfTheSetup) {
   FrontendNs::ProjectSetup setup = model.getSetup();

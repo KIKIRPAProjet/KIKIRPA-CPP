@@ -10,6 +10,7 @@
 #include "core/checkpoint/checkpoint_types.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/run_state.h"
@@ -381,6 +382,7 @@ void remplirDonneesDEssai(StepNs::DataStoreClass& avant) {
     avant.replace("intensityCorrection", DataNs::IntensityCorrection{{GAIN_TUILE_0, GAIN_TUILE_1}, FORCE_CHAMP, {1}});
     avant.replace("mosaic", mosaiqueDEssai());
     avant.replace("overlapEstimates", DataNs::OverlapEstimates{estimationDEssai()});
+    avant.replace("exportedImage", DataNs::ExportedImage{fs::u8path(u8"résultat/mosaic (1).tif"), "tiff"});
 }
 
 void verifierTuilesEtAppariements(const StepNs::DataStoreClass& apres) {
@@ -453,13 +455,19 @@ void verifierEstimationsDeRecouvrement(const StepNs::DataStoreClass& apres) {
              "OverlapEstimates : translation, recouvrement et zones communes");
 }
 
+void verifierImageExportee(const StepNs::DataStoreClass& apres) {
+    const auto& exportee = apres.get<DataNs::ExportedImage>("exportedImage");
+    verifier(exportee.path == fs::u8path(u8"résultat/mosaic (1).tif") && exportee.format == "tiff",
+             "ExportedImage : chemin non ASCII et format");
+}
+
 // Chaque type déclaré d'office, avec la clé du DataStoreClass qui lui sert d'exemple. Cette liste est la
 // source de vérité de testerTypesDuPipeline : elle dit quels types doivent exister et lesquels voient leur
 // aller-retour éprouvé. Un type ajouté à pipelineTypes() sans l'être ici fait échouer le test, en le nommant.
 constexpr std::pair<const char*, const char*> CLES_DES_TYPES[] = {
     {"Tiles", "tiles"}, {"PairMatches", "matches"}, {"Positions", "positions"}, {"Territories", "territories"},
     {"Seamlines", "seamlines"}, {"IntensityCorrection", "intensityCorrection"}, {"Mosaic", "mosaic"},
-    {"OverlapEstimates", "overlapEstimates"}};
+    {"OverlapEstimates", "overlapEstimates"}, {"ExportedImage", "exportedImage"}};
 
 // Les deux listes ne peuvent pas diverger : l'échec nomme le type fautif.
 void verifierTypesDeclares() {
@@ -494,6 +502,7 @@ void testerTypesDuPipeline(const fs::path& dossier) {
     verifierPositionsEtTerritoires(apres);
     verifierCouturesEtCorrection(apres);
     verifierEstimationsDeRecouvrement(apres);
+    verifierImageExportee(apres);
 }
 
 // Chaque test a son dossier de checkpoints (ctest lance chaque test dans un processus à part, parfois en

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QSize>
 #include <QTabWidget>
 #include <QVector>
 #include "projectgrid.h"
@@ -12,8 +11,7 @@ class GridTab;
 class AlignmentTab;
 class MasksTab;
 class AssemblyTab;
-class QLabel;
-class QListWidget;
+class VerificationTab;
 struct PipelineResults;
 
 class RightPanel : public QTabWidget
@@ -36,6 +34,7 @@ public:
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setActiveStep(int stepNumber);
+    VerificationTab *verificationTab() const { return m_verificationTab; }
     void updateVerificationReport(const PipelineResults &results);
     // Ajuste la largeur minimale au contenu réel des onglets (après application du QSS) pour éviter tout rognage.
     void updateMinimumWidthFromContent();
@@ -52,14 +51,6 @@ private:
     AlignmentTab *m_alignmentTab = nullptr;
     MasksTab *m_masksTab = nullptr;
     AssemblyTab *m_assemblyTab = nullptr;
-    QLabel *m_verificationSummaryLabel = nullptr;
-    QLabel *m_verificationCoverageLabel = nullptr;
-    QLabel *m_verificationPositioningLabel = nullptr;
-    QLabel *m_verificationSeamsLabel = nullptr;
-    QLabel *m_verificationSaturationLabel = nullptr;
-    QLabel *m_verificationThumbLabel = nullptr;
-    QLabel *m_verificationIssuesTitle = nullptr;
-    QListWidget *m_verificationIssuesList = nullptr;
-    QSize m_mosaicFullSize;
+    VerificationTab *m_verificationTab = nullptr;
     int m_alignmentTabIndex = -1;   // index de l'onglet Paire (sa page est une zone de défilement)
 };

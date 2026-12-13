@@ -1,12 +1,19 @@
 // tests/steps/test_final_verification_step.cpp
 #include "algorithms/verification/final_verification.h"
 #include "core/checkpoint/checkpoint.h"
+#include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
+#include "core/data/quality_report.h"
+#include "core/data/verification_report.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/step/data_store.h"
+#include "steps/export_step.h"
 #include "steps/final_verification_step.h"
 
 #include <gtest/gtest.h>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <tiff.h>
 #include <tiffio.h>
@@ -55,6 +62,9 @@ namespace {
     constexpr std::uint8_t BYTE_MASK = 0xFF;
     constexpr std::size_t BYTE_SHIFT = 8;
     constexpr std::uint16_t TRUNCATED_JPEG_SEGMENT_LENGTH = 16;
+    constexpr int MOSAIC_SIDE = 64;
+    constexpr std::uint16_t MOSAIC_VALUE = 30000;
+    constexpr std::uint8_t MOSAIC_VALID = 255;
 
     struct TiffParameters {
         std::uint32_t width;                        // Largeur inscrite dans le répertoire TIFF.
@@ -456,6 +466,148 @@ namespace {
         step.setDataStore(store);
         EXPECT_FALSE(step.execute());
         EXPECT_FALSE(step.getResult().at("error").get<std::string>().empty());
+    }
+
+    // Écrit une image en un seul bloc avec le writer de fusion.
+    void writeMosaicFile(const fs::path& path, const cv::Mat& image) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
+        ASSERT_TRUE(writer.writeBlock({0, 0}, image, errorMessage)) << errorMessage;
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
+    // Mosaïque uniforme d'une tuile, comme fusion la publie dans le DataStore.
+    DataNs::Mosaic writeUniformMosaic(const fs::path& directory) {
+        const cv::Size size(MOSAIC_SIDE, MOSAIC_SIDE);
+        DataNs::Mosaic mosaic{directory / "mosaic_image.tif", directory / "mosaic_provenance.tif",
+                              directory / "mosaic_mask.tif", size};
+        writeMosaicFile(mosaic.imagePath, cv::Mat(size, CV_16UC3, cv::Scalar::all(MOSAIC_VALUE)));
+        writeMosaicFile(mosaic.provenancePath, cv::Mat(size, CV_16UC1, cv::Scalar(0)));
+        writeMosaicFile(mosaic.maskPath, cv::Mat(size, CV_8UC1, cv::Scalar(MOSAIC_VALID)));
+        return mosaic;
+    }
+
+    struct MosaicStore {
+        TemporaryDirectory directory;
+        StepNs::DataStoreClass store;
+        fs::path referencePath = directory.path / "reference.tif";
+        fs::path exportedPath = directory.path / "export" / "mosaic.tif";
+
+        MosaicStore() {
+            store.replace("mosaic", writeUniformMosaic(directory.path));
+            fs::create_directories(exportedPath.parent_path());
+            writeTiff(referencePath, {MOSAIC_SIDE, MOSAIC_SIDE});
+            writeTiff(exportedPath, {MOSAIC_SIDE, MOSAIC_SIDE});
+            store.replace(StepsNs::EXPORTED_IMAGE_KEY, DataNs::ExportedImage{exportedPath, "tiff"});
+        }
+    };
+
+    // Avec une mosaïque, le step l'audite et compare la référence au fichier publié par l'export, pas au cache.
+    TEST(FinalVerificationStep, AuditsMosaicAndComparesExportedImage) {
+        MosaicStore fixture;
+        StepsNs::FinalVerificationStepClass step({fixture.referencePath.string(), ""});
+        step.setDataStore(fixture.store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto& report = fixture.store.get<DataNs::VerificationReport>("verificationReport");
+        EXPECT_EQ(report.details.at("status"), "report_ready");
+        EXPECT_EQ(report.details.at("metadataComparison").at("status"), "done");
+        EXPECT_EQ(fs::u8path(report.details.at("metadataComparison").at("comparedImagePath").get<std::string>()),
+                  fixture.exportedPath);
+        EXPECT_EQ(report.details.at("quality").at("status"), "completed");
+        EXPECT_EQ(report.quality.status, DataNs::QualityStatus::Completed);
+        EXPECT_EQ(report.quality.overallVerdict, DataNs::QualityVerdict::Ok);
+        EXPECT_FALSE(report.quality.annotatedThumbnail.empty());
+    }
+
+    TEST(FinalVerificationStep, OutputImagePathOverridesExportedImage) {
+        MosaicStore fixture;
+        const fs::path otherPath = fixture.directory.path / "other.tif";
+        writeTiff(otherPath, {MOSAIC_SIDE, MOSAIC_SIDE});
+        StepsNs::FinalVerificationStepClass step({fixture.referencePath.string(), otherPath.string()});
+        step.setDataStore(fixture.store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_EQ(fs::u8path(step.getResult().at("metadataComparison").at("comparedImagePath").get<std::string>()),
+                  otherPath);
+    }
+
+    TEST(FinalVerificationStep, AuditsWithoutReference) {
+        MosaicStore fixture;
+        StepsNs::FinalVerificationStepClass step;
+        step.setDataStore(fixture.store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_EQ(step.getResult().at("status"), "report_ready");
+        EXPECT_EQ(step.getResult().at("metadataComparison").at("status"), "not_requested");
+        EXPECT_EQ(step.getResult().at("quality").at("overallVerdict"), "ok");
+    }
+
+    // compareImages ne lit pas le Photoshop : la comparaison est sautée, l'audit reste publié.
+    TEST(FinalVerificationStep, SkipsComparisonWithExportedPhotoshopDocument) {
+        MosaicStore fixture;
+        fixture.store.replace(StepsNs::EXPORTED_IMAGE_KEY,
+                              DataNs::ExportedImage{fixture.directory.path / "mosaic.psb", "psb"});
+        StepsNs::FinalVerificationStepClass step({fixture.referencePath.string(), ""});
+        step.setDataStore(fixture.store);
+
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        EXPECT_EQ(step.getResult().at("metadataComparison").at("status"), "skipped");
+        EXPECT_EQ(step.getResult().at("quality").at("status"), "completed");
+    }
+
+    TEST(FinalVerificationStep, FailsWithNothingToVerify) {
+        TemporaryDirectory directory;
+        const fs::path referencePath = directory.path / "reference.tif";
+        writeTiff(referencePath, {MOSAIC_SIDE, MOSAIC_SIDE});
+        StepNs::DataStoreClass store;
+        StepsNs::FinalVerificationStepClass step({referencePath.string(), ""});
+        step.setDataStore(store);
+
+        EXPECT_FALSE(step.execute());
+        EXPECT_EQ(store.get<DataNs::VerificationReport>("verificationReport").quality.status,
+                  DataNs::QualityStatus::Failed);
+    }
+
+    // Une comparaison en échec n'efface pas un audit terminé.
+    TEST(FinalVerificationStep, KeepsCompletedAuditWhenComparisonFails) {
+        MosaicStore fixture;
+        StepsNs::FinalVerificationStepClass step({(fixture.directory.path / "missing.tif").string(), ""});
+        step.setDataStore(fixture.store);
+
+        EXPECT_FALSE(step.execute());
+        EXPECT_EQ(fixture.store.get<DataNs::VerificationReport>("verificationReport").quality.status,
+                  DataNs::QualityStatus::Completed);
+    }
+
+    // L'empreinte est la même avant et après le rattachement du DataStore : une reprise ne refait pas le step.
+    TEST(FinalVerificationStep, FingerprintDoesNotDependOnDataStore) {
+        MosaicStore fixture;
+        StepsNs::FinalVerificationStepClass step({fixture.referencePath.string(), ""});
+        const auto beforeAttach = step.externalInputsFingerprint();
+        step.setDataStore(fixture.store);
+
+        EXPECT_EQ(step.externalInputsFingerprint(), beforeAttach);
+    }
+
+    TEST(FinalVerificationStep, CheckpointRestoresQualityReportAndThumbnail) {
+        MosaicStore fixture;
+        StepsNs::FinalVerificationStepClass step;
+        step.setDataStore(fixture.store);
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+        CheckpointNs::CheckpointClass checkpoint(fixture.directory.path / "checkpoints");
+        std::string failureReason;
+        ASSERT_TRUE(checkpoint.save(0, step, fixture.store, failureReason)) << failureReason;
+        StepNs::DataStoreClass restoredStore;
+        checkpoint.load(0, step, "verificationReport", "VerificationReport", restoredStore);
+
+        const auto& saved = fixture.store.get<DataNs::VerificationReport>("verificationReport");
+        const auto& restored = restoredStore.get<DataNs::VerificationReport>("verificationReport");
+        EXPECT_EQ(restored.details, saved.details);
+        EXPECT_EQ(DataNs::qualityReportToJson(restored.quality), DataNs::qualityReportToJson(saved.quality));
+        EXPECT_EQ(restored.quality.annotatedThumbnail.size(), saved.quality.annotatedThumbnail.size());
     }
 
 }

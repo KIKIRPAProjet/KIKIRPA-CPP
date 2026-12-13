@@ -59,6 +59,12 @@ kikirpa_copy_onnxruntime_dlls(test_final_verification_step)
 target_link_libraries(test_final_verification_step PRIVATE kikirpa_backend GTest::gtest_main)
 gtest_discover_tests(test_final_verification_step PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
+# Audit qualité de la mosaïque (couverture, positionnement, coutures, saturation)
+add_executable(test_quality_metrics test_quality_metrics.cpp)
+kikirpa_copy_onnxruntime_dlls(test_quality_metrics)
+target_link_libraries(test_quality_metrics PRIVATE kikirpa_backend GTest::gtest_main)
+gtest_discover_tests(test_quality_metrics PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
 add_executable(test_vote_2d_step test_vote_2d_step.cpp)
 kikirpa_copy_onnxruntime_dlls(test_vote_2d_step)
 target_link_libraries(test_vote_2d_step PRIVATE kikirpa_backend GTest::gtest_main)
