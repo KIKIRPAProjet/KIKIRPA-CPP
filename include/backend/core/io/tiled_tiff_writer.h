@@ -35,6 +35,7 @@ namespace IONs {
         std::vector<std::uint8_t> iccProfile;
         TiffResolution resolution;
         int pyramidLevelCount = 1;
+        bool replaceExisting = true;
         std::string imageDescription;
         std::string dateTime;
         std::string artist;

@@ -174,6 +174,25 @@ TEST(TiledTiffWriterTest, DestructionWithoutCloseKeepsThePreviousFile) {
     EXPECT_EQ(readText(outputPath), "previous output");
 }
 
+TEST(TiledTiffWriterTest, KeepsDestinationCreatedDuringExportWhenReplacementIsDisabled) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    const fs::path outputPath = temporaryDirectory.path / "image.tif";
+    IONs::TiledTiffOptions options;
+    options.replaceExisting = false;
+    IONs::TiledTiffWriterClass writer;
+    writer.setOptions(options);
+
+    std::string errorMessage;
+    const cv::Mat block(1, 1, CV_8UC1, cv::Scalar(0));
+    ASSERT_TRUE(writer.open(outputPath, block.size(), block.type(), errorMessage)) << errorMessage;
+    ASSERT_TRUE(writer.writeBlock({0, 0}, block, errorMessage)) << errorMessage;
+    std::ofstream(outputPath) << "concurrent output";
+
+    EXPECT_FALSE(writer.close(errorMessage));
+    EXPECT_EQ(readText(outputPath), "concurrent output");
+    EXPECT_EQ(fileNames(temporaryDirectory.path), std::vector<std::string>{"image.tif"});
+}
+
 TEST(TiledTiffWriterTest, RejectsMisalignedOrMissizedBlocks) {
     const TemporaryDirectoryClass temporaryDirectory;
     IONs::TiledTiffWriterClass writer;

@@ -401,7 +401,10 @@ namespace IONs {
             return false;
         }
         tiffFile.reset();   // fermé avant le renommage : Windows ne renomme pas un fichier ouvert
-        if (!replaceFile(temporaryPath, destinationPath, errorMessage)) {
+        const bool published = options.replaceExisting
+            ? replaceFile(temporaryPath, destinationPath, errorMessage)
+            : renameWithoutReplacing(temporaryPath, destinationPath, errorMessage);
+        if (!published) {
             abandon();
             return false;
         }

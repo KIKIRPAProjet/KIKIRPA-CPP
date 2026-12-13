@@ -7,6 +7,7 @@
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
+#include "photoshop_test_reader.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -817,4 +819,212 @@ TEST(ExportStepTest, KeepsTheMosaicCacheWhenTheParameterIsFalse) {
     // Le résultat ne porte la clé que lorsqu'une suppression a été demandée.
     EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
     EXPECT_TRUE(fs::exists(mosaicImage));
+}
+
+// ---- Export Photoshop (PSD / PSB) et choix du format ----
+
+namespace {
+
+    constexpr int LEFT_TILE_ID = 0;
+    constexpr int RIGHT_TILE_ID = 1;
+    constexpr int EMPTY_TILE_ID = 2;
+    constexpr int MASK_VALID = 255;
+    constexpr int PSB_SIDE = 65536;
+    constexpr int PSB_ROWS_BELOW = 10922;   // 65536 x 10922 x 6 octets < 4 Gio
+    constexpr int PSB_ROWS_ABOVE = 10923;   // 65536 x 10923 x 6 octets > 4 Gio
+
+    void configureParameters(StepsNs::ExportStepClass& step, const fs::path& directory, const Json& parameters) {
+        Json all = Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"}, {"value", directory.u8string()}}});
+        for (const Json& parameter : parameters) all.push_back(parameter);
+        step.importConfig(Json{{"name", "export"}, {"parameters", all}});
+    }
+
+    Json stringParameter(const std::string& name, const std::string& value) {
+        return Json{{"valueType", "string"}, {"name", name}, {"value", value}};
+    }
+
+    Json boolParameter(const std::string& name, bool value) {
+        return Json{{"valueType", "bool"}, {"name", name}, {"value", value}};
+    }
+
+    // Mosaïque complète, telle que `fusion` la laisse : image, provenance (le premier bloc vient de la tuile de gauche,
+    // le bloc de bord de celle de droite), masque et liste des tuiles, dont une qui n'a gardé aucun pixel.
+    struct PhotoshopFixture : ExportFixture {
+        PhotoshopFixture() : ExportFixture(CV_16UC3) {
+            DataNs::Mosaic mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+            mosaic.provenancePath = fusionDirectory / "mosaic_provenance.tif";
+            mosaic.maskPath = fusionDirectory / "mosaic_mask.tif";
+            cv::Mat provenance(testCanvasSize(), CV_16UC1, cv::Scalar(LEFT_TILE_ID));
+            provenance(cv::Rect(DataNs::BLOCK_SIZE, 0, CANVAS_WIDTH - DataNs::BLOCK_SIZE, CANVAS_HEIGHT))
+                .setTo(cv::Scalar(RIGHT_TILE_ID));
+            writeTiledImage(mosaic.provenancePath, provenance);
+            writeTiledImage(mosaic.maskPath, cv::Mat(testCanvasSize(), CV_8UC1, cv::Scalar(MASK_VALID)));
+            dataStore.replace("mosaic", mosaic);
+            dataStore.replace("tiles", DataNs::TileList{
+                std::make_shared<DataNs::TileClass>(LEFT_TILE_ID, "left.tif", "left-pyramid.tif", CANVAS_WIDTH,
+                                                    CANVAS_HEIGHT, CV_16UC3),
+                std::make_shared<DataNs::TileClass>(RIGHT_TILE_ID, "right.tif", "right-pyramid.tif", CANVAS_WIDTH,
+                                                    CANVAS_HEIGHT, CV_16UC3),
+                std::make_shared<DataNs::TileClass>(EMPTY_TILE_ID, "empty.tif", "empty-pyramid.tif", CANVAS_WIDTH,
+                                                    CANVAS_HEIGHT, CV_16UC3)});
+        }
+    };
+
+    PhotoshopTestNs::Document parsePhotoshop(const fs::path& path) {
+        PhotoshopTestNs::Document document;
+        std::string errorMessage;
+        EXPECT_TRUE(PhotoshopTestNs::parse(PhotoshopTestNs::readFile(path), document, errorMessage)) << errorMessage;
+        return document;
+    }
+
+    void expectReferenceComposite(const PhotoshopTestNs::Document& document) {
+        EXPECT_EQ(document.width, static_cast<std::uint32_t>(CANVAS_WIDTH));
+        EXPECT_EQ(document.height, static_cast<std::uint32_t>(CANVAS_HEIGHT));
+        EXPECT_EQ(document.depth, 16);
+        std::vector<cv::Mat> channels;
+        cv::split(makeReferenceImage(CV_16UC3), channels);
+        for (int channel = 0; channel < PhotoshopTestNs::RGB_CHANNEL_COUNT; ++channel) {
+            const cv::Mat plane = channels[channel].clone();
+            const std::vector<std::uint16_t> expected(plane.ptr<std::uint16_t>(0), plane.ptr<std::uint16_t>(0) + plane.total());
+            EXPECT_TRUE(document.composite[channel] == expected) << "composite channel " << channel;
+        }
+    }
+
+    // Un calque par tuile qui a gardé des pixels, dans l'ordre des tuiles, nommé d'après son fichier source.
+    void expectTileLayers(const PhotoshopTestNs::Document& document) {
+        ASSERT_EQ(document.layers.size(), 2U);
+        EXPECT_EQ(document.layers[0].unicodeName, u"left.tif");
+        EXPECT_EQ(document.layers[1].unicodeName, u"right.tif");
+        EXPECT_EQ(document.layers[0].left, 0);
+        EXPECT_EQ(document.layers[0].right, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(document.layers[1].left, DataNs::BLOCK_SIZE);
+        EXPECT_EQ(document.layers[1].right, CANVAS_WIDTH);
+        EXPECT_EQ(document.layers[1].bottom, CANVAS_HEIGHT);
+    }
+
+    std::string exportedName(ExportFixture& fixture, const Json& parameters) {
+        StepsNs::ExportStepClass step;
+        configureParameters(step, fixture.outputDirectory, parameters);
+        step.setDataStore(fixture.dataStore);
+        EXPECT_TRUE(step.execute()) << step.getResult().dump();
+        return step.getOutput().imagePath.filename().u8string();
+    }
+
+}
+
+TEST(ExportStepTest, WritesALayeredPsdWhenRequested) {
+    PhotoshopFixture fixture;
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "psd")}));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_EQ(fixture.step.getOutput().imagePath, fixture.outputDirectory / "mosaic.psd");
+    EXPECT_FALSE(fixture.step.getOutput().isBigTiff);
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "psd");
+
+    const PhotoshopTestNs::Document document = parsePhotoshop(fixture.outputDirectory / "mosaic.psd");
+    EXPECT_EQ(document.version, 1);
+    expectReferenceComposite(document);
+    expectTileLayers(document);
+}
+
+// Le nom de format ne tient pas compte de la casse.
+TEST(ExportStepTest, WritesALayeredPsbWhenRequested) {
+    PhotoshopFixture fixture;
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "PSB")}));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_EQ(fixture.step.getOutput().imagePath, fixture.outputDirectory / "mosaic.psb");
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "psb");
+
+    const PhotoshopTestNs::Document document = parsePhotoshop(fixture.outputDirectory / "mosaic.psb");
+    EXPECT_EQ(document.version, 2);
+    expectReferenceComposite(document);
+    expectTileLayers(document);
+}
+
+// Aplati, le document n'a besoin ni des tuiles ni des cartes de provenance et de masque.
+TEST(ExportStepTest, WritesAFlattenedPsdWithoutTheTiles) {
+    ExportFixture fixture(CV_16UC3);
+    configureParameters(fixture.step, fixture.outputDirectory,
+                        Json::array({stringParameter("format", "psd"), boolParameter("splitLayers", false)}));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    const PhotoshopTestNs::Document document = parsePhotoshop(fixture.outputDirectory / "mosaic.psd");
+    EXPECT_FALSE(document.hasLayerSection);
+    expectReferenceComposite(document);
+}
+
+TEST(ExportStepTest, LayeredPhotoshopExportNeedsTheTiles) {
+    ExportFixture fixture(CV_16UC3);
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "psb")}));
+
+    EXPECT_FALSE(fixture.step.execute());
+    EXPECT_NE(fixture.step.getResult().value("error", "").find("tiles"), std::string::npos)
+        << fixture.step.getResult().dump();
+    EXPECT_FALSE(fs::exists(fixture.outputDirectory / "mosaic.psb"));
+}
+
+// Un format inconnu est refusé avant de créer quoi que ce soit.
+TEST(ExportStepTest, RejectsAnUnknownOutputFormat) {
+    ExportFixture fixture(CV_16UC3);
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "webp")}));
+
+    EXPECT_FALSE(fixture.step.execute());
+    EXPECT_EQ(fixture.step.getResult().value("error", ""), "unsupported export format 'webp'");
+    EXPECT_FALSE(fs::exists(fixture.outputDirectory));
+}
+
+// Issue 297 : "auto", le défaut, écrit un PSB au-delà de 4 Gio de pixels bruts et un TIFF en dessous.
+TEST(ExportStepTest, AutomaticFormatWritesATiffBelowThePsbThreshold) {
+    ExportFixture fixture(CV_16UC3);
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "auto")}));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_EQ(fixture.step.getOutput().imagePath, fixture.outputDirectory / "mosaic.tif");
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "tiff");
+}
+
+TEST(ExportStepTest, ChoosesPsbAboveFourGibibytesOfPixels) {
+    EXPECT_FALSE(StepsNs::shouldExportAsPsb(testCanvasSize()));
+    EXPECT_FALSE(StepsNs::shouldExportAsPsb({PSB_SIDE, PSB_ROWS_BELOW}));
+    EXPECT_TRUE(StepsNs::shouldExportAsPsb({PSB_SIDE, PSB_ROWS_ABOVE}));
+    EXPECT_FALSE(StepsNs::shouldExportAsPsb({0, 0}));
+}
+
+// "jpeg" se demande par le format comme par l'extension.
+TEST(ExportStepTest, WritesAJpegWhenTheFormatIsJpeg) {
+    ExportFixture fixture(CV_16UC3);
+    configureParameters(fixture.step, fixture.outputDirectory, Json::array({stringParameter("format", "JPEG")}));
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_EQ(fixture.step.getResult().at("image").at("format"), "jpeg");
+    EXPECT_FALSE(IONs::readImage(fixture.outputDirectory / "mosaic.jpg", cv::IMREAD_COLOR).empty());
+}
+
+// L'extension du fichier suit le format écrit : celle d'un autre format est remplacée, une variante du même format
+// (.TIFF, .jpeg) est gardée, une extension inconnue reste dans le nom.
+TEST(ExportStepTest, FilenameExtensionFollowsTheWrittenFormat) {
+    PhotoshopFixture fixture;
+    EXPECT_EQ(exportedName(fixture, Json::array({stringParameter("filename", "oeuvre.tif"),
+                                                 stringParameter("format", "psd")})), "oeuvre.psd");
+    EXPECT_EQ(exportedName(fixture, Json::array({stringParameter("filename", "oeuvre.v2"),
+                                                 stringParameter("format", "psb")})), "oeuvre.v2.psb");
+    EXPECT_EQ(exportedName(fixture, Json::array({stringParameter("filename", "oeuvre.TIFF"),
+                                                 stringParameter("format", "tiff")})), "oeuvre.TIFF");
+    EXPECT_EQ(exportedName(fixture, Json::array({stringParameter("filename", "oeuvre.jpeg")})), "oeuvre.jpeg");
+    // Avec "auto", une extension qui désigne un format l'emporte sur la taille.
+    EXPECT_EQ(exportedName(fixture, Json::array({stringParameter("filename", "choisi.psd")})), "choisi.psd");
+}
+
+// Un PSD garde tous les pixels 16 bits : le cache de la mosaïque peut partir comme après un TIFF.
+TEST(ExportStepTest, RemovesTheMosaicCacheAfterAPhotoshopExport) {
+    PhotoshopFixture fixture;
+    configureParameters(fixture.step, fixture.outputDirectory,
+                        Json::array({stringParameter("format", "psd"), boolParameter("removeMosaicCache", true)}));
+    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+
+    ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
+    EXPECT_GE(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
+    EXPECT_FALSE(fs::exists(mosaicImage));
+    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic.psd"));
 }
