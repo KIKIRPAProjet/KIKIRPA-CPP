@@ -3,7 +3,8 @@
 
 #include "algorithms/seamline/dynamic_programming_dijkstra/solver.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <limits>
 #include <map>
@@ -51,6 +52,7 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat cost;                // carte de coût 1 canal (ex. CostMaps::treated) ; adjacence V : overlaps transposés
         double overlapPixels = 0.0;  // largeur de l'overlap en pixels d'origine
         double scale = 1.0;          // pixels solveur / pixels d'origine (1 si la carte n'est pas réduite)
+        cv::Point mosaicOrigin = {}; // origine de l'overlap dans la mosaïque, pour les cartes non réduites
     };
 
     // Grille complète : dimensions + adjacences indexées par "H_r_c" / "V_r_c".
@@ -70,8 +72,10 @@ namespace DynamicProgrammingDijkstraNs {
     // des quatre overlaps : normalizedRow = position verticale ∈ [0, 1] (u du notebook),
     // normalizedColumn = position horizontale ∈ [0, 1] (v du notebook).
     struct Junction {
-        double normalizedRow = 0.5;
-        double normalizedColumn = 0.5;
+        static constexpr double NORMALIZED_CENTER = 0.5;
+
+        double normalizedRow = NORMALIZED_CENTER;
+        double normalizedColumn = NORMALIZED_CENTER;
         double score = std::numeric_limits<double>::infinity();   // somme minimale des 4 distances
         cv::Mat scoreMap;           // CV_64F gridResolution × gridResolution : score[i][j] pour u = i/(res−1), v = j/(res−1)
         double timeSeconds = 0.0;
@@ -89,13 +93,27 @@ namespace DynamicProgrammingDijkstraNs {
     // si side est invalide.
     cv::Mat computeDirectionalDistance(const cv::Mat& cost, const std::string& side, SolverMethod method);
 
+    inline constexpr int DEFAULT_JUNCTION_GRID_RESOLUTION = 41;
+
     // Choisit J_r_c (bloc 2×2 de coin haut-gauche (row, column)) sur une grille gridResolution × gridResolution.
     // Lève std::invalid_argument si une des 4 adjacences du bloc manque.
-    Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution = 41);
+    Junction chooseJunctionPoint(const SeamGrid& grid, int row, int column, SolverMethod method, int gridResolution = DEFAULT_JUNCTION_GRID_RESOLUTION);
+
+    // Pour les cartes pleine résolution : évalue chaque candidat dans le rectangle commun de la mosaïque.
+    struct MosaicJunctionSearch {
+        cv::Rect commonOverlap;
+        int gridResolution = DEFAULT_JUNCTION_GRID_RESOLUTION;
+    };
+
+    Junction chooseJunctionPoint(const SeamGrid& grid, cv::Point cell, SolverMethod method,
+                                 const MosaicJunctionSearch& search);
+
+    cv::Point junctionPointInMosaic(const cv::Rect& commonOverlap, cv::Point2d normalized);
+    cv::Point junctionPointInSolver(cv::Point mosaicPoint, cv::Point mosaicOrigin, bool horizontal);
 
     // Choisit les (rowCount−1) × (columnCount−1) jonctions. Les cartes de distances sont libérées après
     // chaque bloc (une adjacence sert aux deux blocs voisins, mais depuis des côtés différents).
-    JunctionSet chooseAllJunctions(const SeamGrid& grid, SolverMethod method, int gridResolution = 41);
+    JunctionSet chooseAllJunctions(const SeamGrid& grid, SolverMethod method, int gridResolution = DEFAULT_JUNCTION_GRID_RESOLUTION);
 
     // Extrémités imposées d'une adjacence, dans le repère de SA carte de coût.
     // Absente (std::nullopt) au bord de la grille : l'extrémité reste libre.
@@ -114,6 +132,6 @@ namespace DynamicProgrammingDijkstraNs {
     // Résout toutes les adjacences avec la méthode choisie et les jonctions imposées.
     // Renvoie un SolveResult par clé "H_r_c" / "V_r_c" (chemins dans le repère solveur).
     std::map<std::string, SolveResult> solveGlobalNetwork(const SeamGrid& grid, SolverMethod method,
-                                                          const JunctionSet& junctions, int corridorRadius = 18);
+                                                          const JunctionSet& junctions, int corridorRadius = DEFAULT_CORRIDOR_RADIUS);
 
 }

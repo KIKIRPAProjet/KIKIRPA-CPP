@@ -89,6 +89,6 @@ Des campagnes multi-seuils (`3.0`, `1.5`, `1.0`, `0.5`, `0.2`, `0.1 px`) avec `m
 | **Modèle géométrique** | Similitude affine 4-DDL ($t_x, t_y, s, \theta$) | Pure translation 2-DDL ($t_x, t_y$), $\theta = 0$ |
 | **Dérive par bras de levier (tuiles $11\,600\text{ px}$)** | $7\text{ à }15{,}8\text{ px}$ (micro-rotations de $0{,}03^\circ\text{ à }0{,}08^\circ$) | **$0{,}00\text{ px}$** (rotation strictement nulle) |
 | **Déterminisme** | Stochastique (tirage aléatoire de paires) | **100 % déterministe** (grille + ordre lexicographique) |
-| **Complexité** | Itérative, sensible à la chute du ratio $w$ ($k \propto 1/w^2$) | **Linéaire $\mathcal{O}(N)$** (vote sur grille + 3 médianes) |
+| **Complexité** | Itérative, sensible à la chute du ratio $w$ ($k \propto 1/w^2$) | **Quasi-linéaire $\mathcal{O}(N \log K)$** ($\mathcal{O}(N \log N)$ au pire cas, vote sur grille + 3 médianes) |
 | **Robustesse aux *outliers*** | Dégradation forte du temps si $w$ est faible | Robuste jusqu'à **80–90 % d'*outliers*** dispersés |
 | **Temps mesuré** | $0{,}2\text{ à }262\text{ ms}$ (jusqu'à $19\text{ s}$ en exhaustif) | **$\approx 0{,}1\text{ à }13\text{ ms}$** ($\approx 1\text{ ms}$ en moyenne) |

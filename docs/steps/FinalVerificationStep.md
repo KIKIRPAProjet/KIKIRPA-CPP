@@ -1,4 +1,4 @@
-# FinalVerificationStep
+# FinalVerificationStepClass
 
 Code : `steps/final_verification_step.h` / `.cpp` (namespace `StepsNs`). Nom dans le script : `final-verification`.
 Comparaison : `algorithms/verification/` (`VerificationNs::compareImages`).
@@ -14,8 +14,7 @@ et ne compare pas les DPI/PPI ni les pixels eux-mêmes.
 | Entrée | — | — | — | `inputImagePath` et `outputImagePath` désignent des fichiers existants |
 | Sortie | `verificationReport` | `VerificationReport` | `DataNs::VerificationReport` | Rapport JSON complet |
 
-`getResult()` expose également le rapport complet; les erreurs d'ouverture ou de lecture sont retournées dans
-`getResult()["error"]` et font échouer le step.
+`getResult()` expose également le rapport complet ; en cas d'échec (erreur d'ouverture ou de lecture), `getResult()` vaut `{"status": "failed", "error": "<message>"}`.
 
 ## Paramètres
 
@@ -26,14 +25,10 @@ et ne compare pas les DPI/PPI ni les pixels eux-mêmes.
 
 ## Rapport
 
-- Dimensions de référence et de sortie, écarts signés (sortie moins référence) et rapports largeur/hauteur.
-- Métadonnées techniques comparées : profondeur par échantillon, nombre d'échantillons, format d'échantillon,
-  interprétation photométrique, compression, orientation, configuration planaire et échantillons supplémentaires.
-- Tags TIFF usuels (description, nom du document, marque, modèle, logiciel, date, artiste, droits d'auteur,
-  dates EXIF originales/numérisées).
-- Pour les JPEG, informations de frame, tags EXIF usuels (orientation, marque, modèle, logiciel, date, artiste,
-  copyright), version/miniature JFIF, commentaires et segments APP hors champs de densité physique.
-- Présence et taille du profil ICC, égalité exacte de ses octets et état de l'équivalence colorimétrique.
+- Dimensions brutes et affichées (`dimensions.displayed`, après rotation/transposition pour les orientations TIFF/EXIF 5 à 8), écarts signés (sortie moins référence) et rapports largeur/hauteur.
+- Métadonnées techniques lues (profondeur par échantillon, nombre d'échantillons, format d'échantillon,
+  interprétation photométrique, compression, orientation, configuration planaire, échantillons supplémentaires, tags texte TIFF/EXIF, informations de frame/JFIF/APP JPEG) et comparaison explicite dans `metadataComparisons` des 11 propriétés communes (`width`, `height`, `bitsPerSample`, `samplesPerPixel`, `orientation`, `make`, `model`, `software`, `dateTime`, `artist`, `copyright`).
+- Présence et taille en octets (`inputBytes`, `outputBytes`) du profil ICC, égalité exacte de ses octets et état de l'équivalence colorimétrique.
 
 Si les profils ICC sont identiques octet par octet, le rapport l'indique. S'ils diffèrent, le rapport ne conclut pas
 qu'ils produisent un rendu différent : en l'absence de moteur de gestion des couleurs, leur équivalence
@@ -47,24 +42,30 @@ aucun verdict de qualité ou de conformité.
 ```json
 {
   "status": "report_ready",
+  "inputImage": { "path": "ref.tif", "format": "TIFF", "metadata": { "...": "..." } },
+  "outputImage": { "path": "mosaic.tif", "format": "TIFF", "metadata": { "...": "..." } },
   "dimensions": {
     "input": { "width": 1000, "height": 800 },
     "output": { "width": 1200, "height": 800 },
     "difference": { "width": 200, "height": 0 },
-    "outputToInputRatio": { "width": 1.2, "height": 1.0, "aspectRatio": 1.2 }
+    "outputToInputRatio": { "width": 1.2, "height": 1.0, "aspectRatio": 1.2 },
+    "displayed": { "...": "..." }
   },
+  "metadataComparisons": { "width": { "equal": false, "input": 1000, "output": 1200 }, "...": "..." },
+  "differences": [ "..." ],
+  "warnings": [ "..." ],
   "iccProfile": {
     "inputPresent": true,
     "outputPresent": true,
+    "inputBytes": 3144,
+    "outputBytes": 3144,
     "identicalBytes": false,
     "colorimetricEquivalence": "colorimetric_equivalence_undetermined"
   }
 }
 ```
 
-Les segments de métadonnées JPEG hors JFIF (dont les données de densité ne sont pas comparées) sont comparés
-octet par octet. Les tags TIFF comparés sont ceux listés ci-dessus; le step ne tente pas de décoder des tags
-propriétaires arbitraires. Le rapport est sauvegardé dans les checkpoints sous `verificationReport.json`.
+Le step ne tente pas de décoder des tags propriétaires arbitraires. Le rapport est sauvegardé dans les checkpoints sous `verificationReport.json`, et `externalInputsFingerprint()` suit l'existence, la taille et la date de modification de `inputImagePath` et `outputImagePath`.
 
 ## Tests
 
