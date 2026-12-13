@@ -199,7 +199,26 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     });
 
     emit runScheduled();
-    workerThread->start();
+    if (!waitingForPyramids) dispatchRun();
+}
+
+void PipelineRunnerClass::deferScheduledRun() {
+    if (!running || !workerThread || workerThread->isRunning()) return;
+    waitingForPyramids = true;
+    emit runDeferred();
+    emit statusChanged(tr("Attente de la fin de la préparation des pyramides…"));
+}
+
+void PipelineRunnerClass::startDeferredRun() {
+    if (!waitingForPyramids) return;
+    waitingForPyramids = false;
+    dispatchRun();
+}
+
+void PipelineRunnerClass::dispatchRun() {
+    if (!workerThread || workerThread->isRunning()) return;
+    emit runDispatched();
+    if (workerThread) workerThread->start();
 }
 
 void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
@@ -246,16 +265,18 @@ void PipelineRunnerClass::resumeRun() {
 void PipelineRunnerClass::cancelRun() {
     // Demande l'arrêt après l'étape courante, ou annule un pipeline déjà en pause.
     if (!running && !paused && !loadingSavedResults) return;
-    if (worker && (running || loadingSavedResults)) {
-        emit statusChanged(tr("Arrêt après l'étape en cours…"));
-        worker->requestCancel();
-    } else if (paused) {
+    if (paused || waitingForPyramids) {
+        waitingForPyramids = false;
+        running = false;
         paused = false;
+        cleanUpThread();
         emit pausedStateChanged(false);
         emit stepChanged(0, tr("Annulée"));
         emit statusChanged(tr("Exécution annulée."));
         emit runCancelled();
-        cleanUpThread();
+    } else if (worker && (running || loadingSavedResults)) {
+        emit statusChanged(tr("Arrêt après l'étape en cours…"));
+        worker->requestCancel();
     }
 }
 

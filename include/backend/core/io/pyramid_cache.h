@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace IONs {
@@ -65,6 +66,13 @@ namespace IONs {
         PyramidCacheEntry& entry,
         std::string& errorMessage);
 
+    // Annulation coopérative vérifiée après la prise du verrou du cache, avant le décodage.
+    struct PyramidPreparationRequest {
+        std::filesystem::path sourcePath;
+        std::filesystem::path cacheDirectory;
+        std::function<bool()> isCanceled;
+    };
+
     // Réutilise la pyramide de `sourcePath` si elle est valide (sans lire la source), sinon lit la source et la
     // (re)crée, puis écrit sa provenance. Le TIFF est publié d'un coup (fichier temporaire puis renommage) et la
     // provenance est retirée avant, puis écrite après : un lecteur ne voit jamais une pyramide neuve avec une
@@ -72,6 +80,9 @@ namespace IONs {
     // entry.observedMaximum est conservé dans la provenance, donc connu aussi lors d'une réutilisation du cache.
     bool preparePyramidCache(const std::filesystem::path& sourcePath, const std::filesystem::path& cacheDirectory,
                              PyramidCacheEntry& entry, std::string& errorMessage);
+
+    bool preparePyramidCache(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
+                             std::string& errorMessage);
 
     // Ménage du cache. À n'appeler que quand aucun calcul ne tourne sur ce dossier : supprimer une pyramide sous
     // les pieds d'un pipeline provoque une course avec sa publication. Les trois fonctions ne lèvent jamais

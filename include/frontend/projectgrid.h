@@ -163,6 +163,8 @@ signals:
                          const QImage &referenceImage, const QImage &tileImage);
 
 private:
+    friend class MainWindowPyramidWaitTest;
+
     void resizeGrid(int rows, int columns);
     void retireCurrentPyramidTask();
     void handlePyramidResult(int resultIndex);

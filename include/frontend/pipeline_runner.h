@@ -23,6 +23,7 @@ class PipelineRunnerClass : public QObject {
 
         bool isRunning() const { return running; }
         bool isBusy() const { return running || loadingSavedResults; }
+        bool isWaitingForPyramids() const { return waitingForPyramids; }
         bool isPaused() const { return paused; }
         int firstStep() const { return firstStepNumber; }
 
@@ -33,6 +34,9 @@ class PipelineRunnerClass : public QObject {
         const QString& getStartFromStepName() const { return startFromStepName; }
 
         void invalidateImageLayers();
+        // Lors de runScheduled, l'interface peut différer le démarrage jusqu'à la fin des pyramides.
+        void deferScheduledRun();
+        void startDeferredRun();
 
     public slots:
         // Démarre l'exécution asynchrone du pipeline backend dans un QThread dédié.
@@ -53,6 +57,8 @@ class PipelineRunnerClass : public QObject {
 
     signals:
         void runScheduled();
+        void runDeferred();
+        void runDispatched();
         void runStarted();
         void progressAdvanced(int percentage);
         void stepChanged(int stepNumber, const QString& stepName);
@@ -77,6 +83,7 @@ class PipelineRunnerClass : public QObject {
 
     private:
         // Connecte les signaux d'avancement et de journalisation du worker vers l'UI.
+        void dispatchRun();
         void setupProgressConnections();
         // Connecte les signaux d'état final (pause, arrêt, succès, échec).
         void setupStateConnections();
@@ -93,6 +100,7 @@ class PipelineRunnerClass : public QObject {
         int firstStepNumber = 1;
         int progress = 0;
         bool running = false;
+        bool waitingForPyramids = false;
         bool loadingSavedResults = false;
         bool paused = false;
         bool comparisonVisible = false;

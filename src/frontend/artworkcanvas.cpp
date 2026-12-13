@@ -121,6 +121,9 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
+    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
+    // l'aperçu tout juste lu.
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
         || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()

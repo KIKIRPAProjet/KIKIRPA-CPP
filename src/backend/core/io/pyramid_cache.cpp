@@ -519,6 +519,13 @@ namespace IONs {
 
     bool preparePyramidCache(const fs::path& sourcePath, const fs::path& cacheDirectory, PyramidCacheEntry& entry,
                              std::string& errorMessage) {
+        return preparePyramidCache(PyramidPreparationRequest{sourcePath, cacheDirectory, {}}, entry, errorMessage);
+    }
+
+    bool preparePyramidCache(const PyramidPreparationRequest& request, PyramidCacheEntry& entry,
+                             std::string& errorMessage) {
+        const auto& sourcePath = request.sourcePath;
+        const auto& cacheDirectory = request.cacheDirectory;
         entry = {};
         entry.pyramidPath = pyramidCachePath(cacheDirectory, sourcePath);
         errorMessage.clear();
@@ -526,6 +533,10 @@ namespace IONs {
             std::error_code errorCode;
             const std::lock_guard<std::mutex> cacheLock(
                 cacheMutex(entry.pyramidPath));
+            if (request.isCanceled && request.isCanceled()) {
+                errorMessage = "pyramid preparation canceled";
+                return false;
+            }
             fs::create_directories(cacheDirectory, errorCode);
             if (errorCode) {
                 errorMessage = "cannot create " + pathToUtf8(cacheDirectory) + ": " + errorCode.message();

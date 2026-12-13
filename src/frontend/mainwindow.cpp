@@ -397,15 +397,26 @@ void MainWindow::setupProjectGridConnections()
 void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
-    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+    connect(pipelineRunner, &PipelineRunnerClass::runDispatched, this, [this]() {
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
-        pipelineResultsStale = false;
-        // Le calcul réécrit run.json et les checkpoints du cache avec ce script : c'est lui que l'enregistrement du
-        // projet doit garder pour que la réouverture relise ces résultats, même interrompus.
-        resultsConfiguration = {runScript, runPipelineChoices};
-        validResultStepCount = 0;   // ses checkpoints sont réécrits au fil du calcul : connus seulement à sa fin
+        if (!pipelineResultsStale) {
+            // Le projet doit conserver le script qui réécrit les checkpoints du cache, même si le calcul est interrompu.
+            resultsConfiguration = {runScript, runPipelineChoices};
+            validResultStepCount = 0;
+        }
         refreshManualCorrectionState();
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+        pipelineResultsStale = false;
+        updateActiveUndoStack();
+        if (projectGrid->isGeneratingPyramids())
+            pipelineRunner->deferScheduledRun();
+        projectGrid->cancelBackgroundPyramidGeneration();
+    });
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
+        if (!projectGrid->isGeneratingPyramids())
+            pipelineRunner->startDeferredRun();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
@@ -424,8 +435,7 @@ void MainWindow::setupPipelineConnections()
             }
         });
 
-    // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
-    // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
+    // Le worker ne démarre qu'après la fin des préparations de pyramides, même si la reprise saute l'import.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         mosaicFilePath.clear();
         hasFinalMosaic = false;
@@ -433,7 +443,6 @@ void MainWindow::setupPipelineConnections()
         if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
             canvas->setMosaicFilePath(QString());
         workspaceUI->setImageLayers({});
-        projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
         setLogVisible(true);
         });
