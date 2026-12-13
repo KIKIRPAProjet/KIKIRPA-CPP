@@ -185,10 +185,12 @@ namespace IONs {
         cv::Mat pixels = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
         for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction) {
             // cv::resize lève une exception quand l'arrondi donne une dimension nulle : on s'arrête avant, et
-            // l'appelant (resizeSmallArea) ramène l'image restante à la taille réduite attendue.
+            // l'appelant (resizeSmallArea) ramène l'image restante à la taille réduite attendue. La réduction passe
+            // par les facteurs, comme dans le writer de pyramide : une taille explicite (64 / 129 au lieu de 0.5 pour
+            // une largeur impaire) donnerait d'autres pixels que le cache.
             const cv::Size reduced(cvRound(pixels.cols * LEVEL_REDUCTION), cvRound(pixels.rows * LEVEL_REDUCTION));
             if (reduced.width < 1 || reduced.height < 1) break;
-            cv::resize(pixels, pixels, reduced, 0.0, 0.0, cv::INTER_AREA);
+            cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
         }
         if (pixels.channels() == 3) cv::cvtColor(pixels, pixels, cv::COLOR_BGR2RGB);
         if (pixels.channels() == 4) cv::cvtColor(pixels, pixels, cv::COLOR_BGRA2RGBA);

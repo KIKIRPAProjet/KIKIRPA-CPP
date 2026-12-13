@@ -796,7 +796,7 @@ TEST_F(GraphCutStepTest, LargeConnectedComponentUsesBlockwisePath) {
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
     ASSERT_EQ(step.getOutput().territories.size(), 2u);
     for (const DataNs::TileTerritory& territory : step.getOutput().territories)
-        EXPECT_FALSE(territory.polygons.empty());
+        EXPECT_EQ(territory.polygons.size(), 1u);   // une bande, une région : un seul contour, pas un par bloc
 
     const std::vector<cv::Rect> tileRects{cv::Rect(cv::Point(0, 0), specs[0].size),
                                           cv::Rect(cv::Point(0, 0), specs[1].size)};
@@ -1185,6 +1185,56 @@ TEST(GraphCutVerifyTilingTest, RejectsAPolygonOverhangingItsTileInsideTheSameBlo
 
     EXPECT_FALSE(check.isExactTiling);
     EXPECT_GT(check.differentPixelCount, 0);
+}
+
+// Deux contours d'une même tuile qui se recouvrent (colonnes 0 à 2 et 1 à 3) : l'assemblage les réunit, ce n'est
+// pas un chevauchement entre territoires.
+TEST(GraphCutVerifyTilingTest, AcceptsOverlappingOutlinesOfTheSameTile) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    const std::vector<cv::Rect> tileRects{cv::Rect(0, 0, 4, 4)};
+    DataNs::TileTerritory territory = makeRectTerritory(0, cv::Rect(0, 0, 3, 4));
+    territory.polygons.push_back(makeRectTerritory(0, cv::Rect(1, 0, 3, 4)).polygons[0]);
+    territory.holes.emplace_back();
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling({territory}, tileRects);
+
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+}
+
+// Un contour à cheval sur deux blocs (x = BLOCK_SIZE) est redessiné dans chacun : ses sommets et son trou ne
+// comptent qu'une fois.
+TEST(GraphCutVerifyTilingTest, CountsHolesAndVerticesOncePerPolygon) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    const cv::Rect tileRect(0, 0, DataNs::BLOCK_SIZE + 100, 20);
+    DataNs::TileTerritory territory = makeRectTerritory(0, tileRect);
+    const int holeX = DataNs::BLOCK_SIZE + 20;
+    territory.holes[0].push_back({cv::Point(holeX, 5), cv::Point(holeX + 5, 5), cv::Point(holeX + 5, 10),
+                                  cv::Point(holeX, 10)});
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling({territory}, {tileRect});
+
+    EXPECT_EQ(check.polygonCount, 1);
+    EXPECT_EQ(check.holeCount, 1);
+    EXPECT_EQ(check.vertexCount, 8);
+}
+
+// Le territoire d'une tuile plus grande qu'un bloc reste d'un seul tenant : un polygone par région connexe, et non
+// un par bloc de BLOCK_SIZE.
+TEST(GraphCutExtractPolygonsTest, KeepsOneOutlinePerConnectedRegionAcrossBlocks) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    constexpr double SCALE = 0.25;
+    const std::vector<cv::Rect> tileRects{cv::Rect(0, 0, 3 * DataNs::BLOCK_SIZE + 40, 2 * DataNs::BLOCK_SIZE + 10)};
+    const cv::Mat smallMap(cvCeil(tileRects[0].height * SCALE), cvCeil(tileRects[0].width * SCALE), CV_16U,
+                           cv::Scalar(0));
+
+    const std::vector<DataNs::TileTerritory> territories = graphCut.extractPolygons(smallMap, tileRects, SCALE);
+
+    ASSERT_EQ(territories.size(), 1u);
+    EXPECT_EQ(territories[0].polygons.size(), 1u);
+    ASSERT_EQ(territories[0].holes.size(), 1u);
+    EXPECT_TRUE(territories[0].holes[0].empty());
+    EXPECT_TRUE(graphCut.verifyTiling(territories, tileRects).isExactTiling);
 }
 
 // Les tuiles du DataStore remplacent celles de l'entrée directe : la correction d'intensité de l'entrée directe

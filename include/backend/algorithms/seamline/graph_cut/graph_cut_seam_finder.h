@@ -58,6 +58,7 @@ namespace GraphCutNs {
         const FullResolutionGeometry& fullResolution;
         const cv::Mat& smallLabelMap;
         double gridScale = 1.0;
+        cv::Point smallOrigin{0, 0};   // position du pixel (0, 0) de smallLabelMap dans la grille réduite
     };
 
     // Couture entre deux tuiles dont le raffinement pleine résolution a été abandonné : son tracé reste celui de la
@@ -83,7 +84,7 @@ namespace GraphCutNs {
         std::int64_t fallbackPixelCount = 0;   // pixels réattribués à une tuile voisine (arrondis de la grille réduite)
         int polygonCount = 0;
         int holeCount = 0;
-        long vertexCount = 0;
+        std::int64_t vertexCount = 0;
     };
 
     class GraphCutSeamFinderClass {
@@ -115,9 +116,10 @@ namespace GraphCutNs {
                                     ReducedGrid& reducedGrid,
                                     std::vector<DataNs::TileTerritory>& territories);
 
-            // Extrait les polygones pleine résolution (trous compris, RETR_CCOMP) par blocs de BLOCK_SIZE directement
-            // depuis la carte réduite `smallLabelMap` et le facteur d'échelle `scale`, sans jamais allouer de carte
-            // pleine résolution de la taille de la mosaïque. Renseigne getFallbackPixelCount().
+            // Extrait les polygones pleine résolution (trous compris, RETR_CCOMP) directement depuis la carte réduite
+            // `smallLabelMap` et le facteur d'échelle `scale` : un masque de la taille d'une tuile à la fois, rempli
+            // par blocs de BLOCK_SIZE, jamais de carte de la taille de la mosaïque. Un territoire a un polygone par
+            // région connexe. Renseigne getFallbackPixelCount().
             std::vector<DataNs::TileTerritory> extractPolygons(
                 const cv::Mat& smallLabelMap,
                 const std::vector<cv::Rect>& tileRects,
