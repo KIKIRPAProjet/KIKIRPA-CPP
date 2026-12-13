@@ -505,7 +505,7 @@ namespace FrontendNs {
             const char *keyword;
             const char *sentence;
         };
-        constexpr std::array<ReasonText, 19> REASON_TEXTS = {{
+        constexpr std::array<ReasonText, 20> REASON_TEXTS = {{
             {"position nominale", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux tuiles est placée à sa position nominale : aucune paire fiable ne la relie aux autres. Ajoutez des correspondances manuelles pour la replacer.")},
             {"correction manuelle en conflit", QT_TRANSLATE_NOOP("PairOperatorText", "Cette correction manuelle contredit une autre correction manuelle : la position retenue est un compromis entre les deux.")},
             {"positionnement global", QT_TRANSLATE_NOOP("PairOperatorText", "Ce décalage contredit celui des autres paires : il a été écarté du placement des tuiles.")},
@@ -516,6 +516,7 @@ namespace FrontendNs {
             {"touches the border", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage trouvé est trop loin du recouvrement prévu par la grille.")},
             {"ambiguous correlation peak", QT_TRANSLATE_NOOP("PairOperatorText", "Aucun décalage net : la zone commune est peu texturée ou répétitive.")},
             {"ambiguous second peak", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : la zone commune contient un motif répété.")},
+            {"diverges from overlap-estimation", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage trouvé s'écarte trop de celui mesuré à l'estimation du recouvrement : la zone commune contient sans doute un motif répété.")},
             {"motif répété", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : la zone commune contient un motif répété.")},
             {"pic de corrélation ambigu", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : plusieurs positions conviennent presque aussi bien.")},
             {"aucun point local fiable", QT_TRANSLATE_NOOP("PairOperatorText", "Aucun point de contrôle fiable dans la zone commune (zone sans texture ou bruitée).")},

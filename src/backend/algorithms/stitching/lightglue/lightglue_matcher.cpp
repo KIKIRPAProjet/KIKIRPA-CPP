@@ -22,7 +22,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -510,8 +509,6 @@ namespace LightGlueNs {
         collectMatches(session, extraction, matches);
         if (matches.pointsInA.empty()) return false;
         StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, computeReductionScale(extraction));
-        // Facteur de réduction lu par Vote2D pour adapter son seuil (voir VoteRejectorClass::estimate).
-        matches.downscaleFactor = static_cast<float>(std::max(1.0, computeReductionScale(extraction)));
         return true;
     }
 

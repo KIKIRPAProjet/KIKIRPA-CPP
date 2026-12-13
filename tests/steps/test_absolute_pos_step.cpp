@@ -415,6 +415,30 @@ namespace {
         EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
     }
 
+    // La confiance de paire posée par vote-2d (#325) multiplie le poids : deux paires aux points identiques (32 points de
+    // score 0,8), l'une à 10 px de confiance 0,8 (poids 0,64), l'autre à 11 px de confiance 0,2 (poids 0,16), donnent
+    // (6,4 + 1,76) / 0,8 = 10,2 px ; sans cette confiance, les deux pèseraient autant (10,5 px).
+    TEST(AbsolutePosStep, PairConfidenceFromVote2DScalesTheWeight) {
+        constexpr float SECOND_SHIFT = 11.0f;
+        constexpr ScoredPoints POINTS = {32, 0.8f};
+        constexpr float HIGH_PAIR_CONFIDENCE = 0.8f;
+        constexpr float LOW_PAIR_CONFIDENCE = 0.2f;
+        constexpr double EXPECTED_X = 10.2;
+        constexpr double FLOAT_SCORE_TOLERANCE = 1e-6;
+        DataNs::PairMatches confident = makeScoredPair({SHIFT, 0.0f}, POINTS);
+        confident.confidence = HIGH_PAIR_CONFIDENCE;
+        DataNs::PairMatches ambiguous = makeScoredPair({SECOND_SHIFT, 0.0f}, POINTS);
+        ambiguous.confidence = LOW_PAIR_CONFIDENCE;
+        StepNs::DataStoreClass store;
+        store.replace("tiles", makeTiles(2));
+        store.replace("matches", std::vector<DataNs::PairMatches>{confident, ambiguous});
+        StepsNs::AbsolutePosStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult();
+        EXPECT_NEAR(step.getOutput().value[1].position.x, EXPECTED_X, FLOAT_SCORE_TOLERANCE);
+        EXPECT_TRUE(step.getResult()["rejectedPairs"].empty());
+    }
+
     // Une paire saisie à la main avec un seul point l'emporte sur une paire automatique sûre qui la contredit (32 points
     // de confiance 0,9) : c'est l'automatique qui est retirée, jamais la manuelle.
     TEST(AbsolutePosStep, ManualPairWithOnePointBeatsContradictoryAutomaticPair) {

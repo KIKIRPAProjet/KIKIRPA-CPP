@@ -67,8 +67,6 @@ namespace StepsNs {
         }
 
         constexpr int NO_CACHED_TILE = -1;   // collectPairs refuse les identifiants négatifs
-        // Version du format de sortie LightGlue (v2 : inclut downscaleFactor pour Vote2D).
-        constexpr int LIGHTGLUE_CHECKPOINT_FORMAT_VERSION = 2;
 
         // Le cache retient l'identifiant de la tuile, pas son pointeur : comparer un pointeur au nullptr initial faisait
         // supposer à clang-analyzer une tuile nulle, que collectPairs exclut pourtant.
@@ -121,10 +119,6 @@ namespace StepsNs {
         stepConfig.inputs = {{"Tiles", "tiles"}};
         stepConfig.outputs = {{output.type, output.key}};
         configJson = stepConfig;
-    }
-
-    nlohmann::json LightGlueStepClass::externalInputsFingerprint() const {
-        return nlohmann::json{{"checkpointFormat", LIGHTGLUE_CHECKPOINT_FORMAT_VERSION}};
     }
 
     LightGlueInput LightGlueStepClass::readInput() const {

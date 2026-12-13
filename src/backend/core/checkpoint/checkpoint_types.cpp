@@ -149,7 +149,7 @@ namespace CheckpointNs {
                 pairsJson.push_back({{"tileIdA", pair.tileIdA}, {"tileIdB", pair.tileIdB}, {"direction", directionName(pair.direction)},
                                     {"pointsInA", pointsInAJson}, {"pointsInB", pointsInBJson}, {"confidenceScores", pair.featureMatches.confidenceScores},
                                     {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY},
-                                    {"downscaleFactor", pair.featureMatches.downscaleFactor}, {"confidence", pair.confidence},
+                                    {"confidence", pair.confidence},
                                     {"source", pair.source == DataNs::MatchSource::Manual ? "manual" : "automatic"}});
             }
             writeJson(directory, key, pairsJson);
@@ -169,7 +169,6 @@ namespace CheckpointNs {
                 pair.featureMatches.confidenceScores = pairJson.at("confidenceScores").get<std::vector<float>>();
                 pair.featureMatches.translationX = pairJson.at("translationX").get<float>();
                 pair.featureMatches.translationY = pairJson.at("translationY").get<float>();
-                pair.featureMatches.downscaleFactor = pairJson.value("downscaleFactor", 1.0f);
                 pair.confidence = pairJson.value("confidence", 1.0f);
                 const std::string source = pairJson.value("source", std::string("automatic"));
                 if (source != "automatic" && source != "manual") throw std::runtime_error("unknown pair source '" + source + "'");

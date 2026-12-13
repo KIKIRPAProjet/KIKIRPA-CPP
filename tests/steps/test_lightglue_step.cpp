@@ -2,7 +2,6 @@
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
 #include "algorithms/stitching/match_refinement.h"
-#include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/data_store.h"
 #include "steps/lightglue_step.h"
@@ -22,7 +21,6 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -301,31 +299,6 @@ TEST(LightGlueStepTest, ModelLoadFailureClearsPreviousResults) {
     EXPECT_TRUE(step.getResult().contains("error"));
     EXPECT_TRUE(step.getOutput().value.empty());
     EXPECT_TRUE(data.get<std::vector<DataNs::PairMatches>>("matches").empty());
-}
-
-TEST(LightGlueStepTest, LegacyCheckpointWithoutDownscaleFactorIsInvalidated) {
-    Fixtures fixtures;
-    auto state = std::make_shared<State>();
-    StepsNs::LightGlueStepClass step({"fixture.onnx"}, factory(state));
-    StepNs::DataStoreClass data;
-    data.replace("tiles", fixtures.grid());
-    step.setDataStore(data);
-    ASSERT_TRUE(step.execute()) << step.getResult().dump();
-
-    const std::filesystem::path checkpointDir = fixtures.directory / "checkpoints";
-    CheckpointNs::CheckpointClass checkpoint(checkpointDir);
-    std::string failureReason;
-    ASSERT_TRUE(checkpoint.save(0, step, data, failureReason)) << failureReason;
-    EXPECT_TRUE(checkpoint.valid(0, step));
-
-    // Simule un ancien checkpoint LightGlue créé avant l'ajout de downscaleFactor ("inputs": null).
-    const std::filesystem::path manifestPath = checkpointDir / "00_lightglue" / "manifest.json";
-    Json manifest;
-    { std::ifstream in(manifestPath); in >> manifest; }
-    manifest["inputs"] = nullptr;
-    { std::ofstream out(manifestPath); out << manifest.dump(2); }
-
-    EXPECT_FALSE(checkpoint.valid(0, step));
 }
 
 TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {

@@ -43,7 +43,6 @@ constexpr double DEFAULT_MAX_SECOND_PEAK_RATIO = 0.5;
 constexpr double PEAK_EXCLUSION_THRESHOLD_MULTIPLIER = 2.0;
 constexpr double VOTE_TIE_TOLERANCE = 1e-9;
 constexpr double MAX_GRID_COORDINATE = 1e8;
-constexpr double CONFIDENCE_INLIER_SATURATION = 20.0;
 
 struct ValidDeltas {
     std::vector<double> deltaX;
@@ -184,8 +183,8 @@ VotePeak computeVoteMode(const ValidDeltas& deltas, const VoteParameters& votePa
     return extractVotePeak(votes, voteParams);
 }
 
-// Lit les paramètres et adapte seuil et taille de cellule proportionnellement si un facteur de réduction (> 1) a été appliqué.
-VoteParameters readVoteParameters(const Json& params, float downscaleFactor) {
+// Lit les paramètres du vote, bornés à leurs minima.
+VoteParameters readVoteParameters(const Json& params) {
     VoteParameters voteParams;
     voteParams.minMatches = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minMatches", DEFAULT_MIN_MATCHES_COUNT));
     voteParams.minInliers = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minInliers", DEFAULT_MIN_INLIERS_COUNT));
@@ -194,22 +193,18 @@ VoteParameters readVoteParameters(const Json& params, float downscaleFactor) {
     voteParams.cellSizePx = std::max(MINIMUM_GRID_CELL_SIZE_PX, params.value("case", DEFAULT_GRID_CELL_SIZE_PX));
     voteParams.maxSecondPeakRatio = std::clamp(
         params.value("maxSecondPeakRatio", DEFAULT_MAX_SECOND_PEAK_RATIO), 0.0, 1.0);
-    if (std::isfinite(downscaleFactor) && downscaleFactor > 1.0f) {
-        const double scaleFactor = static_cast<double>(downscaleFactor);
-        voteParams.thresholdPx *= scaleFactor;
-        voteParams.cellSizePx *= scaleFactor;
-    }
     return voteParams;
 }
 
+// Confiance de la paire (#325) : part d'inliers × (1 − votes du second pic / votes du premier). Le nombre de points et
+// leurs scores n'y entrent pas : absolute-pos les compte déjà dans le poids de la paire.
 double computePairConfidence(int inlierCount, const ValidDeltas& deltas, double secondPeakRatio) {
     if (deltas.validIndices.empty() || inlierCount <= 0) {
         return 0.0;
     }
-    double countFactor = std::min(1.0, static_cast<double>(inlierCount) / CONFIDENCE_INLIER_SATURATION);
-    double inlierRatio = static_cast<double>(inlierCount) / static_cast<double>(deltas.validIndices.size());
-    double peakMargin = std::clamp(1.0 - secondPeakRatio, 0.0, 1.0);
-    return countFactor * inlierRatio * peakMargin;
+    const double inlierRatio = static_cast<double>(inlierCount) / static_cast<double>(deltas.validIndices.size());
+    const double peakMargin = std::clamp(1.0 - secondPeakRatio, 0.0, 1.0);
+    return inlierRatio * peakMargin;
 }
 
 // Calcule la médiane robuste L1 d'une série de valeurs scalaires.
@@ -312,7 +307,7 @@ bool VoteRejectorClass::estimate(const Matches& matches, Alignment& out) {
     out.confidence = 0.0;
     failureReason = "insufficient valid correspondences or inliers";
     if (matches.pointsInA.size() != matches.pointsInB.size()) return false;
-    const VoteParameters voteParams = readVoteParameters(parameters, matches.downscaleFactor);
+    const VoteParameters voteParams = readVoteParameters(parameters);
     ValidDeltas deltas = extractFiniteDeltas(matches);
     if (deltas.validIndices.size() < static_cast<std::size_t>(voteParams.minMatches)) return false;
     const VotePeak peak = computeVoteMode(deltas, voteParams);

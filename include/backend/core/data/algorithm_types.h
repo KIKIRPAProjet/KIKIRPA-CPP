@@ -63,7 +63,6 @@ namespace DataNs {
         std::vector<float> confidenceScores;   // un score entre 0 et 1 par paire de points
         float translationX = 0.f;              // translation estimée de B dans le repère de A, en pixels
         float translationY = 0.f;              // (pointsInA - pointsInB)
-        float downscaleFactor = 1.f;           // facteur de réduction appliqué avant appariement (>= 1)
     };
 
     // Origine des points d'une paire : un step d'appariement, ou une saisie de l'opérateur (manual-matches).

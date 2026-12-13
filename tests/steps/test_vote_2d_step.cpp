@@ -52,12 +52,15 @@ namespace {
     constexpr float CLOSE_PERIODIC_SHIFT_X = 54.0f;
     constexpr float DIAGONAL_PERIODIC_SHIFT_X = 52.25f;
     constexpr float DIAGONAL_PERIODIC_SHIFT_Y = -27.75f;
-    constexpr float LIGHTGLUE_DOWNSCALE = 2.5f;
+    constexpr float ESTIMATE_JITTER_PX = 3.0f;        // écart à overlap-estimation toléré (< marge de 20 px)
+    constexpr float PATTERN_PERIOD_PX = 50.0f;        // recalage d'une période de motif : au-delà de la marge
+    constexpr float INVALID_NEGATIVE_MARGIN = -1.0f;
+    constexpr float REFINED_NOISE_FRACTION = 0.15f;   // ±2 px × 0,15 = ±0,3 px : bruit d'un point affiné
     constexpr float HALF_CONFIDENCE = 0.5f;
     constexpr float INVALID_HIGH_RATIO = 1.5f;
     constexpr float CLUSTER_LEFT_DX = 0.9f;
     constexpr float CLUSTER_RIGHT_DX = 3.0f;
-    constexpr float EXPECTED_NO_PENALTY_CONFIDENCE = 0.1125f;
+    constexpr float EXPECTED_NO_PENALTY_CONFIDENCE = 0.75f;   // 3 inliers sur 4 points, aucun second pic
     constexpr int SPLIT_CLUSTER_COUNT = 7;
     constexpr float DIAGONAL_NOISE_PX = 1.6f;
     constexpr float MODERATE_SCORE = 0.40f;
@@ -292,8 +295,9 @@ namespace {
         EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").size(), 1U);
     }
 
-    // Test 9 : Vérifie l'adaptation du seuil et de la grille lorsque les correspondances viennent d'une image réduite.
-    TEST(Vote2DStep, AdaptsThresholdAndCellSizeForDownscaledLightGlueMatches) {
+    // Test 9 : Les matchers affinent leurs points en pleine résolution (#355) : le seuil n'est pas élargi pour LightGlue.
+    // Un bruit sous le pixel est gardé ; un bruit de ±2 px (point resté grossier) est rejeté au seuil par défaut.
+    TEST(Vote2DStep, KeepsRefinedMatchesAndRejectsCoarseOnesAtDefaultThreshold) {
         DataNs::PairMatches noisyPair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
         const std::array<cv::Point2f, INLIER_COUNT> jitter{
             cv::Point2f(SPREAD_OFFSET, 0.0f), cv::Point2f(-SPREAD_OFFSET, 0.0f),
@@ -310,22 +314,25 @@ namespace {
         ASSERT_TRUE(fullResStep.execute()) << fullResStep.getResult().dump();
         EXPECT_TRUE(fullResStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
 
-        noisyPair.featureMatches.downscaleFactor = LIGHTGLUE_DOWNSCALE;
-        StepNs::DataStoreClass downscaledStore;
-        downscaledStore.replace("matches", std::vector<DataNs::PairMatches>{noisyPair});
-        StepsNs::Vote2DStepClass downscaledStep;
-        downscaledStep.setDataStore(downscaledStore);
-        ASSERT_TRUE(downscaledStep.execute()) << downscaledStep.getResult().dump();
-        const auto& kept = downscaledStore.get<std::vector<DataNs::PairMatches>>("matches");
+        DataNs::PairMatches refinedPair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
+        for (int index = 0; index < INLIER_COUNT; ++index) {
+            refinedPair.featureMatches.pointsInA[static_cast<std::size_t>(index)] +=
+                jitter[static_cast<std::size_t>(index)] * REFINED_NOISE_FRACTION;
+        }
+        StepNs::DataStoreClass refinedStore;
+        refinedStore.replace("matches", std::vector<DataNs::PairMatches>{refinedPair});
+        StepsNs::Vote2DStepClass refinedStep;
+        refinedStep.setDataStore(refinedStore);
+        ASSERT_TRUE(refinedStep.execute()) << refinedStep.getResult().dump();
+        const auto& kept = refinedStore.get<std::vector<DataNs::PairMatches>>("matches");
         ASSERT_EQ(kept.size(), 1U);
         EXPECT_EQ(kept[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(INLIER_COUNT));
     }
 
-    // Test 10 : Vérifie la persistance checkpoint de confidence et downscaleFactor.
-    TEST(Vote2DStep, RestoresConfidenceAndDownscaleFactorFromCheckpoint) {
+    // Test 10 : Vérifie la persistance checkpoint de la confiance de paire.
+    TEST(Vote2DStep, RestoresPairConfidenceFromCheckpoint) {
         TestDirectory directory;
-        DataNs::PairMatches pair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
-        pair.featureMatches.downscaleFactor = LIGHTGLUE_DOWNSCALE;
+        DataNs::PairMatches pair = makePairWithOutliers({0, 1, INLIER_COUNT, OUTLIER_COUNT});
 
         StepNs::DataStoreClass store;
         store.replace("matches", std::vector<DataNs::PairMatches>{pair});
@@ -343,7 +350,6 @@ namespace {
         checkpoint.load(0, step, "matches", "PairMatches", restored);
         const auto& pairs = restored.get<std::vector<DataNs::PairMatches>>("matches");
         ASSERT_EQ(pairs.size(), 1U);
-        EXPECT_FLOAT_EQ(pairs[0].featureMatches.downscaleFactor, LIGHTGLUE_DOWNSCALE);
         EXPECT_FLOAT_EQ(pairs[0].confidence, expectedConfidence);
     }
 
@@ -409,6 +415,13 @@ namespace {
         StepsNs::Vote2DStepClass clusterStep;
         clusterStep.setDataStore(clusterStore);
         ASSERT_TRUE(clusterStep.execute()) << clusterStep.getResult().dump();
+        // execute() réussit même si la paire est rejetée : c'est la liste publiée qui dit si elle est gardée.
+        const auto& clusterKept = clusterStore.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(clusterKept.size(), 1U) << clusterStep.getResult().dump();
+        EXPECT_GE(clusterKept[0].featureMatches.pointsInA.size(), static_cast<std::size_t>(StepsNs::Vote2DInput::DEFAULT_MIN_INLIERS));
+        // Translation dans l'étendue du cluster (tolérance : translationX est un float).
+        EXPECT_GE(clusterKept[0].featureMatches.translationX, TRUE_SHIFT_X + CLUSTER_LEFT_DX - TOLERANCE);
+        EXPECT_LE(clusterKept[0].featureMatches.translationX, TRUE_SHIFT_X + CLUSTER_RIGHT_DX + TOLERANCE);
 
         DataNs::PairMatches allZero = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
         allZero.featureMatches.confidenceScores.assign(static_cast<std::size_t>(INLIER_COUNT), 0.0f);
@@ -558,6 +571,55 @@ namespace {
         ASSERT_EQ(positions.size(), 2U);
         EXPECT_NEAR(positions.at(1).position.x, TRUE_SHIFT_X, TOLERANCE);
         EXPECT_NEAR(positions.at(1).position.y, TRUE_SHIFT_Y, TOLERANCE);
+    }
+
+    // Test 20 : Une paire recalée d'une période (50 px de overlap-estimation) est retirée ; un écart de 3 px est toléré.
+    // overlapMargin = 0 désactive la comparaison ; une marge négative est refusée.
+    TEST(Vote2DStep, RejectsTranslationDivergingFromOverlapEstimation) {
+        const auto makeEstimate = [](int tileIdA, int tileIdB, cv::Point2d translation) {
+            DataNs::PairOverlapEstimate entry;
+            entry.tileIdA = tileIdA;
+            entry.tileIdB = tileIdB;
+            entry.estimate.translationBInA = translation;
+            return entry;
+        };
+        const auto makeStore = [&](StepNs::DataStoreClass& store) {
+            store.replace("matches", std::vector<DataNs::PairMatches>{makePairWithOutliers({0, 1, INLIER_COUNT, 0}),
+                                                                      makePairWithOutliers({1, 2, INLIER_COUNT, 0})});
+            store.replace("overlapEstimates", DataNs::OverlapEstimates{
+                makeEstimate(0, 1, {TRUE_SHIFT_X + ESTIMATE_JITTER_PX, TRUE_SHIFT_Y - ESTIMATE_JITTER_PX}),
+                makeEstimate(1, 2, {TRUE_SHIFT_X + PATTERN_PERIOD_PX, TRUE_SHIFT_Y})});
+        };
+
+        StepNs::DataStoreClass store;
+        makeStore(store);
+        StepsNs::Vote2DStepClass step;
+        step.setDataStore(store);
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto& kept = store.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(kept.size(), 1U);
+        EXPECT_EQ(kept[0].tileIdB, 1);
+        ASSERT_EQ(step.getResult().at("failures").size(), 1U);
+        EXPECT_EQ(step.getResult().at("failures").at(0).at("idB").get<int>(), 2);
+        EXPECT_EQ(step.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "translation diverges from overlap-estimation");
+
+        StepNs::DataStoreClass disabledStore;
+        makeStore(disabledStore);
+        StepsNs::Vote2DInput disabled;
+        disabled.overlapMargin = 0.0f;
+        StepsNs::Vote2DStepClass disabledStep(disabled);
+        disabledStep.setDataStore(disabledStore);
+        ASSERT_TRUE(disabledStep.execute()) << disabledStep.getResult().dump();
+        EXPECT_EQ(disabledStore.get<std::vector<DataNs::PairMatches>>("matches").size(), 2U);
+
+        StepNs::DataStoreClass invalidStore;
+        makeStore(invalidStore);
+        StepsNs::Vote2DInput invalid;
+        invalid.overlapMargin = INVALID_NEGATIVE_MARGIN;
+        StepsNs::Vote2DStepClass invalidStep(invalid);
+        invalidStep.setDataStore(invalidStore);
+        EXPECT_FALSE(invalidStep.execute());
     }
 
 }
