@@ -62,9 +62,14 @@ namespace {
         return {SOURCE_HEIGHT, SOURCE_WIDTH, CV_16UC3, cv::Scalar(RED_LEVEL, GREEN_LEVEL, BLUE_LEVEL)};
     }
 
+    // Compression et hauteur des bandes d'un TIFF à bandes.
+    struct StripLayout {
+        std::uint16_t compression;
+        std::uint32_t rowsPerStrip;
+    };
+
     // Écrit une image à bandes, comme un TIFF d'acquisition. `image` est écrit tel quel, et déclaré RGB.
-    void writeStripTiff(const fs::path& path, const cv::Mat& image, std::uint16_t compression,
-                        std::uint32_t rowsPerStrip) {
+    void writeStripTiff(const fs::path& path, const cv::Mat& image, StripLayout layout) {
         TIFF* file = IONs::openTiff(path, "w");
         ASSERT_NE(file, nullptr);
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_IMAGEWIDTH, static_cast<std::uint32_t>(image.cols)));
@@ -75,8 +80,8 @@ namespace {
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG));
         ASSERT_TRUE(TIFFSetField(file, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB));
-        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, compression));
-        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, rowsPerStrip));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_COMPRESSION, layout.compression));
+        ASSERT_TRUE(TIFFSetField(file, TIFFTAG_ROWSPERSTRIP, layout.rowsPerStrip));
         for (int row = 0; row < image.rows; ++row) {
             void* rowData = const_cast<void*>(static_cast<const void*>(image.ptr(row)));
             ASSERT_NE(TIFFWriteScanline(file, rowData, static_cast<std::uint32_t>(row), 0), -1);
@@ -147,7 +152,7 @@ namespace {
 TEST(TilePixelReaderTest, UncompressedStripSourceKeepsLevelZeroOutOfTheCache) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_NONE, SINGLE_STRIP});
 
     const IONs::PyramidCacheEntry entry = prepare(source, IONs::pyramidCacheDirectory(directory.path));
     EXPECT_TRUE(entry.levelZeroInSource);
@@ -184,7 +189,7 @@ TEST(TilePixelReaderTest, UncompressedStripSourceKeepsLevelZeroOutOfTheCache) {
 TEST(TilePixelReaderTest, CompressedSingleStripSourceKeepsLevelZeroInTheCache) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_ADOBE_DEFLATE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_ADOBE_DEFLATE, SINGLE_STRIP});
 
     EXPECT_FALSE(IONs::probeSource(source).servesRegionsCheaply);
 
@@ -232,7 +237,7 @@ TEST(TilePixelReaderTest, NonTiffSourceKeepsLevelZeroInTheCache) {
 TEST(TilePixelReaderTest, LayoutChangedUnderTheReaderIsRefused) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_NONE, SINGLE_STRIP});
 
     const IONs::PyramidCacheEntry entry = prepare(source, IONs::pyramidCacheDirectory(directory.path));
     ASSERT_EQ(cachedLevelCount(entry.pyramidPath), DataNs::LEVEL_COUNT - 1);
@@ -324,18 +329,18 @@ TEST(TilePixelReaderTest, ProbeAnswersForEachOrganisation) {
     EXPECT_TRUE(IONs::probeSource(tiled).servesRegionsCheaply);
 
     const fs::path uncompressed = directory.path / "non-compresse.tif";
-    writeStripTiff(uncompressed, image, COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(uncompressed, image, {COMPRESSION_NONE, SINGLE_STRIP});
     const IONs::SourceRegionSupport support = IONs::probeSource(uncompressed);
     EXPECT_TRUE(support.servesRegionsCheaply);
     EXPECT_EQ(support.width, SOURCE_WIDTH);
     EXPECT_EQ(support.height, SOURCE_HEIGHT);
 
     const fs::path shortStrips = directory.path / "bandes-courtes.tif";
-    writeStripTiff(shortStrips, image, COMPRESSION_ADOBE_DEFLATE, SHORT_STRIP_ROWS);
+    writeStripTiff(shortStrips, image, {COMPRESSION_ADOBE_DEFLATE, SHORT_STRIP_ROWS});
     EXPECT_TRUE(IONs::probeSource(shortStrips).servesRegionsCheaply);
 
     const fs::path oneStrip = directory.path / "une-bande.tif";
-    writeStripTiff(oneStrip, image, COMPRESSION_ADOBE_DEFLATE, SINGLE_STRIP);
+    writeStripTiff(oneStrip, image, {COMPRESSION_ADOBE_DEFLATE, SINGLE_STRIP});
     EXPECT_FALSE(IONs::probeSource(oneStrip).servesRegionsCheaply);
 
     EXPECT_FALSE(IONs::probeSource(directory.path / "absent.tif").servesRegionsCheaply);
@@ -347,7 +352,7 @@ TEST(TilePixelReaderTest, ProbeAnswersForEachOrganisation) {
 TEST(TilePixelReaderTest, LayoutIsReadFromTheFileNotFromTheProvenance) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_NONE, SINGLE_STRIP});
     const IONs::PyramidCacheEntry entry = prepare(source, IONs::pyramidCacheDirectory(directory.path));
     ASSERT_TRUE(entry.levelZeroInSource);
 
@@ -370,7 +375,7 @@ TEST(TilePixelReaderTest, LayoutIsReadFromTheFileNotFromTheProvenance) {
 TEST(TilePixelReaderTest, ReadTileLevelGivesTheSamePixelsFromTheCacheAndFromTheSource) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_NONE, SINGLE_STRIP});
     const IONs::PyramidCacheEntry entry = prepare(source, IONs::pyramidCacheDirectory(directory.path));
 
     for (int level = 0; level < DataNs::LEVEL_COUNT; ++level) {
@@ -388,7 +393,7 @@ TEST(TilePixelReaderTest, ReadTileLevelGivesTheSamePixelsFromTheCacheAndFromTheS
 TEST(TilePixelReaderTest, ReadTileLevelRefusesAnImpossibleLevel) {
     const TestDirectory directory;
     const fs::path source = directory.path / "oeuvre.tif";
-    writeStripTiff(source, makeColourImage(), COMPRESSION_NONE, SINGLE_STRIP);
+    writeStripTiff(source, makeColourImage(), {COMPRESSION_NONE, SINGLE_STRIP});
     const IONs::PyramidCacheEntry entry = prepare(source, IONs::pyramidCacheDirectory(directory.path));
 
     EXPECT_TRUE(IONs::readTileLevel(source, entry.pyramidPath, -1).empty());
@@ -396,4 +401,21 @@ TEST(TilePixelReaderTest, ReadTileLevelRefusesAnImpossibleLevel) {
     // reste lisible. Ce qui compte est qu'aucun chemin ne rende la pleine résolution par mégarde.
     const cv::Mat tooDeep = IONs::readTileLevel(source, entry.pyramidPath, DataNs::LEVEL_COUNT);
     if (!tooDeep.empty()) EXPECT_LT(tooDeep.cols, SOURCE_WIDTH);
+}
+
+// Une tuile sans cache de 5 px de large tombe à 2, 1 puis 0 px en trois réductions (arrondi au pair) : le niveau 3
+// doit garder 1 px de large, et non lever d'exception ni rendre le niveau 2 à la place.
+TEST(TilePixelReaderTest, ReadTileLevelKeepsTheRequestedLevelOfAThinTile) {
+    constexpr int THIN_WIDTH = 5;
+    constexpr int THIN_HEIGHT = 128;
+    constexpr int THIN_LEVEL = 3;
+    constexpr int THIN_LEVEL_HEIGHT = 16;   // 128 / 2^3
+    const TestDirectory directory;
+    const fs::path source = directory.path / "fine.tif";
+    ASSERT_TRUE(cv::imwrite(source.string(), cv::Mat(THIN_HEIGHT, THIN_WIDTH, CV_8UC3, cv::Scalar(10, 20, 30))));
+
+    const cv::Mat level = IONs::readTileLevel(source, {}, THIN_LEVEL);
+
+    ASSERT_FALSE(level.empty());
+    EXPECT_EQ(level.size(), cv::Size(1, THIN_LEVEL_HEIGHT));
 }

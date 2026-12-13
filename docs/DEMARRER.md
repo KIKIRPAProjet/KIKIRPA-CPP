@@ -86,12 +86,12 @@ Les autres usages :
 | Commande | Ce qu'elle fait |
 |---|---|
 | `python scripts/demarrer.py --verifier` | vérifie seulement l'installation et affiche ce qui a été trouvé |
-| `python scripts/demarrer.py --tests` | compile, puis lance les tests ; résultat attendu : `100% tests passed`, environ 140 tests |
+| `python scripts/demarrer.py --tests` | compile, puis lance les tests ; résultat attendu : `100% tests passed`, environ 694 tests |
 | `python scripts/demarrer.py --sans-lancer` | compile sans lancer l'application |
 
 Pendant la configuration, les messages suivants ne sont **pas** des erreurs : `pthread … not found`, `Could NOT find WrapVulkanHeaders`, et l'avertissement `CMake Warning (dev) … DOWNLOAD_EXTRACT_TIMESTAMP`.
 
-Une fois l'application ouverte, vous pouvez créer un projet, régler la grille, parcourir les onglets, lancer la simulation et enregistrer le projet. **Aucune mosaïque n'est encore calculée** : l'interface simule les étapes et n'appelle pas encore le backend (voir [COMPRENDRE_LE_PROJET.md](COMPRENDRE_LE_PROJET.md) § 9).
+Une fois l'application ouverte, vous pouvez créer un projet, importer vos tuiles dans la grille, régler la chaîne et les paires, lancer le calcul réel du backend, visualiser la mosaïque puis l'exporter.
 
 ## 5. Sans le script
 
@@ -155,10 +155,10 @@ Le script est pour Windows. Sur ces systèmes, trois commandes suffisent, et il 
 
 **Ubuntu 24.04**, la configuration de la CI :
 ```bash
-sudo apt-get install build-essential cmake ninja-build libopencv-dev libtiff-dev nlohmann-json3-dev qt6-base-dev libgtest-dev qt6-image-formats-plugins
+sudo apt-get install build-essential cmake ninja-build libopencv-dev libtiff-dev libjpeg-dev nlohmann-json3-dev qt6-base-dev libgtest-dev qt6-image-formats-plugins
 ```
 ```bash
-cmake --preset linux && cmake --build --preset linux && ctest --preset linux
+cmake --preset linux -DONNXRUNTIME_ROOT=<dossier> && cmake --build --preset linux && ctest --preset linux
 ```
 ```bash
 ./build/linux/stitching
@@ -166,10 +166,10 @@ cmake --preset linux && cmake --build --preset linux && ctest --preset linux
 
 **macOS** (Homebrew) :
 ```bash
-brew install cmake opencv libtiff qtbase googletest
+brew install cmake opencv@4 libtiff qtbase qtimageformats googletest
 ```
 ```bash
-cmake --preset macos && cmake --build --preset macos && ctest --preset macos
+cmake --preset macos -DONNXRUNTIME_ROOT=<dossier> && cmake --build --preset macos && ctest --preset macos
 ```
 ```bash
 ./build/macos/stitching

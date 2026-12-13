@@ -16,11 +16,13 @@ namespace StepsNs {
 
     struct LightGlueInput {
         static constexpr float DEFAULT_OVERLAP = 0.2f;
+        static constexpr float DEFAULT_MIN_CONFIDENCE = 0.9f;
         std::string modelPath;
         int minMatches = 4;
         float overlap = DEFAULT_OVERLAP;   // recouvrement nominal (paires horizontales si verticalOverlap > 0)
         float verticalOverlap = 0.f;       // recouvrement nominal des paires verticales ; 0 = comme overlap
         double railMargin = 0.0;           // marge du rail (px) de la première passe ; 0 = automatique (5 % de la tuile)
+        float minConfidence = DEFAULT_MIN_CONFIDENCE;   // seuil de confiance dans [0, 1]
     };
 
     // Coordonnées dans les repères pleine résolution de chaque tuile.
@@ -46,11 +48,12 @@ namespace StepsNs {
 
         private:
             LightGlueInput readInput() const;
-            void loadMatcher(const std::string& modelPath);
+            void loadMatcher(const std::string& modelPath, float minConfidence);
 
             MatcherFactory factory;
             std::unique_ptr<StitchingNs::FeatureMatcherClass> matcher;
             std::string loadedModel;
+            float loadedMinConfidence = LightGlueInput::DEFAULT_MIN_CONFIDENCE;
             LightGlueOutput output;
     };
 

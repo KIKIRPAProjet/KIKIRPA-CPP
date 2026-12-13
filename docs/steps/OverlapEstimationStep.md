@@ -31,6 +31,7 @@ Les paires **non** mesurées sont absentes de la sortie : elles ne sont pas publ
 |---|---|
 | `pairs` | nombre de paires effectivement estimées |
 | `failures` | une entrée `{ idA, idB, reason }` par paire non mesurée |
+| `overlapCalibration` | présent si un recouvrement nominal a été recalé (`[{"dir", "nominal", "calibrated", "recoveredPairs"}, ...]`) |
 | `error` | présent seulement quand `execute()` renvoie `false` |
 
 ## Paramètres
@@ -47,7 +48,7 @@ Les paires **non** mesurées sont absentes de la sortie : elles ne sont pas publ
 
 Le type `"float"` d'un paramètre vaut `double` en C++ ([`core/config/pipeline_config.h`](../../include/backend/core/config/pipeline_config.h)) : les quatre derniers sont transmis tels quels à `PhaseCorrelationNs::Parameters`.
 
-Ces quatre réglages sont ceux de la corrélation de phase, et portent ici leurs **noms anglais**, alors que le step `phase-correlation` expose les mêmes sous des noms français (`lissage`, `seuilRapport`, `marge`, `fractionValideMin`). Les deux steps ne se configurent donc pas avec les mêmes clés.
+Ces quatre réglages sont ceux de la corrélation de phase, avec les mêmes noms que dans le step `phase-correlation` (depuis l'issue #321 ; avant, ce dernier les appelait `lissage`, `seuilRapport`, `marge`, `fractionValideMin`).
 
 ## Fonctionnement
 
@@ -74,6 +75,8 @@ Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite
 ## Checkpoint
 
 Nouveau type `OverlapEstimates`, déclaré dans [`core/checkpoint/checkpoint_types.cpp`](../../src/backend/core/checkpoint/checkpoint_types.cpp). Fichier écrit : `overlapEstimates.json`.
+
+Un `peakRatio` infini (lorsque le test du second pic est sauté) est écrit `null` dans `overlapEstimates.json` et restauré en `+infinity` au chargement.
 
 ```json
 [
@@ -109,7 +112,7 @@ Non couvert : données réelles, mesure à un niveau réduit, tuiles de taille r
 
 Quand `overlap-estimation` est placé avant l'appariement, les trois steps d'appariement partent de la translation mesurée, paire par paire (fonctions `findOverlapEstimates` et `findEstimatedTranslation` de `steps/matching_step_utils`) :
 
-- `phase-correlation` la ramène au niveau `niveau`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
+- `phase-correlation` la ramène au niveau `level`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
 - `sift` et `lightglue` prennent la zone commune qu'elle donne, au lieu de refaire leur propre première passe.
 
 Une paire absente de `overlapEstimates` (non mesurée) garde l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
@@ -117,4 +120,4 @@ Une paire absente de `overlapEstimates` (non mesurée) garde l'ancien comporteme
 `overlapEstimates` n'est pas une entrée déclarée de ces steps : un script sans `overlap-estimation` reste valide. C'est donc l'ordre du script qui compte : `overlap-estimation` doit venir **avant** l'appariement.
 
 ## Limites
-- Le step appelle `PhaseCorrelationStepClass::readPixels`, donc un step en appelle un autre, ce que [CONVENTIONS.md §8](../CONVENTIONS.md#8-structure-du-code) écarte. `intensity-correction` fait déjà la même chose : la lecture des pixels d'une tuile devrait remonter dans un utilitaire partagé.
+- Le step appelle `PhaseCorrelationStepClass::readPixels`, donc un step en appelle un autre, ce que [CONVENTIONS.md §8](../CONVENTIONS.md#8-structure-du-code) écarte : la lecture des pixels d'une tuile devrait remonter dans un utilitaire partagé.

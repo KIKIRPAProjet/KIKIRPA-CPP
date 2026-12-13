@@ -6,6 +6,7 @@
 #include "core/step/step.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace StepsNs {
@@ -19,6 +20,7 @@ namespace StepsNs {
     struct DynamicProgrammingDijkstraOutput {
         DataNs::Seamlines seamlines;
         std::vector<DataNs::TileTerritory> territories;
+        std::vector<std::pair<int, int>> fallbackPairs;
     };
 
     // Entrées lues par execute() (paramètres et données du DataStore), définies dans le .cpp.

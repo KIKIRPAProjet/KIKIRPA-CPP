@@ -132,6 +132,19 @@ TEST_F(ProjectSerializerTestClass, LoadsAnEmptyCacheKeyFromAnOlderProject) {
     EXPECT_TRUE(loaded.lastExportDirectory.isEmpty());
 }
 
+// Suppression d'un projet (#383) : la clé lue désigne le cache à vider, elle ne doit viser rien d'autre.
+TEST_F(ProjectSerializerTestClass, ReadsOnlyAValidCacheKey) {
+    writeJson(projectPath(), {{"projectName", "Étude"}, {"cacheKey", "Etude_0123abcd"}});
+    EXPECT_EQ(ProjectSerializer::readCacheKey(projectPath()), QStringLiteral("Etude_0123abcd"));
+    for (const char *invalidKey : {"..", "../Autre_0123abcd", "C:/Windows", ""}) {
+        writeJson(projectPath(), {{"projectName", "Étude"}, {"cacheKey", invalidKey}});
+        EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty()) << invalidKey;
+    }
+    writeJson(projectPath(), {{"projectName", "Ancien"}});
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty());
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.kikproj"))).isEmpty());
+}
+
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {
     ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("checkpoints"))));
     writeJson(directory.filePath(QStringLiteral("checkpoints/run.json")), {{"invalid", true}});

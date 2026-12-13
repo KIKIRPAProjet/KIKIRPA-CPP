@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <ios>
 #include <limits>
 #include <string>
@@ -203,7 +204,8 @@ namespace IONs {
             TiffMetadata tiffMetadata;
             if (!TIFFGetField(tiffFile, TIFFTAG_IMAGEWIDTH, &tiffMetadata.width) ||
                 !TIFFGetField(tiffFile, TIFFTAG_IMAGELENGTH, &tiffMetadata.height) ||
-                !TIFFGetField(tiffFile, TIFFTAG_SAMPLESPERPIXEL, &tiffMetadata.samplesPerPixel) ||
+                !TIFFGetFieldDefaulted(
+                    tiffFile, TIFFTAG_SAMPLESPERPIXEL, &tiffMetadata.samplesPerPixel) ||
                 !TIFFGetField(tiffFile, TIFFTAG_BITSPERSAMPLE, &tiffMetadata.bitsPerSample) ||
                 // Defaulted : PlanarConfig a une valeur par défaut normative (entrelacé), que beaucoup
                 // d'écrivains omettent. L'exiger faisait refuser des fichiers que la sonde avait pourtant
@@ -224,6 +226,55 @@ namespace IONs {
             metadata.width = static_cast<int>(tiffMetadata.width);
             metadata.height = static_cast<int>(tiffMetadata.height);
             metadata.type = CV_MAKETYPE(depth, tiffMetadata.samplesPerPixel);
+            return true;
+        }
+
+        // Le décodage de la pleine résolution doit garder le nombre de canaux annoncé par l'en-tête.
+        //  - Orientations 1 à 4 : OpenCV (pyramid_cache.cpp) convertit MINISWHITE et YCbCr sans changer ce
+        //    nombre. Une palette ou du CMJN deviendraient du RGB à 3 canaux : ils sont refusés.
+        //  - Orientations 5 à 8 : libtiff lit les échantillons sans conversion : seuls MINISBLACK et RGB conviennent.
+        bool validateImportPhotometric(
+            TIFF* tiffFile,
+            int imageType,
+            std::string& errorMessage,
+            bool decodedByLibtiff) {
+            std::uint16_t photometric = 0;
+            if (!TIFFGetField(tiffFile, TIFFTAG_PHOTOMETRIC, &photometric)) {
+                errorMessage = "missing TIFF photometric interpretation";
+                return false;
+            }
+
+            const int channels = CV_MAT_CN(imageType);
+            const bool gray = photometric == PHOTOMETRIC_MINISBLACK ||
+                (!decodedByLibtiff && photometric == PHOTOMETRIC_MINISWHITE);
+            const bool color = photometric == PHOTOMETRIC_RGB ||
+                (!decodedByLibtiff && photometric == PHOTOMETRIC_YCBCR);
+            const bool supported =
+                (channels == CHANNEL_COUNT_GRAY && gray) ||
+                ((channels == CHANNEL_COUNT_RGB || channels == CHANNEL_COUNT_RGBA) && color);
+
+            if (!supported)
+                errorMessage = "unsupported TIFF photometric interpretation";
+            return supported;
+        }
+
+
+        bool applyImportOrientation(
+            TIFF* tiffFile,
+            TileHeader& header,
+            std::string& errorMessage) {
+            std::uint16_t orientation = ORIENTATION_TOPLEFT;
+            if (!TIFFGetFieldDefaulted(
+                tiffFile, TIFFTAG_ORIENTATION, &orientation) ||
+                orientation < ORIENTATION_TOPLEFT ||
+                orientation > ORIENTATION_LEFTBOT) {
+                errorMessage = "unsupported TIFF orientation";
+                return false;
+            }
+
+            if (orientation >= ORIENTATION_LEFTTOP)
+                std::swap(header.width, header.height);
+
             return true;
         }
 
@@ -776,5 +827,34 @@ namespace IONs {
             std::memcpy(iccProfile.data(), iccBuffer, iccSize);
         }
     }
+    bool PyramidalTiffReaderClass::readHeader(
+        TileHeader& header,
+        std::string& errorMessage) const {
+        header = {};
+        errorMessage.clear();
 
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(
+            openTiffForReading(tiffPath, errorMessage), TIFFClose);
+        if (!file)
+            return false;
+
+        // Orientations 5 à 8 : la pyramide est lue par libtiff sans conversion de couleur (pyramid_cache.cpp).
+        // Les orientations 1 à 4 passent par OpenCV, qui accepte les mêmes fichiers que l'import de base.
+        std::uint16_t orientation = ORIENTATION_TOPLEFT;
+        TIFFGetFieldDefaulted(file.get(), TIFFTAG_ORIENTATION, &orientation);
+        const bool decodedByLibtiff = orientation >= ORIENTATION_LEFTTOP;
+
+        ImageMetadata metadata;
+        if (!getImageMetadata(file.get(), metadata, errorMessage) ||
+            !validateImportPhotometric(file.get(), metadata.type, errorMessage, decodedByLibtiff))
+            return false;
+        TileHeader decodedHeader{
+            metadata.width, metadata.height, metadata.type
+        };
+        if (!applyImportOrientation(file.get(), decodedHeader, errorMessage))
+            return false;
+
+        header = decodedHeader;
+        return true;
+    }
 }

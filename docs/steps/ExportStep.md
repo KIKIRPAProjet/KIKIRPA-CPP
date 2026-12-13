@@ -2,54 +2,50 @@
 
 Code : [export_step.h](../../include/backend/steps/export_step.h) / [export_step.cpp](../../src/backend/steps/export_step.cpp), namespace `StepsNs`.
 
-Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite sur disque par l'assemblage, sous le nom `mosaic.tif` (ou un nom configuré) dans le dossier choisi. En TIFF, le fichier est copié tel quel. `format: "psd"` produit un PSD RGB 16 bits ; `format: "psb"` produit son équivalent grand document, conçu pour les images de plus de 2 Gio (y compris au-delà de 4 Gio). Pour ces deux formats, `splitLayers` permet de choisir entre un composite aplati et un calque par tuile. Les deux conservent le profil ICC éventuel et lisent l'image par bandes pour limiter la mémoire. En mode calques, chaque tuile ayant reçu au moins un pixel devient un calque, limité à la boîte englobante de ses pixels et transparent là où la provenance l'attribue à une autre tuile. Les couleurs viennent de la mosaïque assemblée, donc les corrections et les coutures sont conservées exactement ; le composite fusionné est aussi inclus. PSD est limité à 30 000 pixels par côté, 32 767 calques et à 2 Gio ; PSB à 300 000 pixels par côté et 32 767 calques. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...).
+Dernier step du pipeline. Il **publie** l'image de la mosaïque, déjà écrite sur disque par l'assemblage, sous le nom `mosaic.tif` (ou un nom configuré, y compris en `.jpg`/`.jpeg`) dans le dossier choisi. Il ne crée ni fichier JSON, ni fichier de provenance, ni masque séparé ; en TIFF 16 bits, les pixels ne passent pas par la mémoire (copie directe), alors qu'en JPEG l'image est lue et encodée par bandes de 512 lignes. Si un fichier du même nom existe déjà dans le dossier de destination, il n'est pas écrasé : le nouvel export prend le numéro qui suit le plus élevé présent (` (1)`, ` (2)`...).
 
 ## Entrées et sorties
 
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `mosaic` | `Mosaic` | `DataNs::Mosaic` | `fusion` |
-| Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
-| Sortie | — | — | — | aucune : ce step termine le pipeline ; il écrit le format choisi (ou nom incrémenté) |
+| Sortie | — | — | — | aucune : ce step termine le pipeline ; il écrit `mosaic.tif` (ou nom incrémenté) |
 
 `DataNs::Mosaic` est défini dans `core/data/algorithm_types.h`. C'est une description légère : les chemins de trois TIFF tuilés (image, provenance, masque) et `canvasSize`, les dimensions de la mosaïque. L'export lit seulement :
 
 - `imagePath` : TIFF tuilé RGB 16 bits, écrit bloc par bloc par l'assemblage avec `IONs::TiledTiffWriterClass` ([core/TiledTiffWriter.md](../core/TiledTiffWriter.md)) ;
 - `canvasSize` : comparé aux dimensions lues dans l'en-tête du TIFF.
 
-`provenancePath` et `maskPath` servent à répartir les pixels dans les calques Photoshop ; ils ne sont pas exportés comme fichiers distincts.
+`provenancePath` et `maskPath` ne sont pas exportés.
 
-`getOutput()` fournit le chemin publié, les dimensions et l'indication TIFF/BigTIFF (toujours `false` pour PSD/PSB). `getResult()` contient `image` (`path`, `bigTiff`, `format`), `canvasSize` et, si `removeMosaicCache` a été demandé, `removedMosaicCacheFiles`, ou `error`.
+`getOutput()` fournit le chemin publié, les dimensions et l'indication TIFF/BigTIFF (lue dans l'en-tête ; en JPEG, `canvasSize` reflète la taille éventuellement redimensionnée à ≤ 65 500 px et `bigTiff` vaut `false`). `getResult()` contient `image` (`path`, `bigTiff`), `canvasSize` et, si `removeMosaicCache` a été demandé, `removedMosaicCacheFiles`, ou `error`.
 
 ## Paramètres
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
 | `outputDirectory` | string | vide | dossier où publier l'image ; vide = dossier Téléchargements de l'utilisateur courant. Créé s'il n'existe pas |
-| `filename` | string | `mosaic.tif` | nom du fichier de sortie. Sans extension, l'extension du format est ajoutée ; pour PSD/PSB, l'extension est normalisée en `.psd`/`.psb`. Avec `.jpg` ou `.jpeg` en format TIFF, l'image est convertie en JPEG Baseline 8 bits en streaming (sous-échantillonnée uniquement au-delà de 65 500 px). S'il existe déjà, un suffixe ` (1)`, ` (2)`... est ajouté |
-| `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après un export réussi (voir ci-dessous ; ignoré en JPEG) |
-| `format` | string | `tiff` | `tiff` (copie sans perte), `psd` ou `psb` (documents Photoshop 16 bits). Les extensions sont `.tif`, `.psd` et `.psb`. En TIFF, `.jpg`/`.jpeg` exporte un JPEG. |
-| `splitLayers` | bool | `true` | En PSD/PSB, répartir les pixels dans un calque par tuile. Si `false`, écrit uniquement le composite aplati. Ignoré en TIFF. |
+| `filename` | string | vide (`""`) | nom du fichier de sortie (vide → `mosaic.tif` ; tout dossier est retiré via `.filename()`). S'il n'a pas d'extension, `.tif` est ajouté. Avec une extension `.jpg` ou `.jpeg`, l'image est convertie en JPEG Baseline 8 bits en streaming (sous-échantillonnée uniquement au-delà de 65 500 px). S'il existe déjà dans le dossier, un suffixe ` (1)`, ` (2)`... est ajouté |
+| `removeMosaicCache` | bool | `false` | supprimer le cache de la mosaïque après une copie TIFF réussie (voir ci-dessous ; ignoré en JPEG) |
 
 ## Fonctionnement
 
 1. **Contrôle** : l'en-tête de `imagePath` est lu sans décoder de pixel. Le fichier doit être un TIFF tuilé, à 3 canaux de 16 bits, aux dimensions de `canvasSize`.
 2. **Nom unique** : si `<filename>` ou une de ses copies numérotées existe déjà dans le dossier de sortie, le step prend le numéro qui suit le plus élevé présent : `<nom> (1).tif`, `<nom> (2).tif`, etc. Le dernier export est ainsi toujours celui de numéro maximal, même si des copies intermédiaires ont été supprimées.
-3. **Publication** : en TIFF, `IONs::copyFileReplacing` copie le fichier sous un nom temporaire dans `outputDirectory`, puis le renomme vers le chemin unique déterminé. En JPEG (`.jpg`/`.jpeg` avec `format: tiff`), l'image est lue par bandes de 512 lignes via `PyramidalTiffReaderClass`, convertie en RGB 8 bits et encodée en JPEG Baseline (qualité 85, avec profil ICC embarqué s'il est présent). En PSD/PSB, le writer écrit le composite RGB 16 bits et, si `splitLayers` est vrai, les plans RGB et l'alpha de chaque calque en big-endian dans un temporaire, puis ne publie le fichier qu'une fois complet. Une erreur ne pollue pas la destination.
+3. **Publication** : pour un TIFF, `IONs::copyFileReplacing` copie le fichier sous un nom temporaire dans `outputDirectory`, puis le renomme vers le chemin unique déterminé. Pour un JPEG (`.jpg`/`.jpeg`), l'image est lue par bandes de 512 lignes via `PyramidalTiffReaderClass`, convertie en RGB 8 bits et encodée en JPEG Baseline (qualité 85, avec profil ICC embarqué s'il est présent) via `libjpeg` dans un fichier temporaire renommé atomiquement. L'ancien fichier existant n'est donc jamais écrasé. Une erreur pendant la copie ou l'encodage ne pollue pas la destination et le temporaire est supprimé.
 
-En TIFF, le format du fichier (blocs de 512 × 512, Deflate avec prédicteur horizontal, TIFF ou BigTIFF selon la taille) est celui qu'a choisi le writer de l'assemblage : l'export ne le réécrit pas. Avec `splitLayers`, chaque calque contient les pixels RGB 16 bits attribués à une seule tuile, avec un canal alpha qui rend transparents les pixels attribués aux autres ; les calques sans pixel attribué sont omis. Les calques sont rognés à leur boîte englobante, mais les trous internes restent transparents. Le composite final est inclus pour l'aperçu et correspond à l'image fusionnée. Utiliser PSB dès que le document pourrait dépasser les limites PSD, en particulier pour un export de plus de 4 Gio.
+Le format du fichier (blocs de 512 × 512, Deflate avec prédicteur horizontal, TIFF ou BigTIFF selon la taille) est celui qu'a choisi le writer de l'assemblage : l'export ne le réécrit pas. C'est ce qui permet de supprimer la mosaïque après coup : le fichier publié en est une copie au bit près.
 
-**Source conservée** : la sortie de l'assemblage reste en place. On peut ainsi refaire l'export (par exemple vers un autre dossier) sans refaire l'assemblage, dont le checkpoint reste valable. En TIFF, une copie exacte est publiée ; en PSD/PSB, le fichier est réencodé.
+**Copie et non déplacement** : la sortie de l'assemblage reste en place. On peut ainsi refaire l'export (par exemple vers un autre dossier) sans refaire l'assemblage, dont le checkpoint reste valable. Le prix est la place sur le disque : l'image existe deux fois. Si `imagePath` est déjà le fichier de destination, rien n'est copié.
 
 Les fichiers annexes d'anciennes exécutions ne sont pas supprimés.
 
 ## Supprimer le cache de la mosaïque
 
-Avec `removeMosaicCache` à `true`, les **trois** TIFF écrits par `fusion` dans `<cacheDirectory>/mosaic`
-(image, provenance, masque) sont supprimés après un export réussi, et leur dossier avec eux s'il ne reste rien
-dedans. Sur une grille 10 × 10, c'est **40 à 60 Gio** récupérés : en TIFF, l'image publiée est une copie exacte de
-la mosaïque ; en PSD/PSB, elle est réencodée sans perte de précision, et `fusion` sait la refaire. En JPEG, ce
-paramètre est ignoré afin de préserver la mosaïque 16 bits sans perte.
+Avec `removeMosaicCache` à `true` lors d'un export TIFF (ce paramètre est ignoré pour un export JPEG afin de préserver la mosaïque 16 bits sans perte), les **trois** TIFF écrits par `fusion` dans `<cacheDirectory>/mosaic`
+(image, provenance, masque) sont supprimés après une copie réussie, et leur dossier avec eux s'il ne reste rien
+dedans. Sur une grille 10 × 10, c'est **40 à 60 Gio** récupérés pour une perte quasi nulle : l'image publiée est une
+copie exacte de la mosaïque, et `fusion` sait la refaire.
 
 Deux garde-fous :
 
@@ -80,10 +76,7 @@ Une suppression qui échoue ne fait pas échouer l'export : le compte réel est 
 - `canvasSize` n'est pas strictement positive ;
 - l'image est introuvable ou illisible ;
 - ses dimensions diffèrent de `canvasSize`, ou ce n'est pas un TIFF tuilé RGB 16 bits ;
-- le dossier de sortie ne peut pas être créé, ou la copie, l'écriture ou le renommage échoue ;
-- un PSD dépasse 30 000 pixels par côté, 32 767 calques ou la limite de taille de 2 Gio ;
-- un PSB dépasse 300 000 pixels par côté ou 32 767 calques ;
-- `splitLayers` est activé et la carte de provenance ou le masque est absent, invalide ou incompatible avec la liste des tuiles.
+- le dossier de sortie ne peut pas être créé, ou la copie ou le renommage échoue.
 
 ## Checkpoint
 
@@ -98,9 +91,16 @@ L'entrée `Mosaic` a sa sérialisation dans `pipelineTypes()` (`core/checkpoint/
   "canvasSize": [17400, 6810] }
 ```
 
+## Fonctions libres d'export (utilisées par l'interface)
+
+`include/backend/steps/export_step.h` expose aussi deux fonctions bloc-à-bloc sur une région du TIFF 16 bits produit par `fusion` :
+
+- `StepsNs::exportTiffRegionToEightBitTiff(tiffPath, region, outputPath, errorMessage)` : convertit une région (ou toute l'image si `region` est vide, contenue dans l'image) bloc par bloc (`BLOCK_SIZE`) en TIFF tuilé 8 bits RGB (`/ 257.0`), en conservant le profil ICC et en refusant `outputPath == tiffPath` ;
+- `StepsNs::exportTiffRegionToBaselineJpeg(tiffPath, region, outputPath, errorMessage)` : exporte une région (ou toute l'image si `region` est vide) en JPEG Baseline 8 bits via `libjpeg` avec conservation du profil ICC.
+
 ## Mémoire
 
-En TIFF, aucune image n'est chargée. En PSD/PSB, une bande de 16 lignes au maximum est lue à la fois ; en mode calques, une première passe calcule les boîtes englobantes, puis chaque canal est écrit en flux. La mémoire reste bornée par les bandes, indépendamment de la taille de l'image et du nombre de tuiles.
+En TIFF 16 bits, aucune image n'est chargée : l'en-tête est lu par libtiff et la copie passe par le système de fichiers. En JPEG et en TIFF 8 bits, l'image est décodée par bandes de 512 lignes (ou par blocs de `BLOCK_SIZE`), sans charger toute la mosaïque en mémoire.
 
 ## État de l'enchaînement
 
@@ -108,7 +108,7 @@ En TIFF, aucune image n'est chargée. En PSD/PSB, une bande de 16 lignes au maxi
 
 ## Tests
 
-`tests/core/test_export_step.cpp` (cible `export_step_tests`) : publication TIFF par défaut, création de PSD/PSB RGB 16 bits en calques et aplatis, rejet d'un format inconnu, incrémentation automatique sans écrasement, cache et empreinte ; export JPEG Baseline 8 bits (image complète, recadrée, conservation du profil ICC et sous-échantillonnage au-delà de 65 500 px). Les images, la provenance et le masque sont synthétiques, écrits avec `TiledTiffWriterClass` dans un dossier temporaire.
+`tests/core/test_export_step.cpp` (cible `export_step_tests`) : publication par défaut sous `mosaic.tif`, incrémentation automatique sans écrasement (`mosaic (1).tif`...), support d'un nom de fichier personnalisé, contenu relu identique, sortie de l'assemblage conservée ; refus d'une image aux mauvaises dimensions ou qui n'est pas RGB 16 bits ; image ou entrée manquante ; empreinte qui suit le fichier publié, y compris pour un step neuf à la reprise ; numéro qui suit le plus élevé présent ; suppression du cache de la mosaïque demandée (les fichiers et leur dossier partent, l'export reste, le compte est dans `removedMosaicCacheFiles`), et les cas où elle ne l'est pas (défaut, paramètre à faux, ou export JPEG : rien n'est supprimé et la clé est absente du résultat) ; export JPEG Baseline 8 bits (image complète, recadrée, conservation du profil ICC et sous-échantillonnage au-delà de 65 500 px). Les images sont synthétiques, écrites avec `TiledTiffWriterClass` dans un dossier temporaire.
 
 ```text
 cmake --build --preset windows-aqt --target export_step_tests

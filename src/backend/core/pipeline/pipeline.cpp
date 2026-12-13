@@ -7,6 +7,7 @@
 #include "core/pipeline/run_state.h"
 #include "core/step/step.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -157,18 +158,36 @@ namespace PipelineNs {
     // Quatre phases : 1. choisir le step de départ ; 2. remettre l'état à zéro ; 3. restaurer les sorties des steps sautés ;
     // 4. exécuter les steps restants. Le script est réécrit à chaque changement d'état, pour qu'un crash soit rattrapable.
     // NOLINTNEXTLINE(readability-function-size) -- keep the pipeline lifecycle phases together.
-    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback) {
+    bool PipelineClass::run(const Logger& log, const StepProgressCallback& progressCallback, std::size_t restorableStepCount) {
         const size_t stepCount = steps.size();
+        failedStepIndex = NO_FAILED_STEP;
         const CheckpointNs::CheckpointClass checkpoint(IONs::pathFromUtf8(runState.checkpointDirectory));
+        // Consigne de reprise d'avant ce run. Remise telle quelle si le premier step à refaire échoue ou est mis
+        // en pause : les anciens checkpoints restent valides et le prochain run refait les mêmes steps.
+        const std::vector<std::string> previousCompletedSteps = runState.completedSteps;
+        const std::string previousStartFromStep = runState.startFromStep;
+        const bool previousSkipCompletedSteps = runState.skipCompletedSteps;
+        RunState restorableState = runState;
+        restorableState.completedSteps.resize(std::min(restorableState.completedSteps.size(), restorableStepCount));
+        const auto restorePendingRerun = [&]() {
+            runState.completedSteps = previousCompletedSteps;
+            runState.startFromStep = previousStartFromStep;
+            runState.skipCompletedSteps = previousSkipCompletedSteps;
+            };
 
         // 1. Où démarrer ?
         size_t startIndex = 0;
-        if (runState.skipCompletedSteps) startIndex = resolveStart(steps, runState, checkpoint, log);
+        if (runState.skipCompletedSteps) startIndex = resolveStart(steps, restorableState, checkpoint, log);
         else if (!runState.startFromStep.empty()) report(log, "run.startFromStep ignored: skipCompletedSteps=false restarts from the first step", false);
+        if (startIndex < stepCount && pauseRequested->exchange(false)) {
+            runState.status = RunStatus::Paused;
+            report(log, "Step " + std::to_string(startIndex + 1) + "/" + std::to_string(stepCount) + " paused", false);
+            return false;
+        }
         if (startIndex > 0 && startIndex < stepCount) report(log, "resuming at step " + std::to_string(startIndex + 1) + "/" + std::to_string(stepCount), false);
 
-        // 2. État propre : les checkpoints des steps à refaire sont périmés, les consignes sont consommées.
-        checkpoint.removeFrom(startIndex);
+        // Prépare le nouvel état sans supprimer les anciens checkpoints.
+        // Ils restent disponibles tant que le premier step à refaire n'a pas réussi.
         runState.completedSteps.resize(startIndex);
         runState.skipCompletedSteps = true;
         runState.startFromStep.clear();
@@ -185,6 +204,7 @@ namespace PipelineNs {
             for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
+            restorePendingRerun();
             runState.status = RunStatus::Failed;
             saveScript(log);
             return false;
@@ -198,6 +218,8 @@ namespace PipelineNs {
             const std::string messagePrefix = "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount);
 
             if (pauseRequested->exchange(false)) {   // pause demandée : arrêt propre entre deux steps
+                if (stepIndex == startIndex)
+                    restorePendingRerun();
                 runState.status = RunStatus::Paused;
                 saveScript(log);
                 report(log, messagePrefix + " paused", false);
@@ -223,10 +245,18 @@ namespace PipelineNs {
             }
             if (!succeeded) {
                 report(log, messagePrefix + " failed: " + (errorMessage.empty() ? step->getResult().dump() : errorMessage), true);
+                failedStepIndex = stepIndex;
+                if (stepIndex == startIndex)
+                    restorePendingRerun();
                 runState.status = RunStatus::Failed;
                 saveScript(log);
                 return false;   // reprise possible : completedSteps et checkpoints sont à jour
             }
+
+            // Le premier step recalculé a réussi : les anciennes sorties de ce
+            // step et des suivants peuvent maintenant être remplacées.
+            if (stepIndex == startIndex)
+                checkpoint.removeFrom(startIndex);
 
             // Step réussi : on sauvegarde ses sorties PUIS on le déclare fait, jamais l'inverse.
             std::string failureReason;
