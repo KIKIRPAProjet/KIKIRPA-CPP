@@ -1,8 +1,10 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/match_refinement.h"
 #include "core/data/algorithm_types.h"
+#include "core/io/pyramidal_tiff_writer.h"
 #include "core/step/data_store.h"
 #include "steps/lightglue_step.h"
 #include "steps/matching_step_utils.h"
@@ -18,9 +20,11 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <chrono>
+#include <cstddef>
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -43,6 +47,7 @@ constexpr int HORIZONTAL_SHIFT = 320;
 constexpr int VERTICAL_SHIFT = 240;
 constexpr int OVERLAP_WIDTH = 80;
 constexpr int REGION_HEIGHT = 60;
+constexpr int AUTOMATIC_RAIL_MARGIN = 48;
 constexpr int REGION_WIDTH = 50;
 constexpr int TRANSVERSE_SHIFT = 7;
 constexpr int BLANK_PIXEL = 2000;
@@ -102,11 +107,13 @@ struct Fixtures {
         return tiles;
     }
 };
-enum class Mode : unsigned char { Valid, Fail, SecondFails, Throw, InvalidScore, Nan, Outside, Mismatch };
+enum class Mode : unsigned char { Valid, Fail, SecondFails, Throw, InvalidScore, Nan, Outside, OutsideWithEnoughValid, Mismatch };
 struct State {
     int calls = 0, creations = 0;
     Mode mode = Mode::Valid;
     float score = LOW_CONFIDENCE;
+    std::vector<cv::Mat> seenRegionsA;
+    std::vector<cv::Mat> seenRegionsB;
     float lastMinConfidence = -1.f;
 };
 class TestMatcherClass : public StitchingNs::FeatureMatcherClass {
@@ -115,9 +122,12 @@ public:
     explicit TestMatcherClass(std::shared_ptr<State> s) : state(std::move(s)) {}
     bool match(const cv::Mat& a, const cv::Mat& b, const DataNs::PairContext& context, DataNs::Matches& out) override {
         ++state->calls;
+        state->seenRegionsA.push_back(a.clone());
+        state->seenRegionsB.push_back(b.clone());
         // Vérifie que l'estimation réelle découpe les deux axes et transmet des bandes de même taille.
         require(a.size() == b.size(), "equal common regions");
-        require(context.direction == DataNs::Direction::Right ? a.cols == OVERLAP_WIDTH && a.rows == TILE_HEIGHT : a.cols == TILE_WIDTH && a.rows == REGION_HEIGHT,
+        require(context.direction == DataNs::Direction::Right ? a.cols == OVERLAP_WIDTH + AUTOMATIC_RAIL_MARGIN && a.rows == TILE_HEIGHT
+                                                                  : a.cols == TILE_WIDTH && a.rows == REGION_HEIGHT + AUTOMATIC_RAIL_MARGIN,
                 "matcher must receive overlap bands, never full tiles");
         if (state->mode == Mode::Throw) throw std::runtime_error("inference failure");
         if (state->mode == Mode::Fail || (state->mode == Mode::SecondFails && state->calls == 2)) return false;
@@ -130,6 +140,11 @@ public:
         if (state->mode == Mode::InvalidScore) out.confidenceScores[0] = INVALID_CONFIDENCE;
         if (state->mode == Mode::Nan) out.confidenceScores[0] = std::numeric_limits<float>::quiet_NaN();
         if (state->mode == Mode::Outside) out.pointsInA[0].x = static_cast<float>(a.cols);
+        if (state->mode == Mode::OutsideWithEnoughValid) {
+            out.pointsInA.emplace_back(static_cast<float>(a.cols), POINT_A);
+            out.pointsInB.emplace_back(POINT_B, POINT_B);
+            out.confidenceScores.push_back(state->score);
+        }
         if (state->mode == Mode::Mismatch) out.pointsInB.pop_back();
         return true;
     }
@@ -147,10 +162,12 @@ void checkCoordinates(const std::vector<DataNs::PairMatches>& pairs) {
     for (const auto& pair : pairs) {
         const auto& m = pair.featureMatches;
         const bool right = pair.direction == DataNs::Direction::Right;
-        require(m.pointsInA[0].x == (right ? RESTORED_POINT_A_X : POINT_A) && m.pointsInA[0].y == (right ? POINT_A : RESTORED_POINT_A_Y),
+        require(m.pointsInA[0].x == (right ? RESTORED_POINT_A_X - AUTOMATIC_RAIL_MARGIN : POINT_A) &&
+                m.pointsInA[0].y == (right ? POINT_A : RESTORED_POINT_A_Y - AUTOMATIC_RAIL_MARGIN),
                 "A points restored to tile coordinates");
         require(m.pointsInB[0].x == POINT_B && m.pointsInB[0].y == POINT_B, "B points restored");
-        require(m.translationX == (right ? RESTORED_TRANSLATION_X : LOCAL_TRANSLATION) && m.translationY == (right ? LOCAL_TRANSLATION : RESTORED_TRANSLATION_Y), "translation restored");
+        require(m.translationX == (right ? RESTORED_TRANSLATION_X - AUTOMATIC_RAIL_MARGIN : LOCAL_TRANSLATION) &&
+                m.translationY == (right ? LOCAL_TRANSLATION : RESTORED_TRANSLATION_Y - AUTOMATIC_RAIL_MARGIN), "translation restored");
         require(m.confidenceScores[0] == LOW_CONFIDENCE, "step accepts finite scores below matcher threshold");
     }
 }
@@ -158,7 +175,7 @@ void checkOutput(const StepsNs::LightGlueStepClass& step, const StepNs::DataStor
     const Json serialized = step.getOutput();
     require(serialized.at("key") == "matches" && serialized.at("type") == "PairMatches" &&
             serialized.at("value").size() == 4, "key/value/type serialization");
-    require(serialized["value"][0]["matches"]["pointsInA"][0] == Json::array({RESTORED_POINT_A_X, POINT_A}), "serialized full coordinates");
+    require(serialized["value"][0]["matches"]["pointsInA"][0] == Json::array({RESTORED_POINT_A_X - AUTOMATIC_RAIL_MARGIN, POINT_A}), "serialized full coordinates");
     require(step.getResult().at("pairs") == 4 && step.getResult().at("failures").empty() &&
             !step.getResult().contains("value") && step.getResult().dump().find("pointsInA") == std::string::npos,
             "log contains summary only");
@@ -230,12 +247,14 @@ void sharedCoordinateConversion() {
     matches.pointsInB = {{POINT_B, POINT_B_Y}};
     matches.confidenceScores = {0.f};
     matches.translationX = matches.translationY = LOCAL_TRANSLATION;
-    StepsNs::validateMatches(matches, {REGION_WIDTH, REGION_HEIGHT}, {REGION_WIDTH, REGION_HEIGHT}, 1);
+    require(StepsNs::filterInvalidMatches(matches, {REGION_WIDTH, REGION_HEIGHT}, {REGION_WIDTH, REGION_HEIGHT}) == 0,
+            "valid points are retained");
     StepsNs::restoreCoordinates(matches, {HORIZONTAL_SHIFT, 0, REGION_WIDTH, REGION_HEIGHT}, {0, TRANSVERSE_SHIFT, REGION_WIDTH, REGION_HEIGHT});
     require(matches.pointsInA[0].x == RESTORED_POINT_A_X && matches.pointsInB[0].y == RESTORED_POINT_B_Y &&
             matches.translationX == RESTORED_TRANSLATION_X && matches.translationY == -TRANSVERSE_RESIDUAL,
             "different origins in A and B, including negative transverse translation");
-    StepsNs::validateMatches(matches, {TILE_WIDTH, TILE_HEIGHT}, {TILE_WIDTH, TILE_HEIGHT}, 1);
+    require(StepsNs::filterInvalidMatches(matches, {TILE_WIDTH, TILE_HEIGHT}, {TILE_WIDTH, TILE_HEIGHT}) == 0,
+            "restored points remain within tile bounds");
     const auto json = StepsNs::serializeOutput("matches", {{0, 1, DataNs::Direction::Right, matches}}, "PairMatches");
     require(json["value"][0]["matches"]["pointsInB"][0] == Json::array({POINT_B, RESTORED_POINT_B_Y}), "serialize B origin");
 }
@@ -300,6 +319,197 @@ TEST(LightGlueStepTest, ModelLoadFailureClearsPreviousResults) {
     EXPECT_TRUE(data.get<std::vector<DataNs::PairMatches>>("matches").empty());
 }
 
+namespace {
+
+void appendValidMatch(DataNs::Matches& matches, int validIndex) {
+    const auto offset = static_cast<float>(validIndex);
+    matches.pointsInA.emplace_back(POINT_A + offset, POINT_A_Y);
+    matches.pointsInB.emplace_back(POINT_B + offset, POINT_B_Y);
+    matches.confidenceScores.push_back(LOW_CONFIDENCE * static_cast<float>(validIndex + 1));
+}
+
+void appendInvalidMatch(DataNs::Matches& matches, cv::Point2f pointA, float confidence) {
+    matches.pointsInA.push_back(pointA);
+    matches.pointsInB.emplace_back(POINT_B, POINT_B_Y);
+    matches.confidenceScores.push_back(confidence);
+}
+
+DataNs::Matches buildMixedMatches() {
+    DataNs::Matches matches;
+    appendInvalidMatch(matches, {static_cast<float>(REGION_WIDTH), POINT_A_Y}, LOW_CONFIDENCE);
+    appendValidMatch(matches, 0);
+    appendValidMatch(matches, 1);
+    appendInvalidMatch(matches, {std::numeric_limits<float>::quiet_NaN(), POINT_A_Y}, LOW_CONFIDENCE);
+    appendValidMatch(matches, 2);
+    appendInvalidMatch(matches, {POINT_A, POINT_A_Y}, INVALID_CONFIDENCE);
+    appendValidMatch(matches, 3);
+    matches.translationX = std::numeric_limits<float>::quiet_NaN();
+    matches.translationY = std::numeric_limits<float>::quiet_NaN();
+    return matches;
+}
+
+}   // namespace
+
+TEST(LightGlueStepTest, FilterInvalidMatchesDropsOnlyBadPointsAndRecomputesTranslation) {
+    DataNs::Matches matches = buildMixedMatches();
+    const std::size_t removed = StepsNs::filterInvalidMatches(matches, {REGION_WIDTH, REGION_HEIGHT}, {REGION_WIDTH, REGION_HEIGHT});
+    EXPECT_EQ(removed, 3U);
+    ASSERT_EQ(matches.pointsInA.size(), 4U);
+    EXPECT_EQ(matches.pointsInB.size(), 4U);
+    EXPECT_EQ(matches.confidenceScores.size(), 4U);
+    for (int index = 0; index < 4; ++index) {
+        const auto offset = static_cast<float>(index);
+        EXPECT_FLOAT_EQ(matches.pointsInA[index].x, POINT_A + offset);
+        EXPECT_FLOAT_EQ(matches.pointsInA[index].y, POINT_A_Y);
+        EXPECT_FLOAT_EQ(matches.pointsInB[index].x, POINT_B + offset);
+        EXPECT_FLOAT_EQ(matches.pointsInB[index].y, POINT_B_Y);
+        EXPECT_FLOAT_EQ(matches.confidenceScores[index], LOW_CONFIDENCE * static_cast<float>(index + 1));
+    }
+    EXPECT_FLOAT_EQ(matches.translationX, LOCAL_TRANSLATION);
+    EXPECT_FLOAT_EQ(matches.translationY, LOCAL_TRANSLATION);
+
+    matches.pointsInB.pop_back();
+    EXPECT_THROW(StepsNs::filterInvalidMatches(matches, {REGION_WIDTH, REGION_HEIGHT}, {REGION_WIDTH, REGION_HEIGHT}), std::runtime_error);
+}
+
+TEST(LightGlueStepTest, PairWithOutOfBoundsPointIsKeptWithRemainingValidPoints) {
+    Fixtures fixtures;
+    auto state = std::make_shared<State>();
+    state->mode = Mode::OutsideWithEnoughValid;
+    StepsNs::LightGlueStepClass step({"fixture.onnx"}, factory(state));
+    StepNs::DataStoreClass data;
+    data.replace("tiles", fixtures.grid());
+    step.setDataStore(data);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const auto& pairs = step.getOutput().value;
+    ASSERT_EQ(pairs.size(), 4U);
+    EXPECT_TRUE(step.getResult().at("failures").empty());
+    EXPECT_EQ(step.getResult().at("removedMatches"), 4U);
+    for (const auto& pair : pairs) EXPECT_EQ(pair.featureMatches.pointsInA.size(), 4U);
+    checkCoordinates(pairs);
+}
+
+namespace {
+
+DataNs::OverlapEstimates makeGridEstimates() {
+    const auto overlap = static_cast<float>(NOMINAL_OVERLAP);
+    return {{0, 1, DataNs::Direction::Right, {{static_cast<double>(HORIZONTAL_SHIFT), 0.0}, overlap, 1.0}, {}, {}},
+            {0, 2, DataNs::Direction::Bottom, {{0.0, static_cast<double>(VERTICAL_SHIFT)}, overlap, 1.0}, {}, {}},
+            {1, 3, DataNs::Direction::Bottom, {{0.0, static_cast<double>(VERTICAL_SHIFT)}, overlap, 1.0}, {}, {}},
+            {2, 3, DataNs::Direction::Right, {{static_cast<double>(HORIZONTAL_SHIFT), 0.0}, overlap, 1.0}, {}, {}}};
+}
+
+void expectSameRegionsAndTranslations(const State& first, const State& second,
+                                      const std::vector<DataNs::PairMatches>& pairsA,
+                                      const std::vector<DataNs::PairMatches>& pairsB) {
+    ASSERT_EQ(first.seenRegionsA.size(), second.seenRegionsA.size());
+    for (std::size_t index = 0; index < first.seenRegionsA.size(); ++index) {
+        EXPECT_EQ(cv::countNonZero(first.seenRegionsA[index] != second.seenRegionsA[index]), 0);
+        EXPECT_EQ(cv::countNonZero(first.seenRegionsB[index] != second.seenRegionsB[index]), 0);
+    }
+    ASSERT_EQ(pairsA.size(), pairsB.size());
+    for (std::size_t index = 0; index < pairsA.size(); ++index) {
+        EXPECT_FLOAT_EQ(pairsA[index].featureMatches.translationX, pairsB[index].featureMatches.translationX);
+        EXPECT_FLOAT_EQ(pairsA[index].featureMatches.translationY, pairsB[index].featureMatches.translationY);
+    }
+}
+
+std::shared_ptr<DataNs::TileClass> makeCachedTile(Fixtures& fixtures, int id, cv::Point origin) {
+    const auto rawTile = fixtures.tile(id, origin);
+    const cv::Mat pixels = StepsNs::readImage(*rawTile);
+    const auto pyramidPath = fixtures.directory / ("pyr_" + std::to_string(id) + ".tif");
+    std::string error;
+    require(IONs::createPyramidalTiledTiff(pixels, pyramidPath, error), "create pyramid: " + error);
+    return std::make_shared<DataNs::TileClass>(
+        id, rawTile->getSource(), pyramidPath, pixels.cols, pixels.rows, pixels.type());
+}
+
+DataNs::TileList makeCachedGrid(Fixtures& fixtures) {
+    DataNs::TileList cached;
+    cached.reserve(4);
+    cached.push_back(makeCachedTile(fixtures, 0, {0, 0}));
+    cached.push_back(makeCachedTile(fixtures, 1, {HORIZONTAL_SHIFT, 0}));
+    cached.push_back(makeCachedTile(fixtures, 2, {0, VERTICAL_SHIFT}));
+    cached.push_back(makeCachedTile(fixtures, 3, {HORIZONTAL_SHIFT, VERTICAL_SHIFT}));
+    cached[0]->setNeighbours(nullptr, cached[1].get(), nullptr, cached[2].get());
+    cached[1]->setNeighbours(cached[0].get(), nullptr, nullptr, cached[3].get());
+    cached[2]->setNeighbours(nullptr, cached[3].get(), cached[0].get(), nullptr);
+    cached[3]->setNeighbours(cached[2].get(), nullptr, cached[1].get(), nullptr);
+    return cached;
+}
+
+void expectDirectRegionReads(const DataNs::TileList& tiles, const DataNs::OverlapEstimates& estimates) {
+    auto state = std::make_shared<State>();
+    TestMatcherClass matcher(state);
+    OverlapEstimationNs::OverlapEstimatorClass estimator;
+    const StepsNs::PairMatchingConfig config{static_cast<float>(NOMINAL_OVERLAP), 0.f, 4, "match failed"};
+    const StepsNs::PairMatchingContext context{config, matcher, estimator, &estimates};
+    for (const auto& pair : StepsNs::collectPairs(tiles)) {
+        const StepsNs::PairMeasurement measurement = StepsNs::measurePair(pair, context);
+        ASSERT_TRUE(measurement.value.has_value()) << measurement.error;
+        EXPECT_TRUE(measurement.usedDirectRegionRead);
+    }
+}
+
+}   // namespace
+
+
+TEST(LightGlueStepTest, FirstPassUsesBandsWithoutLoadingFullTiles) {
+    Fixtures fixtures;
+    const auto tiles = makeCachedGrid(fixtures);
+    OverlapEstimationNs::OverlapEstimatorClass estimator;
+    StepsNs::MatchingReadCache cache;
+    const auto pairs = StepsNs::collectPairs(tiles);
+    const auto overlap = static_cast<float>(NOMINAL_OVERLAP);
+    const auto estimate = StepsNs::estimateMatchingOverlap(pairs.front(),
+        {DataNs::Direction::Right, overlap, std::nullopt}, estimator, cache);
+    if (!estimate.has_value()) {
+        ADD_FAILURE() << estimator.getFailureReason();
+        return;
+    }
+    EXPECT_DOUBLE_EQ(estimate->translationBInA.x, HORIZONTAL_SHIFT);
+    EXPECT_DOUBLE_EQ(estimate->translationBInA.y, 0.0);
+    EXPECT_TRUE(cache.first.pixels.empty());
+    EXPECT_TRUE(cache.second.pixels.empty());
+}
+
+TEST(LightGlueStepTest, CommonReadMarginStaysInsideBothTilesAndKeepsEqualSizes) {
+    constexpr int MARGIN = 12;
+    constexpr int NARROWER_TILE_WIDTH = 390;
+    const auto [areaA, areaB] = StepsNs::computeMatchingAreas(
+        {TILE_WIDTH, TILE_HEIGHT}, {NARROWER_TILE_WIDTH, TILE_HEIGHT},
+        {{HORIZONTAL_SHIFT, TRANSVERSE_SHIFT}, MARGIN});
+    EXPECT_EQ(areaA, cv::Rect(HORIZONTAL_SHIFT - MARGIN, 0, OVERLAP_WIDTH + MARGIN, TILE_HEIGHT));
+    EXPECT_EQ(areaB, cv::Rect(0, 0, OVERLAP_WIDTH + MARGIN, TILE_HEIGHT));
+}
+
+TEST(LightGlueStepTest, RegionReadingWithOverlapEstimatesMatchesBandPass) {
+    Fixtures fixtures;
+    const auto tiles = makeCachedGrid(fixtures);
+    const auto estimates = makeGridEstimates();
+    expectDirectRegionReads(tiles, estimates);
+    expectDirectRegionReads(tiles, {});
+
+    auto stateWithoutEstimates = std::make_shared<State>();
+    StepsNs::LightGlueStepClass stepWithoutEstimates({"fixture.onnx"}, factory(stateWithoutEstimates));
+    StepNs::DataStoreClass dataWithoutEstimates;
+    dataWithoutEstimates.replace("tiles", tiles);
+    stepWithoutEstimates.setDataStore(dataWithoutEstimates);
+    ASSERT_TRUE(stepWithoutEstimates.execute()) << stepWithoutEstimates.getResult().dump();
+
+    auto stateWithEstimates = std::make_shared<State>();
+    StepsNs::LightGlueStepClass stepWithEstimates({"fixture.onnx"}, factory(stateWithEstimates));
+    StepNs::DataStoreClass dataWithEstimates;
+    dataWithEstimates.replace("tiles", tiles);
+    dataWithEstimates.replace("overlapEstimates", estimates);
+    stepWithEstimates.setDataStore(dataWithEstimates);
+    ASSERT_TRUE(stepWithEstimates.execute()) << stepWithEstimates.getResult().dump();
+
+    expectSameRegionsAndTranslations(*stateWithoutEstimates, *stateWithEstimates,
+                                     stepWithoutEstimates.getOutput().value, stepWithEstimates.getOutput().value);
+}
+
 TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
     constexpr double TRUE_DX = 42.35;   // décalage fractionnaire : impose l'interpolation parabolique sous-pixel
     constexpr double TRUE_DY = 7.4;
@@ -317,7 +527,7 @@ TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
 
     Fixtures fixtures;
     const cv::Mat stripA = fixtures.source(cv::Rect(0, 0, TILE_WIDTH, TILE_HEIGHT)).clone();
-    const cv::Mat shiftMatrix = (cv::Mat_<double>(2, 3) << 1.0, 0.0, TRUE_DX, 0.0, 1.0, TRUE_DY);
+    const cv::Mat shiftMatrix = cv::Mat(cv::Matx23d(1.0, 0.0, TRUE_DX, 0.0, 1.0, TRUE_DY));
     cv::Mat stripB;
     cv::warpAffine(fixtures.source, stripB, shiftMatrix, cv::Size(TILE_WIDTH, TILE_HEIGHT),
                    cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);

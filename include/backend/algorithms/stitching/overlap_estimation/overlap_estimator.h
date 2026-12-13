@@ -35,6 +35,8 @@ namespace OverlapEstimationNs {
         public:
             explicit OverlapEstimatorClass(const PhaseCorrelationNs::Parameters& initialParameters = {});
 
+            double searchMargin(cv::Size tileSize, DataNs::Direction direction) const;
+
             // Position de B dans A au pixel près et recouvrement réel. Vide si la mesure est impossible ou peu fiable
             // (mêmes cas que PhaseCorrelationMatcherClass::match) : la raison est dans getFailureReason().
             std::optional<DataNs::OverlapEstimate> estimate(const cv::Mat& imageA, const cv::Mat& imageB,

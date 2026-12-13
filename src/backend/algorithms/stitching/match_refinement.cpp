@@ -113,6 +113,9 @@ namespace StitchingNs {
 
         void refineSinglePoint(const LocalRefinementImages& images, int searchRadius,
                                cv::Point2f& pointA, cv::Point2f& pointB) {
+            if (!std::isfinite(pointA.x) || !std::isfinite(pointA.y) ||
+                !std::isfinite(pointB.x) || !std::isfinite(pointB.y)) return;
+
             const int localXA = static_cast<int>(std::lround(pointA.x)) - images.originA.x;
             const int localYA = static_cast<int>(std::lround(pointA.y)) - images.originA.y;
             const int localXB = static_cast<int>(std::lround(pointB.x)) - images.originB.x;
@@ -156,9 +159,14 @@ namespace StitchingNs {
             translationsX.reserve(matches.pointsInA.size());
             translationsY.reserve(matches.pointsInA.size());
             for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
-                translationsX.push_back(matches.pointsInA[index].x - matches.pointsInB[index].x);
-                translationsY.push_back(matches.pointsInA[index].y - matches.pointsInB[index].y);
+                const float deltaX = matches.pointsInA[index].x - matches.pointsInB[index].x;
+                const float deltaY = matches.pointsInA[index].y - matches.pointsInB[index].y;
+                if (std::isfinite(deltaX) && std::isfinite(deltaY)) {
+                    translationsX.push_back(deltaX);
+                    translationsY.push_back(deltaY);
+                }
             }
+            if (translationsX.empty()) return;
             matches.translationX = computeMedian(translationsX);
             matches.translationY = computeMedian(translationsY);
         }

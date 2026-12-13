@@ -63,6 +63,10 @@ namespace OverlapEstimationNs {
         parameters.upsamplingFactor = PIXEL_PRECISION_FACTOR;
     }
 
+    double OverlapEstimatorClass::searchMargin(cv::Size tileSize, DataNs::Direction direction) const {
+        return PreparationClass::computeRailMargin(tileSize, direction, parameters);
+    }
+
     std::optional<DataNs::OverlapEstimate> OverlapEstimatorClass::estimate(const cv::Mat& imageA, const cv::Mat& imageB,
                                                                            const DataNs::PairContext& context) {
         failureReason.clear();
