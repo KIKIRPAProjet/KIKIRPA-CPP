@@ -17,6 +17,7 @@
 #include <QMetaObject>
 #include <QProgressBar>
 #include <QPromise>
+#include <QPushButton>
 #include <QSemaphore>
 #include <QThread>
 #include <QThreadPool>
@@ -206,6 +207,16 @@ protected:
         }
     }
 
+    static void setPreviousResults(MainWindow& window, const QString& script) {
+        window.resultsConfiguration.script = script.toStdString();
+        window.validResultStepCount = 2;
+    }
+
+    static void expectPreviousResults(const MainWindow& window, const QString& script) {
+        EXPECT_EQ(window.resultsConfiguration.script, script.toStdString());
+        EXPECT_EQ(window.validResultStepCount, 2);
+    }
+
     static bool resumeSavedPipeline(MainWindow& window) {
         // La première étape à exécuter est après l'import. Un step inconnu évite tout IO pendant le test.
         const QString script = QStringLiteral(
@@ -293,9 +304,20 @@ TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {
     watchDecoding(*grid, decode.future, false);
     bool finished = false;
     QObject::connect(runner, &PipelineRunnerClass::runFinished, &window, [&finished] { finished = true; });
+    const QString previousScript = QStringLiteral("previous results");
+    setPreviousResults(window, previousScript);
+    auto* stop = window.findChild<QPushButton*>(QStringLiteral("stopPipelineButton"));
+    auto* run = window.findChild<QPushButton*>(QStringLiteral("runPipelineButton"));
+    ASSERT_NE(stop, nullptr);
+    ASSERT_NE(run, nullptr);
     ASSERT_TRUE(resumeSavedPipeline(window));
     ASSERT_TRUE(runner->isBusy());
-    runner->cancelRun();
+    EXPECT_FALSE(stop->isHidden());
+    EXPECT_EQ(run->text(), QStringLiteral("En attente…"));
+    expectPreviousResults(window, previousScript);
+    stop->click();
+    EXPECT_TRUE(stop->isHidden());
+    expectPreviousResults(window, previousScript);
     EXPECT_FALSE(runner->isBusy());
     decode.release.release();
     decode.future.waitForFinished();

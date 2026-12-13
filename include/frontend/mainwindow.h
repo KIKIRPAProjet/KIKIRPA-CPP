@@ -45,6 +45,7 @@ public slots:
 
 private:
     friend class UndoRedoTestFixture;
+    friend class MainWindowPyramidWaitTest;
     friend class WorkspaceUI;
     friend class GridTab;
     friend class AssemblyTab;

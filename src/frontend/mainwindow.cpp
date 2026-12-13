@@ -397,7 +397,7 @@ void MainWindow::setupProjectGridConnections()
 void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
-    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+    connect(pipelineRunner, &PipelineRunnerClass::runDispatched, this, [this]() {
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
         clearUndoHistory();
         pipelineResultsStale = false;
@@ -406,6 +406,8 @@ void MainWindow::setupPipelineConnections()
         resultsConfiguration = {runScript, runPipelineChoices};
         validResultStepCount = 0;   // ses checkpoints sont réécrits au fil du calcul : connus seulement à sa fin
         refreshManualCorrectionState();
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
         if (projectGrid->isGeneratingPyramids())
             pipelineRunner->deferScheduledRun();
         projectGrid->cancelBackgroundPyramidGeneration();

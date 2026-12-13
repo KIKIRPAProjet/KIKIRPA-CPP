@@ -695,7 +695,7 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
     EXPECT_TRUE(seamCheck->isChecked());
 }
 
-TEST_F(UndoRedoTestFixture, SchedulingNewCalculationClearsPreviousResultsHistory)
+TEST_F(UndoRedoTestFixture, DispatchingNewCalculationClearsPreviousResultsHistory)
 {
     setupSampleResults();
     applyGridChange(QStringLiteral("Recouvrement"), [this]() { grid()->setHorizontalOverlap(25); });
@@ -703,7 +703,7 @@ TEST_F(UndoRedoTestFixture, SchedulingNewCalculationClearsPreviousResultsHistory
 
     auto *runner = m_window->findChild<PipelineRunnerClass *>();
     ASSERT_NE(runner, nullptr);
-    emit runner->runScheduled();
+    emit runner->runDispatched();
 
     EXPECT_EQ(projectUndoStack()->count(), 0);
     EXPECT_FALSE(m_window->undoAction()->isEnabled());

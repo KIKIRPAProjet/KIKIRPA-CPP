@@ -199,20 +199,26 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     });
 
     emit runScheduled();
-    if (workerThread && !waitingForPyramids && !workerThread->isRunning())
-        workerThread->start();
+    if (!waitingForPyramids) dispatchRun();
 }
 
 void PipelineRunnerClass::deferScheduledRun() {
     if (!running || !workerThread || workerThread->isRunning()) return;
     waitingForPyramids = true;
+    emit runDeferred();
     emit statusChanged(tr("Attente de la fin de la préparation des pyramides…"));
 }
 
 void PipelineRunnerClass::startDeferredRun() {
     if (!waitingForPyramids) return;
     waitingForPyramids = false;
-    workerThread->start();
+    dispatchRun();
+}
+
+void PipelineRunnerClass::dispatchRun() {
+    if (!workerThread || workerThread->isRunning()) return;
+    emit runDispatched();
+    if (workerThread) workerThread->start();
 }
 
 void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {

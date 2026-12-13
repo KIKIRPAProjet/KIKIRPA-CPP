@@ -23,6 +23,7 @@ class PipelineRunnerClass : public QObject {
 
         bool isRunning() const { return running; }
         bool isBusy() const { return running || loadingSavedResults; }
+        bool isWaitingForPyramids() const { return waitingForPyramids; }
         bool isPaused() const { return paused; }
         int firstStep() const { return firstStepNumber; }
 
@@ -56,6 +57,8 @@ class PipelineRunnerClass : public QObject {
 
     signals:
         void runScheduled();
+        void runDeferred();
+        void runDispatched();
         void runStarted();
         void progressAdvanced(int percentage);
         void stepChanged(int stepNumber, const QString& stepName);
@@ -80,6 +83,7 @@ class PipelineRunnerClass : public QObject {
 
     private:
         // Connecte les signaux d'avancement et de journalisation du worker vers l'UI.
+        void dispatchRun();
         void setupProgressConnections();
         // Connecte les signaux d'état final (pause, arrêt, succès, échec).
         void setupStateConnections();
