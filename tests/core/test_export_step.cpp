@@ -744,10 +744,14 @@ TEST(ExportStepTest, DownscalesBaselineJpegAboveMaxSide) {
     writeWideSplitTiff(sourceTiff, {WIDE_CANVAS_WIDTH, WIDE_CANVAS_HEIGHT}, splitX);
 
     std::string errorMessage;
-    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage)) << errorMessage;
+    StepsNs::JpegExportGeometry geometry;
+    ASSERT_TRUE(StepsNs::exportTiffRegionToBaselineJpeg(sourceTiff, {}, jpegPath, errorMessage,
+        StepsNs::JPEG_BASELINE_MAXIMUM_SIDE, true, &geometry)) << errorMessage;
 
     const cv::Mat published = IONs::readImage(jpegPath, cv::IMREAD_COLOR);
     ASSERT_FALSE(published.empty());
+    EXPECT_EQ(published.size(), geometry.writtenSize);
+    EXPECT_DOUBLE_EQ(geometry.scale, static_cast<double>(JPEG_MAX_SIDE) / WIDE_CANVAS_WIDTH);
     EXPECT_EQ(published.cols, JPEG_MAX_SIDE);
     EXPECT_EQ(published.rows, WIDE_CANVAS_HEIGHT);
 

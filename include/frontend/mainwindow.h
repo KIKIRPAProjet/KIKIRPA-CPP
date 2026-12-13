@@ -58,6 +58,9 @@ private:
     friend class WorkspaceCenter;
     friend class WorkspaceStatusBar;
     QString mosaicFilePath;
+    // Données du rapport associées au dernier calcul terminé.
+    QString m_assemblyReportJson;
+    bool m_exportInProgress = false;
 
     void keyPressEvent(QKeyEvent *event) override;
     // Tab sans modificateur passe par la navigation du focus avant keyPressEvent : il bascule les paramètres ici.
@@ -123,6 +126,7 @@ private:
         QImage excludedMaskOverlay;
         bool excludedMaskVisible = false;
         QString mosaicFilePath;
+        QString assemblyReportJson;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
         bool resultsNeedRecalculation = false;
@@ -211,6 +215,8 @@ private:
     void startPipeline(int firstStep, bool reuseCheckpoints);
     void requestPausedRunContinuation();
     void showExportDialog();
+    void setExportInProgress(bool inProgress);
+    void tryStartDeferredRun();
     void updateStatus(const QString &message);
     void refreshProgressVisibility();
     // Affiche le panneau de droite seulement s'il est demandé et que le mode courant y montre un onglet.

@@ -128,6 +128,8 @@ protected:
         m_window->m_invalidationConfirmer = std::move(confirmer);
     }
     bool hasResultTiles() const { return m_window->hasResultTiles; }
+    QString assemblyReport() const { return m_window->m_assemblyReportJson; }
+    void setAssemblyReport(const QString &report) { m_window->m_assemblyReportJson = report; }
     bool hasFinalMosaic() const { return m_window->hasFinalMosaic; }
     bool resultsNeedRecalculation() const { return m_window->resultsNeedRecalculation; }
     // Comme après un calcul réussi : les résultats affichés viennent des choix actuels.
@@ -333,6 +335,26 @@ TEST_F(UndoRedoTestFixture, RestoresExcludedMaskWhenUndoingTileSwap)
     triggerRedo();
     EXPECT_FALSE(canvas()->hasExcludedMaskOverlay());
     EXPECT_FALSE(maskCheck->isEnabledTo(masksTab()));
+}
+
+TEST_F(UndoRedoTestFixture, RestoresAssemblyReportWhenUndoingTileSwap)
+{
+    setMode(FrontendUtils::kModeGrid);
+    setupSampleResults();
+    const QString report = QStringLiteral(R"({"schemaVersion":1})");
+    setAssemblyReport(report);
+
+    applyGridChange(QStringLiteral("Permuter"), [this]() { grid()->swapGridTiles(0, 1); });
+    EXPECT_FALSE(hasFinalMosaic());
+    EXPECT_TRUE(assemblyReport().isEmpty());
+
+    triggerUndo();
+    EXPECT_TRUE(hasFinalMosaic());
+    EXPECT_EQ(assemblyReport(), report);
+
+    triggerRedo();
+    EXPECT_FALSE(hasFinalMosaic());
+    EXPECT_TRUE(assemblyReport().isEmpty());
 }
 
 TEST_F(UndoRedoTestFixture, OverlapAndUncertaintyControlsUndoRedo)

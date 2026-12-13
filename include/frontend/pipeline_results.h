@@ -53,6 +53,9 @@ struct PipelineResults {
     QSize mosaicCanvasSize;         // taille pleine résolution de la mosaïque, pour centrer la vue sur une zone
     DataNs::QualityReport verificationQuality;
     QImage excludedMaskOverlay;   // zones sans pixel source valide, à la taille de l'aperçu final
+    // Historique du calcul terminé, destiné au rapport et à la sauvegarde.
+    // Vide pour les résultats intermédiaires ou si la collecte échoue.
+    QString assemblyReportJson;
 };
 Q_DECLARE_METATYPE(PipelineResults)
 

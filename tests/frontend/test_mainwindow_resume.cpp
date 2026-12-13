@@ -1,3 +1,4 @@
+#include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "mainwindow.h"
 #include "pipeline_runner.h"
@@ -16,6 +17,7 @@
 #include <QDeadlineTimer>
 #include <QEventLoop>
 #include <QFuture>
+#include <QImage>
 #include <QMetaObject>
 #include <QProgressBar>
 #include <QPromise>
@@ -232,6 +234,21 @@ protected:
         return window.m_undoAction;
     }
 
+    static void setExportInProgress(MainWindow& window, bool inProgress) {
+        window.setExportInProgress(inProgress);
+    }
+
+    static QString restoreAndReadReport(MainWindow& window, PipelineRunnerClass& runner,
+                                        const QString& report, bool success) {
+        window.m_assemblyReportJson = report;
+        window.mosaicFilePath = QStringLiteral("mosaic.tif");
+        auto* canvas = qobject_cast<ArtworkCanvas*>(window.workspaceUI->canvas());
+        canvas->setMosaicPreview(QImage(1, 1, QImage::Format_RGB32));
+        Q_EMIT runner.savedResultsLoaded(success, success, {}, 0);
+        EXPECT_EQ(window.hasFinalMosaic, success);
+        return window.m_assemblyReportJson;
+    }
+
     static bool resumeSavedPipeline(MainWindow& window) {
         // La première étape à exécuter est après l'import. Un step inconnu évite tout IO pendant le test.
         const QString script = QStringLiteral(
@@ -262,7 +279,7 @@ struct ScopedPyramidDecode {
 
 }
 
-TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished) {
+TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeAndExportFinish) {
     MainWindow window;
     auto* runner = window.findChild<PipelineRunnerClass*>();
     auto* grid = window.findChild<ProjectGrid*>();
@@ -277,7 +294,9 @@ TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished
     QEventLoop completion;
     bool finished = false;
     bool responsive = false;
+    bool dispatched = false;
     QObject::connect(runner, &PipelineRunnerClass::runDispatched, &completion, [&] {
+        dispatched = true;
         expectInvalidatedResults(window);
     });
     QObject::connect(runner, &PipelineRunnerClass::runFinished, &completion, [&] {
@@ -299,6 +318,14 @@ TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished
 
     ASSERT_TRUE(resumeSavedPipeline(window));
     EXPECT_FALSE(finished);
+    setExportInProgress(window, true);
+    QObject::connect(grid, &ProjectGrid::pyramidGenerationChanged, &completion, [&] {
+        if (grid->isGeneratingPyramids()) return;
+        EXPECT_FALSE(dispatched);
+        EXPECT_TRUE(runner->isWaitingForPyramids());
+        setExportInProgress(window, false);
+        EXPECT_TRUE(dispatched);
+    });
     QTimer::singleShot(ASYNC_TEST_TIMEOUT_MS, &completion, &QEventLoop::quit);
     QTimer closeAlert;
     QObject::connect(&closeAlert, &QTimer::timeout, [] {
@@ -309,6 +336,19 @@ TEST_F(MainWindowPyramidWaitTest, ResumesOnlyAfterRetiredPyramidDecodeIsFinished
     EXPECT_TRUE(responsive);
     EXPECT_TRUE(finished);
     EXPECT_FALSE(runner->isBusy());
+}
+
+TEST_F(MainWindowPyramidWaitTest, SavedResultLoadPreservesUnverifiedHistory)
+{
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    ASSERT_NE(runner, nullptr);
+
+    const QString knownReport = QStringLiteral(R"({"schemaVersion":1,"tiles":[]})");
+    EXPECT_EQ(restoreAndReadReport(window, *runner, knownReport, false), knownReport);
+
+    const QString futureReport = QStringLiteral(R"({"schemaVersion":999,"futureData":{}})");
+    EXPECT_EQ(restoreAndReadReport(window, *runner, futureReport, true), futureReport);
 }
 
 TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {

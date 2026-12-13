@@ -1,5 +1,6 @@
 // src/frontend/pipeline_worker.cpp
 #include "pipeline_worker.h"
+#include "assembly_report.h"
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
@@ -23,7 +24,6 @@
 #include <QRegularExpression>
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -32,7 +32,10 @@
 namespace {
 
     // Expression régulière pour décoder les messages backend : "Step X/Y OK", "Step X/Y failed" ou "Step X/Y warning".
-    const QRegularExpression STEP_PROGRESS_REGEX(QStringLiteral(R"(^Step\s+(\d+)/(\d+)\s+([A-Za-z]+)\b)"));
+    const QRegularExpression& stepProgressRegex() {
+        static const QRegularExpression expression(QStringLiteral(R"(^Step\s+(\d+)/(\d+)\s+([A-Za-z]+)\b)"));
+        return expression;
+    }
 
     // Largeur cible de la vignette d'aperçu pour préserver les performances de l'UI tout en offrant une grande netteté.
     constexpr int PREVIEW_TARGET_WIDTH = 1200;
@@ -44,7 +47,7 @@ namespace {
             return QStringLiteral("error");
         }
         // Priorité au statut explicite d'étape : un JSON de résultat réussi (ex. SIFT) peut contenir "failed".
-        const QRegularExpressionMatch stepMatch = STEP_PROGRESS_REGEX.match(message);
+        const QRegularExpressionMatch stepMatch = stepProgressRegex().match(message);
         if (stepMatch.hasMatch()) {
             const QString status = stepMatch.captured(3);
             if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
@@ -455,7 +458,7 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
 
     // Décode le format standard des messages backend : "Step X/Y OK" ou "Step X/Y failed"
     // La progression n'est pas temporisée : elle reflète l'achèvement effectif de chaque algorithme.
-    const QRegularExpressionMatch match = STEP_PROGRESS_REGEX.match(message);
+    const QRegularExpressionMatch match = stepProgressRegex().match(message);
     if (!match.hasMatch()) {
         return;
     }
@@ -542,7 +545,8 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
             return;
         }
 
-        const PipelineResults results = collectResults(preview.size());
+        PipelineResults results = collectResults(preview.size());
+        results.assemblyReportJson = collectAssemblyReport();
         if (cancelRequested.load()) {
             emit pipelineCancelled();
             return;
@@ -558,7 +562,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
                     QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
             }
         }
-        emit progressChanged(100);
+        emit progressChanged(COMPLETE_PERCENTAGE);
         emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
         emit pipelineFinished(true, QString(), preview);
@@ -788,4 +792,17 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));
     }
     return results;
+}
+
+QString PipelineWorkerClass::collectAssemblyReport()
+{
+    if (!pipeline) return {};
+    try {
+        return FrontendNs::captureAssemblyReport(*pipeline);
+    } catch (const std::exception& exception) {
+        emit logMessageReceived(
+            tr("Données du rapport d’assemblage indisponibles : %1")
+                .arg(QString::fromUtf8(exception.what())), QStringLiteral("warning"));
+        return {};
+    }
 }

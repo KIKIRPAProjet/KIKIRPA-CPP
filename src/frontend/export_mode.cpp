@@ -16,7 +16,9 @@
 //  gere l'export du projet et la creation du rapport
 // Code historique de la fenêtre d'export non encore découpé selon les seuils clang-tidy (CONVENTIONS.md §9).
 // NOLINTBEGIN
+#include "assembly_report.h"
 #include "mainwindow.h"
+#include "pipeline_runner.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "projectgrid.h"
@@ -51,6 +53,8 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScopeGuard>
+#include <QRect>
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
 
@@ -117,12 +121,19 @@ namespace {
         bool includePyramid = true;
     };
 
-    QString runExportJob(const ExportJob &job) {
+    struct ExportJobResult {
+        QString error;
+        StepsNs::JpegExportGeometry jpegGeometry;
+    };
+
+    ExportJobResult runExportJob(const ExportJob &job) {
+        ExportJobResult result;
         std::string error;
         bool exported = false;
         switch (job.formatIndex) {
             case JpegIndex:
-                exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error);
+                exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error,
+                    StepsNs::JPEG_BASELINE_MAXIMUM_SIDE, true, &result.jpegGeometry);
                 break;
             case Tiff8Index:
                 exported = StepsNs::exportTiffRegionToEightBitTiff(job.sourcePath, job.region, job.destinationPath, error);
@@ -142,8 +153,8 @@ namespace {
                     exported = false;
                 }
         }
-        if (exported) return QString();
-        return error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
+        if (!exported) result.error = error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
+        return result;
     }
 
 }
@@ -285,6 +296,12 @@ void MainWindow::showExportDialog()
             return;
         }
 
+        if (m_exportInProgress || (pipelineRunner->isRunning() && !pipelineRunner->isWaitingForPyramids())) {
+            QMessageBox::information(&dialog, tr("Export indisponible"),
+                tr("Attendez la fin du calcul ou de l’export en cours."));
+            return;
+        }
+
         QString destination = chosenPath;
         if (QFileInfo(destination).suffix().isEmpty()) {
             destination += extensionForIndex(formatIndex);
@@ -374,6 +391,9 @@ void MainWindow::showExportDialog()
         job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
         job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
         job.region = cropRegion;
+        const QString assemblyReportJson =
+            FrontendNs::matchAssemblyReport(m_assemblyReportJson, mosaicFilePath) == FrontendNs::AssemblyReportMatch::Match
+                ? m_assemblyReportJson : QString();
         if (isPhotoshopIndex(formatIndex)) {
             IONs::PhotoshopExportRequest &request = job.photoshop;
             request.sourceTiffPath = job.sourcePath;
@@ -429,18 +449,20 @@ void MainWindow::showExportDialog()
         // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée (pas de
         // second export lancé par un double clic) jusqu'à la fin.
         dialog.setEnabled(false);
-        QFutureWatcher<QString> watcher;
-        QEventLoop loop(&dialog);
-        // La boucle ne s'arrête qu'à la fin de l'export : si l'utilisateur ferme la fenêtre entre-temps, le résultat
-        // est quand même signalé, le dossier retenu et le rapport proposé.
-        connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
-        watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
-        loop.exec();
+        const ExportJobResult exportResult = [this, &job, &dialog]() {
+            setExportInProgress(true);
+            const auto releaseExport = qScopeGuard([this]() { setExportInProgress(false); });
+            QFutureWatcher<ExportJobResult> watcher;
+            QEventLoop loop(&dialog);
+            connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
+            watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
+            if (!watcher.isFinished()) loop.exec();
+            return watcher.result();
+        }();
         dialog.setEnabled(true);
-        const QString errorText = watcher.result();
-        if (!errorText.isEmpty()) {
+        if (!exportResult.error.isEmpty()) {
             QMessageBox::warning(&dialog, tr("Export impossible"),
-                tr("Impossible d'enregistrer l'image : %1").arg(errorText));
+                tr("Impossible d'enregistrer l'image : %1").arg(exportResult.error));
             return;
         }
 
@@ -456,16 +478,27 @@ void MainWindow::showExportDialog()
                 defaultPath, tr("Rapport HTML (*.html)"));
             if (!path.isEmpty()) {
                 QSaveFile file(path);
-                const QString html = QStringLiteral(
-                    "<!doctype html><meta charset=\"utf-8\"><title>Rapport KIK-IRPA</title>"
-                    "<h1>Rapport d'assemblage : %1</h1><p>Généré le %2.</p><p>Format demandé : %3</p>"
-                    "<p>Fichier image : %4</p><p>Tuiles référencées : %5</p><p>Les mesures présentées sont celles de la maquette.</p>")
-                    .arg(projectName.toHtmlEscaped(),
-                         QDateTime::currentDateTime().toString(Qt::ISODate).toHtmlEscaped(),
-                         format->currentText().toHtmlEscaped(),
-                         fileInfo.fileName().toHtmlEscaped())
-                    .arg(projectGrid ? projectGrid->state().tilePaths.size() : 0);
-                if (!file.open(QIODevice::WriteOnly) || file.write(html.toUtf8()) < 0 || !file.commit()) {
+                FrontendNs::AssemblyReportExport reportExport;
+                reportExport.projectName = projectName;
+                reportExport.imageFile = fileInfo.absoluteFilePath();
+                reportExport.format = format->currentText();
+                reportExport.crop = QRect(cropRegion.x, cropRegion.y, cropRegion.width, cropRegion.height);
+                if (!exportResult.jpegGeometry.writtenSize.empty()) {
+                    reportExport.writtenSize = QSize(exportResult.jpegGeometry.writtenSize.width,
+                                                      exportResult.jpegGeometry.writtenSize.height);
+                    reportExport.exportScale = exportResult.jpegGeometry.scale;
+                }
+                reportExport.tiffMetadata =
+                    FrontendNs::readReportTiffMetadata(fileInfo.absoluteFilePath());
+
+                const QString html = FrontendNs::buildAssemblyReportHtml(
+                    assemblyReportJson, reportExport);
+
+                const QByteArray reportBytes = html.toUtf8();
+
+                if (!file.open(QIODevice::WriteOnly) ||
+                    file.write(reportBytes) != reportBytes.size() ||
+                    !file.commit()) {
                     QMessageBox::warning(&dialog, tr("Export impossible"),
                         tr("Le rapport n'a pas pu être enregistré."));
                     return;

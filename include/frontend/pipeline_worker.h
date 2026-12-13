@@ -91,6 +91,8 @@ class PipelineWorkerClass : public QObject {
                                        const QSize& previewSize);
         std::size_t restoreResults();
         void publishRestoredResults();
+        // Capture les paramètres et transformations du calcul terminé.
+        QString collectAssemblyReport();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;

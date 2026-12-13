@@ -16,6 +16,7 @@
 
 // src/frontend/mainwindow.cpp
 #include "mainwindow.h"
+#include "assembly_report.h"
 
 #include "artworkcanvas.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -120,7 +121,9 @@ bool hasVisibleParameterTab(const QTabWidget *tabs)
 #ifdef Q_OS_WIN
 void applyWindowsDarkTitleBar(QWidget *widget)
 {
-    auto *hwnd = reinterpret_cast<HWND>(widget->winId()); // NOLINT(performance-no-int-to-ptr)
+    // Qt exposes WId as an integer on Windows; DWM requires the original HWND.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr) -- Required Qt/Win32 handle conversion.
+    auto* hwnd = reinterpret_cast<HWND>(widget->winId());
     if (!hwnd)
         return;
     constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
@@ -394,6 +397,19 @@ void MainWindow::setupProjectGridConnections()
             this, &MainWindow::handleGridValidation);
 }
 
+void MainWindow::tryStartDeferredRun()
+{
+    if (!m_exportInProgress && !projectGrid->isGeneratingPyramids())
+        pipelineRunner->startDeferredRun();
+}
+
+void MainWindow::setExportInProgress(bool inProgress)
+{
+    m_exportInProgress = inProgress;
+    if (!inProgress)
+        tryStartDeferredRun();
+}
+
 void MainWindow::setupPipelineConnections()
 {
     setupSavedResultsConnections();
@@ -410,14 +426,11 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
         pipelineResultsStale = false;
         updateActiveUndoStack();
-        if (projectGrid->isGeneratingPyramids())
+        if (projectGrid->isGeneratingPyramids() || m_exportInProgress)
             pipelineRunner->deferScheduledRun();
         projectGrid->cancelBackgroundPyramidGeneration();
     });
-    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
-        if (!projectGrid->isGeneratingPyramids())
-            pipelineRunner->startDeferredRun();
-    });
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &MainWindow::tryStartDeferredRun);
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
                 if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
@@ -438,6 +451,8 @@ void MainWindow::setupPipelineConnections()
     // Le worker ne démarre qu'après la fin des préparations de pyramides, même si la reprise saute l'import.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         mosaicFilePath.clear();
+        m_assemblyReportJson.clear();
+        markProjectModified();
         hasFinalMosaic = false;
         refreshResultNavigation();
         if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
@@ -563,6 +578,9 @@ void MainWindow::setupSavedResultsConnections()
         validResultStepCount = success ? restoredSteps : 0;
         const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
         hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        if (hasFinalMosaic && FrontendNs::matchAssemblyReport(m_assemblyReportJson, mosaicFilePath, load.scriptJson) ==
+                                  FrontendNs::AssemblyReportMatch::Mismatch)
+            m_assemblyReportJson.clear();
         if (success && load.resultsConfiguration.script.is_object()) {
             appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
             resultsNeedRecalculation =
@@ -1188,6 +1206,12 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
 {
     if (pipelineResultsStale)
         return;
+    // Les résultats intermédiaires ne contiennent pas de rapport.
+    // Seule la fin réussie du calcul fournit cet historique.
+    if (!results.assemblyReportJson.isEmpty()) {
+        m_assemblyReportJson = results.assemblyReportJson;
+        markProjectModified();
+    }
     int preservedPairIndex = 0;
     bool selectedPairPreserved = false;
     if (!m_pairs.isEmpty() && m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size() && !results.pairs.isEmpty()) {
@@ -1228,6 +1252,7 @@ void MainWindow::markPipelineResultsStale()
     pipelineRunner->invalidateImageLayers();
     workspaceUI->setImageLayers({}, {});
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     if (auto *top = workspaceUI->topToolbars())
         top->setExportVisible(false);
     if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -1294,6 +1319,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
@@ -1442,6 +1468,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     hasFinalMosaic = false;
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
@@ -1475,6 +1502,7 @@ void MainWindow::applyLoadedProject(const QString &path)
         // d'import (son empreinte en tient compte), et l'import refait du calcul affiche lui-même l'avancement.
         projectGrid->startBackgroundPyramidGeneration();
     }
+    m_assemblyReportJson = projectData.assemblyReportJson;
     projectPath = path;
     projectCreated = true;
     refreshProjectInfo();
@@ -1625,6 +1653,7 @@ void MainWindow::closeProject()
     pendingResumeScriptJson.clear();
     savedLoad = {};
     mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setMosaicPreview(QImage());
@@ -2042,7 +2071,7 @@ bool MainWindow::saveProjectToFile()
     }
     if (!ProjectSerializer::saveToFile(
             path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
-            backendScript, resultsConfiguration)) {
+            backendScript, resultsConfiguration, m_assemblyReportJson)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
@@ -2667,6 +2696,7 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.pairs = m_pairs;
     snapshot.currentPairIndex = m_currentPairIndex;
     snapshot.mosaicFilePath = mosaicFilePath;
+    snapshot.assemblyReportJson = m_assemblyReportJson;
     snapshot.pipelineResultsStale = pipelineResultsStale;
     snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
     snapshot.appliedManualCorrections = appliedManualCorrections;
@@ -2704,6 +2734,7 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     savedLoad.resume = false;
     continuingFromValidatedCheckpoint = false;
     mosaicFilePath = results.mosaicFilePath;
+    m_assemblyReportJson = results.assemblyReportJson;
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
