@@ -33,7 +33,7 @@ Qt 6 est utilisé uniquement dans la bibliothèque `kikirpa_frontend` (`cmake/fr
 
 - **`Qt6::Widgets`** : fournit tous les composants de l'interface (fenêtre principale, page d'accueil, grille de tuiles, onglets, boîtes de dialogue, canevas de prévisualisation).
 - **`Qt6::Gui` et plugin `qtimageformats`** : utilisés via `QImageReader` (avec `setAllocationLimit(0)` dans `src/main.cpp`) pour charger les miniatures, les images de référence et lire des fichiers TIFF côté interface.
-- **`Qt6::Concurrent` et `QThread`** : servent à ne pas bloquer l'interface pendant les opérations longues. Le pipeline tourne dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), tandis que les aperçus du canevas et les exports JPEG et TIFF 8 bits côté UI passent par `QtConcurrent::run` et `QFutureWatcher`.
+- **`Qt6::Concurrent` et `QThread`** : servent à ne pas bloquer l'interface pendant les opérations longues. Le pipeline tourne dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), tandis que les aperçus du canevas et tous les exports côté UI (TIFF, JPEG, PSD, PSB) passent par `QtConcurrent::run` et `QFutureWatcher`.
 
 Qt 6 permet de développer une application de bureau native en C++17 directement liée au backend, compatible Windows, Linux et macOS avec un seul code source et des outils intégrés pour le multithreading (`QThread`, signaux/slots, `QtConcurrent`).
 

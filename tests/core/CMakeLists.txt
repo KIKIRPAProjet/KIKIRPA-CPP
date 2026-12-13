@@ -28,6 +28,10 @@ add_executable(export_step_tests test_export_step.cpp)
 kikirpa_copy_onnxruntime_dlls(export_step_tests)
 target_link_libraries(export_step_tests PRIVATE kikirpa_backend GTest::gtest_main)
 
+add_executable(psd_writer_tests test_psd_writer.cpp)
+kikirpa_copy_onnxruntime_dlls(psd_writer_tests)
+target_link_libraries(psd_writer_tests PRIVATE kikirpa_backend GTest::gtest_main)
+
 include(GoogleTest)
 gtest_discover_tests(memory_scope_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 gtest_discover_tests(pipeline_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
@@ -37,6 +41,7 @@ gtest_discover_tests(pyramid_cache_tests PROPERTIES LABELS "unit" ENVIRONMENT "$
 gtest_discover_tests(tile_pixel_reader_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 gtest_discover_tests(tiled_tiff_writer_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 gtest_discover_tests(export_step_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+gtest_discover_tests(psd_writer_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
 add_executable(mosaic_corners_tests test_mosaic_corners.cpp)
 kikirpa_copy_onnxruntime_dlls(mosaic_corners_tests)
