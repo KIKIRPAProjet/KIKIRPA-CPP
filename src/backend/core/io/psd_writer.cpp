@@ -1,5 +1,8 @@
+// src/backend/core/io/psd_writer.cpp
 #include "core/io/psd_writer.h"
 
+#include "core/data/tile.h"
+#include "core/io/cached_tiff_reader.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
@@ -15,1004 +18,813 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <ios>
 #include <iosfwd>
 #include <limits>
 #include <map>
 #include <memory>
 #include <ostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
 
 namespace IONs {
-namespace FileSystemNs = std::filesystem;
 
-namespace {
-constexpr std::uint32_t MAXIMUM_PSD_DIMENSION = 30000;
-constexpr std::uint32_t MAXIMUM_PSB_DIMENSION = 300000;
-constexpr std::uint64_t MAXIMUM_PSD_FILE_SIZE = 0x7fffffffULL;
-constexpr std::size_t MAXIMUM_PSD_LAYER_COUNT = 32767;
-constexpr int ROWS_PER_READ = 16;
-constexpr std::uint32_t BITS_PER_BYTE = 8;
-constexpr std::uint32_t BYTES_PER_SAMPLE = 2;
-constexpr std::uint32_t RGB_CHANNEL_COUNT = 3;
-constexpr std::uint32_t PSD_CHANNEL_COUNT = 4;
-constexpr std::uint32_t PSD_CHANNEL_RECORD_BYTES = 18;
-constexpr std::uint32_t PSD_LAYER_EXTRA_HEADER_BYTES = 16;
-constexpr std::uint32_t PSD_DOCUMENT_HEADER_BYTES = 26;
-constexpr std::uint32_t PHOTOSHOP_SIGNATURE_BYTES = 8;
-constexpr std::uint32_t ICC_RESOURCE_HEADER_BYTES = 12;
-constexpr std::uint32_t UNICODE_LAYER_NAME_HEADER_BYTES = 12;
-constexpr std::uint32_t UNICODE_NAME_LENGTH_BYTES = 4;
-constexpr std::uint32_t RESOURCE_LENGTH_FIELD_BYTES = 4;
-constexpr std::uint32_t PSD_COLOR_MODE_BYTES = 4;
-constexpr std::uint32_t PSD_LAYER_COUNT_BYTES = 2;
-constexpr std::uint32_t PSD_GLOBAL_MASK_BYTES = 4;
-constexpr std::uint32_t PSD_CHANNEL_COMPRESSION_BYTES = 2;
-constexpr std::uint32_t PSD_SECTION_LENGTH_BYTES = 4;
-constexpr std::uint32_t PSB_SECTION_LENGTH_BYTES = 8;
-constexpr std::uint32_t PSD_CHANNEL_LENGTH_FIELD_BYTES = 2;
-constexpr std::uint32_t PSD_BITS_PER_CHANNEL = 16;
-constexpr std::uint32_t ICC_PROFILE_RESOURCE_ID = 0x040f;
-constexpr std::uint32_t RESOURCE_SIGNATURE_BYTES = 4;
-constexpr std::uint32_t MAXIMUM_PASCAL_NAME_BYTES = 255;
-constexpr std::uint32_t SAMPLE_MAXIMUM = 65535;
-constexpr std::uint32_t SAMPLE_MASK = 0xff;
-constexpr std::uint32_t UTF8_CONTINUATION_MASK = 0xc0;
-constexpr std::uint32_t UTF8_CONTINUATION_PREFIX = 0x80;
-constexpr std::uint32_t UTF8_TWO_BYTE_MASK = 0xe0;
-constexpr std::uint32_t UTF8_TWO_BYTE_PREFIX = 0xc0;
-constexpr std::uint32_t UTF8_TWO_BYTE_PAYLOAD_MASK = 0x1f;
-constexpr std::uint32_t UTF8_THREE_BYTE_MASK = 0xf0;
-constexpr std::uint32_t UTF8_THREE_BYTE_PREFIX = 0xe0;
-constexpr std::uint32_t UTF8_THREE_BYTE_PAYLOAD_MASK = 0x0f;
-constexpr std::uint32_t UTF8_FOUR_BYTE_MASK = 0xf8;
-constexpr std::uint32_t UTF8_FOUR_BYTE_PREFIX = 0xf0;
-constexpr std::uint32_t UTF8_FOUR_BYTE_PAYLOAD_MASK = 0x07;
-constexpr std::uint32_t UTF8_FOUR_BYTE_SHIFT = 6;
-constexpr std::uint32_t UTF8_CONTINUATION_PAYLOAD_MASK = 0x3f;
-constexpr std::uint32_t UTF16_SURROGATE_START = 0xd800;
-constexpr std::uint32_t UTF16_SURROGATE_END = 0xdfff;
-constexpr std::uint32_t UTF16_LOW_SURROGATE_START = 0xdc00;
-constexpr std::uint32_t UTF16_SURROGATE_OFFSET = 0x10000;
-constexpr std::uint32_t UTF16_SURROGATE_PAYLOAD_MASK = 0x3ff;
-constexpr std::uint32_t UTF16_HIGH_SURROGATE_SHIFT = 10;
-constexpr std::uint32_t UNICODE_MAXIMUM = 0x10ffff;
-constexpr std::uint32_t UNICODE_REPLACEMENT_CHARACTER = 0xfffd;
-constexpr int PIXEL_TYPE_16UC1 = CV_16UC1; // NOLINT(bugprone-signed-bitwise)
-constexpr int PIXEL_TYPE_8UC1 = CV_8UC1;   // NOLINT(bugprone-signed-bitwise)
-constexpr int PIXEL_TYPE_16UC3 = CV_16UC3; // NOLINT(bugprone-signed-bitwise)
-constexpr std::array<char, 4> PSD_SIGNATURE{'8', 'B', 'P', 'S'};
-constexpr std::array<char, 4> RESOURCE_SIGNATURE{'8', 'B', 'I', 'M'};
+    namespace {
 
-struct LayerBounds {
-  int left = std::numeric_limits<int>::max();
-  int top = std::numeric_limits<int>::max();
-  int right = 0;
-  int bottom = 0;
+        namespace fs = std::filesystem;
 
-  bool empty() const { return left == std::numeric_limits<int>::max(); }
-  std::uint64_t area() const {
-    return empty() ? 0
-                   : static_cast<std::uint64_t>(right - left) * (bottom - top);
-  }
-};
+        constexpr std::uint32_t MAXIMUM_PSD_DIMENSION = 30000;
+        constexpr std::uint32_t MAXIMUM_PSB_DIMENSION = 300000;
+        constexpr std::uint64_t MAXIMUM_PSD_FILE_SIZE = 0x7fffffffULL;
+        constexpr std::size_t MAXIMUM_LAYER_COUNT = 32767;
+        constexpr std::uint32_t BITS_PER_BYTE = 8;
+        constexpr std::uint32_t BYTES_PER_SAMPLE = 2;
+        constexpr int RGB_CHANNEL_COUNT = 3;
+        constexpr int LAYER_CHANNEL_COUNT = 4;   // R, G, B et transparence
+        constexpr std::uint16_t PHOTOSHOP_BITS_PER_CHANNEL = 16;
+        constexpr std::uint16_t RGB_COLOR_MODE = 3;
+        constexpr std::uint16_t PSD_VERSION = 1;
+        constexpr std::uint16_t PSB_VERSION = 2;
+        constexpr std::uint16_t RAW_COMPRESSION = 0;
+        constexpr std::uint16_t ICC_PROFILE_RESOURCE_ID = 0x040f;
+        constexpr std::uint16_t SAMPLE_MAXIMUM = 65535;
+        constexpr std::uint32_t BYTE_MASK = 0xff;
+        constexpr char OPAQUE = static_cast<char>(BYTE_MASK);
+        constexpr std::uint32_t ASCII_LIMIT = 0x80;
+        constexpr std::size_t MAXIMUM_PASCAL_NAME_BYTES = 255;
+        constexpr std::uint64_t PASCAL_NAME_ALIGNMENT = 4;
+        // Tailles des champs fixes, pour l'estimation de la taille du fichier avant de l'écrire.
+        constexpr std::uint64_t DOCUMENT_HEADER_BYTES = 26;
+        constexpr std::uint64_t COLOR_MODE_SECTION_BYTES = 4;
+        constexpr std::uint64_t RESOURCE_SECTION_LENGTH_BYTES = 4;
+        constexpr std::uint64_t ICC_RESOURCE_HEADER_BYTES = 12;
+        constexpr std::uint64_t PSD_LENGTH_BYTES = 4;
+        constexpr std::uint64_t PSB_LENGTH_BYTES = 8;
+        constexpr std::uint64_t LAYER_COUNT_BYTES = 2;
+        constexpr std::uint64_t LAYER_RECT_AND_CHANNEL_COUNT_BYTES = 18;
+        constexpr std::uint64_t CHANNEL_ID_BYTES = 2;
+        constexpr std::uint64_t BLEND_HEADER_BYTES = 16;   // signature, mode, opacité, drapeaux, longueur des extras
+        constexpr std::uint64_t MASK_AND_BLENDING_LENGTH_BYTES = 8;
+        constexpr std::uint64_t TAGGED_BLOCK_HEADER_BYTES = 12;   // "8BIM", clé, longueur
+        constexpr std::uint64_t UNICODE_LENGTH_BYTES = 4;
+        constexpr std::uint64_t GLOBAL_MASK_BYTES = 4;
+        constexpr std::uint64_t COMPRESSION_BYTES = 2;
+        constexpr std::array<char, 4> PHOTOSHOP_SIGNATURE{'8', 'B', 'P', 'S'};
+        constexpr std::array<char, 4> RESOURCE_SIGNATURE{'8', 'B', 'I', 'M'};
+        constexpr std::array<char, 8> NORMAL_BLEND{'8', 'B', 'I', 'M', 'n', 'o', 'r', 'm'};
+        constexpr std::array<char, 8> UNICODE_NAME_KEY{'8', 'B', 'I', 'M', 'l', 'u', 'n', 'i'};
+        constexpr std::array<std::int16_t, LAYER_CHANNEL_COUNT> LAYER_CHANNEL_IDS{0, 1, 2, -1};
+        // Lectures calées sur les blocs du TIFF : chaque bloc n'est lu qu'une fois par passe, et le cache n'a besoin
+        // de garder que le bloc en cours (deux pour la marge), quel que soit le nombre de blocs de la bande.
+        constexpr std::size_t READER_CACHE_BYTES =
+            2ULL * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE * RGB_CHANNEL_COUNT * BYTES_PER_SAMPLE;
+        constexpr int PIXEL_TYPE_16UC3 = CV_16UC3;   // NOLINT(bugprone-signed-bitwise)
+        constexpr int PIXEL_TYPE_16UC1 = CV_16UC1;   // NOLINT(bugprone-signed-bitwise)
+        constexpr int PIXEL_TYPE_8UC1 = CV_8UC1;     // NOLINT(bugprone-signed-bitwise)
 
-std::uint64_t checkedAdd(std::uint64_t first, std::uint64_t second) {
-  if (second > std::numeric_limits<std::uint64_t>::max() - first)
-    throw std::runtime_error(
-        "Photoshop document size overflows 64-bit lengths");
-  return first + second;
-}
+        // Décodage UTF-8 -> UTF-16 des noms de calques ; une séquence invalide devient U+FFFD.
+        constexpr std::uint32_t UTF8_CONTINUATION_MASK = 0xc0;
+        constexpr std::uint32_t UTF8_CONTINUATION_PREFIX = 0x80;
+        constexpr std::uint32_t UTF8_CONTINUATION_PAYLOAD_MASK = 0x3f;
+        constexpr std::uint32_t UTF8_CONTINUATION_SHIFT = 6;
+        constexpr std::uint32_t UTF8_TWO_BYTE_MASK = 0xe0;
+        constexpr std::uint32_t UTF8_TWO_BYTE_PREFIX = 0xc0;
+        constexpr std::uint32_t UTF8_TWO_BYTE_PAYLOAD_MASK = 0x1f;
+        constexpr std::uint32_t UTF8_THREE_BYTE_MASK = 0xf0;
+        constexpr std::uint32_t UTF8_THREE_BYTE_PREFIX = 0xe0;
+        constexpr std::uint32_t UTF8_THREE_BYTE_PAYLOAD_MASK = 0x0f;
+        constexpr std::uint32_t UTF8_FOUR_BYTE_MASK = 0xf8;
+        constexpr std::uint32_t UTF8_FOUR_BYTE_PREFIX = 0xf0;
+        constexpr std::uint32_t UTF8_FOUR_BYTE_PAYLOAD_MASK = 0x07;
+        constexpr std::uint32_t UTF16_SURROGATE_START = 0xd800;
+        constexpr std::uint32_t UTF16_SURROGATE_END = 0xdfff;
+        constexpr std::uint32_t UTF16_LOW_SURROGATE_START = 0xdc00;
+        constexpr std::uint32_t UTF16_SURROGATE_OFFSET = 0x10000;
+        constexpr std::uint32_t UTF16_SURROGATE_PAYLOAD_MASK = 0x3ff;
+        constexpr std::uint32_t UTF16_HIGH_SURROGATE_SHIFT = 10;
+        constexpr std::uint32_t UNICODE_MAXIMUM = 0x10ffff;
+        constexpr std::uint32_t UNICODE_REPLACEMENT_CHARACTER = 0xfffd;
 
-std::uint64_t checkedMultiply(std::uint64_t first, std::uint64_t second) {
-  if (first != 0 && second > std::numeric_limits<std::uint64_t>::max() / first)
-    throw std::runtime_error(
-        "Photoshop document size overflows 64-bit lengths");
-  return first * second;
-}
+        // Boîte englobante des pixels d'un calque, dans le repère de la région exportée ; vide tant qu'aucun pixel
+        // n'a été vu.
+        struct LayerBounds {
+            int left = std::numeric_limits<int>::max();
+            int top = std::numeric_limits<int>::max();
+            int right = 0;
+            int bottom = 0;
 
-void writeU16(std::ostream &output, std::uint16_t value) {
-  const std::uint32_t wideValue = value;
-  const std::array<char, 2> bytes{static_cast<char>(wideValue >> BITS_PER_BYTE),
-                                  static_cast<char>(wideValue & SAMPLE_MASK)};
-  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
+            bool empty() const { return left == std::numeric_limits<int>::max(); }
+            std::uint64_t area() const {
+                return empty() ? 0 : static_cast<std::uint64_t>(right - left) * static_cast<std::uint64_t>(bottom - top);
+            }
+        };
 
-void writeU32(std::ostream &output, std::uint32_t value) {
-  const std::array<char, 4> bytes{
-      static_cast<char>(value >> (3 * BITS_PER_BYTE)),
-      static_cast<char>((value >> (2 * BITS_PER_BYTE)) & SAMPLE_MASK),
-      static_cast<char>((value >> BITS_PER_BYTE) & SAMPLE_MASK),
-      static_cast<char>(value & SAMPLE_MASK)};
-  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
+        std::uint64_t checkedAdd(std::uint64_t first, std::uint64_t second) {
+            if (second > std::numeric_limits<std::uint64_t>::max() - first)
+                throw std::runtime_error("Photoshop document size overflows 64-bit lengths");
+            return first + second;
+        }
 
-void writeU64(std::ostream &output, std::uint64_t value) {
-  writeU32(output, static_cast<std::uint32_t>(value >> (4 * BITS_PER_BYTE)));
-  writeU32(output, static_cast<std::uint32_t>(value));
-}
+        std::uint64_t checkedMultiply(std::uint64_t first, std::uint64_t second) {
+            if (first != 0 && second > std::numeric_limits<std::uint64_t>::max() / first)
+                throw std::runtime_error("Photoshop document size overflows 64-bit lengths");
+            return first * second;
+        }
 
-struct Utf8CodePoint {
-  std::uint32_t value = UNICODE_REPLACEMENT_CHARACTER;
-  std::size_t byteCount = 1;
-};
+        // Le format Photoshop est big-endian.
+        void writeU16(std::ostream& output, std::uint16_t value) {
+            const std::uint32_t wide = value;
+            const std::array<char, 2> bytes{static_cast<char>(wide >> BITS_PER_BYTE), static_cast<char>(wide & BYTE_MASK)};
+            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
 
-std::size_t utf8CodePointByteCount(std::uint32_t first,
-                                   std::size_t remainingBytes) {
-  if ((first & UTF8_TWO_BYTE_MASK) == UTF8_TWO_BYTE_PREFIX &&
-      remainingBytes >= 2)
-    return 2;
-  if ((first & UTF8_THREE_BYTE_MASK) == UTF8_THREE_BYTE_PREFIX &&
-      remainingBytes >= 3)
-    return 3;
-  if ((first & UTF8_FOUR_BYTE_MASK) == UTF8_FOUR_BYTE_PREFIX &&
-      remainingBytes >= 4)
-    return 4;
-  return 0;
-}
+        void writeU32(std::ostream& output, std::uint32_t value) {
+            writeU16(output, static_cast<std::uint16_t>(value >> (2 * BITS_PER_BYTE)));
+            writeU16(output, static_cast<std::uint16_t>(value));
+        }
 
-std::uint32_t utf8PayloadMask(std::size_t byteCount) {
-  if (byteCount == 2)
-    return UTF8_TWO_BYTE_PAYLOAD_MASK;
-  if (byteCount == 3)
-    return UTF8_THREE_BYTE_PAYLOAD_MASK;
-  return UTF8_FOUR_BYTE_PAYLOAD_MASK;
-}
+        void writeU64(std::ostream& output, std::uint64_t value) {
+            writeU32(output, static_cast<std::uint32_t>(value >> (4 * BITS_PER_BYTE)));
+            writeU32(output, static_cast<std::uint32_t>(value));
+        }
 
-bool appendUtf8ContinuationBytes(Utf8CodePoint &decoded,
-                                 const std::string &value, std::size_t index) {
-  for (std::size_t offset = 1; offset < decoded.byteCount; ++offset) {
-    const auto next = static_cast<std::uint32_t>(
-        static_cast<std::uint8_t>(value[index + offset]));
-    if ((next & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION_PREFIX)
-      return false;
-    decoded.value = (decoded.value << UTF8_FOUR_BYTE_SHIFT) |
-                    (next & UTF8_CONTINUATION_PAYLOAD_MASK);
-  }
-  return true;
-}
+        // Longueur de section : 4 octets en PSD, 8 en PSB.
+        void writeLength(std::ostream& output, bool isLargeDocument, std::uint64_t length) {
+            if (isLargeDocument)
+                writeU64(output, length);
+            else
+                writeU32(output, static_cast<std::uint32_t>(length));
+        }
 
-Utf8CodePoint decodeUtf8CodePoint(const std::string &value, std::size_t index) {
-  const auto first =
-      static_cast<std::uint32_t>(static_cast<std::uint8_t>(value[index]));
-  if (first < UTF8_CONTINUATION_PREFIX)
-    return {first, 1};
-  Utf8CodePoint decoded;
-  decoded.byteCount = utf8CodePointByteCount(first, value.size() - index);
-  if (decoded.byteCount == 0)
-    return {UNICODE_REPLACEMENT_CHARACTER, 1};
-  decoded.value = first & utf8PayloadMask(decoded.byteCount);
-  if (!appendUtf8ContinuationBytes(decoded, value, index))
-    return {UNICODE_REPLACEMENT_CHARACTER, 1};
-  if (decoded.value > UNICODE_MAXIMUM ||
-      (decoded.value >= UTF16_SURROGATE_START &&
-       decoded.value <= UTF16_SURROGATE_END))
-    return {UNICODE_REPLACEMENT_CHARACTER, 1};
-  return decoded;
-}
+        void storeSample(std::vector<std::uint8_t>& rowBytes, int column,   // NOLINT(bugprone-easily-swappable-parameters)
+                         std::uint16_t sample) {
+            const auto offset = static_cast<std::size_t>(column) * BYTES_PER_SAMPLE;
+            rowBytes[offset] = static_cast<std::uint8_t>(sample >> BITS_PER_BYTE);
+            rowBytes[offset + 1] = static_cast<std::uint8_t>(sample & BYTE_MASK);
+        }
 
-void appendUtf16(std::vector<std::uint16_t> &output, std::uint32_t codePoint) {
-  if (codePoint <= std::numeric_limits<std::uint16_t>::max()) {
-    output.push_back(static_cast<std::uint16_t>(codePoint));
-    return;
-  }
-  codePoint -= UTF16_SURROGATE_OFFSET;
-  output.push_back(static_cast<std::uint16_t>(
-      UTF16_SURROGATE_START + (codePoint >> UTF16_HIGH_SURROGATE_SHIFT)));
-  output.push_back(static_cast<std::uint16_t>(
-      UTF16_LOW_SURROGATE_START + (codePoint & UTF16_SURROGATE_PAYLOAD_MASK)));
-}
+        struct Utf8CodePoint {
+            std::uint32_t value = UNICODE_REPLACEMENT_CHARACTER;
+            std::size_t byteCount = 1;
+        };
 
-std::vector<std::uint16_t> utf16(const std::string &value) {
-  std::vector<std::uint16_t> result;
-  for (std::size_t index = 0; index < value.size();) {
-    const Utf8CodePoint decoded = decodeUtf8CodePoint(value, index);
-    appendUtf16(result, decoded.value);
-    index += decoded.byteCount;
-  }
-  return result;
-}
+        std::size_t utf8SequenceLength(std::uint32_t first, std::size_t remainingBytes) {
+            if ((first & UTF8_TWO_BYTE_MASK) == UTF8_TWO_BYTE_PREFIX && remainingBytes >= 2) return 2;
+            if ((first & UTF8_THREE_BYTE_MASK) == UTF8_THREE_BYTE_PREFIX && remainingBytes >= 3) return 3;
+            if ((first & UTF8_FOUR_BYTE_MASK) == UTF8_FOUR_BYTE_PREFIX && remainingBytes >= 4) return 4;
+            return 0;
+        }
 
-std::string pascalFallback(const std::string &name) {
-  return name.substr(
-      0, std::min<std::size_t>(name.size(), MAXIMUM_PASCAL_NAME_BYTES));
-}
+        std::uint32_t utf8PayloadMask(std::size_t byteCount) {
+            if (byteCount == 2) return UTF8_TWO_BYTE_PAYLOAD_MASK;
+            if (byteCount == 3) return UTF8_THREE_BYTE_PAYLOAD_MASK;
+            return UTF8_FOUR_BYTE_PAYLOAD_MASK;
+        }
 
-std::uint64_t pascalNameBytes(const std::string &name) {
-  constexpr std::uint64_t PASCAL_LENGTH_BYTES = 1;
-  constexpr std::uint64_t NAME_ALIGNMENT_BYTES = 4;
-  const std::uint64_t unpadded =
-      PASCAL_LENGTH_BYTES + pascalFallback(name).size();
-  return (unpadded + NAME_ALIGNMENT_BYTES - 1) & ~(NAME_ALIGNMENT_BYTES - 1);
-}
+        bool appendContinuationBytes(Utf8CodePoint& decoded, const std::string& value, std::size_t index) {
+            for (std::size_t offset = 1; offset < decoded.byteCount; ++offset) {
+                const auto next = static_cast<std::uint32_t>(static_cast<std::uint8_t>(value[index + offset]));
+                if ((next & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION_PREFIX) return false;
+                decoded.value = (decoded.value << UTF8_CONTINUATION_SHIFT) | (next & UTF8_CONTINUATION_PAYLOAD_MASK);
+            }
+            return true;
+        }
 
-std::uint64_t extraDataBytes(const std::string &name) {
-  const std::uint64_t unicodeBytes =
-      UNICODE_NAME_LENGTH_BYTES +
-      checkedMultiply(utf16(name).size(), BYTES_PER_SAMPLE);
-  return checkedAdd(PHOTOSHOP_SIGNATURE_BYTES + pascalNameBytes(name),
-                    UNICODE_LAYER_NAME_HEADER_BYTES + unicodeBytes);
-}
+        Utf8CodePoint decodeUtf8(const std::string& value, std::size_t index) {
+            const auto first = static_cast<std::uint32_t>(static_cast<std::uint8_t>(value[index]));
+            if (first < ASCII_LIMIT) return {first, 1};
+            Utf8CodePoint decoded;
+            decoded.byteCount = utf8SequenceLength(first, value.size() - index);
+            if (decoded.byteCount == 0) return {UNICODE_REPLACEMENT_CHARACTER, 1};
+            decoded.value = first & utf8PayloadMask(decoded.byteCount);
+            const bool isSurrogate = decoded.value >= UTF16_SURROGATE_START && decoded.value <= UTF16_SURROGATE_END;
+            if (!appendContinuationBytes(decoded, value, index) || decoded.value > UNICODE_MAXIMUM || isSurrogate)
+                return {UNICODE_REPLACEMENT_CHARACTER, 1};
+            return decoded;
+        }
 
-void writeIccResource(std::ostream &output,
-                      const std::vector<std::uint8_t> &iccProfile) {
-  const std::uint32_t resourcePadding =
-      static_cast<std::uint32_t>(iccProfile.size() % 2);
-  if (!iccProfile.empty()) {
-    output.write(RESOURCE_SIGNATURE.data(),
-                 static_cast<std::streamsize>(RESOURCE_SIGNATURE.size()));
-    writeU16(output, static_cast<std::uint16_t>(ICC_PROFILE_RESOURCE_ID));
-    output.put('\0');
-    output.put('\0');
-    writeU32(output, static_cast<std::uint32_t>(iccProfile.size()));
-    output.write(reinterpret_cast<const char *>(iccProfile.data()),
-                 static_cast<std::streamsize>(iccProfile.size()));
-    if (resourcePadding != 0)
-      output.put('\0');
-  }
-}
+        void appendUtf16(std::vector<std::uint16_t>& output, std::uint32_t codePoint) {
+            if (codePoint <= std::numeric_limits<std::uint16_t>::max()) {
+                output.push_back(static_cast<std::uint16_t>(codePoint));
+                return;
+            }
+            codePoint -= UTF16_SURROGATE_OFFSET;
+            output.push_back(static_cast<std::uint16_t>(UTF16_SURROGATE_START + (codePoint >> UTF16_HIGH_SURROGATE_SHIFT)));
+            output.push_back(static_cast<std::uint16_t>(UTF16_LOW_SURROGATE_START + (codePoint & UTF16_SURROGATE_PAYLOAD_MASK)));
+        }
 
-void writeDocumentHeader(std::ostream &output, bool isLargeDocument,
-                         std::uint32_t width, std::uint32_t height) {
-  output.write(PSD_SIGNATURE.data(),
-               static_cast<std::streamsize>(PSD_SIGNATURE.size()));
-  writeU16(output, isLargeDocument ? 2 : 1);
-  const std::array<char, 6> reserved{};
-  output.write(reserved.data(), static_cast<std::streamsize>(reserved.size()));
-  writeU16(output, 3);
-  writeU32(output, height);
-  writeU32(output, width);
-  writeU16(output, static_cast<std::uint16_t>(PSD_BITS_PER_CHANNEL));
-  writeU16(output, static_cast<std::uint16_t>(RGB_CHANNEL_COUNT));
-  writeU32(output, 0);
-}
+        // Nom en UTF-16, terminé par un nul comme ceux qu'écrit Photoshop.
+        std::vector<std::uint16_t> utf16Name(const std::string& value) {
+            std::vector<std::uint16_t> result;
+            for (std::size_t index = 0; index < value.size();) {
+                const Utf8CodePoint decoded = decodeUtf8(value, index);
+                appendUtf16(result, decoded.value);
+                index += decoded.byteCount;
+            }
+            result.push_back(0);
+            return result;
+        }
 
-void writeImageResources(std::ostream &output,
-                         const std::vector<std::uint8_t> &iccProfile) {
-  const std::uint32_t resourcePadding =
-      static_cast<std::uint32_t>(iccProfile.size() % 2);
-  const std::uint32_t resourceSize =
-      iccProfile.empty()
-          ? 0
-          : static_cast<std::uint32_t>(ICC_RESOURCE_HEADER_BYTES +
-                                       iccProfile.size() + resourcePadding);
-  writeU32(output, resourceSize);
-  writeIccResource(output, iccProfile);
-}
+        // Nom Pascal lu par les logiciels qui ignorent le bloc `luni` : ASCII seulement (un caractère non ASCII
+        // devient « _ »), pour ne jamais couper une séquence UTF-8 ni l'afficher dans un autre encodage.
+        std::string pascalFallback(const std::string& name) {
+            std::string fallback;
+            for (std::size_t index = 0; index < name.size() && fallback.size() < MAXIMUM_PASCAL_NAME_BYTES;) {
+                const Utf8CodePoint decoded = decodeUtf8(name, index);
+                fallback.push_back(decoded.value < ASCII_LIMIT ? static_cast<char>(decoded.value) : '_');
+                index += decoded.byteCount;
+            }
+            return fallback;
+        }
 
-struct PhotoshopHeaderRequest {
-  bool isLargeDocument = false;
-  std::uint32_t width = 0;
-  std::uint32_t height = 0;
-  const std::vector<std::uint8_t> &iccProfile;
-};
+        // Longueur, nom, puis bourrage jusqu'à un multiple de 4 octets.
+        std::uint64_t pascalNameBytes(const std::string& name) {
+            const std::uint64_t unpadded = 1 + pascalFallback(name).size();
+            return (unpadded + PASCAL_NAME_ALIGNMENT - 1) & ~(PASCAL_NAME_ALIGNMENT - 1);
+        }
 
-void writePhotoshopHeader(std::ostream &output,
-                          const PhotoshopHeaderRequest &request) {
-  writeDocumentHeader(output, request.isLargeDocument, request.width,
-                      request.height);
-  writeImageResources(output, request.iccProfile);
-}
+        std::uint64_t unicodeNameBytes(const std::string& name) {
+            return UNICODE_LENGTH_BYTES + checkedMultiply(utf16Name(name).size(), BYTES_PER_SAMPLE);
+        }
 
-void writeUnicodeLayerName(std::ostream &output, const std::string &name) {
-  const std::vector<std::uint16_t> value = utf16(name);
-  output.write("8BIMluni", PHOTOSHOP_SIGNATURE_BYTES);
-  writeU32(output, static_cast<std::uint32_t>(UNICODE_NAME_LENGTH_BYTES +
-                                              value.size() * BYTES_PER_SAMPLE));
-  writeU32(output, static_cast<std::uint32_t>(value.size()));
-  for (const std::uint16_t character : value)
-    writeU16(output, character);
-}
+        // Données supplémentaires d'un calque : longueurs du masque et des plages de fusion, nom Pascal, bloc `luni`.
+        std::uint64_t extraDataBytes(const std::string& name) {
+            return checkedAdd(MASK_AND_BLENDING_LENGTH_BYTES + pascalNameBytes(name),
+                              TAGGED_BLOCK_HEADER_BYTES + unicodeNameBytes(name));
+        }
 
-void writeLayerChannelsRecord(std::ostream &output, bool isLargeDocument,
-                              const LayerBounds &bounds) {
-  writeU16(output, static_cast<std::uint16_t>(PSD_CHANNEL_COUNT));
-  const std::uint64_t channelBytes =
-      PSD_CHANNEL_COMPRESSION_BYTES + bounds.area() * BYTES_PER_SAMPLE;
-  for (const std::int16_t channelId :
-       std::array<std::int16_t, PSD_CHANNEL_COUNT>{0, 1, 2, -1}) {
-    writeU16(output, static_cast<std::uint16_t>(channelId));
-    if (isLargeDocument)
-      writeU64(output, channelBytes);
-    else
-      writeU32(output, static_cast<std::uint32_t>(channelBytes));
-  }
-}
+        void writeDocumentHeader(std::ostream& output, bool isLargeDocument, cv::Size size) {
+            output.write(PHOTOSHOP_SIGNATURE.data(), static_cast<std::streamsize>(PHOTOSHOP_SIGNATURE.size()));
+            writeU16(output, isLargeDocument ? PSB_VERSION : PSD_VERSION);
+            const std::array<char, 6> reserved{};
+            output.write(reserved.data(), static_cast<std::streamsize>(reserved.size()));
+            writeU16(output, static_cast<std::uint16_t>(RGB_CHANNEL_COUNT));
+            writeU32(output, static_cast<std::uint32_t>(size.height));
+            writeU32(output, static_cast<std::uint32_t>(size.width));
+            writeU16(output, PHOTOSHOP_BITS_PER_CHANNEL);
+            writeU16(output, RGB_COLOR_MODE);
+            writeU32(output, 0);   // pas de table de couleurs
+        }
 
-void writeLayerNameData(std::ostream &output, const std::string &name) {
-  output.write("8BIMnorm", PHOTOSHOP_SIGNATURE_BYTES);
-  output.put(static_cast<char>(SAMPLE_MAXIMUM));
-  output.put('\0'); // clipping
-  output.put('\0'); // flags
-  output.put('\0'); // filler
-  writeU32(output, static_cast<std::uint32_t>(extraDataBytes(name)));
-  writeU32(output, 0);
-  writeU32(output, 0);
+        std::uint64_t iccResourceBytes(std::size_t iccSize) {
+            return iccSize == 0 ? 0 : ICC_RESOURCE_HEADER_BYTES + iccSize + iccSize % 2;
+        }
 
-  const std::string fallback = pascalFallback(name);
-  const std::uint64_t paddedNameBytes = pascalNameBytes(name);
-  output.put(static_cast<char>(fallback.size()));
-  output.write(fallback.data(), static_cast<std::streamsize>(fallback.size()));
-  for (std::uint64_t padding = 1 + fallback.size(); padding < paddedNameBytes;
-       ++padding)
-    output.put('\0');
-  writeUnicodeLayerName(output, name);
-}
+        // Section des ressources : sa longueur (sans compter le champ lui-même), puis le profil ICC éventuel.
+        void writeImageResources(std::ostream& output, const std::vector<std::uint8_t>& iccProfile) {
+            writeU32(output, static_cast<std::uint32_t>(iccResourceBytes(iccProfile.size())));
+            if (iccProfile.empty()) return;
+            output.write(RESOURCE_SIGNATURE.data(), static_cast<std::streamsize>(RESOURCE_SIGNATURE.size()));
+            writeU16(output, ICC_PROFILE_RESOURCE_ID);
+            writeU16(output, 0);   // nom de ressource vide (chaîne Pascal paire)
+            writeU32(output, static_cast<std::uint32_t>(iccProfile.size()));
+            output.write(reinterpret_cast<const char*>(iccProfile.data()),   // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                         static_cast<std::streamsize>(iccProfile.size()));
+            if (iccProfile.size() % 2 != 0) output.put('\0');
+        }
 
-void writeLayerRecord(std::ostream &output, bool isLargeDocument,
-                      const LayerBounds &bounds, const std::string &name) {
-  writeU32(output, static_cast<std::uint32_t>(bounds.top));
-  writeU32(output, static_cast<std::uint32_t>(bounds.left));
-  writeU32(output, static_cast<std::uint32_t>(bounds.bottom));
-  writeU32(output, static_cast<std::uint32_t>(bounds.right));
-  writeLayerChannelsRecord(output, isLargeDocument, bounds);
-  writeLayerNameData(output, name);
-}
+        void writeUnicodeName(std::ostream& output, const std::string& name) {
+            const std::vector<std::uint16_t> value = utf16Name(name);
+            output.write(UNICODE_NAME_KEY.data(), static_cast<std::streamsize>(UNICODE_NAME_KEY.size()));
+            writeU32(output, static_cast<std::uint32_t>(unicodeNameBytes(name)));
+            writeU32(output, static_cast<std::uint32_t>(value.size()));
+            for (const std::uint16_t character : value) writeU16(output, character);
+        }
 
-bool readBand(PyramidalTiffReaderClass &reader, const cv::Rect &rectangle,
-              cv::Mat &pixels, std::string &errorMessage) {
-  return reader.readRegion(0, rectangle, pixels, errorMessage);
-}
+        void writeLayerChannelRecords(std::ostream& output, bool isLargeDocument, const LayerBounds& bounds) {
+            writeU16(output, static_cast<std::uint16_t>(LAYER_CHANNEL_COUNT));
+            const std::uint64_t channelBytes = COMPRESSION_BYTES + bounds.area() * BYTES_PER_SAMPLE;
+            for (const std::int16_t channelId : LAYER_CHANNEL_IDS) {
+                writeU16(output, static_cast<std::uint16_t>(channelId));
+                writeLength(output, isLargeDocument, channelBytes);
+            }
+        }
 
-bool validateBandType(const cv::Mat &pixels, int expectedType,
-                      std::string &errorMessage) {
-  if (pixels.type() == expectedType)
-    return true;
-  errorMessage =
-      "Photoshop layer export received a TIFF with an unexpected pixel type";
-  return false;
-}
+        void writeLayerNameData(std::ostream& output, const std::string& name) {
+            output.write(NORMAL_BLEND.data(), static_cast<std::streamsize>(NORMAL_BLEND.size()));
+            const std::array<char, 4> opacityAndFlags{OPAQUE, '\0', '\0', '\0'};   // opacité, détourage, drapeaux, remplissage
+            output.write(opacityAndFlags.data(), static_cast<std::streamsize>(opacityAndFlags.size()));
+            writeU32(output, static_cast<std::uint32_t>(extraDataBytes(name)));
+            writeU32(output, 0);   // pas de masque de calque
+            writeU32(output, 0);   // pas de plages de fusion
+            const std::string fallback = pascalFallback(name);
+            output.put(static_cast<char>(fallback.size()));
+            output.write(fallback.data(), static_cast<std::streamsize>(fallback.size()));
+            for (std::uint64_t written = 1 + fallback.size(); written < pascalNameBytes(name); ++written) output.put('\0');
+            writeUnicodeName(output, name);
+        }
 
-struct LayerChannelContext {
-  std::ostream &output;
-  PyramidalTiffReaderClass &imageReader;
-  PyramidalTiffReaderClass &provenanceReader;
-  PyramidalTiffReaderClass &maskReader;
-  std::string &errorMessage;
-};
+        void writeLayerRecord(std::ostream& output, bool isLargeDocument, const LayerBounds& bounds,
+                              const std::string& name) {
+            writeU32(output, static_cast<std::uint32_t>(bounds.top));
+            writeU32(output, static_cast<std::uint32_t>(bounds.left));
+            writeU32(output, static_cast<std::uint32_t>(bounds.bottom));
+            writeU32(output, static_cast<std::uint32_t>(bounds.right));
+            writeLayerChannelRecords(output, isLargeDocument, bounds);
+            writeLayerNameData(output, name);
+        }
 
-struct LayerChannelRequest {
-  cv::Rect sourceRegion;
-  LayerBounds bounds;
-  int tileId = 0;
-  int channel = 0;
-};
+        // Bande de `area` qui commence à la ligne `y` (repère de la source) et s'arrête au bord du bloc TIFF suivant :
+        // chaque bloc est ainsi décodé une seule fois par passe sur la zone.
+        cv::Rect bandAt(const cv::Rect& area, int y) {
+            const int blockEnd = (y / DataNs::BLOCK_SIZE + 1) * DataNs::BLOCK_SIZE;
+            return {area.x, y, area.width, std::min(area.br().y, blockEnd) - y};
+        }
 
-struct LayerRowPixels {
-  cv::Mat provenance;
-  cv::Mat mask;
-  cv::Mat image;
-};
+        // Les trois TIFF de la mosaïque, chacun ouvert une fois pour toute l'écriture.
+        struct SourceReaders {
+            std::unique_ptr<CachedTiffReaderClass> image;
+            std::unique_ptr<CachedTiffReaderClass> provenance;
+            std::unique_ptr<CachedTiffReaderClass> mask;
+        };
 
-bool readLayerRowPixels(const LayerChannelContext &context,
-                        const LayerChannelRequest &request,
-                        const cv::Rect &rectangle, LayerRowPixels &pixels) {
-  if (!readBand(context.provenanceReader, rectangle, pixels.provenance,
-                context.errorMessage) ||
-      !validateBandType(pixels.provenance, PIXEL_TYPE_16UC1,
-                        context.errorMessage) ||
-      !readBand(context.maskReader, rectangle, pixels.mask,
-                context.errorMessage) ||
-      !validateBandType(pixels.mask, PIXEL_TYPE_8UC1, context.errorMessage))
-    return false;
-  if (request.channel >= static_cast<int>(RGB_CHANNEL_COUNT))
-    return true;
-  return readBand(context.imageReader, rectangle, pixels.image,
-                  context.errorMessage) &&
-         validateBandType(pixels.image, PIXEL_TYPE_16UC3, context.errorMessage);
-}
+        bool openReader(const fs::path& path, int expectedType, std::unique_ptr<CachedTiffReaderClass>& reader,
+                        std::string& errorMessage) {
+            reader = std::make_unique<CachedTiffReaderClass>(path, READER_CACHE_BYTES);
+            if (!reader->open(errorMessage)) return false;
+            reader->reserveForRows(DataNs::BLOCK_SIZE);
+            if (reader->getType() == expectedType) return true;
+            errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(path);
+            return false;
+        }
 
-std::uint16_t layerSample(int channel, bool assigned,
-                          const std::uint16_t *samples, int column) {
-  if (!assigned)
-    return 0;
-  if (channel == static_cast<int>(RGB_CHANNEL_COUNT))
-    return static_cast<std::uint16_t>(SAMPLE_MAXIMUM);
-  return samples[column * RGB_CHANNEL_COUNT + channel];
-}
+        std::uint64_t decodeCount(const std::unique_ptr<CachedTiffReaderClass>& reader) {
+            if (!reader) return 0;
+            const TiffReadStatistics& statistics = reader->getStatistics();
+            return statistics.tileDecodeCount + statistics.stripDecodeCount;
+        }
 
-bool writeLayerRow(const LayerChannelContext &context,
-                   const LayerChannelRequest &request,
-                   const cv::Rect &rectangle, int row) {
-  LayerRowPixels pixels;
-  if (!readLayerRowPixels(context, request, rectangle, pixels))
-    return false;
-  const auto *ids = pixels.provenance.ptr<std::uint16_t>(row);
-  const auto *valid = pixels.mask.ptr<std::uint8_t>(row);
-  const auto *samples = request.channel < static_cast<int>(RGB_CHANNEL_COUNT)
-                            ? pixels.image.ptr<std::uint16_t>(row)
-                            : nullptr;
-  std::vector<std::uint8_t> rowBytes(static_cast<std::size_t>(rectangle.width) *
-                                     BYTES_PER_SAMPLE);
-  for (int column = 0; column < rectangle.width; ++column) {
-    const bool assigned = valid[column] != 0 && ids[column] == request.tileId;
-    const std::uint16_t sample =
-        layerSample(request.channel, assigned, samples, column);
-    rowBytes[static_cast<std::size_t>(column) * BYTES_PER_SAMPLE] =
-        static_cast<std::uint8_t>(sample >> BITS_PER_BYTE);
-    rowBytes[static_cast<std::size_t>(column) * BYTES_PER_SAMPLE + 1] =
-        static_cast<std::uint8_t>(sample & SAMPLE_MASK);
-  }
-  context.output.write(reinterpret_cast<const char *>(rowBytes.data()),
-                       static_cast<std::streamsize>(rowBytes.size()));
-  if (context.output)
-    return true;
-  context.errorMessage = "cannot write Photoshop layer data";
-  return false;
-}
+        // ---- Calques : première passe, boîtes englobantes ----
 
-struct RgbRowRequest {
-  int width = 0;
-  int channel = 0;
-};
+        struct LayerData {
+            std::map<int, std::size_t> layerIndexById;
+            std::vector<PhotoshopLayer> activeLayers;
+            std::vector<LayerBounds> activeBounds;
+        };
 
-void writeLayerChannel(const LayerChannelContext &context,
-                       const LayerChannelRequest &request) {
-  writeU16(context.output, 0);
-  for (int rowOffset = 0;
-       rowOffset < request.bounds.bottom - request.bounds.top;
-       rowOffset += ROWS_PER_READ) {
-    const int rowCount = std::min(
-        ROWS_PER_READ, request.bounds.bottom - request.bounds.top - rowOffset);
-    const cv::Rect rectangle(
-        request.sourceRegion.x + request.bounds.left,
-        request.sourceRegion.y + request.bounds.top + rowOffset,
-        request.bounds.right - request.bounds.left, rowCount);
-    for (int row = 0; row < rowCount; ++row) {
-      if (!writeLayerRow(context, request, rectangle, row))
-        return;
+        struct LayerScan {
+            const PhotoshopExportRequest& request;
+            SourceReaders& readers;
+            LayerData& layerData;
+            std::string& errorMessage;
+        };
+
+        bool openLayerMaps(const LayerScan& scan) {
+            if (!openReader(scan.request.provenanceTiffPath, PIXEL_TYPE_16UC1, scan.readers.provenance,
+                            scan.errorMessage) ||
+                !openReader(scan.request.maskTiffPath, PIXEL_TYPE_8UC1, scan.readers.mask, scan.errorMessage))
+                return false;
+            const cv::Size imageSize = scan.readers.image->getSize();
+            if (scan.readers.provenance->getSize() == imageSize && scan.readers.mask->getSize() == imageSize) return true;
+            scan.errorMessage = "Photoshop provenance and mask dimensions must match the source TIFF";
+            return false;
+        }
+
+        bool indexLayers(const LayerScan& scan) {
+            for (std::size_t index = 0; index < scan.request.layers.size(); ++index) {
+                const int tileId = scan.request.layers[index].tileId;
+                if (tileId < 0 || tileId > SAMPLE_MAXIMUM || !scan.layerData.layerIndexById.emplace(tileId, index).second) {
+                    scan.errorMessage = "Photoshop layers must have unique tile IDs in the 16-bit range";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void extendBounds(LayerBounds& bounds, int column, int row) {
+            bounds.left = std::min(bounds.left, column);
+            bounds.top = std::min(bounds.top, row);
+            bounds.right = std::max(bounds.right, column + 1);
+            bounds.bottom = std::max(bounds.bottom, row + 1);
+        }
+
+        // Une bande de provenance et de masque ; `regionRow` est la ligne de sa première rangée dans le repère de la
+        // région exportée.
+        struct ScanBand {
+            cv::Mat provenance;
+            cv::Mat mask;
+            int regionRow = 0;
+        };
+
+        bool scanRow(const LayerScan& scan, const ScanBand& band, int row, std::vector<LayerBounds>& bounds) {
+            const auto* ids = band.provenance.ptr<std::uint16_t>(row);
+            const auto* valid = band.mask.ptr<std::uint8_t>(row);
+            for (int column = 0; column < band.provenance.cols; ++column) {
+                if (valid[column] == 0) continue;
+                const auto found = scan.layerData.layerIndexById.find(ids[column]);
+                if (found == scan.layerData.layerIndexById.end()) {
+                    scan.errorMessage = "Photoshop provenance references unknown tile ID " + std::to_string(ids[column]);
+                    return false;
+                }
+                extendBounds(bounds[found->second], column, band.regionRow + row);
+            }
+            return true;
+        }
+
+        bool scanLayerBounds(const LayerScan& scan, std::vector<LayerBounds>& bounds) {
+            const cv::Rect& region = scan.request.region;
+            ScanBand band;
+            for (int y = region.y; y < region.br().y;) {
+                const cv::Rect rectangle = bandAt(region, y);
+                band.regionRow = y - region.y;
+                if (!scan.readers.provenance->readRegion(rectangle, band.provenance, scan.errorMessage) ||
+                    !scan.readers.mask->readRegion(rectangle, band.mask, scan.errorMessage))
+                    return false;
+                for (int row = 0; row < rectangle.height; ++row)
+                    if (!scanRow(scan, band, row, bounds)) return false;
+                y += rectangle.height;
+            }
+            return true;
+        }
+
+        bool prepareLayers(const LayerScan& scan) {
+            if (!openLayerMaps(scan) || !indexLayers(scan)) return false;
+            std::vector<LayerBounds> bounds(scan.request.layers.size());
+            if (!scanLayerBounds(scan, bounds)) return false;
+            // Une tuile sans aucun pixel retenu dans la région ne donne pas de calque.
+            for (std::size_t index = 0; index < scan.request.layers.size(); ++index) {
+                if (bounds[index].empty()) continue;
+                scan.layerData.activeLayers.push_back(scan.request.layers[index]);
+                scan.layerData.activeBounds.push_back(bounds[index]);
+            }
+            return true;
+        }
+
+        // ---- Taille du document, contrôlée avant d'écrire ----
+
+        struct DocumentSizeRequest {
+            const PhotoshopExportRequest& request;
+            const LayerData& layerData;
+            std::size_t iccSize = 0;
+        };
+
+        std::uint64_t compositeBytes(const cv::Rect& region) {
+            const std::uint64_t pixelCount = checkedMultiply(static_cast<std::uint64_t>(region.width),
+                                                             static_cast<std::uint64_t>(region.height));
+            return checkedAdd(COMPRESSION_BYTES, checkedMultiply(pixelCount, std::uint64_t{RGB_CHANNEL_COUNT} * BYTES_PER_SAMPLE));
+        }
+
+        std::uint64_t layerBytes(const PhotoshopLayer& layer, const LayerBounds& bounds, std::uint64_t lengthBytes) {
+            const std::uint64_t channelBytes = checkedAdd(COMPRESSION_BYTES, checkedMultiply(bounds.area(), BYTES_PER_SAMPLE));
+            const std::uint64_t recordBytes = LAYER_RECT_AND_CHANNEL_COUNT_BYTES +
+                                              LAYER_CHANNEL_COUNT * (CHANNEL_ID_BYTES + lengthBytes) + BLEND_HEADER_BYTES;
+            return checkedAdd(checkedAdd(recordBytes, extraDataBytes(layer.name)),
+                              checkedMultiply(LAYER_CHANNEL_COUNT, channelBytes));
+        }
+
+        // Contenu de la section « calques et masques », sans son propre champ de longueur.
+        std::uint64_t layerSectionBytes(const DocumentSizeRequest& size, std::uint64_t lengthBytes) {
+            if (!size.request.splitLayers) return 0;
+            std::uint64_t infoBytes = LAYER_COUNT_BYTES;
+            for (std::size_t index = 0; index < size.layerData.activeLayers.size(); ++index)
+                infoBytes = checkedAdd(infoBytes, layerBytes(size.layerData.activeLayers[index],
+                                                             size.layerData.activeBounds[index], lengthBytes));
+            const std::uint64_t sectionBytes = checkedAdd(checkedAdd(lengthBytes, infoBytes), GLOBAL_MASK_BYTES);
+            if (!size.request.isLargeDocument && sectionBytes > std::numeric_limits<std::uint32_t>::max())
+                throw std::runtime_error("Photoshop layer section exceeds the PSD length limit");
+            return sectionBytes;
+        }
+
+        std::uint64_t documentSize(const DocumentSizeRequest& size) {
+            const std::uint64_t lengthBytes = size.request.isLargeDocument ? PSB_LENGTH_BYTES : PSD_LENGTH_BYTES;
+            const std::uint64_t headerBytes = DOCUMENT_HEADER_BYTES + COLOR_MODE_SECTION_BYTES +
+                                              RESOURCE_SECTION_LENGTH_BYTES + iccResourceBytes(size.iccSize);
+            const std::uint64_t layerSection = checkedAdd(lengthBytes, layerSectionBytes(size, lengthBytes));
+            return checkedAdd(checkedAdd(headerBytes, layerSection), compositeBytes(size.request.region));
+        }
+
+        constexpr double BYTES_PER_GIBIBYTE = 1024.0 * 1024.0 * 1024.0;
+        constexpr int GIBIBYTE_DECIMALS = 2;
+
+        std::string gibibytes(std::uint64_t bytes) {
+            std::ostringstream text;
+            text << std::fixed << std::setprecision(GIBIBYTE_DECIMALS) << static_cast<double>(bytes) / BYTES_PER_GIBIBYTE
+                 << " GiB";
+            return text.str();
+        }
+
+        // Un PSB uncompressé peut faire des dizaines de Gio : on vérifie la place avant d'écrire plutôt que de remplir
+        // le volume et d'échouer à la fin. Une taille de volume illisible ne bloque pas l'export.
+        bool checkFreeSpace(const fs::path& destinationPath, std::uint64_t expectedSize, std::string& errorMessage) {
+            std::error_code errorCode;
+            const fs::path directory = destinationPath.has_parent_path() ? destinationPath.parent_path() : fs::path(".");
+            const fs::space_info space = fs::space(directory, errorCode);
+            if (errorCode || space.available >= expectedSize) return true;
+            errorMessage = "not enough free disk space for the Photoshop document: " + gibibytes(expectedSize) +
+                           " needed, " + gibibytes(space.available) + " available";
+            return false;
+        }
+
+        bool validateExpectedSize(const DocumentSizeRequest& size, std::string& errorMessage) {
+            if (size.iccSize > std::numeric_limits<std::uint32_t>::max() - ICC_RESOURCE_HEADER_BYTES - 1) {
+                errorMessage = "ICC profile is too large to store in a Photoshop document";
+                return false;
+            }
+            const std::uint64_t expectedSize = documentSize(size);
+            if (!size.request.isLargeDocument && expectedSize > MAXIMUM_PSD_FILE_SIZE) {
+                errorMessage = "PSD file would exceed the 2 GiB format limit; export as PSB instead";
+                return false;
+            }
+            if (expectedSize > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+                errorMessage = "Photoshop file exceeds the supported size";
+                return false;
+            }
+            return checkFreeSpace(size.request.destinationPath, expectedSize, errorMessage);
+        }
+
+        // ---- Écriture des pixels ----
+
+        struct PixelWriter {
+            std::ostream& output;
+            SourceReaders& readers;
+            std::string& errorMessage;
+        };
+
+        bool writeRow(const PixelWriter& writer, const std::vector<std::uint8_t>& rowBytes) {
+            writer.output.write(reinterpret_cast<const char*>(rowBytes.data()),   // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+                                static_cast<std::streamsize>(rowBytes.size()));
+            if (writer.output) return true;
+            writer.errorMessage = "cannot write Photoshop image data";
+            return false;
+        }
+
+        struct LayerChannel {
+            int tileId = 0;
+            int channel = 0;   // 0 à 2 : R, G, B ; 3 : transparence
+        };
+
+        struct LayerPixels {
+            cv::Mat provenance;
+            cv::Mat mask;
+            cv::Mat image;
+        };
+
+        std::uint16_t layerSample(const LayerChannel& channel, bool assigned, const std::uint16_t* samples, int column) {
+            if (!assigned) return 0;
+            if (channel.channel == RGB_CHANNEL_COUNT) return SAMPLE_MAXIMUM;
+            return samples[column * RGB_CHANNEL_COUNT + channel.channel];   // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        }
+
+        void encodeLayerRow(const LayerPixels& pixels, int row, const LayerChannel& channel,
+                            std::vector<std::uint8_t>& rowBytes) {
+            const auto* ids = pixels.provenance.ptr<std::uint16_t>(row);
+            const auto* valid = pixels.mask.ptr<std::uint8_t>(row);
+            const auto* samples = channel.channel < RGB_CHANNEL_COUNT ? pixels.image.ptr<std::uint16_t>(row) : nullptr;
+            for (int column = 0; column < pixels.provenance.cols; ++column) {
+                const bool assigned = valid[column] != 0 && ids[column] == channel.tileId;
+                storeSample(rowBytes, column, layerSample(channel, assigned, samples, column));
+            }
+        }
+
+        // Une bande lue une seule fois (provenance, masque et, pour R/G/B, image), puis écrite ligne par ligne.
+        bool writeLayerBand(const PixelWriter& writer, const cv::Rect& band, const LayerChannel& channel) {
+            LayerPixels pixels;
+            if (!writer.readers.provenance->readRegion(band, pixels.provenance, writer.errorMessage) ||
+                !writer.readers.mask->readRegion(band, pixels.mask, writer.errorMessage) ||
+                (channel.channel < RGB_CHANNEL_COUNT &&
+                 !writer.readers.image->readRegion(band, pixels.image, writer.errorMessage)))
+                return false;
+            std::vector<std::uint8_t> rowBytes(static_cast<std::size_t>(band.width) * BYTES_PER_SAMPLE);
+            for (int row = 0; row < band.height; ++row) {
+                encodeLayerRow(pixels, row, channel, rowBytes);
+                if (!writeRow(writer, rowBytes)) return false;
+            }
+            return true;
+        }
+
+        // `area` : boîte englobante du calque dans le repère de la source.
+        bool writeLayerChannel(const PixelWriter& writer, const cv::Rect& area, const LayerChannel& channel) {
+            writeU16(writer.output, RAW_COMPRESSION);
+            for (int y = area.y; y < area.br().y;) {
+                const cv::Rect band = bandAt(area, y);
+                if (!writeLayerBand(writer, band, channel)) return false;
+                y += band.height;
+            }
+            return true;
+        }
+
+        bool writeLayerPixels(const PixelWriter& writer, const PhotoshopExportRequest& request,
+                              const LayerData& layerData) {
+            for (std::size_t index = 0; index < layerData.activeLayers.size(); ++index) {
+                const LayerBounds& bounds = layerData.activeBounds[index];
+                const cv::Rect area(request.region.x + bounds.left, request.region.y + bounds.top,
+                                    bounds.right - bounds.left, bounds.bottom - bounds.top);
+                for (int channel = 0; channel < LAYER_CHANNEL_COUNT; ++channel)
+                    if (!writeLayerChannel(writer, area, {layerData.activeLayers[index].tileId, channel})) return false;
+            }
+            return true;
+        }
+
+        void encodeCompositeRow(const cv::Mat& pixels, int row,   // NOLINT(bugprone-easily-swappable-parameters)
+                                int channel, std::vector<std::uint8_t>& rowBytes) {
+            const auto* samples = pixels.ptr<std::uint16_t>(row);
+            for (int column = 0; column < pixels.cols; ++column)
+                storeSample(rowBytes, column, samples[column * RGB_CHANNEL_COUNT + channel]);   // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        }
+
+        bool writeCompositeChannel(const PixelWriter& writer, const cv::Rect& region, int channel) {
+            std::vector<std::uint8_t> rowBytes(static_cast<std::size_t>(region.width) * BYTES_PER_SAMPLE);
+            cv::Mat pixels;
+            for (int y = region.y; y < region.br().y;) {
+                const cv::Rect band = bandAt(region, y);
+                if (!writer.readers.image->readRegion(band, pixels, writer.errorMessage)) return false;
+                for (int row = 0; row < band.height; ++row) {
+                    encodeCompositeRow(pixels, row, channel, rowBytes);
+                    if (!writeRow(writer, rowBytes)) return false;
+                }
+                y += band.height;
+            }
+            return true;
+        }
+
+        // Image fusionnée, plan par plan (R, puis G, puis B), comme le veut le format.
+        bool writeComposite(const PixelWriter& writer, const cv::Rect& region) {
+            writeU16(writer.output, RAW_COMPRESSION);
+            for (int channel = 0; channel < RGB_CHANNEL_COUNT; ++channel)
+                if (!writeCompositeChannel(writer, region, channel)) return false;
+            return true;
+        }
+
+        // ---- Assemblage du document ----
+
+        struct DocumentContext {
+            const PhotoshopExportRequest& request;
+            SourceReaders& readers;
+            const LayerData& layerData;
+            const std::vector<std::uint8_t>& iccProfile;
+        };
+
+        bool writeLayerRecords(std::ostream& output, const DocumentContext& document) {
+            writeU16(output, static_cast<std::uint16_t>(document.layerData.activeLayers.size()));
+            for (std::size_t index = 0; index < document.layerData.activeLayers.size(); ++index)
+                writeLayerRecord(output, document.request.isLargeDocument, document.layerData.activeBounds[index],
+                                 document.layerData.activeLayers[index].name);
+            return static_cast<bool>(output);
+        }
+
+        // Les longueurs de section ne sont connues qu'après coup : elles sont réservées, puis réécrites à leur place.
+        bool patchLength(std::ostream& output, std::streampos position, bool isLargeDocument, std::uint64_t length) {
+            const std::streampos end = output.tellp();
+            output.seekp(position);
+            writeLength(output, isLargeDocument, length);
+            output.seekp(end);
+            return static_cast<bool>(output);
+        }
+
+        bool writeLayerSection(std::ostream& output, const DocumentContext& document, std::string& errorMessage) {
+            const bool isLarge = document.request.isLargeDocument;
+            const std::streampos sectionLength = output.tellp();
+            writeLength(output, isLarge, 0);
+            const std::streampos infoLength = output.tellp();
+            writeLength(output, isLarge, 0);
+            const std::streampos infoStart = output.tellp();
+            const PixelWriter writer{output, document.readers, errorMessage};
+            if (!writeLayerRecords(output, document) || !writeLayerPixels(writer, document.request, document.layerData))
+                return false;
+            const auto infoBytes = static_cast<std::uint64_t>(output.tellp() - infoStart);
+            writeU32(output, 0);   // pas de masque global
+            const auto sectionBytes = static_cast<std::uint64_t>(output.tellp() - infoLength);
+            if (patchLength(output, infoLength, isLarge, infoBytes) && patchLength(output, sectionLength, isLarge, sectionBytes))
+                return true;
+            errorMessage = "cannot finish writing the Photoshop layer section";
+            return false;
+        }
+
+        bool writeDocumentBody(std::ostream& output, const DocumentContext& document, std::string& errorMessage) {
+            writeDocumentHeader(output, document.request.isLargeDocument, document.request.region.size());
+            writeImageResources(output, document.iccProfile);
+            if (document.request.splitLayers) {
+                if (!writeLayerSection(output, document, errorMessage)) return false;
+            } else {
+                writeLength(output, document.request.isLargeDocument, 0);   // pas de calque
+            }
+            return writeComposite({output, document.readers, errorMessage}, document.request.region);
+        }
+
+        bool writeDocumentFile(const fs::path& temporaryPath, const DocumentContext& document, std::string& errorMessage) {
+            std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                errorMessage = "cannot create Photoshop temporary file '" + pathToUtf8(temporaryPath) + "'";
+                return false;
+            }
+            if (!writeDocumentBody(output, document, errorMessage)) {
+                if (errorMessage.empty()) errorMessage = "cannot write Photoshop image data";
+                return false;
+            }
+            output.close();
+            if (output) return true;
+            errorMessage = "cannot finish writing Photoshop image data";
+            return false;
+        }
+
+        // ---- Contrôles et publication ----
+
+        bool validateRequest(const PhotoshopExportRequest& request, std::string& errorMessage) {
+            const std::string format = request.isLargeDocument ? "PSB" : "PSD";
+            const cv::Rect& region = request.region;
+            if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0) {
+                errorMessage = format + " region must have positive dimensions and non-negative coordinates";
+                return false;
+            }
+            const std::uint32_t maximum = request.isLargeDocument ? MAXIMUM_PSB_DIMENSION : MAXIMUM_PSD_DIMENSION;
+            if (static_cast<std::uint32_t>(region.width) > maximum || static_cast<std::uint32_t>(region.height) > maximum) {
+                errorMessage = format + " dimensions cannot exceed " + std::to_string(maximum) + " pixels";
+                return false;
+            }
+            if (request.splitLayers && request.layers.size() > MAXIMUM_LAYER_COUNT) {
+                errorMessage = format + " cannot contain more than " + std::to_string(MAXIMUM_LAYER_COUNT) + " layers";
+                return false;
+            }
+            return true;
+        }
+
+        bool openSource(const PhotoshopExportRequest& request, SourceReaders& readers, std::string& errorMessage) {
+            if (!openReader(request.sourceTiffPath, PIXEL_TYPE_16UC3, readers.image, errorMessage)) return false;
+            const cv::Rect source({0, 0}, readers.image->getSize());
+            if ((request.region & source) == request.region) return true;
+            errorMessage = std::string(request.isLargeDocument ? "PSB" : "PSD") + " region extends beyond the source TIFF";
+            return false;
+        }
+
+        bool readIccProfile(const fs::path& sourcePath, std::vector<std::uint8_t>& iccProfile, std::string& errorMessage) {
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            return PyramidalTiffReaderClass(sourcePath).readMetadata(iccProfile, scaleX, scaleY, errorMessage);
+        }
+
+        bool writeTemporaryDocument(const PhotoshopExportRequest& request, const fs::path& temporaryPath,
+                                    std::string& errorMessage, PhotoshopWriteStatistics& statistics) {
+            SourceReaders readers;
+            LayerData layerData;
+            std::vector<std::uint8_t> iccProfile;
+            const bool ready = openSource(request, readers, errorMessage) &&
+                               (!request.splitLayers || prepareLayers({request, readers, layerData, errorMessage})) &&
+                               readIccProfile(request.sourceTiffPath, iccProfile, errorMessage) &&
+                               validateExpectedSize({request, layerData, iccProfile.size()}, errorMessage);
+            const bool written =
+                ready && writeDocumentFile(temporaryPath, {request, readers, layerData, iccProfile}, errorMessage);
+            statistics.tileDecodeCount =
+                decodeCount(readers.image) + decodeCount(readers.provenance) + decodeCount(readers.mask);
+            return written;
+        }
+
+        void removeTemporaryFile(const fs::path& path) {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+        }
+
+        // Sans remplacement : un lien physique ne se crée que si la destination n'existe pas, ce qui rend le contrôle
+        // et la publication atomiques. Un volume sans liens physiques (FAT, exFAT) se contente d'un contrôle juste
+        // avant le renommage.
+        bool publishWithoutReplacing(const fs::path& temporaryPath, const fs::path& destinationPath,
+                                     std::string& errorMessage) {
+            std::error_code linkError;
+            fs::create_hard_link(temporaryPath, destinationPath, linkError);
+            if (!linkError) {
+                removeTemporaryFile(temporaryPath);
+                return true;
+            }
+            std::error_code existsError;
+            if (fs::exists(destinationPath, existsError)) {
+                errorMessage = "destination already exists: '" + pathToUtf8(destinationPath) + "'";
+                return false;
+            }
+            return replaceFile(temporaryPath, destinationPath, errorMessage);
+        }
+
+        bool publish(const fs::path& temporaryPath, const PhotoshopExportRequest& request, std::string& errorMessage) {
+            if (request.replaceExisting) return replaceFile(temporaryPath, request.destinationPath, errorMessage);
+            return publishWithoutReplacing(temporaryPath, request.destinationPath, errorMessage);
+        }
+
+        bool writeAndPublish(const PhotoshopExportRequest& request, std::string& errorMessage,
+                             PhotoshopWriteStatistics& statistics) {
+            const fs::path temporaryPath = makeTemporaryPath(request.destinationPath);
+            try {
+                if (writeTemporaryDocument(request, temporaryPath, errorMessage, statistics) &&
+                    publish(temporaryPath, request, errorMessage))
+                    return true;
+            } catch (const std::exception& exception) {
+                errorMessage = exception.what();
+            }
+            removeTemporaryFile(temporaryPath);
+            return false;
+        }
+
     }
-  }
-}
 
-void encodeRgbRow(const std::uint16_t *pixels, const RgbRowRequest &request,
-                  std::vector<std::uint8_t> &rowBytes) {
-  for (int column = 0; column < request.width; ++column) {
-    const std::uint16_t sample =
-        pixels[column * RGB_CHANNEL_COUNT + request.channel];
-    rowBytes[static_cast<std::size_t>(column) * BYTES_PER_SAMPLE] =
-        static_cast<std::uint8_t>(sample >> BITS_PER_BYTE);
-    rowBytes[static_cast<std::size_t>(column) * BYTES_PER_SAMPLE + 1] =
-        static_cast<std::uint8_t>(sample & SAMPLE_MASK);
-  }
-}
-
-struct CompositeRowContext {
-  std::ostream &output;
-  RgbRowRequest request;
-  std::vector<std::uint8_t> &rowBytes;
-  std::string &errorMessage;
-};
-
-bool writeCompositeRow(const CompositeRowContext &context,
-                       const std::uint16_t *pixels) {
-  encodeRgbRow(pixels, context.request, context.rowBytes);
-  context.output.write(reinterpret_cast<const char *>(context.rowBytes.data()),
-                       static_cast<std::streamsize>(context.rowBytes.size()));
-  if (context.output)
-    return true;
-  context.errorMessage = "cannot write Photoshop composite image data";
-  return false;
-}
-
-struct CompositeContext {
-  std::ostream &output;
-  PyramidalTiffReaderClass &reader;
-  const cv::Rect &region;
-  std::string &errorMessage;
-};
-
-bool writeCompositeChannel(const CompositeContext &context, int channel,
-                           std::vector<std::uint8_t> &rowBytes) {
-  const CompositeRowContext rowContext{context.output,
-                                       {context.region.width, channel},
-                                       rowBytes,
-                                       context.errorMessage};
-  for (int rowOffset = 0; rowOffset < context.region.height;
-       rowOffset += ROWS_PER_READ) {
-    const int rowCount =
-        std::min(ROWS_PER_READ, context.region.height - rowOffset);
-    cv::Mat pixels;
-    const cv::Rect rectangle(context.region.x, context.region.y + rowOffset,
-                             context.region.width, rowCount);
-    if (!readBand(context.reader, rectangle, pixels, context.errorMessage) ||
-        !validateBandType(pixels, PIXEL_TYPE_16UC3, context.errorMessage))
-      return false;
-    for (int row = 0; row < rowCount; ++row) {
-      if (!writeCompositeRow(rowContext, pixels.ptr<std::uint16_t>(row)))
-        return false;
+    bool writePhotoshopDocument(const PhotoshopExportRequest& request, std::string& errorMessage,
+                                PhotoshopWriteStatistics* statistics) {
+        errorMessage.clear();
+        PhotoshopWriteStatistics localStatistics;
+        PhotoshopWriteStatistics& target = statistics ? *statistics : localStatistics;
+        target = {};
+        if (!validateRequest(request, errorMessage)) return false;
+        return writeAndPublish(request, errorMessage, target);
     }
-  }
-  return true;
+
 }
-
-void writeComposite(const CompositeContext &context) {
-  writeU16(context.output, 0);
-  std::vector<std::uint8_t> rowBytes(
-      static_cast<std::size_t>(context.region.width) * BYTES_PER_SAMPLE);
-  for (int channel = 0; channel < static_cast<int>(RGB_CHANNEL_COUNT);
-       ++channel) {
-    if (!writeCompositeChannel(context, channel, rowBytes))
-      return;
-  }
-}
-
-struct DocumentSizeRequest {
-  const cv::Rect &region;
-  const std::vector<PhotoshopLayer> &layers;
-  const std::vector<LayerBounds> &bounds;
-  std::size_t iccSize = 0;
-  bool isLargeDocument = false;
-  bool includeLayers = false;
-};
-
-std::uint64_t compositeDataBytes(const cv::Rect &region) {
-  const std::uint64_t pixelCount =
-      checkedMultiply(static_cast<std::uint64_t>(region.width),
-                      static_cast<std::uint64_t>(region.height));
-  const std::uint64_t bytesPerPixel =
-      checkedMultiply(RGB_CHANNEL_COUNT, BYTES_PER_SAMPLE);
-  const std::uint64_t compositeBytes =
-      checkedMultiply(pixelCount, bytesPerPixel);
-  return checkedAdd(PSD_CHANNEL_COMPRESSION_BYTES, compositeBytes);
-}
-
-std::uint64_t imageResourceBytes(std::size_t iccSize) {
-  const std::uint64_t resourceRecordBytes =
-      iccSize == 0 ? 0 : ICC_RESOURCE_HEADER_BYTES + iccSize + iccSize % 2;
-  return checkedAdd(RESOURCE_LENGTH_FIELD_BYTES, resourceRecordBytes);
-}
-
-std::uint64_t documentBaseBytes(std::size_t iccSize) {
-  std::uint64_t size = PSD_DOCUMENT_HEADER_BYTES + PSD_COLOR_MODE_BYTES;
-  size = checkedAdd(size, imageResourceBytes(iccSize));
-  return size;
-}
-
-std::uint64_t flattenedDocumentSize(const DocumentSizeRequest &request) {
-  const std::uint64_t sectionLengthBytes = request.isLargeDocument
-                                               ? PSB_SECTION_LENGTH_BYTES
-                                               : PSD_SECTION_LENGTH_BYTES;
-  return checkedAdd(
-      checkedAdd(documentBaseBytes(request.iccSize), sectionLengthBytes),
-      compositeDataBytes(request.region));
-}
-
-std::uint64_t layerInfoSize(const DocumentSizeRequest &request,
-                            std::uint64_t sectionLengthBytes) {
-  std::uint64_t size = PSD_LAYER_COUNT_BYTES;
-  for (std::size_t index = 0; index < request.layers.size(); ++index) {
-    const std::uint64_t channelBytes = checkedAdd(
-        PSD_CHANNEL_COMPRESSION_BYTES,
-        checkedMultiply(request.bounds[index].area(), BYTES_PER_SAMPLE));
-    const std::uint64_t channelRecordBytes = checkedMultiply(
-        PSD_CHANNEL_COUNT,
-        checkedAdd(PSD_CHANNEL_LENGTH_FIELD_BYTES, sectionLengthBytes));
-    const std::uint64_t recordBytes =
-        checkedAdd(PSD_CHANNEL_RECORD_BYTES + PSD_LAYER_EXTRA_HEADER_BYTES +
-                       channelRecordBytes,
-                   extraDataBytes(request.layers[index].name));
-    const std::uint64_t channelDataBytes =
-        checkedMultiply(PSD_CHANNEL_COUNT, channelBytes);
-    size = checkedAdd(size, checkedAdd(recordBytes, channelDataBytes));
-  }
-  return size;
-}
-
-std::uint64_t layeredDocumentSize(const DocumentSizeRequest &request) {
-  const std::uint64_t sectionLengthBytes = request.isLargeDocument
-                                               ? PSB_SECTION_LENGTH_BYTES
-                                               : PSD_SECTION_LENGTH_BYTES;
-  const std::uint64_t infoBytes = layerInfoSize(request, sectionLengthBytes);
-  const std::uint64_t layerMaskBytes = checkedAdd(
-      checkedAdd(sectionLengthBytes, infoBytes), PSD_GLOBAL_MASK_BYTES);
-  const std::uint64_t size =
-      checkedAdd(checkedAdd(documentBaseBytes(request.iccSize),
-                            sectionLengthBytes + layerMaskBytes),
-                 compositeDataBytes(request.region));
-  const std::uint64_t maximumLength =
-      request.isLargeDocument ? std::numeric_limits<std::uint64_t>::max()
-                              : std::numeric_limits<std::uint32_t>::max();
-  if (infoBytes > maximumLength || layerMaskBytes > maximumLength)
-    throw std::runtime_error(
-        "Photoshop layer section exceeds the format's length limit");
-  return size;
-}
-
-std::uint64_t documentSize(const DocumentSizeRequest &request) {
-  return request.includeLayers ? layeredDocumentSize(request)
-                               : flattenedDocumentSize(request);
-}
-
-struct PhotoshopLayerData {
-  std::unique_ptr<PyramidalTiffReaderClass> provenanceReader;
-  std::unique_ptr<PyramidalTiffReaderClass> maskReader;
-  std::map<int, std::size_t> layerIndexById;
-  std::vector<PhotoshopLayer> activeLayers;
-  std::vector<LayerBounds> activeBounds;
-};
-
-struct LayerSetupContext {
-  const PhotoshopExportRequest &request;
-  int sourceWidth = 0;
-  int sourceHeight = 0;
-  PhotoshopLayerData &layerData;
-  std::string &errorMessage;
-};
-
-bool openLayerMaps(LayerSetupContext &context) {
-  context.layerData.provenanceReader =
-      std::make_unique<PyramidalTiffReaderClass>(
-          context.request.provenanceTiffPath);
-  context.layerData.maskReader =
-      std::make_unique<PyramidalTiffReaderClass>(context.request.maskTiffPath);
-  int provenanceWidth = 0;
-  int provenanceHeight = 0;
-  int maskWidth = 0;
-  int maskHeight = 0;
-  if (!context.layerData.provenanceReader->getLevelDimensions(
-          0, provenanceWidth, provenanceHeight, context.errorMessage) ||
-      !context.layerData.maskReader->getLevelDimensions(
-          0, maskWidth, maskHeight, context.errorMessage))
-    return false;
-  if (provenanceWidth == context.sourceWidth &&
-      provenanceHeight == context.sourceHeight &&
-      maskWidth == context.sourceWidth && maskHeight == context.sourceHeight)
-    return true;
-  context.errorMessage =
-      "Photoshop provenance and mask dimensions must match the source TIFF";
-  return false;
-}
-
-bool indexPhotoshopLayers(LayerSetupContext &context) {
-  for (std::size_t index = 0; index < context.request.layers.size(); ++index) {
-    const int tileId = context.request.layers[index].tileId;
-    if (tileId < 0 || tileId > static_cast<int>(SAMPLE_MAXIMUM) ||
-        !context.layerData.layerIndexById.emplace(tileId, index).second) {
-      context.errorMessage =
-          "Photoshop layers must have unique tile IDs in the 16-bit range";
-      return false;
-    }
-  }
-  return true;
-}
-
-struct LayerScanBand {
-  const cv::Mat &provenance;
-  const cv::Mat &mask;
-  int rowOffset = 0;
-};
-
-bool scanLayerRow(LayerSetupContext &context, const LayerScanBand &band,
-                  int row, std::vector<LayerBounds> &bounds) {
-  const auto *ids = band.provenance.ptr<std::uint16_t>(row);
-  const auto *valid = band.mask.ptr<std::uint8_t>(row);
-  for (int column = 0; column < context.request.region.width; ++column) {
-    if (valid[column] == 0)
-      continue;
-    const auto found = context.layerData.layerIndexById.find(ids[column]);
-    if (found == context.layerData.layerIndexById.end()) {
-      context.errorMessage =
-          "Photoshop provenance references unknown tile ID " +
-          std::to_string(ids[column]);
-      return false;
-    }
-    LayerBounds &layerBounds = bounds[found->second];
-    const int y = band.rowOffset + row;
-    layerBounds.left = std::min(layerBounds.left, column);
-    layerBounds.top = std::min(layerBounds.top, y);
-    layerBounds.right = std::max(layerBounds.right, column + 1);
-    layerBounds.bottom = std::max(layerBounds.bottom, y + 1);
-  }
-  return true;
-}
-
-bool scanLayerBounds(LayerSetupContext &context,
-                     std::vector<LayerBounds> &bounds) {
-  const cv::Rect &region = context.request.region;
-  for (int rowOffset = 0; rowOffset < region.height;
-       rowOffset += ROWS_PER_READ) {
-    const int rowCount = std::min(ROWS_PER_READ, region.height - rowOffset);
-    const cv::Rect rectangle(region.x, region.y + rowOffset, region.width,
-                             rowCount);
-    cv::Mat provenance;
-    cv::Mat mask;
-    if (!readBand(*context.layerData.provenanceReader, rectangle, provenance,
-                  context.errorMessage) ||
-        !validateBandType(provenance, PIXEL_TYPE_16UC1, context.errorMessage) ||
-        !readBand(*context.layerData.maskReader, rectangle, mask,
-                  context.errorMessage) ||
-        !validateBandType(mask, PIXEL_TYPE_8UC1, context.errorMessage))
-      return false;
-    const LayerScanBand band{provenance, mask, rowOffset};
-    for (int row = 0; row < rowCount; ++row) {
-      if (!scanLayerRow(context, band, row, bounds))
-        return false;
-    }
-  }
-  return true;
-}
-
-void retainActiveLayers(const PhotoshopExportRequest &request,
-                        const std::vector<LayerBounds> &bounds,
-                        PhotoshopLayerData &layerData) {
-  for (std::size_t index = 0; index < request.layers.size(); ++index) {
-    if (bounds[index].empty())
-      continue;
-    layerData.activeLayers.push_back(request.layers[index]);
-    layerData.activeBounds.push_back(bounds[index]);
-  }
-}
-
-bool prepareLayerData(LayerSetupContext &context) {
-  if (!openLayerMaps(context) || !indexPhotoshopLayers(context))
-    return false;
-  std::vector<LayerBounds> bounds(context.request.layers.size());
-  if (!scanLayerBounds(context, bounds))
-    return false;
-  retainActiveLayers(context.request, bounds, context.layerData);
-  return true;
-}
-
-void writeDocumentLength(std::ostream &output, bool isLargeDocument,
-                         std::uint64_t length) {
-  if (isLargeDocument)
-    writeU64(output, length);
-  else
-    writeU32(output, static_cast<std::uint32_t>(length));
-}
-
-struct LayerSectionContext {
-  std::ostream &output;
-  const PhotoshopExportRequest &request;
-  PyramidalTiffReaderClass &imageReader;
-  PhotoshopLayerData &layerData;
-  std::string &errorMessage;
-};
-
-bool writeLayerChannels(LayerSectionContext &context) {
-  const LayerChannelContext channels{
-      context.output, context.imageReader, *context.layerData.provenanceReader,
-      *context.layerData.maskReader, context.errorMessage};
-  for (std::size_t index = 0; index < context.layerData.activeLayers.size();
-       ++index) {
-    for (int channel = 0; channel < static_cast<int>(PSD_CHANNEL_COUNT);
-         ++channel) {
-      const LayerChannelRequest request{
-          context.request.region, context.layerData.activeBounds[index],
-          context.layerData.activeLayers[index].tileId, channel};
-      writeLayerChannel(channels, request);
-      if (!context.errorMessage.empty())
-        return false;
-    }
-  }
-  return true;
-}
-
-bool writeLayerRecords(LayerSectionContext &context) {
-  writeU16(context.output,
-           static_cast<std::uint16_t>(context.layerData.activeLayers.size()));
-  for (std::size_t index = 0; index < context.layerData.activeLayers.size();
-       ++index)
-    writeLayerRecord(context.output, context.request.isLargeDocument,
-                     context.layerData.activeBounds[index],
-                     context.layerData.activeLayers[index].name);
-  if (!context.output) {
-    context.errorMessage = "cannot write Photoshop layer records";
-    return false;
-  }
-  return true;
-}
-
-bool patchLayerSectionLengths(LayerSectionContext &context,
-                              std::streampos infoLengthPosition,
-                              std::streampos infoStart,
-                              std::streampos infoEnd) {
-  const std::uint64_t infoLength =
-      static_cast<std::uint64_t>(infoEnd - infoStart);
-  writeU32(context.output, 0);
-  const std::streampos maskEnd = context.output.tellp();
-  const std::uint64_t maskLength =
-      static_cast<std::uint64_t>(maskEnd - infoLengthPosition);
-  context.output.seekp(infoLengthPosition);
-  writeDocumentLength(context.output, context.request.isLargeDocument,
-                      infoLength);
-  context.output.seekp(
-      infoLengthPosition -
-      static_cast<std::streamoff>(context.request.isLargeDocument
-                                      ? PSB_SECTION_LENGTH_BYTES
-                                      : PSD_SECTION_LENGTH_BYTES));
-  writeDocumentLength(context.output, context.request.isLargeDocument,
-                      maskLength);
-  context.output.seekp(maskEnd);
-  if (context.output)
-    return true;
-  context.errorMessage = "cannot finish writing Photoshop layer sections";
-  return false;
-}
-
-bool writeLayerSection(LayerSectionContext &context) {
-  writeDocumentLength(context.output, context.request.isLargeDocument, 0);
-  const std::streampos infoLengthPosition = context.output.tellp();
-  writeDocumentLength(context.output, context.request.isLargeDocument, 0);
-  const std::streampos infoStart = context.output.tellp();
-  if (!writeLayerRecords(context) || !writeLayerChannels(context))
-    return false;
-  return patchLayerSectionLengths(context, infoLengthPosition, infoStart,
-                                  context.output.tellp());
-}
-
-struct PhotoshopDocumentContext {
-  const PhotoshopExportRequest &request;
-  PyramidalTiffReaderClass &imageReader;
-  PhotoshopLayerData &layerData;
-  const std::vector<std::uint8_t> &iccProfile;
-  const FileSystemNs::path &temporaryPath;
-  std::string &errorMessage;
-};
-
-bool writeDocumentBody(PhotoshopDocumentContext &context,
-                       std::ostream &output) {
-  const PhotoshopHeaderRequest headerRequest{
-      context.request.isLargeDocument,
-      static_cast<std::uint32_t>(context.request.region.width),
-      static_cast<std::uint32_t>(context.request.region.height),
-      context.iccProfile};
-  writePhotoshopHeader(output, headerRequest);
-  if (context.request.splitLayers) {
-    LayerSectionContext section{output, context.request, context.imageReader,
-                                context.layerData, context.errorMessage};
-    if (!writeLayerSection(section))
-      return false;
-  } else {
-    writeDocumentLength(output, context.request.isLargeDocument, 0);
-  }
-  writeComposite({output, context.imageReader, context.request.region,
-                  context.errorMessage});
-  return true;
-}
-
-bool writeDocumentStream(PhotoshopDocumentContext &context) {
-  std::ofstream output(context.temporaryPath,
-                       std::ios::binary | std::ios::trunc);
-  if (!output) {
-    context.errorMessage = "cannot create Photoshop temporary file '" +
-                           pathToUtf8(context.temporaryPath) + "'";
-    return false;
-  }
-  if (!writeDocumentBody(context, output))
-    return false;
-  output.close();
-  if (!context.errorMessage.empty())
-    return false;
-  if (output)
-    return true;
-  context.errorMessage = "cannot finish writing Photoshop image data";
-  return false;
-}
-
-bool validatePhotoshopRequest(const PhotoshopExportRequest &request,
-                              std::string &errorMessage) {
-  const std::string format = request.isLargeDocument ? "PSB" : "PSD";
-  if (request.region.x < 0 || request.region.y < 0 ||
-      request.region.width <= 0 || request.region.height <= 0) {
-    errorMessage =
-        format +
-        " region must have positive dimensions and non-negative coordinates";
-    return false;
-  }
-  const std::uint32_t maximumDimension =
-      request.isLargeDocument ? MAXIMUM_PSB_DIMENSION : MAXIMUM_PSD_DIMENSION;
-  if (static_cast<std::uint32_t>(request.region.width) > maximumDimension ||
-      static_cast<std::uint32_t>(request.region.height) > maximumDimension) {
-    errorMessage = format + (request.isLargeDocument
-                                 ? " dimensions cannot exceed 300000 pixels"
-                                 : " dimensions cannot exceed 30000 pixels");
-    return false;
-  }
-  if (request.splitLayers && request.layers.size() > MAXIMUM_PSD_LAYER_COUNT) {
-    errorMessage = format + " cannot contain more than 32767 layers";
-    return false;
-  }
-  return true;
-}
-
-bool validateSourceRegion(PyramidalTiffReaderClass &reader,
-                          LayerSetupContext &context) {
-  if (!reader.getLevelDimensions(0, context.sourceWidth, context.sourceHeight,
-                                 context.errorMessage))
-    return false;
-  const cv::Rect &region = context.request.region;
-  if (static_cast<std::int64_t>(region.x) + region.width <=
-          context.sourceWidth &&
-      static_cast<std::int64_t>(region.y) + region.height <=
-          context.sourceHeight)
-    return true;
-  context.errorMessage = (context.request.isLargeDocument ? "PSB" : "PSD") +
-                         std::string(" region extends beyond the source TIFF");
-  return false;
-}
-
-bool validateExpectedFileSize(const PhotoshopExportRequest &request,
-                              const PhotoshopLayerData &layerData,
-                              std::size_t iccSize, std::string &errorMessage) {
-  if (iccSize >
-      std::numeric_limits<std::uint32_t>::max() - ICC_RESOURCE_HEADER_BYTES) {
-    errorMessage = "ICC profile is too large to store in a Photoshop document";
-    return false;
-  }
-  const DocumentSizeRequest sizeRequest{
-      request.region, layerData.activeLayers,  layerData.activeBounds,
-      iccSize,        request.isLargeDocument, request.splitLayers};
-  const std::uint64_t expectedSize = documentSize(sizeRequest);
-  if (!request.isLargeDocument && expectedSize > MAXIMUM_PSD_FILE_SIZE) {
-    errorMessage = "PSD file would exceed the 2 GiB format limit";
-    return false;
-  }
-  if (expectedSize <=
-      static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
-    return true;
-  errorMessage = (request.isLargeDocument ? "PSB" : "PSD") +
-                 std::string(" file exceeds the supported size");
-  return false;
-}
-
-bool writePhotoshopTempFile(const PhotoshopExportRequest &request,
-                            const FileSystemNs::path &temporaryPath,
-                            std::string &errorMessage) {
-  PyramidalTiffReaderClass imageReader(request.sourceTiffPath);
-  PhotoshopLayerData layerData;
-  LayerSetupContext layerSetup{request, 0, 0, layerData, errorMessage};
-  if (!validateSourceRegion(imageReader, layerSetup))
-    return false;
-  if (request.splitLayers && !prepareLayerData(layerSetup))
-    return false;
-  std::vector<std::uint8_t> iccProfile;
-  double scaleX = 1.0;
-  double scaleY = 1.0;
-  if (!imageReader.readMetadata(iccProfile, scaleX, scaleY, errorMessage) ||
-      !validateExpectedFileSize(request, layerData, iccProfile.size(),
-                                errorMessage))
-    return false;
-  PhotoshopDocumentContext context{request,    imageReader,   layerData,
-                                   iccProfile, temporaryPath, errorMessage};
-  return writeDocumentStream(context);
-}
-
-void removeTemporaryFile(const FileSystemNs::path &path) {
-  std::error_code ignored;
-  FileSystemNs::remove(path, ignored);
-}
-
-bool writePhotoshopImage(const PhotoshopExportRequest &request,
-                         std::string &errorMessage) {
-  errorMessage.clear();
-  if (!validatePhotoshopRequest(request, errorMessage))
-    return false;
-  const FileSystemNs::path temporaryPath =
-      makeTemporaryPath(request.destinationPath);
-  try {
-    if (!writePhotoshopTempFile(request, temporaryPath, errorMessage)) {
-      removeTemporaryFile(temporaryPath);
-      return false;
-    }
-  } catch (const std::exception &exception) {
-    removeTemporaryFile(temporaryPath);
-    errorMessage = exception.what();
-    return false;
-  }
-  if (replaceFile(temporaryPath, request.destinationPath, errorMessage))
-    return true;
-  removeTemporaryFile(temporaryPath);
-  return false;
-}
-} // namespace
-
-bool writePhotoshopDocument(const PhotoshopExportRequest &request,
-                            std::string &errorMessage) {
-  return writePhotoshopImage(request, errorMessage);
-}
-} // namespace IONs
