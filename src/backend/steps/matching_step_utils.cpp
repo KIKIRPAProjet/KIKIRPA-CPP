@@ -40,15 +40,16 @@ namespace StepsNs {
             }
         }
 
+        std::optional<IONs::TilePixelReaderClass> makeRegionReader(const DataNs::TileClass& tile) {
+            if (!tile.getTiff().empty()) return IONs::TilePixelReaderClass(tile.getSource(), tile.getTiff());
+            if (!IONs::probeSource(tile.getSource()).servesRegionsCheaply) return std::nullopt;
+            return IONs::TilePixelReaderClass(tile.getSource(), {}, true);
+        }
+
         bool tryReadRegionDirect(const DataNs::TileClass& tile, const cv::Rect& region, cv::Mat& pixels) {
-            std::string errorMessage;
-            if (!tile.getTiff().empty()) {
-                const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
-                return reader.readRegion(0, region, pixels, errorMessage) && !pixels.empty();
-            }
-            if (!IONs::probeSource(tile.getSource()).servesRegionsCheaply) return false;
-            const IONs::TilePixelReaderClass reader(tile.getSource(), {}, true);
-            return reader.readRegion(0, region, pixels, errorMessage) && !pixels.empty();
+            const auto reader = makeRegionReader(tile);
+            std::string error;
+            return reader && reader->readRegion(0, region, pixels, error) && !pixels.empty();
         }
 
         bool isValidPoint(cv::Point2f point, cv::Size imageSize) {
@@ -339,6 +340,16 @@ namespace StepsNs {
         const cv::Mat fullA = readCachedFullTile(*pair.tileA, cache.first);
         const cv::Mat fullB = readCachedFullTile(*pair.tileB, cache.second);
         return estimator.estimate(fullA, fullB, context);
+    }
+
+    cv::Size readMatchingTileSize(const DataNs::TileClass& tile, FullTileCache& cache) {
+        if (cache.tileId != tile.getId()) {
+            const auto reader = makeRegionReader(tile);
+            cv::Size size;
+            std::string error;
+            if (reader && reader->getLevelDimensions(0, size.width, size.height, error) && !size.empty()) return size;
+        }
+        return readCachedFullTile(tile, cache).size();
     }
 
     cv::Mat readMatchingRegion(const DataNs::TileClass& tile, const cv::Rect& region, FullTileCache& cache) {

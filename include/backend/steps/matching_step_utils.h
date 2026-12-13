@@ -49,6 +49,9 @@ namespace StepsNs {
         const NeighborPair& pair, const DataNs::PairContext& context,
         OverlapEstimationNs::OverlapEstimatorClass& estimator, MatchingReadCache& cache);
 
+    // Dimensions réellement lues. Garde la tuile en cache si le format exige une lecture complète.
+    cv::Size readMatchingTileSize(const DataNs::TileClass& tile, FullTileCache& cache);
+
     cv::Mat readMatchingRegion(const DataNs::TileClass& tile, const cv::Rect& region, FullTileCache& cache);
 
     std::string checkMatchesSufficiency(const DataNs::Matches& matches, int minMatches);

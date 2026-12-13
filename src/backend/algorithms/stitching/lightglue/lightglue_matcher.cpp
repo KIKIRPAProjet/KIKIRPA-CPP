@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -255,10 +256,18 @@ namespace LightGlueNs {
         }
 
         cv::Point2f restorePoint(float x, float y, const PreparedImage& image) {
-            constexpr float BOUNDARY_EPSILON = 1e-3f;
-            const float maxX = std::max(0.f, static_cast<float>(image.originalSize.width) - BOUNDARY_EPSILON);
-            const float maxY = std::max(0.f, static_cast<float>(image.originalSize.height) - BOUNDARY_EPSILON);
-            return {std::clamp(x / image.scaleX, 0.f, maxX), std::clamp(y / image.scaleY, 0.f, maxY)};
+            const cv::Point2f point(x / image.scaleX, y / image.scaleY);
+            if (point.x >= 0.f && point.x < static_cast<float>(image.originalSize.width) &&
+                point.y >= 0.f && point.y < static_cast<float>(image.originalSize.height)) return point;
+
+            // Garder le point invalide jusqu'au filtre du step, sans permettre à l'affinage de le déplacer.
+            const float invalid = std::numeric_limits<float>::quiet_NaN();
+            return {invalid, invalid};
+        }
+
+        // Le seuil métier ne s'applique qu'aux scores valides. Le filtre du step comptabilise les scores invalides.
+        bool isBelowConfidenceThreshold(float score, float threshold) {
+            return score >= 0.f && score < threshold;
         }
 
         std::vector<Ort::Value> runBatchModel(Ort::Session& session, const PreparedImage& imageA,
@@ -329,14 +338,14 @@ namespace LightGlueNs {
                     static_cast<std::size_t>(triple[2]) >= keypointCount) {
                     throw std::runtime_error("LightGlue: RACO/ALIKED keypoint index out of range.");
                 }
-                if (scores[matchIndex] < context.minConfidence) {
+                if (isBelowConfidenceThreshold(scores[matchIndex], context.minConfidence)) {
                     continue;
                 }
                 const float* pointA = keypoints + static_cast<std::size_t>(triple[1]) * COORDINATES_PER_POINT;
                 const float* pointB = keypoints + (keypointCount + static_cast<std::size_t>(triple[2])) * COORDINATES_PER_POINT;
                 matches.pointsInA.push_back(restorePoint(pointA[0], pointA[1], context.imageA));
                 matches.pointsInB.push_back(restorePoint(pointB[0], pointB[1], context.imageB));
-                matches.confidenceScores.push_back(std::clamp(scores[matchIndex], 0.f, 1.f));
+                matches.confidenceScores.push_back(scores[matchIndex]);
             }
         }
 
@@ -415,12 +424,12 @@ namespace LightGlueNs {
                 if (static_cast<std::size_t>(matchedIndex) >= keypoints1Count) {
                     throw std::runtime_error("LightGlue: matches0 contains an index out of range in kpts1.");
                 }
-                if (scores[keypointIndex] < context.minConfidence) {
+                if (isBelowConfidenceThreshold(scores[keypointIndex], context.minConfidence)) {
                     continue;
                 }
                 matches.pointsInA.push_back(readKeypoint(outputs[KPTS0], keypointIndex, context.imageA));
                 matches.pointsInB.push_back(readKeypoint(outputs[KPTS1], static_cast<std::size_t>(matchedIndex), context.imageB));
-                matches.confidenceScores.push_back(std::clamp(scores[keypointIndex], 0.f, 1.f));
+                matches.confidenceScores.push_back(scores[keypointIndex]);
             }
         }
 

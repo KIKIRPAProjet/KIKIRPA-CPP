@@ -5,7 +5,6 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/artwork_mask.h"
 #include "core/step/data_store.h"
-#include "steps/matching_step_utils.h"
 #include "steps/overlap_estimation_step.h"
 #include "steps/sift_step.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -327,23 +326,6 @@ void expectIdenticalPairs(const std::vector<DataNs::PairMatches>& expected,
     }
 }
 
-void expectDirectSiftRegionReads(const StepNs::DataStoreClass& store) {
-    const auto& tiles = store.get<DataNs::TileList>("tiles");
-    const auto& estimates = store.get<DataNs::OverlapEstimates>("overlapEstimates");
-    const auto input = parameters();
-    SiftNs::SiftMatcherClass matcher(Json{{"max_features", input.maxFeatures}, {"lowe_ratio", input.loweRatio},
-                                          {"contrast_threshold", input.contrastThreshold},
-                                          {"clahe_clip_limit", input.claheClipLimit}});
-    OverlapEstimationNs::OverlapEstimatorClass estimator;
-    const StepsNs::PairMatchingConfig config{input.overlap, input.verticalOverlap, input.minMatches, "SIFT failed"};
-    const StepsNs::PairMatchingContext context{config, matcher, estimator, &estimates};
-    for (const auto& pair : StepsNs::collectPairs(tiles)) {
-        const StepsNs::PairMeasurement measurement = StepsNs::measurePair(pair, context);
-        ASSERT_TRUE(measurement.value.has_value()) << measurement.error;
-        EXPECT_TRUE(measurement.usedDirectRegionRead);
-    }
-}
-
 }   // namespace
 
 TEST(SiftStepTest, RegionReadingWithOverlapEstimatesGivesIdenticalTranslations) {
@@ -369,10 +351,36 @@ TEST(SiftStepTest, RegionReadingWithOverlapEstimatesGivesIdenticalTranslations) 
     withEstimate.addStep(std::make_unique<StepsNs::SiftStepClass>(parameters()));
     ASSERT_TRUE(withEstimate.run());
 
-    expectDirectSiftRegionReads(withEstimate.getDataStore());
+    EXPECT_EQ(withEstimate.getSteps()[2]->getResult().at("directRegionPairs"), 4U);
     expectIdenticalPairs(withoutEstimate.getDataStore().get<std::vector<DataNs::PairMatches>>("matches"),
                          withEstimate.getDataStore().get<std::vector<DataNs::PairMatches>>("matches"));
     EXPECT_EQ(withEstimate.getSteps()[2]->getResult().at("removedMatches"), 0U);
+}
+
+TEST(SiftStepTest, RebuildsEstimatedCropFromDecodedDimensionsOnFallback) {
+    constexpr int STALE_WIDTH = TILE_WIDTH + 64;
+    Directory dir;
+    const auto source = texture();
+    const auto pathA = dir.path / "stale_dimensions.png";
+    const cv::Mat imageA = source(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH));
+    ASSERT_TRUE(cv::imwrite(pathA.string(), imageA));
+
+    const auto tileA = std::make_shared<DataNs::TileClass>(
+        TILE_ID_A, pathA, std::filesystem::path{}, STALE_WIDTH, TILE_WIDTH, imageA.type());
+    const auto tileB = saveTile(dir, source, {1, 0}, TILE_ID_B);
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    data.replace("overlapEstimates", DataNs::OverlapEstimates{{
+        TILE_ID_A, TILE_ID_B, DataNs::Direction::Right, {{EXPECTED_SHIFT, 0.0}, TEST_OVERLAP, 1.0}, {}, {}
+    }});
+    StepsNs::SiftStepClass sift(parameters());
+    sift.setDataStore(data);
+    ASSERT_TRUE(sift.execute()) << sift.getResult().dump();
+    ASSERT_EQ(sift.getOutput().value.size(), 1U);
+    EXPECT_EQ(sift.getResult().at("directRegionPairs"), 0U);
+    checkTranslation(sift.getOutput().value.front(), EXPECTED_SHIFT, 0.f);
 }
 
 TEST(SiftStepTest, RobustNormalizationIgnoresHotPixelAndBlackBorder) {

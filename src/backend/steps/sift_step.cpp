@@ -185,22 +185,27 @@ namespace StepsNs {
             refinePairInFullResolution(pair, fullData, detection.level, matches);
         }
 
-        cv::Size fullSize(const DataNs::TileClass& tile, const FullTileCache& cache) {
-            if (cache.tileId == tile.getId()) return cache.pixels.size();
-            return {tile.getLevel(0).width, tile.getLevel(0).height};
-        }
-
         struct DetectionRegion {
             cv::Mat pixels;
             ScaleMapping mapping;
+            bool readDirectly = false;
+        };
+
+        struct DetectionCrop {
+            cv::Rect region;
+            cv::Size fullSize;
+            int level;
         };
 
         // Au niveau réduit, lire la zone depuis le cache quand il existe. La géométrie réelle du niveau
         // conserve la conversion des centres de pixels même pour les dimensions impaires.
-        DetectionRegion loadDetectionRegion(const DataNs::TileClass& tile, const cv::Rect& fullRegion,
-                                             int level, FullTileCache& cache) {
-            const cv::Size size = fullSize(tile, cache);
-            if (level == 0) return {readMatchingRegion(tile, fullRegion, cache), {fullRegion, 1.0, 1.0, size}};
+        DetectionRegion loadDetectionRegion(const DataNs::TileClass& tile, const DetectionCrop& crop,
+                                             FullTileCache& cache) {
+            const auto& [fullRegion, size, level] = crop;
+            if (level == 0) {
+                cv::Mat pixels = readMatchingRegion(tile, fullRegion, cache);
+                return {std::move(pixels), {fullRegion, 1.0, 1.0, size}, cache.pixels.empty()};
+            }
             if (!tile.getTiff().empty()) {
                 const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
                 cv::Size reducedSize;
@@ -209,7 +214,7 @@ namespace StepsNs {
                     auto mapping = buildScaleMapping(fullRegion, size, reducedSize);
                     cv::Mat pixels;
                     if (!mapping.reducedRegion.empty() && reader.readRegion(level, mapping.reducedRegion, pixels, error) &&
-                        !pixels.empty()) return {std::move(pixels), mapping};
+                        !pixels.empty()) return {std::move(pixels), mapping, true};
                 }
             }
             const cv::Mat reduced = readTileAtLevel(tile, level);
@@ -224,8 +229,8 @@ namespace StepsNs {
             if (fullRegions.first.empty() || fullRegions.second.empty()) return {std::nullopt, "tiles have no common region"};
 
             const int level = chooseDetectionLevel(fullRegions.first.size());
-            const auto regionA = loadDetectionRegion(*pair.tileA, fullRegions.first, level, fullData.cache.first);
-            const auto regionB = loadDetectionRegion(*pair.tileB, fullRegions.second, level, fullData.cache.second);
+            const auto regionA = loadDetectionRegion(*pair.tileA, {fullRegions.first, fullData.sizeA, level}, fullData.cache.first);
+            const auto regionB = loadDetectionRegion(*pair.tileB, {fullRegions.second, fullData.sizeB, level}, fullData.cache.second);
 
             const float overlap = overlapForDirection(pair.direction, context.input.overlap, context.input.verticalOverlap);
             DataNs::PairMatches pairOutput{pair.tileA->getId(), pair.tileB->getId(), pair.direction, {}};
@@ -241,7 +246,9 @@ namespace StepsNs {
             removed += filterInvalidMatches(matches, fullData.sizeA, fullData.sizeB);
             error = checkMatchesSufficiency(matches, context.input.minMatches);
             if (!error.empty()) return {std::nullopt, std::move(error), removed};
-            return {std::move(pairOutput), {}, removed};
+            const bool readDirectly = regionA.readDirectly && regionB.readDirectly &&
+                                      fullData.cache.first.pixels.empty() && fullData.cache.second.pixels.empty();
+            return {std::move(pairOutput), {}, removed, readDirectly};
         }
 
         PairMeasurement measurePairImpl(const NeighborPair& pair, const PairProcessingContext& context,
@@ -254,8 +261,9 @@ namespace StepsNs {
                     return {std::nullopt, "overlap estimation failed: " + context.estimator.getFailureReason()};
                 translation = estimate->translationBInA;
             }
-            return matchAtLevel(pair, {fullSize(*pair.tileA, cache.first), fullSize(*pair.tileB, cache.second),
-                                      translation.value(), cache}, context);
+            const cv::Size sizeA = readMatchingTileSize(*pair.tileA, cache.first);
+            const cv::Size sizeB = readMatchingTileSize(*pair.tileB, cache.second);
+            return matchAtLevel(pair, {sizeA, sizeB, translation.value(), cache}, context);
         }
 
         PairMeasurement tryMeasurePair(const NeighborPair& pair, const PairProcessingContext& context,
@@ -271,12 +279,14 @@ namespace StepsNs {
                           SiftOutput& output, nlohmann::json& result) {
             MatchingReadCache cache;
             std::size_t removed = 0;
+            std::size_t directRegionPairs = 0;
             for (const auto& pair : pairs) {
                 if (cache.first.tileId != pair.tileA->getId()) cache.first = {};
                 cache.second = {};
                 auto measurement = tryMeasurePair(pair, context, cache);
                 removed += measurement.removedMatches;
                 if (measurement.value) {
+                    if (measurement.usedDirectRegionRead) ++directRegionPairs;
                     output.value.push_back(std::move(*measurement.value));
                 } else {
                     result["failures"].push_back({{"idA", pair.tileA->getId()}, {"idB", pair.tileB->getId()},
@@ -284,6 +294,7 @@ namespace StepsNs {
                 }
             }
             result["removedMatches"] = removed;
+            result["directRegionPairs"] = directRegionPairs;
         }
 
 
@@ -339,7 +350,7 @@ namespace StepsNs {
 
     bool SiftStepClass::execute() {
         output = {};
-        result = {{"pairs", 0}, {"removedMatches", 0}, {"failures", nlohmann::json::array()}};
+        result = {{"pairs", 0}, {"removedMatches", 0}, {"directRegionPairs", 0}, {"failures", nlohmann::json::array()}};
         try {
             if (!dataStore) throw std::runtime_error("DataStore is not attached");
             dataStore->replace(output.key, std::vector<DataNs::PairMatches>{});
