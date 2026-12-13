@@ -278,6 +278,9 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(
         stepJson, "outputDirectory",
         IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal()));
+    // Copie TIFF seulement : le format choisi par l'utilisateur (PSB au-delà de 4 Go compris) est écrit par la
+    // fenêtre d'export. Le format "auto" du step écrirait ici un PSB de plusieurs dizaines de Gio dans le cache.
+    replaceParameter(stepJson, "format", "tiff");
   }
   return stepJson;
 }
