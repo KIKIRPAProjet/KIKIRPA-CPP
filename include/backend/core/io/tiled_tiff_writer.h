@@ -102,6 +102,7 @@ namespace IONs {
 
             std::filesystem::path destinationPath;
             std::filesystem::path temporaryPath;   // vide quand aucun fichier temporaire n'est à supprimer
+            cv::Size baseImageSize;
             cv::Size canvasSize;
             int pixelType = -1;
             int columnCount = 0;   // nombre de blocs par ligne de la grille

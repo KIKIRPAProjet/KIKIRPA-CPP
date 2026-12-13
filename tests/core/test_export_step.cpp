@@ -35,7 +35,7 @@
 #include <system_error>
 #include <vector>
 
-namespace fs = std::filesystem;
+namespace FsNs = std::filesystem;
 using Json = StepsNs::Json;
 
 namespace {
@@ -79,19 +79,19 @@ namespace {
         public:
             TemporaryDirectoryClass() {
                 const auto uniqueValue = std::chrono::steady_clock::now().time_since_epoch().count();
-                path = fs::temp_directory_path() / ("kikirpa-export-" + std::to_string(uniqueValue));
-                fs::create_directories(path);
+                path = FsNs::temp_directory_path() / ("kikirpa-export-" + std::to_string(uniqueValue));
+                FsNs::create_directories(path);
             }
 
             ~TemporaryDirectoryClass() {
                 std::error_code errorCode;
-                fs::remove_all(path, errorCode);
+                FsNs::remove_all(path, errorCode);
             }
 
             TemporaryDirectoryClass(const TemporaryDirectoryClass&) = delete;
             TemporaryDirectoryClass& operator=(const TemporaryDirectoryClass&) = delete;
 
-            fs::path path;
+            FsNs::path path;
     };
 
     // Image de référence : le premier bloc d'une couleur, le bloc de bord d'une autre.
@@ -104,7 +104,7 @@ namespace {
     }
 
     // Écrit l'image comme le ferait l'assemblage : bloc par bloc, avec le writer partagé.
-    void writeTiledImage(const fs::path& path, const cv::Mat& image,
+    void writeTiledImage(const FsNs::path& path, const cv::Mat& image,
                          const std::vector<std::uint8_t>& iccProfile = {}) {
         IONs::TiledTiffWriterClass writer;
         writer.setIccProfile(iccProfile);
@@ -117,7 +117,7 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
-    DataNs::Mosaic makeMosaic(const fs::path& directory, int imageType, cv::Size canvasSize = testCanvasSize()) {
+    DataNs::Mosaic makeMosaic(const FsNs::path& directory, int imageType, cv::Size canvasSize = testCanvasSize()) {
         DataNs::Mosaic mosaic;
         mosaic.imagePath = directory / "mosaic_image.tif";
         mosaic.maskPath = directory / "mosaic_mask.tif";
@@ -126,7 +126,7 @@ namespace {
         return mosaic;
     }
 
-    void configureOutputDirectory(StepsNs::ExportStepClass& step, const fs::path& directory) {
+    void configureOutputDirectory(StepsNs::ExportStepClass& step, const FsNs::path& directory) {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
                                                                {"name", "outputDirectory"},
@@ -134,7 +134,7 @@ namespace {
         step.importConfig(config);
     }
 
-    void configureOutput(StepsNs::ExportStepClass& step, const fs::path& directory, const std::string& filename) {
+    void configureOutput(StepsNs::ExportStepClass& step, const FsNs::path& directory, const std::string& filename) {
         Json parameters = Json::array({Json{{"valueType", "string"},
                                             {"name", "outputDirectory"},
                                             {"value", directory.u8string()}}});
@@ -147,14 +147,14 @@ namespace {
         step.importConfig(config);
     }
 
-    std::vector<std::string> fileNames(const fs::path& directory) {
+    std::vector<std::string> fileNames(const FsNs::path& directory) {
         std::vector<std::string> names;
-        for (const fs::directory_entry& entry : fs::directory_iterator(directory))
+        for (const FsNs::directory_entry& entry : FsNs::directory_iterator(directory))
             names.push_back(entry.path().filename().string());
         return names;
     }
 
-    void configureCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory, bool remove) {
+    void configureCacheRemoval(StepsNs::ExportStepClass& step, const FsNs::path& directory, bool remove) {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
                                                                {"name", "outputDirectory"},
@@ -165,7 +165,7 @@ namespace {
         step.importConfig(config);
     }
 
-    void configurePyramidalAlphaPreview(StepsNs::ExportStepClass& step, const fs::path& directory,  // NOLINT(readability-function-size)
+    void configurePyramidalAlphaPreview(StepsNs::ExportStepClass& step, const FsNs::path& directory,  // NOLINT(readability-function-size)
                                          bool pyramid, bool alpha, bool preview,
                                          const std::string& compression) {
         const Json config = {{"name", "export"},
@@ -182,7 +182,7 @@ namespace {
         step.importConfig(config);
     }
 
-    void writeValidityMask(const fs::path& path, const cv::Size& size, const cv::Rect& invalid) {
+    void writeValidityMask(const FsNs::path& path, const cv::Size& size, const cv::Rect& invalid) {
         IONs::TiledTiffWriterClass writer;
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, size, CV_8UC1, errorMessage)) << errorMessage;
@@ -199,7 +199,7 @@ namespace {
         ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
     }
 
-    void writeSparseValidityMask(const cv::Size& size, const fs::path& path, cv::Point validPixel) {
+    void writeSparseValidityMask(const cv::Size& size, const FsNs::path& path, cv::Point validPixel) {
         IONs::TiledTiffWriterClass writer;
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, size, CV_8UC1, errorMessage)) << errorMessage;
@@ -221,8 +221,8 @@ namespace {
         // `fusion` écrit dans <cacheDirectory>/mosaic et y dépose DataNs::MOSAIC_CACHE_MARKER, et removeMosaicCache
         // ne reconnaît un cache qu’à ce marqueur : la fixture doit donc le reproduire, sinon elle testerait autre
         // chose.
-        fs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
-        fs::path outputDirectory = temporaryDirectory.path / "output";
+        FsNs::path fusionDirectory = temporaryDirectory.path / "cache" / "mosaic";
+        FsNs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
         StepsNs::ExportStepClass step;
 
@@ -264,7 +264,7 @@ TEST(ExportStepTest, PublishesMosaicAndPreview) {
     std::sort(names.begin(), names.end());
     EXPECT_EQ(names, (std::vector<std::string>{"mosaic.tif", "mosaic_preview.jpg"}));
     // La sortie de l'assemblage reste en place : l'export peut être refait sans refaire l'assemblage.
-    EXPECT_TRUE(fs::exists(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath));
+    EXPECT_TRUE(FsNs::exists(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath));
 }
 
 TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
@@ -300,15 +300,15 @@ TEST(ExportStepTest, WritesPyramidAlphaAndBoundedJpegPreview) {
 
 TEST(ExportStepTest, ExistingPreviewForcesANewTiffNameAndIsPreserved) {
     ExportFixture fixture(CV_16UC3);
-    fs::create_directories(fixture.outputDirectory);
-    const fs::path existingPreview = fixture.outputDirectory / "mosaic_preview.jpg";
+    FsNs::create_directories(fixture.outputDirectory);
+    const FsNs::path existingPreview = fixture.outputDirectory / "mosaic_preview.jpg";
     std::ofstream(existingPreview, std::ios::binary) << "keep this preview";
     EXPECT_TRUE(StepsNs::isExportPathOccupied(fixture.outputDirectory / "mosaic.tif", true));
     EXPECT_FALSE(StepsNs::isExportPathOccupied(fixture.outputDirectory / "mosaic.tif", false));
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
     EXPECT_EQ(fixture.step.getOutput().imagePath, fixture.outputDirectory / "mosaic (1).tif");
-    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic (1)_preview.jpg"));
+    EXPECT_TRUE(FsNs::exists(fixture.outputDirectory / "mosaic (1)_preview.jpg"));
     std::ifstream input(existingPreview, std::ios::binary);
     const std::string existingContents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     EXPECT_EQ(existingContents, "keep this preview");
@@ -360,8 +360,8 @@ TEST(ExportStepTest, SingleLevelAlphaExportHasNoOverview) {
 
 TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourcePath = temporaryDirectory.path / u8"source_\u4F5C\u54C1.tif";
-    const fs::path outputPath = temporaryDirectory.path / "export.tif";
+    const FsNs::path sourcePath = temporaryDirectory.path / u8"source_\u4F5C\u54C1.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "export.tif";
     TIFF* source = IONs::openTiff(sourcePath, "w");
     ASSERT_NE(source, nullptr);
     ASSERT_TRUE(TIFFSetField(source, TIFFTAG_IMAGEWIDTH, DataNs::BLOCK_SIZE));
@@ -395,7 +395,7 @@ TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
 
 TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
     ExportFixture fixture(CV_16UC3);
-    fs::create_directories(fixture.outputDirectory);
+    FsNs::create_directories(fixture.outputDirectory);
     std::ofstream(fixture.outputDirectory / "mosaic.tif") << "old_output";
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
@@ -425,7 +425,7 @@ TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
 // dernier export est toujours celui de rang maximal.
 TEST(ExportStepTest, NewExportFollowsTheHighestExistingNumber) {
     ExportFixture fixture(CV_16UC3);
-    fs::create_directories(fixture.outputDirectory);
+    FsNs::create_directories(fixture.outputDirectory);
     std::ofstream(fixture.outputDirectory / "mosaic.tif") << "old_output";
     std::ofstream(fixture.outputDirectory / "mosaic (3).tif") << "old_output";
     std::ofstream(fixture.outputDirectory / "mosaic (x).tif") << "not_a_copy";
@@ -446,7 +446,7 @@ TEST(ExportStepTest, ResumedStepKeepsItsCheckpointWhileTheExportIsUnchanged) {
     configureOutputDirectory(resumedStep, fixture.outputDirectory);
     EXPECT_EQ(resumedStep.externalInputsFingerprint(), savedFingerprint);
 
-    fs::remove(fixture.step.getOutput().imagePath);
+    FsNs::remove(fixture.step.getOutput().imagePath);
     EXPECT_NE(resumedStep.externalInputsFingerprint(), savedFingerprint);
 }
 
@@ -473,7 +473,7 @@ TEST(ExportStepTest, RejectsAnImageThatDoesNotMatchTheCanvasSize) {
 
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_NE(fixture.step.getResult().value("error", "").find("canvas size"), std::string::npos);
-    EXPECT_FALSE(fs::exists(fixture.outputDirectory / "mosaic.tif"));
+    EXPECT_FALSE(FsNs::exists(fixture.outputDirectory / "mosaic.tif"));
 }
 
 TEST(ExportStepTest, RejectsAnImageThatIsNotRgb16) {
@@ -481,12 +481,12 @@ TEST(ExportStepTest, RejectsAnImageThatIsNotRgb16) {
 
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_NE(fixture.step.getResult().value("error", "").find("16-bit RGB"), std::string::npos);
-    EXPECT_FALSE(fs::exists(fixture.outputDirectory / "mosaic.tif"));
+    EXPECT_FALSE(FsNs::exists(fixture.outputDirectory / "mosaic.tif"));
 }
 
 TEST(ExportStepTest, ReportsAMissingMosaicImage) {
     ExportFixture fixture(CV_16UC3);
-    fs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
+    FsNs::remove(fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath);
 
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_NE(fixture.step.getResult().value("error", "").find("cannot open mosaic image"), std::string::npos);
@@ -516,6 +516,8 @@ TEST(ExportStepTest, FingerprintFollowsThePublishedFile) {
 
 TEST(ExportStepTest, PublishesBaselineJpegWhenFilenameIsJpg) {
     ExportFixture fixture(CV_16UC3);
+    FsNs::create_directories(fixture.outputDirectory);
+    std::ofstream(fixture.outputDirectory / "mosaic_preview.jpg") << "existing preview";
     configureOutput(fixture.step, fixture.outputDirectory, "mosaic.jpg");
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
@@ -536,7 +538,7 @@ TEST(ExportStepTest, PublishesBaselineJpegWhenFilenameIsJpg) {
 
 namespace {
 
-    void configureJpegCacheRemoval(StepsNs::ExportStepClass& step, const fs::path& directory,
+    void configureJpegCacheRemoval(StepsNs::ExportStepClass& step, const FsNs::path& directory,
                                    const std::string& filename, bool remove) {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
@@ -555,12 +557,12 @@ namespace {
         return {ICC_TAG_BYTE_0, ICC_TAG_BYTE_1, ICC_TAG_BYTE_2, ICC_TAG_BYTE_3};
     }
 
-    std::vector<std::uint8_t> readFileBytes(const fs::path& path) {
+    std::vector<std::uint8_t> readFileBytes(const FsNs::path& path) {
         std::ifstream input(path, std::ios::binary);
         return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     }
 
-    void writeWideSplitTiff(const fs::path& path, const cv::Size& canvasSize, int splitX) {
+    void writeWideSplitTiff(const FsNs::path& path, const cv::Size& canvasSize, int splitX) {
         IONs::TiledTiffWriterClass writer;
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, canvasSize, CV_16UC3, errorMessage)) << errorMessage;
@@ -580,8 +582,8 @@ namespace {
 
 TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
     ExportFixture fixture(CV_16UC3);
-    const fs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
-    const fs::path jpegPath = fixture.outputDirectory / "cropped_region.jpg";
+    const FsNs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path jpegPath = fixture.outputDirectory / "cropped_region.jpg";
     const cv::Rect cropRegion(CROP_X, CROP_Y, CROP_WIDTH, CROP_HEIGHT);
     std::string errorMessage;
 
@@ -604,8 +606,8 @@ TEST(ExportStepTest, ExportsCroppedRegionToBaselineJpeg) {
 
 TEST(ExportStepTest, ExportsFullImageToEightBitTiffWithoutChangingTheSource) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourceTiff = temporaryDirectory.path / "source.tif";
-    const fs::path outputTiff = temporaryDirectory.path / "export_8bit.tif";
+    const FsNs::path sourceTiff = temporaryDirectory.path / "source.tif";
+    const FsNs::path outputTiff = temporaryDirectory.path / "export_8bit.tif";
     const cv::Mat sourceImage = makeReferenceImage(CV_16UC3);
     const std::vector<std::uint8_t> iccProfile = makeTestIccProfile();
     writeTiledImage(sourceTiff, sourceImage, iccProfile);
@@ -639,8 +641,8 @@ TEST(ExportStepTest, ExportsFullImageToEightBitTiffWithoutChangingTheSource) {
 
 TEST(ExportStepTest, ExportsCroppedRegionToEightBitTiff) {
     ExportFixture fixture(CV_16UC3);
-    const fs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
-    const fs::path outputTiff = fixture.outputDirectory / "cropped_region_8bit.tif";
+    const FsNs::path sourceTiff = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path outputTiff = fixture.outputDirectory / "cropped_region_8bit.tif";
     const cv::Rect cropRegion(CROP_X, CROP_Y, CROP_WIDTH, CROP_HEIGHT);
     std::string errorMessage;
 
@@ -662,11 +664,11 @@ TEST(ExportStepTest, ExportsCroppedRegionToEightBitTiff) {
 
 TEST(ExportStepTest, RejectsEightBitTiffExportOverTheSource) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourceTiff = temporaryDirectory.path / "source.tif";
+    const FsNs::path sourceTiff = temporaryDirectory.path / "source.tif";
     const cv::Mat sourceImage = makeReferenceImage(CV_16UC3);
     writeTiledImage(sourceTiff, sourceImage, makeTestIccProfile());
 
-    const fs::path aliasedOutput = temporaryDirectory.path / "." / "source.tif";
+    const FsNs::path aliasedOutput = temporaryDirectory.path / "." / "source.tif";
     std::string errorMessage;
     EXPECT_FALSE(StepsNs::exportTiffRegionToEightBitTiff(sourceTiff, {}, aliasedOutput, errorMessage));
     EXPECT_EQ(errorMessage, "output TIFF must not be the source TIFF");
@@ -681,19 +683,19 @@ TEST(ExportStepTest, RejectsEightBitTiffExportOverTheSource) {
 TEST(ExportStepTest, KeepsTheMosaicCacheWhenExportingJpeg) {
     ExportFixture fixture(CV_16UC3);
     configureJpegCacheRemoval(fixture.step, fixture.outputDirectory, "mosaic.jpg", true);
-    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
     EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
-    EXPECT_TRUE(fs::exists(mosaicImage));
-    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic.jpg"));
+    EXPECT_TRUE(FsNs::exists(mosaicImage));
+    EXPECT_TRUE(FsNs::exists(fixture.outputDirectory / "mosaic.jpg"));
 }
 
 TEST(ExportStepTest, PreservesIccProfileInBaselineJpeg) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourceTiff = temporaryDirectory.path / "with_icc.tif";
-    const fs::path jpegPath = temporaryDirectory.path / "with_icc.jpg";
+    const FsNs::path sourceTiff = temporaryDirectory.path / "with_icc.tif";
+    const FsNs::path jpegPath = temporaryDirectory.path / "with_icc.jpg";
     const std::vector<std::uint8_t> iccProfile = makeTestIccProfile();
 
     IONs::TiledTiffWriterClass writer;
@@ -720,8 +722,8 @@ TEST(ExportStepTest, PreservesIccProfileInBaselineJpeg) {
 
 TEST(ExportStepTest, DownscalesBaselineJpegAboveMaxSide) {
     TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourceTiff = temporaryDirectory.path / "wide.tif";
-    const fs::path jpegPath = temporaryDirectory.path / "wide.jpg";
+    const FsNs::path sourceTiff = temporaryDirectory.path / "wide.tif";
+    const FsNs::path jpegPath = temporaryDirectory.path / "wide.jpg";
     const int splitX = DataNs::BLOCK_SIZE * WIDE_SPLIT_BLOCK_INDEX;
     writeWideSplitTiff(sourceTiff, {WIDE_CANVAS_WIDTH, WIDE_CANVAS_HEIGHT}, splitX);
 
@@ -746,16 +748,16 @@ TEST(ExportStepTest, DownscalesBaselineJpegAboveMaxSide) {
 TEST(ExportStepTest, RemovesTheMosaicCacheWhenAsked) {
     ExportFixture fixture(CV_16UC3);
     configureCacheRemoval(fixture.step, fixture.outputDirectory, true);
-    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
-    ASSERT_TRUE(fs::exists(mosaicImage));
+    const FsNs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    ASSERT_TRUE(FsNs::exists(mosaicImage));
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
     EXPECT_EQ(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
-    EXPECT_FALSE(fs::exists(mosaicImage));
-    EXPECT_FALSE(fs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
+    EXPECT_FALSE(FsNs::exists(mosaicImage));
+    EXPECT_FALSE(FsNs::exists(fixture.fusionDirectory));   // il ne restait que ce fichier
     // L'export, lui, est bien là : c'est tout l'intérêt.
-    EXPECT_TRUE(fs::exists(fixture.step.getOutput().imagePath));
+    EXPECT_TRUE(FsNs::exists(fixture.step.getOutput().imagePath));
     std::vector<std::string> names = fileNames(fixture.outputDirectory);
     std::sort(names.begin(), names.end());
     EXPECT_EQ(names, (std::vector<std::string>{"mosaic.tif", "mosaic_preview.jpg"}));
@@ -768,22 +770,22 @@ namespace {
     // ni à supprimer leur dossier — quel que soit le nom de ce dossier.
     void expectMosaicKeptIn(const std::string& folderName) {
         TemporaryDirectoryClass temporaryDirectory;
-        const fs::path chosenByTheUser = temporaryDirectory.path / folderName;
-        const fs::path outputDirectory = temporaryDirectory.path / "output";
+        const FsNs::path chosenByTheUser = temporaryDirectory.path / folderName;
+        const FsNs::path outputDirectory = temporaryDirectory.path / "output";
         StepNs::DataStoreClass dataStore;
         dataStore.replace("mosaic", makeMosaic(chosenByTheUser, CV_16UC3));
         StepsNs::ExportStepClass step;
         step.setDataStore(dataStore);
         configureCacheRemoval(step, outputDirectory, true);
-        const fs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
-        ASSERT_TRUE(fs::exists(mosaicImage));
+        const FsNs::path mosaicImage = dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+        ASSERT_TRUE(FsNs::exists(mosaicImage));
 
         ASSERT_TRUE(step.execute()) << step.getResult().dump();
 
         EXPECT_EQ(step.getResult().value("removedMosaicCacheFiles", -1), 0);
-        EXPECT_TRUE(fs::exists(mosaicImage));
-        EXPECT_TRUE(fs::exists(chosenByTheUser));
-        EXPECT_TRUE(fs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
+        EXPECT_TRUE(FsNs::exists(mosaicImage));
+        EXPECT_TRUE(FsNs::exists(chosenByTheUser));
+        EXPECT_TRUE(FsNs::exists(step.getOutput().imagePath));   // l'export, lui, a bien eu lieu
     }
 
 }
@@ -800,11 +802,11 @@ TEST(ExportStepTest, DoesNotRemoveAMosaicFromAFolderMerelyNamedMosaic) {
 // Par défaut, rien n'est supprimé et le résultat ne parle pas de suppression.
 TEST(ExportStepTest, KeepsTheMosaicCacheByDefault) {
     ExportFixture fixture(CV_16UC3);
-    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
-    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_TRUE(FsNs::exists(mosaicImage));
     EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
 }
 
@@ -812,13 +814,13 @@ TEST(ExportStepTest, KeepsTheMosaicCacheByDefault) {
 TEST(ExportStepTest, KeepsTheMosaicCacheWhenTheParameterIsFalse) {
     ExportFixture fixture(CV_16UC3);
     configureCacheRemoval(fixture.step, fixture.outputDirectory, false);
-    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
 
     // Le résultat ne porte la clé que lorsqu'une suppression a été demandée.
     EXPECT_FALSE(fixture.step.getResult().contains("removedMosaicCacheFiles"));
-    EXPECT_TRUE(fs::exists(mosaicImage));
+    EXPECT_TRUE(FsNs::exists(mosaicImage));
 }
 
 // ---- Export Photoshop (PSD / PSB) et choix du format ----
@@ -833,7 +835,7 @@ namespace {
     constexpr int PSB_ROWS_BELOW = 10922;   // 65536 x 10922 x 6 octets < 4 Gio
     constexpr int PSB_ROWS_ABOVE = 10923;   // 65536 x 10923 x 6 octets > 4 Gio
 
-    void configureParameters(StepsNs::ExportStepClass& step, const fs::path& directory, const Json& parameters) {
+    void configureParameters(StepsNs::ExportStepClass& step, const FsNs::path& directory, const Json& parameters) {
         Json all = Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"}, {"value", directory.u8string()}}});
         for (const Json& parameter : parameters) all.push_back(parameter);
         step.importConfig(Json{{"name", "export"}, {"parameters", all}});
@@ -870,7 +872,7 @@ namespace {
         }
     };
 
-    PhotoshopTestNs::Document parsePhotoshop(const fs::path& path) {
+    PhotoshopTestNs::Document parsePhotoshop(const FsNs::path& path) {
         PhotoshopTestNs::Document document;
         std::string errorMessage;
         EXPECT_TRUE(PhotoshopTestNs::parse(PhotoshopTestNs::readFile(path), document, errorMessage)) << errorMessage;
@@ -961,7 +963,7 @@ TEST(ExportStepTest, LayeredPhotoshopExportNeedsTheTiles) {
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_NE(fixture.step.getResult().value("error", "").find("tiles"), std::string::npos)
         << fixture.step.getResult().dump();
-    EXPECT_FALSE(fs::exists(fixture.outputDirectory / "mosaic.psb"));
+    EXPECT_FALSE(FsNs::exists(fixture.outputDirectory / "mosaic.psb"));
 }
 
 // Un format inconnu est refusé avant de créer quoi que ce soit.
@@ -971,7 +973,7 @@ TEST(ExportStepTest, RejectsAnUnknownOutputFormat) {
 
     EXPECT_FALSE(fixture.step.execute());
     EXPECT_EQ(fixture.step.getResult().value("error", ""), "unsupported export format 'webp'");
-    EXPECT_FALSE(fs::exists(fixture.outputDirectory));
+    EXPECT_FALSE(FsNs::exists(fixture.outputDirectory));
 }
 
 // Issue 297 : "auto", le défaut, écrit un PSB au-delà de 4 Gio de pixels bruts et un TIFF en dessous.
@@ -1021,10 +1023,10 @@ TEST(ExportStepTest, RemovesTheMosaicCacheAfterAPhotoshopExport) {
     PhotoshopFixture fixture;
     configureParameters(fixture.step, fixture.outputDirectory,
                         Json::array({stringParameter("format", "psd"), boolParameter("removeMosaicCache", true)}));
-    const fs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
+    const FsNs::path mosaicImage = fixture.dataStore.get<DataNs::Mosaic>("mosaic").imagePath;
 
     ASSERT_TRUE(fixture.step.execute()) << fixture.step.getResult().dump();
     EXPECT_GE(fixture.step.getResult().value("removedMosaicCacheFiles", -1), 1);
-    EXPECT_FALSE(fs::exists(mosaicImage));
-    EXPECT_TRUE(fs::exists(fixture.outputDirectory / "mosaic.psd"));
+    EXPECT_FALSE(FsNs::exists(mosaicImage));
+    EXPECT_TRUE(FsNs::exists(fixture.outputDirectory / "mosaic.psd"));
 }

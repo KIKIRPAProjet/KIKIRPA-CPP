@@ -12,6 +12,7 @@
 namespace StepsNs {
 
     inline constexpr int JPEG_BASELINE_MAXIMUM_SIDE = 65500;
+    inline constexpr int TIFF_PREVIEW_MAXIMUM_SIDE = 4000;
 
     using Json = StepNs::Json;
 

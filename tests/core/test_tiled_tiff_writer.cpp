@@ -25,7 +25,7 @@
 #include <system_error>
 #include <vector>
 
-namespace fs = std::filesystem;
+namespace FsNs = std::filesystem;
 
 namespace {
 
@@ -42,19 +42,19 @@ namespace {
         public:
             TemporaryDirectoryClass() {
                 const auto uniqueValue = std::chrono::steady_clock::now().time_since_epoch().count();
-                path = fs::temp_directory_path() / ("kikirpa-tiled-writer-" + std::to_string(uniqueValue));
-                fs::create_directories(path);
+                path = FsNs::temp_directory_path() / ("kikirpa-tiled-writer-" + std::to_string(uniqueValue));
+                FsNs::create_directories(path);
             }
 
             ~TemporaryDirectoryClass() {
                 std::error_code errorCode;
-                fs::remove_all(path, errorCode);
+                FsNs::remove_all(path, errorCode);
             }
 
             TemporaryDirectoryClass(const TemporaryDirectoryClass&) = delete;
             TemporaryDirectoryClass& operator=(const TemporaryDirectoryClass&) = delete;
 
-            fs::path path;
+            FsNs::path path;
     };
 
     // Image de référence : chaque pixel a une valeur différente de ses voisins, pour détecter un bloc mal placé.
@@ -90,7 +90,7 @@ namespace {
         return true;
     }
 
-    cv::Mat readWholeImage(const fs::path& path, cv::Size canvasSize) {
+    cv::Mat readWholeImage(const FsNs::path& path, cv::Size canvasSize) {
         cv::Mat image;
         std::string errorMessage;
         const IONs::PyramidalTiffReaderClass reader(path);
@@ -98,14 +98,14 @@ namespace {
         return image;
     }
 
-    std::vector<std::string> fileNames(const fs::path& directory) {
+    std::vector<std::string> fileNames(const FsNs::path& directory) {
         std::vector<std::string> names;
-        for (const fs::directory_entry& entry : fs::directory_iterator(directory))
+        for (const FsNs::directory_entry& entry : FsNs::directory_iterator(directory))
             names.push_back(entry.path().filename().string());
         return names;
     }
 
-    std::string readText(const fs::path& path) {
+    std::string readText(const FsNs::path& path) {
         std::ifstream input(path);
         return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     }
@@ -122,7 +122,7 @@ namespace {
 // Les blocs arrivent dans n'importe quel ordre ; ceux du bord sont plus petits. Relu, le TIFF redonne l'image.
 TEST_P(TiledTiffWriterTypeTestClass, WritesBlocksInAnyOrderAndReadsThemBack) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path outputPath = temporaryDirectory.path / "image.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "image.tif";
     const cv::Mat reference = makeReferenceImage(testCanvasSize(), GetParam());
     std::vector<cv::Rect> rectangles = blockRectangles(testCanvasSize());
     std::reverse(rectangles.begin(), rectangles.end());
@@ -160,7 +160,7 @@ TEST(TiledTiffWriterTest, CloseFailsWhenABlockIsMissingAndLeavesNoFile) {
 // Sans close() (erreur en cours d'écriture), le destructeur supprime le temporaire et garde l'ancien fichier.
 TEST(TiledTiffWriterTest, DestructionWithoutCloseKeepsThePreviousFile) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path outputPath = temporaryDirectory.path / "image.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "image.tif";
     std::ofstream(outputPath) << "previous output";
     {
         IONs::TiledTiffWriterClass writer;
@@ -176,7 +176,7 @@ TEST(TiledTiffWriterTest, DestructionWithoutCloseKeepsThePreviousFile) {
 
 TEST(TiledTiffWriterTest, KeepsDestinationCreatedDuringExportWhenReplacementIsDisabled) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path outputPath = temporaryDirectory.path / "image.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "image.tif";
     IONs::TiledTiffOptions options;
     options.replaceExisting = false;
     IONs::TiledTiffWriterClass writer;
@@ -263,12 +263,15 @@ TEST(TiledTiffWriterTest, EstimatesPaddedTilesAcrossEveryPyramidLevel) {
     EXPECT_TRUE(pyramidWriter.isBigTiff());
 }
 
-TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
+TEST(TiledTiffWriterTest, MarksSubIfdsAndScalesTheirPhysicalResolution) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path outputPath = temporaryDirectory.path / u8"pyramid_\u4F5C\u54C1.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / u8"pyramid_\u4F5C\u54C1.tif";
     std::string errorMessage;
     IONs::TiledTiffOptions options;
     options.pyramidLevelCount = 2;
+    constexpr double HORIZONTAL_DPI = 300.0;
+    constexpr double VERTICAL_DPI = 200.0;
+    options.resolution = {HORIZONTAL_DPI, VERTICAL_DPI, RESUNIT_INCH};
     IONs::TiledTiffWriterClass writer;
     writer.setOptions(options);
     ASSERT_TRUE(writer.open(outputPath, {16, 16}, CV_16UC3, errorMessage)) << errorMessage;
@@ -284,6 +287,17 @@ TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
     std::uint32_t subfileType = std::numeric_limits<std::uint32_t>::max();
     ASSERT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SUBFILETYPE, &subfileType));
     EXPECT_EQ(subfileType, 0U);
+    const auto expectResolution = [tiff](double horizontal, double vertical) {
+        float xResolution = 0.0F, yResolution = 0.0F;
+        std::uint16_t unit = RESUNIT_NONE;
+        EXPECT_TRUE(TIFFGetField(tiff, TIFFTAG_XRESOLUTION, &xResolution));
+        EXPECT_TRUE(TIFFGetField(tiff, TIFFTAG_YRESOLUTION, &yResolution));
+        EXPECT_TRUE(TIFFGetField(tiff, TIFFTAG_RESOLUTIONUNIT, &unit));
+        EXPECT_FLOAT_EQ(xResolution, static_cast<float>(horizontal));
+        EXPECT_FLOAT_EQ(yResolution, static_cast<float>(vertical));
+        EXPECT_EQ(unit, RESUNIT_INCH);
+    };
+    expectResolution(HORIZONTAL_DPI, VERTICAL_DPI);
 
     std::uint16_t subIfdCount = 0;
     toff_t* subIfdOffsets = nullptr;
@@ -293,6 +307,7 @@ TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
     subfileType = 0;
     ASSERT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SUBFILETYPE, &subfileType));
     EXPECT_EQ(subfileType, FILETYPE_REDUCEDIMAGE);
+    expectResolution(HORIZONTAL_DPI / 2, VERTICAL_DPI / 2);
     TIFFClose(tiff);
 }
 
@@ -301,8 +316,8 @@ TEST(TiledTiffWriterTest, MarksOnlySubIfdDirectoriesAsReducedResolution) {
 // le cas qui attrape une erreur d'un bloc dans le calcul des décalages.
 TEST(CopyRegionToTiledTiffTest, CopiesAnUnalignedRegionAndKeepsItsPixels) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourcePath = temporaryDirectory.path / "source.tif";
-    const fs::path destinationPath = temporaryDirectory.path / "crop.tif";
+    const FsNs::path sourcePath = temporaryDirectory.path / "source.tif";
+    const FsNs::path destinationPath = temporaryDirectory.path / "crop.tif";
     const cv::Mat reference = makeReferenceImage(testCanvasSize(), CV_16UC3);
 
     std::string errorMessage;
@@ -324,8 +339,8 @@ TEST(CopyRegionToTiledTiffTest, CopiesAnUnalignedRegionAndKeepsItsPixels) {
 // Une région vide ou qui dépasse l'image est refusée, et rien n'est laissé derrière : ni destination, ni temporaire.
 TEST(CopyRegionToTiledTiffTest, RejectsAnEmptyOrOutsideRegionAndLeavesNoFile) {
     const TemporaryDirectoryClass temporaryDirectory;
-    const fs::path sourcePath = temporaryDirectory.path / "source.tif";
-    const fs::path destinationPath = temporaryDirectory.path / "crop.tif";
+    const FsNs::path sourcePath = temporaryDirectory.path / "source.tif";
+    const FsNs::path destinationPath = temporaryDirectory.path / "crop.tif";
 
     std::string errorMessage;
     {

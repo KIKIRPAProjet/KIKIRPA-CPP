@@ -29,7 +29,7 @@
 
 namespace IONs {
 
-    namespace fs = std::filesystem;
+    namespace FsNs = std::filesystem;
 
     namespace {
 
@@ -179,11 +179,11 @@ namespace IONs {
             return true;
         }
 
-        bool createParentDirectory(const fs::path& outputPath, std::string& errorMessage) {
-            const fs::path parentDirectory = outputPath.parent_path();
+        bool createParentDirectory(const FsNs::path& outputPath, std::string& errorMessage) {
+            const FsNs::path parentDirectory = outputPath.parent_path();
             if (parentDirectory.empty()) return true;
             std::error_code directoryError;
-            fs::create_directories(parentDirectory, directoryError);
+            FsNs::create_directories(parentDirectory, directoryError);
             if (!directoryError) return true;
             errorMessage = "cannot create directory '" + IONs::pathToUtf8(parentDirectory) + "': " + directoryError.message();
             return false;
@@ -209,7 +209,7 @@ namespace IONs {
 
     }
 
-    TiffResolution readTiffResolution(const fs::path& path) {
+    TiffResolution readTiffResolution(const FsNs::path& path) {
         const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(path, "r"), &TIFFClose);
         if (!file) return {};
         float horizontal = 0.0F, vertical = 0.0F;
@@ -224,7 +224,7 @@ namespace IONs {
         return resolution;
     }
 
-    TiffResolution readDecodedTiffResolution(const fs::path& path) {
+    TiffResolution readDecodedTiffResolution(const FsNs::path& path) {
         auto resolution = readTiffResolution(path);
         if (resolution.orientation >= ORIENTATION_LEFTTOP && resolution.orientation <= ORIENTATION_LEFTBOT)
             std::swap(resolution.horizontal, resolution.vertical);
@@ -234,7 +234,7 @@ namespace IONs {
 
     TiledTiffWriterClass::~TiledTiffWriterClass() { abandon(); }
 
-    bool TiledTiffWriterClass::open(const fs::path& outputPath, cv::Size imageSize, int imageType,  // NOLINT(readability-function-size)
+    bool TiledTiffWriterClass::open(const FsNs::path& outputPath, cv::Size imageSize, int imageType,  // NOLINT(readability-function-size)
                                     std::string& errorMessage) {
         if (tiffFile) {
             errorMessage = "TIFF writer is already open";
@@ -275,6 +275,7 @@ namespace IONs {
             subIfdOffsets.clear();
         }
         destinationPath = outputPath;
+        baseImageSize = imageSize;
         canvasSize = imageSize;
         pixelType = imageType;
         columnCount = blockCountAlong(canvasSize.width);
@@ -299,10 +300,13 @@ namespace IONs {
     }
 
     bool TiledTiffWriterClass::configureDirectory(cv::Size imageSize, int imageType, std::string& errorMessage) {
-        if (!validateImageFormat(imageSize, imageType, errorMessage) ||
-            !configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
+        if (!validateImageFormat(imageSize, imageType, errorMessage)) return false;
+        TiffResolution overviewResolution = options.resolution;
+        overviewResolution.horizontal *= static_cast<double>(imageSize.width) / baseImageSize.width;
+        overviewResolution.vertical *= static_cast<double>(imageSize.height) / baseImageSize.height;
+        if (!configureTiff(tiffFile.get(), imageSize, imageType, options, errorMessage) ||
             !embedIccProfile(tiffFile.get(), options.iccProfile, errorMessage) ||
-            !embedResolution(tiffFile.get(), options.resolution, errorMessage)) {
+            !embedResolution(tiffFile.get(), overviewResolution, errorMessage)) {
             return false;
         }
         if (!TIFFSetField(tiffFile.get(), TIFFTAG_SUBFILETYPE, FILETYPE_REDUCEDIMAGE)) {
@@ -419,13 +423,13 @@ namespace IONs {
         subDirectoriesRemaining = 0;
         if (temporaryPath.empty()) return;
         std::error_code ignoredError;   // rien à faire de plus si le temporaire ne peut pas être supprimé
-        fs::remove(temporaryPath, ignoredError);
+        FsNs::remove(temporaryPath, ignoredError);
         temporaryPath.clear();
     }
 
     // Parcours de la grille de blocs de la destination ; le dernier bloc d'une ligne ou d'une colonne est
     // incomplet, et writeBlock l'accepte tel quel.
-    bool copyRegionToTiledTiff(const fs::path& sourcePath, cv::Rect region, const fs::path& destinationPath,  // NOLINT(readability-function-size)
+    bool copyRegionToTiledTiff(const FsNs::path& sourcePath, cv::Rect region, const FsNs::path& destinationPath,  // NOLINT(readability-function-size)
                                std::string& errorMessage, const TiledTiffOptions& options) {
         errorMessage.clear();
         if (region.width <= 0 || region.height <= 0 || region.x < 0 || region.y < 0) {
@@ -452,8 +456,8 @@ namespace IONs {
         return copyBlocks(reader, writer, region, errorMessage);
     }
 
-    bool createPyramidalTiledTiffFromTiff(const fs::path& sourcePath, const fs::path& maskPath,  // NOLINT(readability-function-size,bugprone-easily-swappable-parameters)
-                                          const fs::path& destinationPath, bool includeAlpha,
+    bool createPyramidalTiledTiffFromTiff(const FsNs::path& sourcePath, const FsNs::path& maskPath,  // NOLINT(readability-function-size,bugprone-easily-swappable-parameters)
+                                          const FsNs::path& destinationPath, bool includeAlpha,
                                           bool includePyramid, const TiledTiffOptions& requestedOptions,
                                           std::string& errorMessage, const cv::Rect& requestedRegion,
                                           bool* outputIsBigTiff) {
@@ -513,10 +517,10 @@ namespace IONs {
         options.pyramidLevelCount = static_cast<int>(dimensions.size());
 
         struct TemporaryFiles {
-            std::vector<fs::path> paths;
+            std::vector<FsNs::path> paths;
             ~TemporaryFiles() {
                 std::error_code ignored;
-                for (const fs::path& path : paths) fs::remove(path, ignored);
+                for (const FsNs::path& path : paths) FsNs::remove(path, ignored);
             }
         } temporaryFiles;
 
@@ -554,7 +558,7 @@ namespace IONs {
             return writeBaseLevel(outputWriter) && outputWriter.close(errorMessage);
         }
 
-        const fs::path basePath = makeTemporaryPath(destinationPath);
+        const FsNs::path basePath = makeTemporaryPath(destinationPath);
         temporaryFiles.paths.push_back(basePath);
         TiledTiffWriterClass baseWriter;
         baseWriter.setOptions(stageOptions);
@@ -576,11 +580,11 @@ namespace IONs {
             }
         }
 
-        fs::path previousPath = basePath;
+        FsNs::path previousPath = basePath;
         for (std::size_t level = 1; level < dimensions.size(); ++level) {
             const cv::Size levelSize = dimensions[level];
             if (!outputWriter.nextDirectory(levelSize, baseType, errorMessage)) return false;
-            const fs::path levelPath = makeTemporaryPath(destinationPath);
+            const FsNs::path levelPath = makeTemporaryPath(destinationPath);
             temporaryFiles.paths.push_back(levelPath);
             TiledTiffWriterClass levelWriter;
             levelWriter.setOptions(stageOptions);

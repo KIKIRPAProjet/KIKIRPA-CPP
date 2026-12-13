@@ -136,7 +136,7 @@ namespace {
                     job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
                     job.tiffOptions, error, job.region);
                 if (exported && !job.previewPath.empty() && !StepsNs::exportTiffRegionToBaselineJpeg(
-                        job.destinationPath, cv::Rect(), job.previewPath, error, 4000, false)) {
+                        job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
                     std::error_code ignored;
                     std::filesystem::remove(job.destinationPath, ignored);
                     exported = false;
