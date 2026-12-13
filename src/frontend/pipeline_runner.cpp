@@ -56,7 +56,6 @@ void PipelineRunnerClass::setupProgressConnections() {
     // Relais des notifications de début de calcul et d'avancement vers l'interface.
     connect(worker, &PipelineWorkerClass::started, this, [this]() {
         emit runStarted();
-        emit cancellationAvailable();
         emit statusChanged(tr("Exécution asynchrone du pipeline backend..."));
     });
 
@@ -105,10 +104,11 @@ void PipelineRunnerClass::setupStateConnections() {
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
     connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
     // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
-    connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name) {
+    connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name, bool restartPending) {
         running = false;
         paused = true;
-        pausedStepNumber = atStep;
+        if (!restartPending)
+            startFromStepName.clear();
         emit pausedStateChanged(true);
         emit statusChanged(tr("Pipeline en pause après l'étape %1 (%2).").arg(atStep).arg(name));
         cleanUpThread();
@@ -238,20 +238,19 @@ void PipelineRunnerClass::pauseRun() {
 }
 
 void PipelineRunnerClass::resumeRun() {
-    // Relance le pipeline : les checkpoints existants permettent d'éviter le recalcul des étapes déjà faites.
     if (!paused) return;
-    startFromStepName.clear();
-    startRun(firstStepNumber, true);
+    // Une relance en pause avant le nettoyage reprend avec son script et son étape de départ d'origine.
+    startRun(firstStepNumber, startFromStepName.isEmpty());
 }
 
 void PipelineRunnerClass::cancelRun() {
-    // Interrompt d'urgence le calcul en cours.
+    // Demande l'arrêt après l'étape courante, ou annule un pipeline déjà en pause.
     if (!running && !paused && !loadingSavedResults) return;
     if (worker && (running || loadingSavedResults)) {
-        emit statusChanged(tr("Interruption du calcul en cours..."));
+        emit statusChanged(tr("Arrêt après l'étape en cours…"));
         worker->requestCancel();
     } else if (paused) {
-        resetPausedState();
+        paused = false;
         emit pausedStateChanged(false);
         emit stepChanged(0, tr("Annulée"));
         emit statusChanged(tr("Exécution annulée."));

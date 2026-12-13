@@ -5,13 +5,20 @@
 #include "algorithms/seamline/graph_cut/image_pretreatment.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/data/tile.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/step/data_store.h"
 #include "core/step/step.h"
 
+#include <opencv2/core/mat.hpp>
+
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -21,6 +28,28 @@
 namespace StepsNs {
 
     namespace {
+
+        bool attachArtworkMasks(std::vector<DataNs::TileTerritory>& territories, const GraphCutInput& input,
+                                const StepNs::DataStoreClass* store, StepNs::Json& result) {
+            const auto* sourceTiles = store && store->has("tiles") ? &store->get<DataNs::TileList>("tiles") : nullptr;
+            const int level = std::clamp(static_cast<int>(std::floor(-std::log2(input.scale))), 0, DataNs::LEVEL_COUNT - 1);
+            for (auto& territory : territories) {
+                const auto index = static_cast<std::size_t>(territory.tileIndex);
+                if (index >= input.tilePaths.size()) {
+                    result["error"] = "territory of an unknown tile index " + std::to_string(territory.tileIndex);
+                    return false;
+                }
+                const auto cache = sourceTiles ? sourceTiles->at(index)->getTiff() : std::filesystem::path{};
+                const cv::Mat reduced = IONs::readTileLevel(IONs::pathFromUtf8(input.tilePaths[index]), cache, level);
+                if (reduced.empty()) {
+                    result["error"] = "cannot read the artwork mask for tile " + std::to_string(index);
+                    return false;
+                }
+                // Ce masque est indépendant des territoires modifiés par GraphCut, et reste consultable après reprise.
+                territory.artworkMask = DataNs::computeArtworkMask(reduced);
+            }
+            return true;
+        }
 
         // La carte de provenance réduite est sur 16 bits et réserve NO_TILE à « aucune tuile » : il reste NO_TILE - 1 tuiles possibles.
         constexpr std::size_t MAX_TILE_COUNT = static_cast<std::size_t>(GraphCutNs::NO_TILE) - 1;
@@ -181,6 +210,7 @@ namespace StepsNs {
             result["error"] = "Graph cut computation error: " + graphCut.getErrorMessage();
             return false;
         }
+        if (!attachArtworkMasks(territories, resolvedInput, dataStore, result)) return false;
         output.territories = std::move(territories);
 
         if (dataStore)

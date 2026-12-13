@@ -30,21 +30,27 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <system_error>
 #include <vector>
 
+#include <QAbstractSpinBox>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QGuiApplication>
 #include <QImageReader>
 #include <QLabel>
+#include <QLineEdit>
 #include <QObject>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QStyle>
+#include <QWidget>
 #include <QtMath>
 
 namespace {
@@ -52,6 +58,45 @@ namespace {
 // de calcul (aperçus) : protégé par un verrou.
 std::mutex projectCacheMutex;
 std::filesystem::path currentProjectCacheDirectory;
+
+void setScrollBarHoverState(QWidget *container, bool hovered)
+{
+    for (QScrollBar *scrollBar : container->findChildren<QScrollBar *>()) {
+        const bool wasAutoHide = scrollBar->property("autoHide").toBool();
+        const bool wasHovered = scrollBar->property("hostHovered").toBool();
+        if (wasAutoHide && wasHovered == hovered)
+            continue;
+        scrollBar->setProperty("autoHide", true);
+        scrollBar->setProperty("hostHovered", hovered);
+        scrollBar->style()->unpolish(scrollBar);
+        scrollBar->style()->polish(scrollBar);
+        scrollBar->update();
+    }
+}
+
+// Filtre d'événements lié au conteneur : Qt ne rafraîchit pas de manière fiable `:hover` d'un parent sur ses QScrollBar enfants.
+class AutoHideScrollBarFilterClass : public QObject
+{
+    public:
+        explicit AutoHideScrollBarFilterClass(QWidget *container)
+            : QObject(container), m_container(container) {}
+
+    protected:
+        bool eventFilter(QObject *watched, QEvent *event) override
+        {
+            if (watched == m_container) {
+                if (event->type() == QEvent::Enter) {
+                    setScrollBarHoverState(m_container, true);
+                } else if (event->type() == QEvent::Leave) {
+                    setScrollBarHoverState(m_container, false);
+                }
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        QWidget *m_container = nullptr;
+};
 }
 
 namespace FrontendUtils {
@@ -111,6 +156,53 @@ QLabel *mutedLabel(const QString &text, QWidget *parent)
     auto *label = new QLabel(text, parent);
     label->setProperty("muted", true);
     return label;
+}
+
+QFormLayout *makePanelFormLayout(QWidget *parent)
+{
+    auto *form = new QFormLayout(parent);
+    // Sous macOS, QMacStyle centre les QFormLayout et ferre les labels à droite par défaut.
+    form->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    return form;
+}
+
+void installAutoHideScrollBars(QWidget *container)
+{
+    if (!container)
+        return;
+    setScrollBarHoverState(container, container->underMouse());
+    container->installEventFilter(new AutoHideScrollBarFilterClass(container));
+}
+
+void applySpinBoxTextMargins(QAbstractSpinBox *spinBox)
+{
+    if (!spinBox)
+        return;
+    constexpr int kSpinBoxLeftTextMarginPx = 6;
+    constexpr int kSpinBoxRightTextMarginPx = 4;
+    if (auto *edit = spinBox->findChild<QLineEdit *>())
+        edit->setTextMargins(kSpinBoxLeftTextMarginPx, 0, kSpinBoxRightTextMarginPx, 0);
+}
+
+int boundedPanelWidth(int contentWidth, int minimumWidth, int maximumWidth)
+{
+    // Le plancher est appliqué en dernier : si la police rend le minimum plus large que le plafond, c'est le
+    // minimum qui gagne, sinon le panneau deviendrait illisible sur un écran à forte mise à l'échelle.
+    return qMax(minimumWidth, qMin(contentWidth, maximumWidth));
+}
+
+QString elideMiddle(const QString &text, int maximumCharacters)
+{
+    const QString ellipsis = QStringLiteral("…");
+    if (maximumCharacters <= ellipsis.size() || text.size() <= maximumCharacters)
+        return text;
+    const int keptCharacters = maximumCharacters - ellipsis.size();
+    // Le début porte le caractère en trop d'une longueur impaire : il situe le fichier, la fin le distingue.
+    const int headCharacters = (keptCharacters + 1) / 2;
+    const int tailCharacters = keptCharacters - headCharacters;
+    return text.left(headCharacters) + ellipsis + text.right(tailCharacters);
 }
 
 QLabel *logoLabel(int sideInPixels, QWidget *parent, const QString &resourcePath)
@@ -311,7 +403,12 @@ std::size_t clearProjectCache(const std::filesystem::path &cacheDirectory, bool 
     // Les pyramides d'abord, par la fonction du cache, qui retire chaque pyramide avec sa provenance.
     const std::filesystem::path pyramids = IONs::pyramidCacheDirectory(cacheDirectory);
     bool anyFailure = false;
-    std::size_t removed = IONs::removeAllPyramids(pyramids, &anyFailure);
+    // Un lien ou une jonction à la place de pyramids/ n'est pas suivi : removeAllPyramids viderait le dossier visé,
+    // hors du cache. Le lien lui-même part plus bas avec le reste (remove_all ne suit pas les liens).
+    std::error_code statusError;
+    const bool pyramidsIsDirectory =
+        std::filesystem::symlink_status(pyramids, statusError).type() == std::filesystem::file_type::directory;
+    std::size_t removed = pyramidsIsDirectory ? IONs::removeAllPyramids(pyramids, &anyFailure) : 0;
 
     // Puis tout le reste : mosaïque intermédiaire, mosaic.tif, checkpoints, script. Les entrées sont d'abord listées :
     // supprimer pendant le parcours invaliderait l'itérateur.
@@ -480,84 +577,6 @@ QVector<int> captureOrderCells(int rows, int columns, int order)
     return cells;
 }
 
-namespace {
-
-// Au-delà, un TIFF n'est plus décodé en entier pour son aperçu : QImageReader et imread chargent toute l'image avant de
-// la réduire (la mosaïque finale de 20931 x 21585 px en RVB 16 bits dépasse 3 Go une fois décodée).
-constexpr long long LARGE_TIFF_PIXELS = 100'000'000;
-// Côté (pixels pleine résolution) des blocs lus : ~25 Mo en RVB 16 bits, quelle que soit la taille de l'image.
-constexpr int PREVIEW_BLOCK_SIDE = 2048;
-
-// Aperçu d'un TIFF tuilé lu par blocs et réduit au fur et à mesure : la mémoire ne dépend pas de la taille de l'image.
-// Image vide si le fichier n'est pas un TIFF lisible, ou n'est pas trop grand pour justifier cette lecture.
-QImage readLargeTiffPreview(const QString &path, const QSize &maximumSize)
-{
-    const std::filesystem::path sourcePath = IONs::pathFromUtf8(path.toStdString());
-    // La sonde ne lit que les tags et écarte ce que la lecture par blocs rendrait faux ou trop cher :
-    //   - orientation autre que TOPLEFT : readRegion rend les lignes telles que stockées, sans appliquer le tag ;
-    //   - modèle colorimétrique autre que MINISBLACK / RGB (palette, YCbCr, CMJN...) : les canaux ne seraient pas
-    //     de l'intensité ou du RVB ;
-    //   - bandes compressées trop hautes (ou tout-en-un) : chaque bloc redécoderait des bandes entières.
-    // Dans ces cas, on laisse QImageReader (orientation, palette) puis imread décoder le fichier.
-    if (!IONs::probeSource(sourcePath).servesRegionsCheaply)
-        return {};
-    const IONs::PyramidalTiffReaderClass reader(sourcePath);
-    int width = 0;
-    int height = 0;
-    std::string error;
-    if (!reader.getLevelDimensions(0, width, height, error) || width <= 0 || height <= 0)
-        return {};
-    if (static_cast<long long>(width) * height <= LARGE_TIFF_PIXELS)
-        return {};
-
-    const double scale = std::min(1.0, std::min(static_cast<double>(maximumSize.width()) / width,
-                                                static_cast<double>(maximumSize.height()) / height));
-    const cv::Size previewSize(std::max(1, cvRound(width * scale)), std::max(1, cvRound(height * scale)));
-    try {
-        cv::Mat preview;
-        for (int top = 0; top < height; top += PREVIEW_BLOCK_SIDE) {
-            const int bottom = std::min(height, top + PREVIEW_BLOCK_SIDE);
-            const int previewTop = std::min(previewSize.height, cvRound(top * scale));
-            const int previewBottom = std::min(previewSize.height, cvRound(bottom * scale));
-            if (previewBottom <= previewTop)
-                continue;
-            for (int left = 0; left < width; left += PREVIEW_BLOCK_SIDE) {
-                const int right = std::min(width, left + PREVIEW_BLOCK_SIDE);
-                const int previewLeft = std::min(previewSize.width, cvRound(left * scale));
-                const int previewRight = std::min(previewSize.width, cvRound(right * scale));
-                if (previewRight <= previewLeft)
-                    continue;
-                cv::Mat block;
-                if (!reader.readRegion(0, cv::Rect(left, top, right - left, bottom - top), block, error))
-                    return {};
-                if (block.channels() != 1 && block.channels() != 3)
-                    return {};
-                cv::Mat reduced;
-                cv::resize(block, reduced, cv::Size(previewRight - previewLeft, previewBottom - previewTop), 0, 0,
-                           cv::INTER_AREA);
-                if (reduced.depth() == CV_16U)
-                    reduced.convertTo(reduced, CV_8U, 1.0 / 256.0);
-                if (reduced.depth() != CV_8U)
-                    return {};
-                if (preview.empty())
-                    preview = cv::Mat(previewSize, CV_8UC(reduced.channels()), cv::Scalar::all(0));
-                if (reduced.channels() != preview.channels())
-                    return {};
-                reduced.copyTo(preview(cv::Rect(previewLeft, previewTop, reduced.cols, reduced.rows)));
-            }
-        }
-        if (preview.empty())
-            return {};
-        // Les TIFF écrits par l'application sont en RVB : pas de permutation des canaux.
-        const QImage::Format format = preview.channels() == 1 ? QImage::Format_Grayscale8 : QImage::Format_RGB888;
-        return QImage(preview.data, preview.cols, preview.rows, static_cast<int>(preview.step), format).copy();
-    } catch (const std::exception &) {
-        return {};   // mémoire insuffisante ou lecture impossible : l'appelant garde ses autres lectures
-    }
-}
-
-}
-
 QImage readPreviewImage(const QString &path, const QSize &maximumSize)
 {
     const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
@@ -566,11 +585,6 @@ QImage readPreviewImage(const QString &path, const QSize &maximumSize)
         if (!pyramidPreview.isNull())
             return pyramidPreview;
     }
-
-    // Sans pyramide, une très grande image ne se décode pas en entier : lecture par blocs.
-    const QImage largePreview = readLargeTiffPreview(path, maximumSize);
-    if (!largePreview.isNull())
-        return largePreview;
 
     QImageReader reader(path);
     reader.setAutoTransform(true);

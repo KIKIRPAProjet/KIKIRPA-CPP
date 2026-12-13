@@ -12,6 +12,7 @@
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <nlohmann/json.hpp>
@@ -37,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 // clang-format off
@@ -586,6 +588,98 @@ namespace StepsNs {
         cv::Size exportedSize;
         const JpegExportRequest request{tiffPath, region, outputPath};
         return exportTiffRegionToBaselineJpegImpl(request, exportedSize, errorMessage);
+    }
+
+    bool pathsReferToSameFile(const fs::path& firstPath, const fs::path& secondPath) {
+        std::error_code resolvedError;
+        const fs::path resolvedFirst = fs::weakly_canonical(firstPath, resolvedError);
+        if (resolvedError) return false;
+
+        resolvedError.clear();
+        const fs::path resolvedSecond = fs::weakly_canonical(secondPath, resolvedError);
+        if (!resolvedError && resolvedFirst == resolvedSecond) return true;
+
+        resolvedError.clear();
+        const bool equivalent = fs::equivalent(firstPath, secondPath, resolvedError);
+        return !resolvedError && equivalent;
+    }
+
+    bool getEightBitExportRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,
+                                 cv::Rect& exportRegion, std::string& errorMessage) {
+        int imageWidth = 0;
+        int imageHeight = 0;
+        if (!reader.getLevelDimensions(0, imageWidth, imageHeight, errorMessage)) return false;
+
+        const cv::Rect fullImage(0, 0, imageWidth, imageHeight);
+        exportRegion = requestedRegion.empty() ? fullImage : requestedRegion;
+        if (exportRegion.width <= 0 || exportRegion.height <= 0 || exportRegion.x < 0 ||
+            exportRegion.y < 0 || exportRegion.x > imageWidth - exportRegion.width ||
+            exportRegion.y > imageHeight - exportRegion.height) {
+            errorMessage = "region to export must be non-empty and inside the image";
+            return false;
+        }
+        return true;
+    }
+
+    bool readEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& sourceRegion,
+                               cv::Mat& outputBlock, std::string& errorMessage) {
+        cv::Mat sourceBlock;
+        if (!reader.readRegion(0, sourceRegion, sourceBlock, errorMessage)) return false;
+        if (sourceBlock.type() != CV_16UC3) {
+            errorMessage = "source image must contain 16-bit RGB pixels";
+            return false;
+        }
+
+        sourceBlock.convertTo(outputBlock, CV_8UC3, 1.0 / SIXTEEN_TO_EIGHT_BIT_DIVISOR);
+        return true;
+    }
+
+    bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
+                                 IONs::TiledTiffWriterClass& writer, std::string& errorMessage) {
+        for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
+            for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
+                const cv::Rect blockInExport(offsetX, offsetY,
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
+                                             std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
+                cv::Mat outputBlock;
+                if (!readEightBitTiffBlock(reader, blockInExport + exportRegion.tl(), outputBlock, errorMessage) ||
+                    !writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool exportTiffRegionToEightBitTiff(const std::filesystem::path& tiffPath,
+                                        const cv::Rect& region,
+                                        const std::filesystem::path& outputPath,
+                                        std::string& errorMessage) {
+        errorMessage.clear();
+        try {
+            if (pathsReferToSameFile(tiffPath, outputPath)) {
+                errorMessage = "output TIFF must not be the source TIFF";
+                return false;
+            }
+
+            const IONs::PyramidalTiffReaderClass reader(tiffPath);
+            cv::Rect exportRegion;
+            if (!getEightBitExportRegion(reader, region, exportRegion, errorMessage)) return false;
+
+            std::vector<std::uint8_t> iccProfile;
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            if (!reader.readMetadata(iccProfile, scaleX, scaleY, errorMessage)) return false;
+
+            IONs::TiledTiffWriterClass writer;
+            writer.setIccProfile(std::move(iccProfile));
+            if (!writer.open(outputPath, exportRegion.size(), CV_8UC3, errorMessage)) return false;
+
+            if (!writeEightBitTiffRegion(reader, exportRegion, writer, errorMessage)) return false;
+            return writer.close(errorMessage);
+        } catch (const std::exception& exception) {
+            errorMessage = exception.what();
+            return false;
+        }
     }
 
     ExportStepClass::ExportStepClass(const ExportInput& initialInput) {

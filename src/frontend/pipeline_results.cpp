@@ -41,12 +41,16 @@ namespace FrontendNs {
         struct PairVerdict {
             std::string state;   // "fiable", "ambigu", "non_verifie" ou "rejete" (phase-correlation)
             double ncc = -1.0;   // -1 : non mesuré
+            bool ambiguityTestSkipped = false;   // second pic non contrôlé : marge du rail trop étroite
         };
 
         struct StepFindings {
             std::map<PairKey, PairVerdict> verdicts;
             std::map<PairKey, std::string> failureReasons;
             std::set<PairKey> correctedPairs;   // corrigées à la main (manual-matches)
+            std::map<PairKey, double> rejectedResiduals;   // écartées par absolute-pos : résidu en px
+            std::map<PairKey, double> manualConflictResiduals;   // corrections manuelles contredites (absolute-pos) : résidu en px
+            std::set<int> isolatedTiles;   // posées sur la grille nominale par absolute-pos, faute de paire fiable
         };
 
         PairKey pairKey(const nlohmann::json &entry) { return {entry.at("idA").get<int>(), entry.at("idB").get<int>()}; }
@@ -62,6 +66,8 @@ namespace FrontendNs {
                 if (!hasPairIds(entry) || !entry.value("etat", nlohmann::json()).is_string()) continue;
                 PairVerdict verdict{entry.at("etat").get<std::string>()};
                 if (entry.value("ncc", nlohmann::json()).is_number()) verdict.ncc = entry.at("ncc").get<double>();
+                if (entry.value("ambiguityTestSkipped", nlohmann::json()).is_boolean())
+                    verdict.ambiguityTestSkipped = entry.at("ambiguityTestSkipped").get<bool>();
                 findings.verdicts[pairKey(entry)] = verdict;
             }
         }
@@ -82,6 +88,21 @@ namespace FrontendNs {
                 if (hasPairIds(entry)) findings.correctedPairs.insert(pairKey(entry));
         }
 
+        // Paires d'absolute-pos avec leur résidu : retirées (rejectedPairs, leur mesure contredit les autres, elle n'a
+        // pas servi) ou corrections manuelles contredites (manualPairsInConflict, gardées).
+        void readPairResiduals(const nlohmann::json &result, const char *key, std::map<PairKey, double> &residuals) {
+            if (!result.contains(key) || !result.at(key).is_array()) return;
+            for (const nlohmann::json &entry : result.at(key))
+                if (hasPairIds(entry) && entry.value("residual", nlohmann::json()).is_number())
+                    residuals[pairKey(entry)] = entry.at("residual").get<double>();
+        }
+
+        void readIsolatedTiles(const nlohmann::json &result, StepFindings &findings) {
+            if (!result.contains("isolatedTiles") || !result.at("isolatedTiles").is_array()) return;
+            for (const nlohmann::json &tileId : result.at("isolatedTiles"))
+                if (tileId.is_number_integer()) findings.isolatedTiles.insert(tileId.get<int>());
+        }
+
         // Rempli en place plutôt que renvoyé : déplacer des std::map peut lever selon la bibliothèque standard (MSVC),
         // ce que bugprone-exception-escape signale.
         void readStepFindings(const std::vector<nlohmann::json> &stepResults, StepFindings &findings) {
@@ -90,6 +111,9 @@ namespace FrontendNs {
                 readVerdicts(result, findings);
                 readFailures(result, findings);
                 readCorrectedPairs(result, findings);
+                readPairResiduals(result, "rejectedPairs", findings.rejectedResiduals);
+                readPairResiduals(result, "manualPairsInConflict", findings.manualConflictResiduals);
+                readIsolatedTiles(result, findings);
             }
         }
 
@@ -128,6 +152,9 @@ namespace FrontendNs {
                 info.statusReason = verdict.state == "ambigu" ? QObject::tr("pic de corrélation ambigu")
                                                               : QObject::tr("contrôle de confiance impossible");
             }
+            // La paire peut être fausse d'une période sans que rien ne le signale
+            if (verdict.ambiguityTestSkipped)
+                info.statusReason += QObject::tr(" (test du second pic non fait : marge du rail trop étroite)");
         }
 
         // Sans verdict (SIFT, LightGlue, ou step repris depuis un checkpoint) : une paire présente dans `matches` a servi
@@ -136,6 +163,41 @@ namespace FrontendNs {
             if (info.status != PairStatus::Failed || info.totalMatches == 0) return;
             info.status = PairStatus::Dubious;
             info.statusReason = QObject::tr("peu de points (%1) : à vérifier").arg(info.totalMatches);
+        }
+
+        QString formatPixels(double value) { return QString::number(value, 'f', 1).replace('.', ','); }
+
+        // Une des deux tuiles a été posée sur la grille nominale (isolatedTiles) : la paire est à vérifier, ou reste en
+        // échec, et sa raison le dit. C'est en reliant cette paire à la main que l'opérateur replace la tuile.
+        void markIsolation(PairAlignmentInfo &info, const StepFindings &findings) {
+            for (const int tileId : {info.tileIndexA, info.tileIndexB}) {
+                if (findings.isolatedTiles.count(tileId) == 0) continue;
+                if (info.status != PairStatus::Failed) info.status = PairStatus::Dubious;
+                const QString isolation = QObject::tr("%1 placée à sa position nominale : aucune paire fiable ne la relie aux autres")
+                                              .arg(tileId == info.tileIndexA ? info.tileA : info.tileB);
+                info.statusReason = info.statusReason.isEmpty() ? isolation : info.statusReason + QStringLiteral(" ; ") + isolation;
+                return;
+            }
+        }
+
+        // Ce que le positionnement global (absolute-pos) dit de la paire : retirée, correction manuelle contredite par
+        // une autre, ou tuile posée sur la grille nominale.
+        void applyPositioningFindings(PairAlignmentInfo &info, const StepFindings &findings) {
+            const PairKey key{info.tileIndexA, info.tileIndexB};
+            // Retirée, correction comprise : la tuile a été placée sans cette mesure.
+            const auto rejected = findings.rejectedResiduals.find(key);
+            if (rejected != findings.rejectedResiduals.end()) {
+                info.status = PairStatus::Dubious;
+                info.statusReason = QObject::tr("écartée par le positionnement global : écart de %1 px avec les autres paires")
+                                        .arg(formatPixels(rejected->second));
+            }
+            const auto conflict = findings.manualConflictResiduals.find(key);
+            if (conflict != findings.manualConflictResiduals.end()) {
+                info.status = PairStatus::Dubious;
+                info.statusReason = QObject::tr("correction manuelle en conflit : écart de %1 px avec une autre correction manuelle")
+                                        .arg(formatPixels(conflict->second));
+            }
+            markIsolation(info, findings);
         }
 
         // NCC ou écart absents (SIFT, LightGlue, reprise) : laissés vides, affichés « non disponible ».
@@ -160,6 +222,7 @@ namespace FrontendNs {
                 info.statusReason = QObject::tr("corrigée à la main");
                 info.intervention = QObject::tr("manuelle (%1 point(s))").arg(info.totalMatches);
             }
+            applyPositioningFindings(info, findings);
             return info;
         }
 
@@ -183,6 +246,38 @@ namespace FrontendNs {
             info.intervention = QObject::tr("aucune");
             attachTiles(info, tileA, tileB);
             return info;
+        }
+
+        bool isListed(const QVector<PairAlignmentInfo> &pairs, const PairKey &key) {
+            return std::any_of(pairs.begin(), pairs.end(), [&key](const PairAlignmentInfo &pair) {
+                return pair.tileIndexA == key.first && pair.tileIndexB == key.second;
+            });
+        }
+
+        // Paires d'une tuile avec ses voisines de grille, dans le sens de matches (A à gauche ou au-dessus de B).
+        std::vector<PairKey> gridPairsOf(const DataNs::TileClass &tile) {
+            std::vector<PairKey> keys;
+            if (tile.getLeft() != nullptr) keys.emplace_back(tile.getLeft()->getId(), tile.getId());
+            if (tile.getTop() != nullptr) keys.emplace_back(tile.getTop()->getId(), tile.getId());
+            if (tile.getRight() != nullptr) keys.emplace_back(tile.getId(), tile.getRight()->getId());
+            if (tile.getBottom() != nullptr) keys.emplace_back(tile.getId(), tile.getBottom()->getId());
+            return keys;
+        }
+
+        // Une tuile isolée dont une paire de grille n'apparaît nulle part (écartée sans raison enregistrée, par vote-2d
+        // par exemple) : la paire est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile.
+        void appendIsolatedTilePairs(QVector<PairAlignmentInfo> &pairs, const DataNs::TileList &tiles, const StepFindings &findings) {
+            for (const int tileId : findings.isolatedTiles) {
+                const DataNs::TileClass *tile = findTile(tiles, tileId);
+                if (tile == nullptr) continue;
+                for (const PairKey &key : gridPairsOf(*tile)) {
+                    if (isListed(pairs, key)) continue;
+                    PairAlignmentInfo info = failedPair(static_cast<int>(pairs.size()), key, std::string(), tiles);
+                    info.statusReason.clear();
+                    markIsolation(info, findings);
+                    pairs.append(info);
+                }
+            }
         }
 
         std::map<PairKey, double> residualNorms(const std::vector<DataNs::PairResidual> &residuals) {
@@ -379,11 +474,11 @@ namespace FrontendNs {
                                      norm != norms.end() ? std::optional<double>(norm->second) : std::nullopt));
         }
         for (const auto &[key, reason] : findings.failureReasons) {
-            const bool alreadyListed = std::any_of(pairs.begin(), pairs.end(), [&key = key](const PairAlignmentInfo &pair) {
-                return pair.tileIndexA == key.first && pair.tileIndexB == key.second;
-            });
-            if (!alreadyListed) pairs.append(failedPair(static_cast<int>(pairs.size()), key, reason, tiles));
+            if (isListed(pairs, key)) continue;
+            pairs.append(failedPair(static_cast<int>(pairs.size()), key, reason, tiles));
+            markIsolation(pairs.back(), findings);
         }
+        appendIsolatedTilePairs(pairs, tiles, findings);
         return pairs;
     }
 
@@ -410,13 +505,18 @@ namespace FrontendNs {
             const char *keyword;
             const char *sentence;
         };
-        constexpr std::array<ReasonText, 15> REASON_TEXTS = {{
+        constexpr std::array<ReasonText, 20> REASON_TEXTS = {{
+            {"position nominale", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux tuiles est placée à sa position nominale : aucune paire fiable ne la relie aux autres. Ajoutez des correspondances manuelles pour la replacer.")},
+            {"correction manuelle en conflit", QT_TRANSLATE_NOOP("PairOperatorText", "Cette correction manuelle contredit une autre correction manuelle : la position retenue est un compromis entre les deux.")},
+            {"positionnement global", QT_TRANSLATE_NOOP("PairOperatorText", "Ce décalage contredit celui des autres paires : il a été écarté du placement des tuiles.")},
             {"different sizes", QT_TRANSLATE_NOOP("PairOperatorText", "Les deux tuiles n'ont pas la même taille : elles ne peuvent pas être comparées.")},
             {"cannot read", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux images n'a pas pu être lue.")},
             {"not enough common content", QT_TRANSLATE_NOOP("PairOperatorText", "La zone commune contient trop peu de détails (fond noir, reflets, zone uniforme) ou elle est trop petite.")},
             {"outside the rail margin", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage trouvé est trop loin du recouvrement prévu par la grille.")},
             {"touches the border", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage trouvé est trop loin du recouvrement prévu par la grille.")},
             {"ambiguous correlation peak", QT_TRANSLATE_NOOP("PairOperatorText", "Aucun décalage net : la zone commune est peu texturée ou répétitive.")},
+            {"ambiguous second peak", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : la zone commune contient un motif répété.")},
+            {"diverges from overlap-estimation", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage trouvé s'écarte trop de celui mesuré à l'estimation du recouvrement : la zone commune contient sans doute un motif répété.")},
             {"motif répété", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : la zone commune contient un motif répété.")},
             {"pic de corrélation ambigu", QT_TRANSLATE_NOOP("PairOperatorText", "Le décalage est incertain : plusieurs positions conviennent presque aussi bien.")},
             {"aucun point local fiable", QT_TRANSLATE_NOOP("PairOperatorText", "Aucun point de contrôle fiable dans la zone commune (zone sans texture ou bruitée).")},

@@ -238,7 +238,7 @@ void assessPipeline(Resultat& result, const cv::Mat& imageA, const cv::Mat& imag
     result.raison = defaut.getFailureReason();
     if (result.accepte) {
         const auto confidence = StepsNs::PhaseCorrelationStepClass::checkConfidence(
-            m, imageA, StepsNs::ConfidenceContext{Direction::Bottom, OVERLAP, {}, {}});
+            m, imageA, imageB.size(), StepsNs::ConfidenceContext{Direction::Bottom, OVERLAP, {}, {}});
         result.pipeline = confidence.reason.empty();
         if (!confidence.reason.empty()) result.raison = confidence.reason;
     }
@@ -275,13 +275,14 @@ void measureUnfiltered(Resultat& result, const MesureEntree& input) {
 }
 
 Resultat mesurer1(const CasEtude& studyCase, cv::Point2d truth, unsigned seed) {
-    const auto [IMAGE_A, IMAGE_B] = paire(studyCase.scene, truth, seed);
+    const auto [imageA, imageB] = paire(studyCase.scene, truth, seed);
     const PairContext context{Direction::Bottom, OVERLAP};
     const cv::Point2d expected(truth.x, NOMINAL_STEP + truth.y);
     Resultat result{studyCase.famille, studyCase.nom, truth};
-    result.autoSim = StepsNs::PhaseCorrelationStepClass::selfSimilarity(IMAGE_A, Direction::Bottom, OVERLAP, 0);
-    assessPipeline(result, IMAGE_A, IMAGE_B, context);
-    measureUnfiltered(result, {IMAGE_A, IMAGE_B, context, expected});
+    // Zone commune au recouvrement nominal (le step, lui, prend la translation mesurée)
+    result.autoSim = StepsNs::PhaseCorrelationStepClass::selfSimilarity(imageA, imageB.size(), Direction::Bottom, {0, NOMINAL_STEP}, 0);
+    assessPipeline(result, imageA, imageB, context);
+    measureUnfiltered(result, {imageA, imageB, context, expected});
     return result;
 }
 

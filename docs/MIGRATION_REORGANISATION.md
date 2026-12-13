@@ -1,6 +1,6 @@
 # Migration : réorganisation du code (nov. 2026)
 
-Ce document décrit tout ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche existante une fois que `reformat-v3` sera fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), et ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
+Ce document décrit ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche antérieure depuis que `reformat-v3` a été fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026), l'issue #321 (corrélation de phase) au [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321), l'issue #327 (positionnement robuste) au [§17](#17-positionnement-robuste-327-décembre-2026), et les évolutions récentes jusqu'au 12/12 au [§18](#18-évolutions-récentes-novembre--12-décembre-2026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
 
 ## Résumé
 
@@ -84,7 +84,7 @@ Champ `"run"` du script : `skip` devient `skipCompletedSteps`, `from` devient `s
 
 Checkpoints : le `manifest.json` utilise `parameters` (au lieu de `options`) et `dataType` (au lieu de `type`). Les fichiers de données changent de clés (`PairMatches` : `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY` ; `Positions` : `tileId`, `rotationRadians` ; `Territories` : `tileIndex`). Les anciens checkpoints sont jugés périmés et les steps sont refaits.
 
-Les noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `seuilRapport`, `marge`…) et ceux de `import` (`path`, `format`) n'ont pas changé.
+Les noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `seuilRapport`, `marge`…) et ceux de `import` (`path`, `format`) n'ont pas changé. Ceux de `phase-correlation` ont été renommés plus tard (voir [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)).
 
 ## 5. API de `core`
 
@@ -144,7 +144,7 @@ Hors renommages :
 
 ## 10. Adapter une branche existante
 
-Une fois que `reformat-v3` sera fusionnée dans `main`, vous pourrez adapter votre branche ainsi :
+Pour adapter une branche antérieure à `reformat-v3` :
 
 1. Ramener `main` dans votre branche : `git fetch && git merge origin/main`.
 2. Remplacer les anciens includes : `core/Types.h` devient `core/data/algorithm_types.h`, etc. (tableau du §1).
@@ -164,7 +164,7 @@ Tous les algorithmes de `algorithms/` suivent maintenant `docs/CONVENTIONS.md` :
 
 Ce qui ne change pas :
 - la logique et les résultats numériques (les 87 tests passent à l'identique) ;
-- les noms des steps (`phase-correlation`, `graphcut`) et de leurs paramètres JSON (`niveau`, `lissage`, `marge`, `scale`…) ;
+- les noms des steps (`phase-correlation`, `graphcut`) et de leurs paramètres JSON (`niveau`, `lissage`, `marge`, `scale`…) ; ceux de `phase-correlation` ont été renommés plus tard ([§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)) ;
 - les clés JSON lues par SIFT, LightGlue, RANSAC et le vote, et les valeurs texte des options (voir [CONVENTIONS.md §9](CONVENTIONS.md#9-ce-qui-nest-pas-encore-migré)) ;
 - les commentaires restent en français ; les messages des exceptions et des échecs passent en anglais (les tests qui cherchaient un mot du message ont été adaptés).
 
@@ -224,7 +224,7 @@ Les tests, dont le namespace était `stitching::tests`, sont dans un namespace a
 | `Sortie::construire`, `echecPaire`, `echecBandes`, `echecGlobal`, `echecZoneCommune`, `echecAffinage` | `OutputClass::buildMatches`, `describePairFailure`, `describeStripsFailure`, `describeGlobalFailure`, `describeCommonAreaFailure`, `describeRefinementFailure` |
 | fonctions `private` (`correlationDePhase`, `spectreCroise`, `rapportPics`, `zoneExterieure`, `enGris`, `nombre`…) et constantes (`RAYON_PIC`, `MARGE_DEUXIEME_PASSE`…) | dans un namespace anonyme du `.cpp` : `correlatePhase`, `computeCrossSpectrum`, `computePeakRatio`, `computeOutsideMask`, `convertToGrey`, `formatNumber`… ; `PEAK_RADIUS`, `SECOND_PASS_MARGIN`… |
 
-Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne change pas) :
+Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne changeait pas alors ; il a pris le nom du champ avec l'issue #321, voir [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321)) :
 
 | Avant (= paramètre du step) | Après |
 |---|---|
@@ -239,7 +239,7 @@ Champs de `Parameters` (le nom du paramètre du step `phase-correlation` ne chan
 | `fenetre` | `patchSize` |
 | `facteurDft` | `upsamplingFactor` |
 
-Step `phase-correlation` : `PhaseCorrelationInput::parametres` → `parameters`, `niveau` → `level` (le paramètre JSON reste `niveau`).
+Step `phase-correlation` : `PhaseCorrelationInput::parametres` → `parameters`, `niveau` → `level` (le paramètre JSON restait `niveau` ; il est devenu `level` avec l'issue #321).
 
 ### Estimation du recouvrement
 
@@ -353,7 +353,7 @@ Les PR mergées après #76 n'ont pas fait de réorganisation d'ensemble, mais ce
 | Avant | Après |
 |---|---|
 | `algorithms/rejection/ransac/ransac_{algorithm,preprocessor,rejector,types}.h` (`RansacNs`) | **supprimés** : RANSAC n'existe plus |
-| `RansacNs::VoteRejectorClass` (dans `ransac_rejector.h`) | `stitching::rejection::VoteRejectorClass` dans `algorithms/rejection/vote_2d/vote_rejector.h`, avec les alias `RejectionNs::VoteRejectorClass` et `RejectionNs::VoteRejector` |
+| `RansacNs::VoteRejectorClass` (dans `ransac_rejector.h`) | `Vote2DNs::VoteRejectorClass` dans `algorithms/rejection/vote_2d/vote_rejector.h`, avec les alias `RejectionNs::VoteRejectorClass` et `RejectionNs::VoteRejector` |
 | — | `VoteRejectorClass::filterMatches`, `filterPairMatches`, `toEqualizationJson` |
 | `PositioningSettings::rejectorName = "ransac"` | valeurs acceptées : `"vote"` (par défaut) ou `"vote_2d"` |
 
@@ -384,7 +384,7 @@ Nouveau dossier `core/memory/` (`MemoryNs::MemoryScopeClass`). Il n'écrit plus 
 
 ### Build (#27, #89)
 
-- ONNX Runtime est maintenant **téléchargé à la configuration** s'il n'est pas fourni (`-DONNXRUNTIME_ROOT`) : LightGlue est toujours compilé, y compris par la CI. Le modèle du test `lightglue_model` est aussi téléchargé (`-DLIGHTGLUE_TEST_MODEL` pour en fournir un).
+- ONNX Runtime est **téléchargé à la configuration sous Windows** s'il n'est pas fourni (`-DONNXRUNTIME_ROOT`, requis sur Linux/macOS) : LightGlue est toujours compilé, y compris par la CI. Le modèle du test `lightglue_model` est aussi téléchargé (`-DLIGHTGLUE_TEST_MODEL` pour en fournir un).
 - Sous Windows, tout nouvel exécutable de test lié à `kikirpa_backend` appelle `kikirpa_copy_onnxruntime_dlls(<cible>)` dans son `CMakeLists.txt`.
 - La CI compile aussi sous Windows (MSVC, `build-test-windows.yml`).
 
@@ -427,7 +427,7 @@ Les tests qui fabriquent des tuiles `tile_r00_c01.tif` doivent passer au format 
 |---|---|
 | `export` lisait `compositeBlocks` (`DataNs::CompositeBlockList`, blocs en mémoire dans le DataStore) | `export` lit `mosaic` (`DataNs::Mosaic` : chemins de trois TIFF tuilés et `canvasSize`) et copie `mosaic_image.tif` vers `<outputDirectory>/mosaic.tif` (#118) |
 | `CompositeBlockList` dans le DataStore | **supprimé** : `DataNs::CompositeBlock` reste, mais seulement comme bloc en mémoire le temps de l'écrire (`fusion`) |
-| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<dossier des images>/.cache/mosaic/` par défaut |
+| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<cacheDirectory>/mosaic/` (ou `<Documents>/KIK-IRPA Assemblage/.cache/_default/mosaic/` par défaut) |
 
 Une branche qui produit ou lit des `CompositeBlocks` (par exemple l'ancienne #133, ou #69) doit repartir de `main`.
 
@@ -490,7 +490,7 @@ PR mergées : #149 et #151 (17/11), #152, #145, #137 et #150 (18/11). Une branch
 | trois identifiants (`getId()`, `rLL_cCC`, indice dans `tiles`) | un seul identifiant, `TileClass::getId()` = rang de la tuile ligne par ligne, puis colonne par colonne, calculé par `import`. L'**indice** dans `tiles` reste utilisé par `TileTerritory::tileIndex` et `IntensityCorrection::tileGains` |
 | ligne et colonne relues dans le nom du fichier par `absolute-pos`, `graphcut` et `fusion` (`parseTileName`) | `TileClass::getGridRow()` / `getGridColumn()`, fixées par `import` (`setGridPosition`). `parseTileName` ne sert plus qu'au code mort `computeTilePositions` |
 | fichiers `..._C<colonne>_R<ligne>.tif` exigés (#86) | noms libres : liste `tiles` d'`import` (`{ file, row, column }`, sans `id`), ou `format` |
-| TIFF pyramidal `<nom>_pyramid.tif` | `<id>_<nom>_pyramid.tif` : deux images de même nom (`a.tif`, `a.tiff`) ne s'écrasent plus |
+| TIFF pyramidal `<nom>_pyramid.tif` | `<nom>_<empreinte du chemin>_pyramid.tif` dans `<cacheDirectory>/pyramids/` : deux images de même nom (`a.tif`, `a.tiff`) ne s'écrasent plus |
 
 Un test qui fabriquait des positions avec `tileId = "r00_c01"` doit passer à l'entier de la tuile ; un test qui comptait sur le nom `_C_R` pour placer les tuiles peut garder ce nom (`format` reste le défaut d'`import`) ou donner la liste `tiles`.
 
@@ -509,7 +509,7 @@ Un test qui fabriquait des positions avec `tileId = "r00_c01"` doit passer à l'
 | positions supposées dans l'ordre de `tiles` | positions rangées par `tileId` (`DynamicProgrammingDijkstraNs::orderTilePositions`) ; une position manquante ou en double fait échouer le step |
 | — | nouveau module `algorithms/seamline/dynamic_programming_dijkstra/territory_builder.{h,cpp}` (`buildTerritories`) et test `tests/seamline/test_territory_builder.cpp` |
 
-Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territoire y compte plusieurs polygones adjacents. Dans le coin commun à quatre tuiles, l'attribution dépend de l'ordre des tuiles ; le réseau global (`junctions.h`) n'est pas encore branché.
+Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territoire y compte plusieurs polygones adjacents. Le réseau global des jonctions (`junctions.h`) est branché dans `dynamic-programming-dijkstra`.
 
 ### GraphCut et interface (#150, #152)
 
@@ -517,8 +517,89 @@ Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territ
 |---|---|
 | `GraphCutInput::scale = 1` (défaut du paramètre `scale` de `graphcut`) | `scale = StepsNs::DEFAULT_GRAPH_CUT_SCALE` (0,25). Un script qui veut la pleine résolution doit écrire `scale` = 1 |
 | aperçu de l'export étiré au rectangle de la vue, pourcentage de zoom affiché | aperçu réduit à son ratio et centré (`ArtworkCanvas::paintEvent`), sans pourcentage de zoom |
-| panneaux du bas et de droite bloqués par leur taille minimale sur petit écran | redimensionnables (#152 : `kMinimumHeight` de `artworkcanvas.cpp` passe de 260 à 120, `right_panel`, `bottom_tabs`, `workspace_ui`) |
+| panneaux du bas et de droite bloqués par leur taille minimale sur petit écran | redimensionnables (#152 : `kMinimumHeight` de `artworkcanvas.cpp` passe de 260 à 120, `right_panel`, `workspace_ui`) |
 
 ### Build (18/11)
 
 - La CI Windows installe une version figée d'aqt (`build-test-windows.yml`, `b9d1839`).
+
+## 16. Corrélation de phase : coût et cas limites (issue #321)
+
+Le step `phase-correlation` est environ deux fois plus rapide (paire 4000 × 3000 : 1,5 s → 0,74 s), et quelques cas limites sont corrigés. Détail dans [PhaseCorrelation.md](algorithms/stitching/phase_correlation/PhaseCorrelation.md) et [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md).
+
+### Paramètres et résultat du step `phase-correlation`
+
+Les paramètres prennent le nom du champ C++ qu'ils remplissent. **Les anciens noms sont encore lus** : `PhaseCorrelationStepClass::importConfig` (surcharge de `StepClass::importConfig`, déjà virtuelle) les renomme avant la lecture. Un script ou un projet enregistré s'ouvre donc toujours ; il est réécrit avec les nouveaux noms.
+
+| Avant | Après |
+|---|---|
+| `niveau` | `level` |
+| `lissage` | `smoothingSigma` |
+| `seuilRapport` | `minimumPeakRatio` |
+| `lissageLocal` | `localSmoothingSigma` |
+| `ecartMax` | `maximumLocalDeviation` |
+| `espacementMin` | `minimumPointSpacing` |
+| `marge` | `railMargin` |
+| `fractionValideMin` | `minimumValidFraction` |
+| `nbPoints` | `maximumPointCount` |
+| `fenetre` | `patchSize` |
+| `facteurDft` | `upsamplingFactor` |
+| `nccMin`, `dispersionMax`, `autosimMax` | inchangés |
+
+| Avant | Après |
+|---|---|
+| clé de résultat `niveau` | `level` |
+| `upsamplingFactor` (`facteurDft`) = 100 par défaut | 10 (`PhaseCorrelationNs::DEFAULT_UPSAMPLING_FACTOR`), affiné par une parabole entre deux points de la grille : même précision qu'au facteur 100 (≤ 0,003 px sur des paires synthétiques) |
+| — | `confidence[i].ambiguityTestSkipped` = `true`, présent seulement quand le test du second pic n'a pas pu être fait : rayon du voisinage exclu trop petit, min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`) (marge du rail sous 6 px par défaut ; toujours si `smoothingSigma` > 10, le rayon ne dépassant jamais 10 px) |
+| message « Increase the rail margin (Parameters::railMargin, 'marge' in the step, >= N px) » | « Increase the rail margin (railMargin >= N px) » |
+
+**Reprise** : le checkpoint du step, enregistré avec les anciens noms, est jugé périmé une fois et refait. Un projet enregistré avant porte `facteurDft` = 100 (l'ancien défaut, écrit dans le script) : cette valeur est relue comme le nouveau défaut, 10. Une autre valeur de `facteurDft`, ou `upsamplingFactor` = 100 sous son nouveau nom, est gardée. Une fois le script réenregistré avec les nouveaux noms, un exécutable d'avant cette PR ne peut plus l'ouvrir (noms de paramètres inconnus) : garder une copie du script d'avant pour revenir en arrière. Le checkpoint `overlap-estimation` déjà fait n'est pas invalidé (ses paramètres n'ont pas changé), alors que sa mesure, faite avec la même préparation et la même corrélation que `phase-correlation`, a changé ici (saturation, tuiles de tailles différentes, float32) : pour en profiter, reprendre depuis ce step.
+
+### API de la corrélation de phase
+
+| Avant | Après |
+|---|---|
+| `Correlation::peakHeight` | `Correlation::peakPixel` (position entière du pic sur la surface lissée) |
+| — | `Strips::ambiguityMargin` : marge du rail, où le second pic est cherché dans les deux passes |
+| `Measurement::peakRatio` NaN après la deuxième passe | rapport mesuré dans les deux passes ; infini si le test n'a pas pu être fait, et `Measurement::ambiguityTestSkipped` = `true` |
+| — | `OutputClass::describeAmbiguousRefinement(peakRatio, parameters)` : échec de la deuxième passe sur un pic ambigu |
+| — | `PhaseCorrelationMatcherClass::isAmbiguityTestSkipped()` ; `PairConfidence::ambiguityTestSkipped` dans le step |
+| `PhaseCorrelationStepClass::selfSimilarity(imageA, direction, overlap, margin)` : bande nominale de A | `selfSimilarity(imageA, sizeB, direction, translation, margin)` : zone commune réelle de A (B de taille `sizeB`) à la translation mesurée, réduite de moitié ; NaN si la zone n'a aucun pixel non noir |
+| `PhaseCorrelationStepClass::checkConfidence(matches, imageA, context)` | `checkConfidence(matches, imageA, sizeB, context)` : la zone commune (auto-similarité, « aucun point fiable ») tient compte de la taille de B |
+| `maximumValueOfDepth` (interne à `preparation.cpp`) | supprimée : remplacée par le plafond du capteur, déduit de la tuile entière (`OrientedPair::clippingCeilingA`, `clippingCeilingB` ; voir la ligne « saturation ») |
+| tuiles de tailles différentes refusées (`describePairFailure`) | acceptées : bandes nominales prises sur la taille commune, épaisseur en part de A (comme le recouvrement mesuré) bornée à la plus petite tuile |
+| corrélation en float64, à la taille des images | float32 (`CV_32F`), images recadrées (coin haut-gauche) à la plus grande taille rapide pour la DFT |
+| saturation : gris ≥ 99,8 % du maximum du type (65 535 en 16 bits) | gris ≥ 99,8 % du plafond du capteur (255, 1023, 4095, 16383 ou 65535 : le premier au moins égal à la valeur la plus claire de la tuile entière, tous canaux ; 1 en flottant), en plages d'au moins 3 × 3 px. Limite : une tuile 16 bits dont aucun pixel ne dépasse 4095 est prise pour du 12 bits |
+| épaisseur de bande tronquée (`static_cast<int>`) | arrondie (`std::lround`) |
+| checkpoint `overlapEstimates` : un `peakRatio` infini, écrit `null` par nlohmann::json, faisait échouer la relecture | relu comme infini (`loadOverlapEstimates`) ; possible dès que le test du second pic d'`overlap-estimation` est sauté (min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`)) |
+
+### Tests
+
+`test_phase_correlation` : la tolérance sur la translation reste 0,05 px. Le cas « tailles différentes → `false` » est retiré. Nouveaux tests : `PrecisionSousPixel` (≤ 0,01 px au facteur 10), `TaillesDifferentes`, `PetiteMarge`, `Saturation12Bits`, `PlafondSaturation`, `SecondPicDeuxiemePasse`, `PlafondTuileEntiere`, `EpaisseurBandeNominale`. `test_phase_correlation_confidence` : `StepReportsSkippedAmbiguityTest`, `OldFrenchParameterNamesAreStillRead`, `OldDefaultUpsamplingFactorBecomesNewDefault`, `SelfSimilarityUsesTheSizeOfB`, `SelfSimilarityOfEmptyTinyAreaIsNan`, `NoPointInNarrowBIsKeptUnverified`. `test_pipeline_results` : `SkippedAmbiguityTestIsMentioned` (l'interface signale le test du second pic non fait). Les tests qui écrivaient `niveau`, `marge` ou `nbPoints` (`test_project_setup`, `test_pipeline`) utilisent les nouveaux noms. Dans `test_reprise`, l'estimation d'essai a un `peakRatio` infini, pour éprouver l'aller-retour par `null`.
+
+## 17. Positionnement robuste (#327, décembre 2026)
+
+Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'`absolute-pos` pour une tuile non reliée, doit reprendre ces changements.
+
+| Avant | Après |
+|---|---|
+| `PositioningNs::RelativeTilePosition::rotationRadians` (toujours 0 dans `absolute-pos`) | `RelativeTilePosition::weight` : poids de la paire, fini et > 0, 1 par défaut. Un initialiseur `{a, b, translation, angle}` donne désormais un poids : le remplacer par `{a, b, translation}` ou `{a, b, translation, poids}` |
+| `PositionSolution::rotations` | supprimé : le solveur ne résout plus de colonne de rotation. `TilePositionData::rotationRadians` reste, à 0 |
+| `solveRelativePositions(tileCount, offsets, referenceIndex)`, SVD à poids égaux | même appel, 4e argument facultatif `RobustSolverSettings` (`huberIterations`, `huberThresholdPixels`, `rejectionThresholdPixels`) ; moindres carrés pondérés par Cholesky, IRLS de Huber, retrait des paires fausses (`PositionSolution::rejected`) |
+| tuiles non reliées à la référence laissées en (0, 0), `connected = false` | `connected = false` toujours, mais chaque composante est résolue dans son propre repère (`PositionSolution::components`) ; `placeComponentsOnGrid(solution, nominalPositions, gridNeighbours)` la pose sur la grille nominale |
+| `absolute-pos` échoue (« some tiles are disconnected from the reference ») | succès ; tuiles listées dans `result["isolatedTiles"]`, paires retirées dans `result["rejectedPairs"]`, paires manuelles contredites dans `result["manualPairsInConflict"]`. Le message traduit par `pipeline_worker.cpp` pour cet échec est retiré ; `pipeline_results.cpp` affiche ces trois clés « À vérifier » dans l'onglet Paire |
+| toute mesure peut être dépondérée ou retirée | `RelativeTilePosition::isRejectable` (`true` par défaut) : à `false`, ni Huber ni le retrait ne la touchent. `absolute-pos` le met à `false` pour les paires manuelles |
+| une paire au résidu trop fort est retirée dès que son retrait ne coupe pas sa composante | retirée seulement si son écart la désigne : jamais une paire d'une boucle seule (grille 2 × 2), d'une tuile de coin, ni l'une de deux mesures contradictoires seules à relier une tuile, sauf si elle est la seule paire automatique face à des paires manuelles. Leur écart reste réparti. La paire choisie est celle dont le retrait fait le plus baisser l'erreur totale, pas celle de plus fort résidu |
+| checkpoint valide si nom, paramètres et empreinte des entrées concordent | en plus la version de format : `StepClass::checkpointFormatVersion()` (0 par défaut), clé `"formatVersion"` du manifest, absente = 0. `manual-matches` passe en version 1 : son ancien checkpoint est refait. Un step qui change le sens de ce qu'il sauvegarde incrémente sa version |
+| `DataNs::PairMatches` sans origine | `PairMatches::source` (`MatchSource::Automatic` par défaut, `Manual` posé par `manual-matches`) ; clé `"source"` (`"automatic"` / `"manual"`) dans le checkpoint `PairMatches`, absente d'un ancien checkpoint = automatique. Un initialiseur agrégé `{a, b, direction, matches}` reste valide |
+| paramètre `referenceTileId` seul | en plus `overlap`, `verticalOverlap` (recouvrements nominaux, transmis par l'interface comme aux steps d'appariement), `huberIterations`, `huberThreshold`, `rejectionThreshold`. Un ancien script reste valide ; un ancien checkpoint d'`absolute-pos` n'est plus reconnu (paramètres différents) et le step est refait |
+
+## 18. Évolutions récentes (novembre – 12 décembre 2026)
+
+| Avant | Après |
+|---|---|
+| `intensity-correction` ne dépendait que de `tiles` et `matches`, et lisait le niveau 3 via `PhaseCorrelationStepClass::readPixels` | exige `"positions"` en entrée (`intensity_correction_step.cpp`), lit le niveau 0 par bandes via `TilePixelReaderClass::readRegion`, calcule la saturation avant réduction, échantillonne par réservoir (`maxSamplesPerPair`), résout par composante connexe et sérialise `disconnectedComponents` (#358) |
+| `fusion` utilisait `outputDirectory` | paramètre `cacheDirectory` (dossier de travail `<Documents>/KIK-IRPA Assemblage/.cache/`), lecteur `CachedTiffReaderClass`, préservation ICC et résolution TIFF (#204, #331) |
+| `sift` et `lightglue` sans `minConfidence` ni affinage | `sift` pyramidal (`chooseDetectionLevel`) + affinage pleine résolution ; `lightglue` expose `minConfidence` et affine en pleine résolution (#355) |
+| pas de saisie manuelle ni d'export 8 bits / JPEG | step `manual-matches`, export `export` non destructif avec `filename` et `.jpg`/`.jpeg`, et `exportTiffRegionToEightBitTiff` (#364) |
+| SVG du logo dans `Logo/` | SVG déplacés dans `resources/logo/` |

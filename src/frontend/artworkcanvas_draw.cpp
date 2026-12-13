@@ -81,8 +81,6 @@ constexpr qreal BOUNDARY_WIDTH = 1.5;   // coutures, jonction d'une paire en éc
 constexpr qreal POINT_RADIUS = 5.5;
 constexpr qreal MANUAL_POINT_RADIUS = 4.8;
 constexpr qreal MANUAL_LINE_WIDTH = 1.2;
-// Taille (en pixels écran) des numéros des points manuels : fixe à tout zoom, car le texte est dessiné hors du repère zoomé.
-constexpr int MANUAL_INDEX_PIXEL_SIZE = 12;
 constexpr qreal PAIR_HIT_TOLERANCE_PX = 5.0;   // distance d'écran à laquelle un clic touche un lien ou une jonction
 const QColor POINT_COLOR(56, 189, 248);              // bleu ciel : points appariés et leurs liens
 const QColor LINK_COLOR(56, 189, 248, 190);
@@ -233,7 +231,8 @@ qreal scaledPointRadius(qreal baseRadius, qreal zoomPercent)
 
 // Tous les points appariés de la paire (bleu : retenus, rose : rejetés), reliés d'une tuile à l'autre.
 void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, const TilePlacement &placementA,
-                    const TilePlacement &placementB, bool overlay, qreal zoomPercent)
+                    const TilePlacement &placementB, bool overlay, bool showControlPoints, bool showErrors,
+                    qreal zoomPercent)
 {
     const int count = static_cast<int>(qMin(pair.pointsInA.size(), pair.pointsInB.size()));
     const int stride = qMax(1, count / MAX_DRAWN_POINTS);
@@ -243,6 +242,8 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
     QVector<std::pair<QPointF, bool>> dots;
     for (int index = 0; index < count; index += stride) {
         const bool inlier = index >= pair.isInlier.size() || pair.isInlier.at(index);
+        if ((inlier && !showControlPoints) || (!inlier && !showErrors))
+            continue;
         const QPointF pointA = placementA.map(pair.pointsInA.at(index));
         const QPointF pointB = placementB.map(pair.pointsInB.at(index));
         QPainterPath &links = inlier ? retainedLinks : rejectedLinks;
@@ -253,7 +254,8 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
     }
     if (!overlay) {
         strokePath(p, retainedLinks, LINK_COLOR, LINE_WIDTH);
-        strokePath(p, rejectedLinks, BOUNDARY_COLOR, LINE_WIDTH, Qt::DashLine);
+        if (showErrors)
+            strokePath(p, rejectedLinks, BOUNDARY_COLOR, LINE_WIDTH, Qt::DashLine);
     }
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
@@ -386,7 +388,7 @@ QString ArtworkCanvas::fileRevision(const QString &path) const
 // Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
-    if (!tileProvenanceVisible || modeValue != FrontendUtils::kModeSeam || m_resultTiles.isEmpty() ||
+    if (!tileProvenanceVisible || m_resultTiles.isEmpty() ||
         imageRect.isEmpty()) return;
     const QTransform world = p.worldTransform();
     const QRectF viewport(rect());
@@ -398,6 +400,32 @@ void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const 
         if (!world.mapRect(tileRect).intersects(viewport)) continue;
         const QPainterPath clip = tile.territoryClip.isEmpty() ? QPainterPath() : toScreen.map(tile.territoryClip);
         fillTileProvenance(p, clip, tileRect, index);
+    }
+}
+
+void ArtworkCanvas::drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
+{
+    if (!tileOutlinesVisible || m_resultTiles.isEmpty() || imageRect.isEmpty())
+        return;
+    const QTransform world = p.worldTransform();
+    const QRectF viewport(rect());
+    QPen outline(QColor(80, 220, 245, 220), 1.5);
+    outline.setCosmetic(true);
+    for (const ResultTile &tile : m_resultTiles) {
+        if (tile.mosaicRect.isEmpty())
+            continue;
+        const QRectF tileRect = toScreen.mapRect(tile.mosaicRect);
+        if (!world.mapRect(tileRect).intersects(viewport))
+            continue;
+        p.save();
+        p.setPen(outline);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(tileRect);
+        const QRectF label(tileRect.left() + 4, tileRect.top() + 4, 36, 20);
+        p.fillRect(label, QColor(0, 0, 0, 170));
+        p.setPen(Qt::white);
+        p.drawText(label, Qt::AlignCenter, QString::number(tile.id));
+        p.restore();
     }
 }
 
@@ -443,12 +471,31 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     if (!m_mosaicFilePath.isEmpty())
         drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
-    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(preview.size());
+    drawMosaicOverlays(p, imageRect, preview.size());
+    if (withSeams) drawSeamLines(p, imageRect);
+    return true;
+}
+
+void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize)
+{
+    if (referenceVisible && !m_referenceImage.isNull()) {
+        const QSizeF referenceSize = QSizeF(m_referenceImage.size()).scaled(imageRect.size(), Qt::KeepAspectRatio);
+        const QRectF referenceRect(imageRect.center() - QPointF(referenceSize.width(), referenceSize.height()) / 2.0,
+                                   referenceSize);
+        p.save();
+        p.setOpacity(0.45);
+        p.drawImage(referenceRect, m_referenceImage);
+        p.restore();
+    }
+    if (excludedMaskVisible && !m_excludedMaskOverlay.isNull())
+        p.drawImage(imageRect, m_excludedMaskOverlay);
+
+    // Les territoires sont dans le repère de l'aperçu ; les worldRect des calques ont une autre origine et échelle.
+    const QSizeF frame = !m_seamLines.frame.isEmpty() ? QSizeF(m_seamLines.frame) : QSizeF(previewSize);
     QTransform toScreen = QTransform::fromTranslate(imageRect.left(), imageRect.top());
     toScreen.scale(imageRect.width() / qMax(1.0, frame.width()), imageRect.height() / qMax(1.0, frame.height()));
     drawMosaicTiles(p, imageRect, toScreen);
-    if (withSeams) drawSeamLines(p, imageRect);
-    return true;
+    drawTileOutlines(p, imageRect, toScreen);
 }
 
 void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
@@ -555,9 +602,13 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
         const QRectF target(frame.topLeft() + (layer.worldRect.topLeft() - bounds.topLeft()) * scale,
                             layer.worldRect.size() * scale);
         p.setOpacity(globalImageLayerOpacity * layer.opacity);
-        p.drawImage(target, layer.image);
+        const QImage &image = brightnessCorrectionVisible && !layer.correctedImage.isNull()
+                                  ? layer.correctedImage
+                                  : layer.image;
+        p.drawImage(target, image);
     }
     p.restore();
+    drawMosaicOverlays(p, frame, m_originalMosaicPreview.size());
     if (seamVisible) drawSeamLines(p, frame);
     return true;
 }
@@ -602,8 +653,11 @@ void ArtworkCanvas::drawTilesOverview(QPainter &p)
             const auto placementB = placements.find(pair.tileIndexB);
             if (placementA == placements.end() || placementB == placements.end()) continue;
             if (pass == 0) drawPairOverlap(p, pair, placementA->second, placementB->second, false);
-            else if (pass == 1) drawPairPoints(p, pair, placementA->second, placementB->second, false, zoomPercent);
-            else if (pair.totalMatches == 0) drawFailedJunction(p, placementA->second.rect, placementB->second.rect);
+            else if (pass == 1)
+                drawPairPoints(p, pair, placementA->second, placementB->second, false, controlPointsVisible,
+                               alignmentErrorVisible, zoomPercent);
+            else if (pair.totalMatches == 0 && alignmentErrorVisible)
+                drawFailedJunction(p, placementA->second.rect, placementB->second.rect);
         }
     }
 }
@@ -645,8 +699,9 @@ void ArtworkCanvas::drawFocusedPair(QPainter &p)
     drawTileLabel(p, placementA.rect, currentPair.tileA, true);
     drawTileLabel(p, placementB.rect, currentPair.tileB, true);
     drawPairOverlap(p, currentPair, placementA, placementB, false);
-    drawPairPoints(p, currentPair, placementA, placementB, false, zoomPercent);
-    if (currentPair.totalMatches == 0)
+    drawPairPoints(p, currentPair, placementA, placementB, false, controlPointsVisible, alignmentErrorVisible,
+                   zoomPercent);
+    if (currentPair.totalMatches == 0 && alignmentErrorVisible)
         drawFailedJunction(p, placementA.rect, placementB.rect);
     if (m_pickingPoints)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
@@ -661,7 +716,8 @@ void ArtworkCanvas::drawSuperposedPair(QPainter &p)
     drawPhoto(p, placementB.rect.toRect(), currentPair.imagePathB);
     p.setOpacity(1.0);
     drawPairOverlap(p, currentPair, placementA, placementB, true);
-    drawPairPoints(p, currentPair, placementA, placementB, true, zoomPercent);
+    drawPairPoints(p, currentPair, placementA, placementB, true, controlPointsVisible, alignmentErrorVisible,
+                   zoomPercent);
     drawTileLabel(p, placementA.rect | placementB.rect, currentPair.pairLabel(), true);
     if (m_pickingPoints)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
@@ -682,14 +738,11 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
     strokePath(p, links, MANUAL_COLOR, MANUAL_LINE_WIDTH);
 
     const qreal radius = scaledPointRadius(MANUAL_POINT_RADIUS, zoomPercent);
-    // Les numéros sont dessinés en coordonnées écran, avec une police de taille fixe : le painter est ici agrandi
-    // jusqu'à x16, et un texte passé par cette transformation (police réduite à la main, plancher 2 pt) est rastérisé
-    // à une taille effective qui varie avec le zoom. FreeType peut alors échouer (« render glyph failed »), ce qui fait
-    // planter Qt. Seule la position du numéro suit le zoom.
-    const QTransform sceneToDevice = p.worldTransform();
+    const qreal zoomScale = qMax(1.0, zoomPercent / 100.0);
     QFont indexFont = p.font();
-    indexFont.setPixelSize(MANUAL_INDEX_PIXEL_SIZE);
-    const QPointF labelOffset(4.0, -3.0);
+    indexFont.setPointSizeF(qMax(2.0, 9.0 / zoomScale));
+    p.setFont(indexFont);
+    const QPointF labelOffset(4.0 / zoomScale, -3.0 / zoomScale);
 
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
@@ -701,12 +754,8 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
             p.setPen(ring);
             p.setBrush(MANUAL_COLOR);
             p.drawEllipse(pt, radius, radius);
-            p.save();
-            p.resetTransform();
-            p.setFont(indexFont);
             p.setPen(MANUAL_COLOR);
-            p.drawText(sceneToDevice.map(pt) + labelOffset, indexText);
-            p.restore();
+            p.drawText(pt + labelOffset, indexText);
         }
     }
 
@@ -910,11 +959,11 @@ void ArtworkCanvas::drawGridCellLabel(QPainter& painter,
         .arg(cellIndex % columnCount, 2, 10, QLatin1Char('0'));
 
     if (tile.empty)
-        label += tr(" — CASE VIDE");
+        label += tr(" : CASE VIDE");
     else if (tile.path.isEmpty())
-        label += tr(" — Déposer une tuile ici");
+        label += tr(" : Déposer une tuile ici");
     else
-        label += QStringLiteral(" — ") + QFileInfo(tile.path).fileName();
+        label += QStringLiteral(" : ") + QFileInfo(tile.path).fileName();
 
     const QRect labelRect(
         cellRect.left(), cellRect.bottom() - GRID_LABEL_HEIGHT + 1,

@@ -83,7 +83,7 @@ const nlohmann::json& details = report.details;
 ```
 
 Le step expose également le rapport avec `getResult()`. En cas de succès, celui-ci contient le rapport JSON. En cas
-d'erreur, le step renvoie `false` et place le message explicatif dans `getResult()["error"]`; le pipeline s'arrête
+d'erreur, le step renvoie `false` et place `"status": "failed"` ainsi que le message explicatif dans `getResult()["error"]`; le pipeline s'arrête
 selon son comportement normal face à un step en échec.
 
 ## Utilisation directe de l'algorithme
@@ -116,7 +116,7 @@ Le JSON a `status: "report_ready"` quand la lecture et la comparaison sont termi
 | `dimensions.difference` | Écart signé `sortie - référence`, séparément pour la largeur et la hauteur. |
 | `dimensions.outputToInputRatio` | Rapport sortie/référence pour la largeur et la hauteur, ainsi que le rapport des proportions (ratio largeur/hauteur de sortie divisé par celui de référence). |
 | `dimensions.displayed` | Même structure d'écarts et de ratios, après prise en compte des orientations TIFF/EXIF 5 à 8. |
-| `metadataComparisons` | Valeurs et égalité des propriétés comparables entre TIFF et JPEG : dimensions, échantillonnage, orientation et tags texte communs. |
+| `metadataComparisons` | Valeurs et égalité des 11 propriétés comparables communes entre TIFF et JPEG (`COMPARABLE_METADATA_PROPERTIES`). |
 | `iccProfile` | Présence, taille en octets, identité exacte des profils et état de comparaison colorimétrique. |
 | `differences` | Écarts sur les propriétés comparables et profils ICC; les propriétés propres à l'encodage ne sont pas traitées comme des différences. |
 | `warnings` | Réserves ICC et avertissement lorsque les dimensions affichées tiennent compte d'une orientation 5 à 8. |
@@ -160,9 +160,7 @@ n'est appliqué. Un ratio supérieur à `1` indique que la mesure de sortie est 
   de miniature JFIF, présence et champs usuels EXIF, commentaires, segments APP et profil ICC réparti en segments.
   Les métadonnées propres au format restent visibles dans `inputImage.metadata`; les segments JPEG ne sont pas
   comparés à la sortie TIFF.
-- `metadataComparisons` et `differences` ne portent que sur les champs définis comme communs aux formats
-  (dimensions, échantillonnage, orientation et tags texte communs). Les détails d'encodage comme compression,
-  interprétation photométrique et configuration planaire sont informatifs et ne créent pas de faux écarts.
+- `metadataComparisons` et `differences` ne portent que sur la liste blanche des 11 champs communs (`COMPARABLE_METADATA_PROPERTIES`) : `width`, `height`, `bitsPerSample`, `samplesPerPixel`, `orientation`, `make`, `model`, `software`, `dateTime`, `artist`, `copyright`. Les autres champs lus côté TIFF (`imageDescription`, `documentName`, `dateTimeOriginal`, `dateTimeDigitized`) ainsi que les détails d'encodage (`compression`, interprétation photométrique, configuration planaire) sont informatifs et ne créent pas de faux écarts.
 - Les fichiers TIFF sont inspectés dans leur premier répertoire d'image. Les tags propriétaires arbitraires ne sont
   pas décodés. Les champs non présents ou non lisibles peuvent apparaître comme `null`, `false` ou absents selon le
   champ.

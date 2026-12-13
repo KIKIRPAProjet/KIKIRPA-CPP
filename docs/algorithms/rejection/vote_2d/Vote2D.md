@@ -14,23 +14,28 @@ src/backend/algorithms/rejection/
 
 ## 1. Principe général
 
-Soit un ensemble de $N$ paires de points homologues $(\mathbf{p}_{A,i}, \mathbf{p}_{B,i})$ détectées entre deux images $A$ et $B$, contenant à la fois des correspondances exactes (*inliers*) et de fausses correspondances (*outliers*).
+Soit un ensemble de $N$ paires de points homologues $(\mathbf{p}_{A,i}, \mathbf{p}_{B,i})$ détectées entre deux images $A$ et $B$, avec un score de confiance $s_i \in [0, 1]$ par paire (fourni par le matcher, 1 s'il n'y en a pas), contenant à la fois des correspondances exactes (*inliers*) et de fausses correspondances (*outliers*).
 
-L'algorithme **Vote 2D** estime la **translation 2D** $(t_x, t_y)$ entre $B$ et $A$ et identifie les *inliers* en deux phases déterministes en temps linéaire $\mathcal{O}(N)$ :
+L'algorithme **Vote 2D** estime la **translation 2D** $(t_x, t_y)$ entre $B$ et $A$ et identifie les *inliers* en temps linéaire $\mathcal{O}(N)$ :
 
-1. **Vote de Hough 2D sur grille** : chaque paire vote pour son déplacement $\Delta_i = \mathbf{p}_{A,i} - \mathbf{p}_{B,i}$ dans une grille 2D discrète (avec un voisinage $3 \times 3$ autour de sa cellule). La cellule cumulant le plus de votes fournit une estimation initiale $(t_x^{(0)}, t_y^{(0)})$ insensible aux *outliers* dispersés.
-2. **Raffinement par médiane itérative** : 3 passes de médiane sur les déplacements situés à une distance euclidienne $\le \text{seuil}$ affinent la translation en continu au sous-pixel et déterminent le masque final des *inliers*.
+1. **Vote de Hough 2D sur grille, pondéré** : chaque paire vote, avec le poids $s_i$, pour son déplacement $\Delta_i = \mathbf{p}_{A,i} - \mathbf{p}_{B,i}$ dans une grille 2D discrète (avec un voisinage $3 \times 3$ autour de sa cellule). Le pic de votes fournit une estimation initiale $(t_x^{(0)}, t_y^{(0)})$ insensible aux *outliers* dispersés.
+2. **Raffinement par médiane itérative** : 3 passes de médiane sur les déplacements situés à une distance euclidienne $\le \text{seuil}$ affinent la translation au sous-pixel.
+3. **Test du second pic** : le vote est refait sans les déplacements proches de la translation retenue. Un second pic trop fort signale un **motif répété** (carrelage, trame, cadre) : la paire est rejetée plutôt que recalée d'une période sans avertissement.
+4. **Masque des inliers et confiance** : les déplacements à $\le \text{seuil}$ de la translation sont les *inliers* ; la paire reçoit une confiance, que `absolute-pos` utilise dans son poids.
+
+Le seuil est le même pour tous les matchers : SIFT pyramidal et LightGlue affinent leurs points en pleine résolution (#355) avant d'arriver ici.
 
 ---
 
 ## 2. Déroulement de l'algorithme
 
-### Étape 1 — Filtrage des coordonnées finies et calcul des déplacements (`extractFiniteDeltas`)
+### Étape 1 — Coordonnées finies, poids et déplacements (`extractFiniteDeltas`)
 
-L'algorithme vérifie d'abord que `matches.pointsInA` et `matches.pointsInB` ont la même taille $N$.
+L'algorithme vérifie d'abord que `matches.pointsInA` et `matches.pointsInB` ont la même taille $N$. Si `matches.confidenceScores` n'est pas vide et n'a pas cette taille, aucune paire n'est retenue.
 Pour chaque indice $i \in \{0, \dots, N-1\}$ :
-- si l'une des coordonnées $(x_{A,i}, y_{A,i}, x_{B,i}, y_{B,i})$ est `NaN` ou infinie (`!std::isfinite`), la paire est ignorée ;
-- sinon, le déplacement 2D est calculé en double précision et l'indice d'origine $i$ est conservé dans `validIndices` :
+- si l'une des coordonnées $(x_{A,i}, y_{A,i}, x_{B,i}, y_{B,i})$ est `NaN` ou infinie, la paire est ignorée ;
+- si son poids $w_i$ ($s_i$, ou 1 sans scores) n'est pas fini ou est $\le 0$, la paire est ignorée : un point de score nul ne vote pas et ne peut pas être *inlier* ;
+- sinon, le déplacement est calculé en double précision, et $w_i$ et l'indice d'origine $i$ (`validIndices`) sont conservés :
 
 $$\Delta x_i = x_{A,i} - x_{B,i}, \quad \Delta y_i = y_{A,i} - y_{B,i}$$
 
@@ -38,100 +43,105 @@ Si le nombre de déplacements valides est strictement inférieur à `minMatches`
 
 ---
 
-### Étape 2 — Vote 2D avec voisinage $3 \times 3$ (`accumulateNeighborhoodVotes`)
+### Étape 2 — Vote 2D pondéré avec voisinage $3 \times 3$ (`accumulateNeighborhoodVotes`)
 
-L'espace des déplacements $(\Delta x, \Delta y)$ est découpé en cellules carrées de côté $c = \text{case}$ (en pixels). Pour chaque déplacement valide $(\Delta x_i, \Delta y_i)$, les indices entiers de sa cellule centrale sont :
+L'espace des déplacements est découpé en cellules carrées de côté $c = \text{case}$ (en pixels). Les indices de la cellule centrale de $\Delta_i$ sont :
 
 $$c_{x,i} = \left\lfloor \frac{\Delta x_i}{c} \right\rfloor, \quad c_{y,i} = \left\lfloor \frac{\Delta y_i}{c} \right\rfloor$$
 
-Afin d'éviter qu'un groupe de vrais déplacements situé sur la frontière entre deux cases ne voie ses votes partagés, chaque correspondance incrémente sa cellule centrale ainsi que ses **8 cellules voisines directes** (fenêtre $3 \times 3$, rayon `NEIGHBORHOOD_WINDOW_RADIUS = 1`) :
+Pour qu'un groupe de vrais déplacements à cheval sur deux cases ne voie pas ses votes partagés, chaque correspondance vote dans sa cellule et ses **8 voisines** (rayon `NEIGHBORHOOD_WINDOW_RADIUS = 1`). Chaque cellule cumule le poids des votes et leur nombre :
 
-$$\forall (\delta_y, \delta_x) \in \{-1, 0, 1\}^2, \quad \text{votes}[(c_{y,i} + \delta_y, c_{x,i} + \delta_x)] \mathrel{+}= 1$$
+$$\forall (\delta_y, \delta_x) \in \{-1, 0, 1\}^2, \quad \text{poids}[(c_{y,i} + \delta_y, c_{x,i} + \delta_x)] \mathrel{+}= w_i, \quad \text{nombre}[\dots] \mathrel{+}= 1$$
 
-Les votes sont stockés dans une table associative creuse `std::map<std::pair<int, int>, int>` indexée par `(cellY, cellX)`. Seules les cellules effectivement votées sont allouées en mémoire.
+Les votes sont stockés dans une table creuse `std::map<std::pair<int, int>, VoteCell>` indexée par `(cellY, cellX)`. Un déplacement dont l'indice de cellule dépasse $10^8$ en valeur absolue (`MAX_GRID_COORDINATE`) est ignoré, pour ne pas déborder l'entier.
 
 ---
 
-### Étape 3 — Extraction du mode (`computeVoteMode`)
+### Étape 3 — Extraction du pic (`findPrimaryPeakCell`, `extractVotePeak`)
 
-La table `votes` est parcourue dans l'ordre lexicographique de ses clés `(cellY, cellX)` pour retenir la première cellule atteignant le maximum de votes :
+`findPrimaryPeakCell` retient la cellule de **plus fort poids parmi celles qui ont au moins `minInliers` votants**. Si aucune ne les a, elle prend la plus forte de toutes (la paire sera de toute façon rejetée à l'étape 6). Ainsi, un ou deux aberrants de très fort score ne l'emportent pas sur un vrai groupe de points de score moyen.
 
-$$(c_{y,\text{mode}}, c_{x,\text{mode}}) = \arg\max_{(c_y, c_x)} \text{votes}[(c_y, c_x)]$$
+Plusieurs cellules proches peuvent avoir le même poids (plateau du lissage $3 \times 3$). `extractVotePeak` prend le **barycentre** des cellules à égalité (à `VOTE_TIE_TOLERANCE = 1e-9` près) situées à au plus 2 cellules de la première, au lieu de la première rencontrée dans l'ordre de la table. L'estimation initiale est le centre de ce barycentre (`GRID_CELL_CENTER_OFFSET = 0.5`) :
 
-L'estimation initiale de la translation est le centre géométrique de cette cellule (`GRID_CELL_CENTER_OFFSET = 0.5`) :
-
-$$t_x^{(0)} = (c_{x,\text{mode}} + 0{,}5) \cdot c, \quad t_y^{(0)} = (c_{y,\text{mode}} + 0{,}5) \cdot c$$
+$$t_x^{(0)} = (\bar{c}_x + 0{,}5) \cdot c, \quad t_y^{(0)} = (\bar{c}_y + 0{,}5) \cdot c$$
 
 ---
 
 ### Étape 4 — Raffinement par médiane itérative (`refineTranslation`, `computeMedian`)
 
-Le centre de cellule $(t_x^{(0)}, t_y^{(0)})$ a une résolution limitée au pas de grille $c$. Pour obtenir une estimation sous-pixel continue, l'algorithme effectue **3 passes** (`MEDIAN_REFINEMENT_ITERATIONS = 3`).
+Le pic a une résolution limitée au pas de grille $c$. L'algorithme effectue **3 passes** (`MEDIAN_REFINEMENT_ITERATIONS = 3`). À chaque itération $k$ :
 
-À chaque itération $k \in \{0, 1, 2\}$ :
-
-1. **Collecte des inliers courants (`collectInliersForCenter`)** — on sélectionne les déplacements valides situés dans le disque euclidien de rayon $R = \text{seuil}$ centré en $(t_x^{(k)}, t_y^{(k)})$ :
-   $$\mathcal{I}^{(k)} = \left\{ i \in \text{validIndices} \;\middle|\; \sqrt{(\Delta x_i - t_x^{(k)})^2 + (\Delta y_i - t_y^{(k)})^2} \le R \right\}$$
+1. **Inliers courants (`collectInliersForCenter`)** : déplacements valides dans le disque de rayon $R = \text{seuil}$ centré en $(t_x^{(k)}, t_y^{(k)})$ :
+   $$\mathcal{I}^{(k)} = \left\{ i \;\middle|\; \sqrt{(\Delta x_i - t_x^{(k)})^2 + (\Delta y_i - t_y^{(k)})^2} \le R \right\}$$
 2. Si $\mathcal{I}^{(k)}$ est vide, la boucle s'interrompt.
-3. **Mise à jour par la médiane (`computeMedian`)** — les coordonnées sont mises à jour par la médiane sur chaque axe :
+3. **Médiane par axe (`computeMedian`)**, non pondérée :
    $$t_x^{(k+1)} = \operatorname{médiane}_{i \in \mathcal{I}^{(k)}}(\Delta x_i), \quad t_y^{(k+1)} = \operatorname{médiane}_{i \in \mathcal{I}^{(k)}}(\Delta y_i)$$
 
-La médiane d'un vecteur de taille $M$ est calculée en $\mathcal{O}(M)$ via `std::nth_element` :
-- si $M$ est impair, on prend l'élément d'indice $\lfloor M/2 \rfloor$ ;
-- si $M$ est pair, on prend la demi-somme de l'élément d'indice $M/2$ et du maximum de la moitié inférieure $[0, M/2[$.
+La médiane d'un vecteur de taille $M$ est calculée en $\mathcal{O}(M)$ via `std::nth_element` ; si $M$ est pair, c'est la demi-somme des deux valeurs centrales.
 
 ---
 
-### Étape 5 — Marquage final des inliers (`markInliers`)
+### Étape 5 — Test du second pic (`computeSecondPeakRatio`)
 
-Le masque binaire `out.inlierMask` (taille $N$, initialisé à `0`) est calculé autour de la translation raffinée $(t_x, t_y) = (t_x^{(3)}, t_y^{(3)})$ :
+Autour de la translation raffinée $(t_x, t_y)$, les déplacements à moins de $2R$ (`PEAK_EXCLUSION_THRESHOLD_MULTIPLIER = 2`) forment le premier pic : leur poids total est $V_1$. Les autres revotent sur la même grille (étape 2), et `findPrimaryPeakCell` donne le second pic, de poids $V_2$.
 
-$$\text{inlierMask}[i] = \begin{cases} 1 & \text{si } i \in \text{validIndices} \text{ et } \sqrt{(\Delta x_i - t_x)^2 + (\Delta y_i - t_y)^2} \le R \\ 0 & \text{sinon} \end{cases}$$
+- Si le second pic a moins de `minInliers` votants, ou si $V_1 = 0$, le rapport vaut 0 : un aberrant isolé ne fait pas un motif répété.
+- Sinon, $\rho = V_2 / V_1$. Si `maxSecondPeakRatio` $< 1$ et $\rho >$ `maxSecondPeakRatio`, `estimate()` renvoie `false` avec la raison `ambiguous second peak (repetitive pattern)` (`getFailureReason()`).
 
-Si le nombre d'inliers retenus est strictement inférieur à `minInliers`, `out.inlierMask` est intégralement remis à `0` et `estimate()` renvoie `false`.
+L'exclusion se fait par distance euclidienne à la translation raffinée, et non par cellules autour du pic de l'étape 3 : deux modes à 4 px l'un de l'autre, ou en diagonale dans la même cellule lissée, restent deux pics distincts. $V_1$ est un poids de points (disque de rayon $2R$) et $V_2$ un poids de cellule lissée (fenêtre $3c \times 3c$) : avec les valeurs par défaut, les deux supports sont du même ordre (environ 28 px² contre 9 px²), et le test est un peu plus tolérant qu'un rapport de 0,5 exact.
 
 ---
 
-### Étape 6 — Écriture du résultat (`estimate`, `filterMatches`)
+### Étape 6 — Inliers, confiance et résultat (`markInliers`, `computePairConfidence`, `filterMatches`)
 
-Lorsque `inlierCount >= minInliers` :
-- **`estimate(matches, out)`** remplit `out.transformBToA` avec la matrice homogène $3 \times 3$ (`CV_64F`) de translation pure :
-  $$\mathbf{T}_{B \to A} = \begin{pmatrix} 1 & 0 & t_x \\ 0 & 1 & t_y \\ 0 & 0 & 1 \end{pmatrix}$$
-- **`filterMatches(matches, out)`** (ainsi que **`filterPairMatches(pairMatches, out)`**) appelle `estimate(matches, out)`, filtre sur place `matches.pointsInA`, `matches.pointsInB` et `matches.confidenceScores` pour ne conserver que les éléments où `inlierMask[i] != 0` (`retainInlierPoints`), et copie $(t_x, t_y)$ dans `(matches.translationX, matches.translationY)`.
+Le masque `out.inlierMask` (taille $N$) vaut 1 pour les déplacements valides à $\le R$ de $(t_x, t_y)$. Si leur nombre $n$ est strictement inférieur à `minInliers`, le masque est remis à 0 et `estimate()` renvoie `false` (raison `insufficient valid correspondences or inliers`).
+
+Sinon :
+- `out.transformBToA` reçoit la translation pure $\begin{pmatrix} 1 & 0 & t_x \\ 0 & 1 & t_y \\ 0 & 0 & 1 \end{pmatrix}$ (`CV_64F`) ;
+- `out.confidence` reçoit la **confiance de la paire** (#325) :
+  $$\text{confiance} = \frac{n}{N_\text{valides}} \times (1 - \rho)$$
+  Le nombre de points et leurs scores n'y entrent pas : `absolute-pos` les compte déjà dans le poids de la paire ;
+- `filterMatches` ne garde dans `matches` que les points du masque (et leurs scores), et copie $(t_x, t_y)$ dans `(translationX, translationY)` ; `filterPairMatches` copie en plus la confiance dans `PairMatches::confidence`.
 
 ---
 
 ## 3. Paramètres
 
-Les paramètres sont passés sous forme d'objet JSON (`nlohmann::json`) au constructeur `VoteRejectorClass(const Json& parameters)`. Toute clé absente prend sa valeur par défaut :
+Les paramètres sont passés en JSON au constructeur `VoteRejectorClass(const Json& parameters)`. Toute clé absente prend sa valeur par défaut :
 
-| Clé JSON | Type | Défaut | Plancher de sécurité | Description |
+| Clé JSON | Type | Défaut | Bornes | Description |
 |---|---|---|---|---|
-| `"seuil"` (ou `"ransacReprojThreshold"`) | `double` | `1.5` | `1e-6` | Rayon maximal $R$ (en px) autour de $(t_x, t_y)$ pour accepter un déplacement comme *inlier*. |
-| `"case"` | `double` | `1.0` | `1e-6` | Côté $c$ (en px) d'une cellule de la grille de vote 2D. |
-| `"minMatches"` | `int` | `3` | `2` | Nombre minimal de paires de points à coordonnées finies requis avant le vote. |
-| `"minInliers"` | `int` | `3` | `2` | Nombre minimal d'*inliers* requis après raffinement pour valider la translation. |
+| `"seuil"` (ou `"ransacReprojThreshold"`) | `double` | `1.5` | $\ge 10^{-6}$ | Rayon $R$ (px) autour de $(t_x, t_y)$ pour accepter un déplacement comme *inlier* ; le premier pic est exclu sur $2R$ au test du second pic. |
+| `"case"` | `double` | `1.0` | $\ge 10^{-6}$ | Côté $c$ (px) d'une cellule de la grille de vote. |
+| `"minMatches"` | `int` | `3` | $\ge 2$ | Nombre minimal de déplacements valides avant le vote. |
+| `"minInliers"` | `int` | `3` | $\ge 2$ | Nombre minimal d'*inliers* pour valider la translation, et de votants pour qu'une cellule compte comme pic. |
+| `"maxSecondPeakRatio"` | `double` | `0.5` | $[0, 1]$ | Rejet si $V_2 / V_1$ dépasse ce rapport ; 1 désactive le test. |
+
+La comparaison à `overlap-estimation` (`overlapMargin`) est faite par le step, qui a accès au DataStore : voir [Vote2DStep.md](../../../steps/Vote2DStep.md).
 
 ---
 
 ## 4. Interface C++
 
 ```cpp
-namespace RejectionNs {
+namespace Vote2DNs {
 
-class VoteRejectorClass : public OutlierRejectorClass {
+class VoteRejectorClass : public RejectionNs::OutlierRejectorClass {
 public:
     VoteRejectorClass() = default;
     explicit VoteRejectorClass(const Json& parameters);
 
-    // Calcule out.transformBToA (3x3 CV_64F) et out.inlierMask sans modifier matches.
+    // Calcule out.transformBToA (3x3 CV_64F), out.inlierMask et out.confidence sans modifier matches.
     bool estimate(const DataNs::Matches& matches, DataNs::Alignment& out) override;
 
     // Appelle estimate(), conserve uniquement les inliers dans matches et met à jour (translationX, translationY).
     bool filterMatches(DataNs::Matches& matches, DataNs::Alignment& out);
 
-    // Appelle filterMatches() sur pairMatches.featureMatches.
+    // Appelle filterMatches() sur pairMatches.featureMatches et copie out.confidence dans pairMatches.confidence.
     bool filterPairMatches(DataNs::PairMatches& pairMatches, DataNs::Alignment& out);
+
+    // Raison du dernier échec de estimate() (vide après un succès).
+    const std::string& getFailureReason() const;
 
     // Formate la translation de alignment.transformBToA en objet JSON.
     static Json toEqualizationJson(int tileIdA, int tileIdB, const DataNs::Alignment& alignment);
@@ -139,9 +149,13 @@ public:
 
 using VoteRejector = VoteRejectorClass;
 
+} // namespace Vote2DNs
+
+namespace RejectionNs {
+using VoteRejectorClass = Vote2DNs::VoteRejectorClass;
+using VoteRejector = Vote2DNs::VoteRejector;
 } // namespace RejectionNs
 ```
-
 
 ---
 
@@ -152,20 +166,21 @@ using VoteRejector = VoteRejectorClass;
 | Fichier | Rôle général |
 |---|---|
 | [`include/backend/algorithms/rejection/outlier_rejector.h`](../../../../include/backend/algorithms/rejection/outlier_rejector.h) | Définit l'interface abstraite `RejectionNs::OutlierRejectorClass` (`estimate(matches, out)`) commune aux méthodes de rejet des aberrants. |
-| [`include/backend/algorithms/rejection/vote_2d/vote_rejector.h`](../../../../include/backend/algorithms/rejection/vote_2d/vote_rejector.h) | Déclare la classe `VoteRejectorClass` (dans `stitching::rejection` et exposée sous `RejectionNs::VoteRejectorClass`), ses constructeurs et ses méthodes publiques (`estimate`, `filterMatches`, `filterPairMatches`, `toEqualizationJson`). |
+| [`include/backend/algorithms/rejection/vote_2d/vote_rejector.h`](../../../../include/backend/algorithms/rejection/vote_2d/vote_rejector.h) | Déclare la classe `VoteRejectorClass` (dans `Vote2DNs` et exposée sous `RejectionNs::VoteRejectorClass`), ses constructeurs et ses méthodes publiques. |
 | [`src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp`](../../../../src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp) | Contient toute l'implémentation du calcul de Vote 2D et du filtrage des correspondances. |
 
-#### Détail des fonctions dans `src/backend/algorithms/rejection/vote_2d/vote_rejector.cpp` :
-- **`extractFiniteDeltas(matches)`** *(lignes 51–68)* : Parcourt les paires de points `(pointsInA[i], pointsInB[i])`, écarte toute coordonnée `NaN` ou `Inf`, calcule les déplacements `deltaX = xA - xB` et `deltaY = yA - yB`, et conserve les indices valides dans `validIndices`.
-- **`accumulateNeighborhoodVotes(centerCell, votes)`** *(lignes 71–78)* : Ajoute un vote dans les 9 cellules du voisinage $3 \times 3$ autour de la cellule `(cellY, cellX)` dans la `std::map` des votes.
-- **`computeVoteMode(deltas, cellSizePx)`** *(lignes 81–100)* : Discrétise chaque déplacement valide au pas `cellSizePx`, appelle `accumulateNeighborhoodVotes`, recherche la cellule cumulant le maximum de votes et retourne les coordonnées $(t_x^{(0)}, t_y^{(0)})$ de son centre.
-- **`computeMedian(values)`** *(lignes 103–115)* : Calcule en $\mathcal{O}(M)$ la médiane d'un tableau de `double` à l'aide de `std::nth_element` (avec moyenne des deux valeurs centrales lorsque la taille est paire).
-- **`collectInliersForCenter(deltas, center, thresholdPx)`** *(lignes 118–129)* : Sélectionne tous les déplacements `(deltaX[i], deltaY[i])` situés à une distance euclidienne (`std::hypot`) inférieure ou égale à `thresholdPx` du centre courant.
-- **`refineTranslation(deltas, initialMode, thresholdPx)`** *(lignes 132–146)* : Enchaîne 3 passes d'affinement en alternant `collectInliersForCenter` et `computeMedian` sur $X$ et sur $Y$.
-- **`markInliers(deltas, translation, thresholdPx, inlierMask)`** *(lignes 149–161)* : Met à `1` les entrées de `inlierMask` correspondant aux points situés à distance $\le \text{thresholdPx}$ de la translation finale et renvoie le nombre total d'*inliers*.
-- **`retainInlierPoints(matches, inlierMask)`** *(lignes 164–189)* : Supprime sur place dans `matches.pointsInA`, `matches.pointsInB` et `matches.confidenceScores` tous les points où `inlierMask[i] == 0`.
-- **`VoteRejectorClass::estimate(matches, out)`** *(lignes 196–223)* : Point d'entrée principal de l'estimation ; lit les paramètres JSON (`minMatches`, `minInliers`, `seuil`, `case`), exécute les étapes 1 à 5, vérifie `inlierCount >= minInliers` et construit la matrice homogène $3 \times 3$ dans `out.transformBToA`.
-- **`VoteRejectorClass::filterMatches(matches, out)`** et **`filterPairMatches(pairMatches, out)`** *(lignes 225–237)* : Exécutent `estimate()`, filtrent les vecteurs de points via `retainInlierPoints` et mettent à jour `(translationX, translationY)` avec la translation estimée.
+#### Fonctions de `vote_rejector.cpp`, dans l'ordre du fichier
+
+- **`extractFiniteDeltas(matches)`** : étape 1, déplacements et poids des paires valides.
+- **`accumulateNeighborhoodVotes(centerCell, weight, votes)`** : ajoute un vote pondéré dans les 9 cellules du voisinage $3 \times 3$.
+- **`findPrimaryPeakCell(votes, minInliers)`** : cellule de plus fort poids parmi celles qui ont au moins `minInliers` votants (repli sur toutes).
+- **`computeSecondPeakRatio(deltas, translation, voteParams)`** : étape 5, rapport $V_2 / V_1$.
+- **`extractVotePeak(votes, voteParams)`** et **`computeVoteMode(deltas, voteParams)`** : étapes 2 et 3, vote puis barycentre du plateau du pic.
+- **`readVoteParameters(params)`** : lit et borne les paramètres.
+- **`computePairConfidence(inlierCount, deltas, secondPeakRatio)`** : confiance de l'étape 6.
+- **`computeMedian`**, **`collectInliersForCenter`**, **`refineTranslation`** : étape 4.
+- **`markInliers`** et **`retainInlierPoints`** : masque des inliers et filtrage des points.
+- **`VoteRejectorClass::estimate`**, **`filterMatches`**, **`filterPairMatches`**, **`toEqualizationJson`** : interface publique.
 
 ---
 
@@ -173,13 +188,15 @@ using VoteRejector = VoteRejectorClass;
 
 | Fichier | Rôle général |
 |---|---|
-| [`include/backend/steps/vote_2d_step.h`](../../../../include/backend/steps/vote_2d_step.h) | Déclare la structure de paramètres `StepsNs::Vote2DInput` (`seuil = 1.5f`, `cellSize = 1.0f`, `minMatches = 3`, `minInliers = 3`), la structure de sortie `StepsNs::Vote2DOutput` (clé `"matches"`, type `"PairMatches"`) et la classe `StepsNs::Vote2DStepClass`. |
-| [`src/backend/steps/vote_2d_step.cpp`](../../../../src/backend/steps/vote_2d_step.cpp) | Implémente l'adaptateur de step `"vote-2d"` qui lit `"matches"` dans le `DataStoreClass`, applique `VoteRejectorClass` à chaque paire de tuiles et réécrit les paires filtrées dans `"matches"`. |
-| [`src/backend/core/pipeline/pipeline_builder.cpp`](../../../../src/backend/core/pipeline/pipeline_builder.cpp) | Enregistre la clé `"vote-2d"` dans `stepRegistry()` *(ligne 58)* pour permettre son instanciation depuis un script JSON de pipeline. |
-| [`tests/steps/test_vote_2d_step.cpp`](../../../../tests/steps/test_vote_2d_step.cpp) | Suite de 7 tests unitaires GoogleTest vérifiant le filtrage des *outliers*, la mise à jour de la translation, le rejet des paramètres invalides ou des `NaN`/`Inf`, et la sauvegarde/reprise par checkpoint. |
+| [`include/backend/steps/vote_2d_step.h`](../../../../include/backend/steps/vote_2d_step.h) | Déclare `StepsNs::Vote2DInput` (`seuil = 1.5f`, `cellSize = 1.0f`, `minMatches = 3`, `minInliers = 3`, `maxSecondPeakRatio = 0.5f`, `overlapMargin = 20.0f`), `StepsNs::Vote2DOutput` (clé `"matches"`, type `"PairMatches"`) et `StepsNs::Vote2DStepClass`. |
+| [`src/backend/steps/vote_2d_step.cpp`](../../../../src/backend/steps/vote_2d_step.cpp) | Step `"vote-2d"` : lit `"matches"` (et `"overlapEstimates"` si présent), applique `VoteRejectorClass` à chaque paire, retire celles qui s'écartent de `overlap-estimation` et publie les paires gardées dans `"matches"`, même vides. |
+| [`src/backend/core/pipeline/pipeline_builder.cpp`](../../../../src/backend/core/pipeline/pipeline_builder.cpp) | Enregistre la clé `"vote-2d"` dans `stepRegistry()`. |
+| [`tests/steps/test_vote_2d_step.cpp`](../../../../tests/steps/test_vote_2d_step.cpp) | Tests GoogleTest du rejector et du step : voir la liste dans [Vote2DStep.md](../../../steps/Vote2DStep.md#tests). |
 
-#### Détail des fonctions dans `src/backend/steps/vote_2d_step.cpp` :
-- **`Vote2DStepClass::Vote2DStepClass(input)`** *(lignes 52–62)* : Initialise la configuration `StepConfig` du step avec le nom `"vote-2d"`, les 4 paramètres (`"seuil"`, `"case"`, `"minMatches"`, `"minInliers"`), l'entrée `"matches"` (`PairMatches`) et la sortie `"matches"` (`PairMatches`).
-- **`Vote2DStepClass::readInput()`** *(lignes 64–81)* : Extrait les paramètres du script JSON et vérifie leur validité (`seuil > 0` fini, `case > 0` fini, `minMatches >= 2`, `minInliers >= 2`), levant `std::invalid_argument` en cas de valeur hors bornes.
-- **`filterPairs(pairs, rejector, keptPairs, failures)`** *(lignes 28–47)* : Parcourt toutes les paires de tuiles de `"matches"`, vérifie la cohérence de taille de `confidenceScores` et appelle `rejector.filterPairMatches(filteredPair, alignment)`. Les paires validées sont ajoutées à `keptPairs` ; les paires rejetées sont journalisées dans le tableau JSON `failures` avec leur motif.
-- **`Vote2DStepClass::execute()`** *(lignes 83–108)* : Récupère `"matches"` depuis le `DataStoreClass`, instancie `RejectionNs::VoteRejectorClass` avec les paramètres lus, appelle `filterPairs`, renseigne le compte rendu `result` (`pairs`, `kept`, `removed`, `failures`, `error`), et remplace `"matches"` dans le `DataStoreClass` uniquement si au moins une paire a été validée (`!output.value.empty()`).
+#### Fonctions de `vote_2d_step.cpp`
+
+- **`Vote2DStepClass::Vote2DStepClass(input)`** : configuration par défaut (nom `"vote-2d"`, 6 paramètres, entrée et sortie `"matches"`).
+- **`Vote2DStepClass::readInput()`** : lit les paramètres et lève `std::invalid_argument` hors bornes (`seuil` et `case` > 0, `minMatches` et `minInliers` ≥ 2, `maxSecondPeakRatio` dans ]0, 1], `overlapMargin` ≥ 0).
+- **`agreesWithOverlapEstimate(pair, context)`** : vrai si la translation reste à moins de `overlapMargin` px de celle de `overlap-estimation`, ou s'il n'y a rien à comparer.
+- **`filterPairs(pairs, context, keptPairs, failures)`** : applique le rejector puis la comparaison à chaque paire ; les paires rejetées vont dans `failures` avec leur raison.
+- **`Vote2DStepClass::execute()`** : lit les entrées, filtre, remplit `result` (`pairs`, `kept`, `removed`, `failures`, `error`) et publie `"matches"`, même si aucune paire n'est gardée (pour que `manual-matches` puisse prendre le relais).
