@@ -9,7 +9,7 @@ Step de rejet des correspondances aberrantes (*outliers*), enregistré sous `vot
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift` ou `lightglue` |
-| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `absolute-pos`, `intensity-correction` |
+| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `manual-matches`, `absolute-pos`, `intensity-correction` |
 
 - **Lit** dans chaque entrée de `matches` les identifiants `tileIdA`, `tileIdB`, la direction `direction` et les correspondances `featureMatches` (`pointsInA`, `pointsInB`, `confidenceScores`). Aucune image n'est relue.
 - **Écrit** dans `matches` (en remplaçant l'entrée) uniquement les paires validées par le vote 2D : `pointsInA`, `pointsInB` et `confidenceScores` sont réduits aux seuls *inliers*, et `(translationX, translationY)` est mise à jour avec la translation 2D raffinée par médiane itérative (en pixels de pleine résolution, dans le repère de la tuile A).
@@ -31,7 +31,7 @@ Dans la structure C++ `StepsNs::Vote2DInput`, le paramètre JSON `"case"` (mot-c
 
 Pour chaque paire de tuiles présente dans `matches`, le step appelle `RejectionNs::VoteRejectorClass::filterPairMatches` (détaillé dans [Vote2D.md](../algorithms/rejection/vote_2d/Vote2D.md)) :
 
-1. Filtrage des coordonnées non finies (`NaN`, `Inf`) et calcul des déplacements $\Delta_i = \mathbf{p}_{A,i} - \mathbf{p}_{B,i}$. Si moins de `minMatches` déplacements sont valides, la paire est rejetée.
+1. Filtrage des coordonnées non finies (`NaN`, `Inf`) et rejet si `confidenceScores` non vide a une taille différente de `pointsInA`, puis calcul des déplacements $\Delta_i = \mathbf{p}_{A,i} - \mathbf{p}_{B,i}$. Si moins de `minMatches` déplacements sont valides, la paire est rejetée.
 2. Discrétisation des déplacements sur une grille de pas `case` et vote de chaque correspondance dans un voisinage $3 \times 3$ autour de sa cellule.
 3. Extraction déterministe du mode de vote (centre de la cellule la plus votée).
 4. Raffinement sous-pixel de la translation $(t_x, t_y)$ par 3 passes de médiane $L_1$ sur les correspondances situées à une distance euclidienne $\le \text{seuil}$.

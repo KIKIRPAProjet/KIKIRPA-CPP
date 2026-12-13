@@ -10,7 +10,7 @@ Test : `tests/core/test_pipeline.cpp` (`ctest -L unit`).
 ```sh
 build/<preset>/stitching --pipeline pipeline.json            # exécute tous les steps
 build/<preset>/stitching --pipeline pipeline.json --resume   # reprend le run précédent
-build/<preset>/stitching --help
+build/<preset>/stitching --help                              # ou -h
 ```
 
 Ajouter `.exe` sous Windows. Sans argument (ou avec des options de Qt comme `-platform`), `stitching` ouvre l'interface graphique. Une option longue inconnue (`--pipline`…) est refusée avec le code 2 : elle n'ouvre pas la fenêtre.
@@ -30,16 +30,18 @@ Ajouter `.exe` sous Windows. Sans argument (ou avec des options de Qt comme `-pl
 **Reprise.** Elle demande un `run.checkpointDirectory` dans le script. Pendant le run, l'état (`completedSteps`) est réécrit après chaque step dans `<checkpointDirectory>/run.json` ; **le script de l'utilisateur n'est jamais modifié**.
 - Avec `--resume`, les steps déjà faits dont le checkpoint est encore valide (mêmes paramètres, mêmes entrées) sont sautés, et le run reprend au premier step à refaire. On peut donc corriger le paramètre d'un step qui a échoué, puis reprendre : seuls ce step et les suivants sont refaits.
 - Sans `--resume`, tous les steps sont refaits et les anciens checkpoints sont remplacés.
-- `run.startFromStep` n'a d'effet qu'avec `--resume`.
+- Sans `--resume`, `completedSteps` est vidé mais `run.startFromStep` n'est pas effacé : s'il désigne un step après le premier (ou un step inconnu), `stitching` échoue avec le code `2`. Pour relancer depuis le début, retirer ou vider `run.startFromStep` dans le script.
 - **Dossier de cache.** `import` et `fusion` écrivent dans leur paramètre `cacheDirectory`. Si le script ne le donne pas (ou le laisse vide), `stitching` y met `<Documents>/KIK-IRPA Assemblage/.cache/<nom du script>_<empreinte de son chemin>` (`PipelineNs::fillEmptyCacheDirectory`, `core/io/work_directory.h`) : le même script retrouve son cache à chaque lancement, et rien n'est écrit dans le dossier des photos. `KIKIRPA_WORK_DIRECTORY` remplace la racine (tests).
 
 ### Depuis le code
 
 ```cpp
-PipelineNs::PipelineClass pipeline = PipelineNs::buildPipelineFromFile("pipeline.json");   // ou buildPipeline(json)
-bool ok = pipeline.run([](const std::string& message) { std::cout << message << '\n'; });
+PipelineNs::PipelineClass pipeline = PipelineNs::buildPipelineFromFile("pipeline.json");   // ou buildPipeline(json) (+ defaultCacheDirectory optionnel)
+bool ok = pipeline.run([](const std::string& message) { std::cout << message << '\n'; });  // callback de progression StepProgressCallback et restorableStepCount optionnels
 const auto& tiles = pipeline.getDataStore().get<DataNs::TileList>("tiles");   // sorties des steps
 ```
+
+En cas d'échec, `pipeline.getFailedStepIndex()` renvoie l'indice du step fautif (`PipelineNs::NO_FAILED_STEP` sinon). `pipeline.exportScript()` exporte le script avec l'état d'exécution courant.
 
 Exemple complet et formats des sorties : [COMPRENDRE_LE_PROJET.md](../COMPRENDRE_LE_PROJET.md). Reprise depuis le code : [plus bas](#reprise-pause-checkpoints).
 
@@ -66,7 +68,7 @@ Exemple complet et formats des sorties : [COMPRENDRE_LE_PROJET.md](../COMPRENDRE
 | `int` | entier (2.5 refusé) |
 | `float` | nombre (2 accepté) |
 | `bool` | `true` / `false` |
-| `json` | tableau ou objet JSON ; son contenu est vérifié par le step (ex. la liste `tiles` de `import`) |
+| `json` | toute valeur JSON non nulle ; son contenu est vérifié par le step (ex. la liste `tiles` de `import`) |
 
 - **`inputs`** et **`outputs`** (`{ "dataType": "Tiles", "key": "tiles" }`) peuvent figurer dans le JSON, par exemple quand il est écrit par `PipelineClass::exportConfig` ou par la GUI. Ils sont **ignorés** à la lecture : c'est le step qui les fixe.
 
@@ -83,7 +85,7 @@ Exemple complet et formats des sorties : [COMPRENDRE_LE_PROJET.md](../COMPRENDRE
 
 ## Exécution
 
-`PipelineClass::run` part d'un `DataStoreClass` vide et exécute les steps dans l'ordre. Il s'arrête au premier step qui renvoie `false` **ou lève une exception**, et renvoie `false`. Le message (`getResult()` du step, ou le texte de l'exception) va au logger, ou sur `std::cerr` s'il n'y en a pas.
+`PipelineClass::run` part d'un `DataStoreClass` vide (ou restaure les checkpoints valides via `restoreCompletedCheckpoints()`) et exécute les steps dans l'ordre. Il s'arrête au premier step qui renvoie `false` **ou lève une exception**, et renvoie `false`. Le message (`getResult()` du step, ou le texte de l'exception) va au logger, ou sur `std::cerr` s'il n'y en a pas.
 
 ## Reprise, pause, checkpoints
 
@@ -111,7 +113,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 **`checkpointDirectory`** : dossier des checkpoints. **Vide par défaut, ce qui veut dire ni checkpoint ni reprise.**
 
 **Dans le dossier des checkpoints :**
-- Il y a un sous-dossier par step (`00_import/`, `01_phase-correlation/`…), avec les sorties du step et un `manifest.json` écrit en dernier.
+- Il y a un sous-dossier par step (`00_import/`, `01_phase-correlation/`…), avec les sorties du step et un `manifest.json` écrit en dernier (incluant `formatVersion` et `result`, restauré à la reprise).
 - Un checkpoint est valide si le manifest est complet, pour le même step, avec les mêmes paramètres, la même empreinte des entrées externes et la même version de format (voir plus bas).
 - Dès qu'un step est invalide, lui et tous les suivants sont refaits.
 - `setScriptPath()` réécrit le script complet (`pipeline` + `run`) après chaque step, par exemple dans `<checkpoints>/run.json`.
@@ -120,11 +122,12 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 
 | Type | Ce qui est écrit |
 |---|---|
-| `Tiles` | les fiches `TileClass` (`id`, `source`, `row`, `column`, `tiff`, `width`, `height`, `type`, voisines). **Les pixels ne sont pas recopiés** : à la reprise, le TIFF pyramidal doit toujours exister. |
-| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY`, `source` (`"automatic"` ou `"manual"` ; absent d'un checkpoint écrit avant #327 : automatique) |
+| `Tiles` | les fiches `TileClass` (`id`, `source`, `row`, `column`, `tiff`, `width`, `height`, `type`, `observedMaximum`, `effectiveBitDepth`, voisines). **Les pixels ne sont pas recopiés** : à la reprise, le TIFF pyramidal doit toujours exister. |
+| `OverlapEstimates` | `tileIdA`, `tileIdB`, `direction`, `translationX`, `translationY`, `overlapFraction`, `peakRatio` (`null` pour `+infinity`), `commonAreaInA`, `commonAreaInB` |
+| `PairMatches` | `tileIdA`, `tileIdB`, `direction`, `pointsInA`, `pointsInB`, `confidenceScores`, `translationX`, `translationY`, `source` (`"automatic"` ou `"manual"`) |
 | `Positions` | `tileId` (l'`id` de la tuile), `position`, `rotationRadians` |
-| `Territories` | `tileIndex`, `polygons`, `holes` |
-| `IntensityCorrection` | `tileGains`, `fieldStrength`, `isolatedTileIndices` (enregistré par `registerType`, voir `core/checkpoint/intensity_correction_checkpoint.cpp`) |
+| `Territories` | `tileIndex`, `polygons`, `holes`, `artworkMask` (`<clé>_<tileIndex>_artwork.png`) |
+| `IntensityCorrection` | `tileGains`, `fieldStrength`, `isolatedTileIndices`, `disconnectedComponents` |
 | `VerificationReport` | rapport JSON de dimensions et métadonnées (enregistré par `registerType`, voir `core/checkpoint/final_verification_checkpoint.cpp`) |
 | `PairResiduals` | `tileIdA`, `tileIdB`, `residual`, `residualNorm` (enregistré par `registerType`, dans `steps/absolute_pos_step.cpp`) |
 | `Seamlines` | une entrée par couture : `tileIdA`, `tileIdB`, `direction`, `points` |
@@ -136,7 +139,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 
 **Empreinte des entrées.**
 - `StepClass::externalInputsFingerprint()` décrit ce que le step lit hors du pipeline. Elle est gardée dans le manifest.
-- `ImportStepClass` y met le nom, la taille et la date de chaque image source. Une image ajoutée, retirée ou modifiée périme donc le checkpoint de l'import, et toute la suite est refaite.
+- `ImportStepClass` y met le nom, la taille, la date et la présence du cache pyramidal de chaque image source. Une image ajoutée, retirée ou modifiée périme donc le checkpoint de l'import, et toute la suite est refaite. `FusionStepClass`, `ExportStepClass` et `FinalVerificationStepClass` surchargent également cette méthode pour leurs fichiers d'entrée/sortie.
 
 **Version du format.**
 - `StepClass::checkpointFormatVersion()` (0 par défaut) est gardée dans le manifest (`"formatVersion"`). Un step l'incrémente quand ce qu'il sauvegarde change de sens à paramètres égaux : un checkpoint d'une autre version est périmé, et ce step et les suivants sont refaits.
@@ -150,23 +153,25 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 | `name` | Classe | Entrées | Sorties |
 |---|---|---|---|
 | `import` | `StepsNs::ImportStepClass` | — | `tiles` : `Tiles` |
-| `phase-correlation` | `StepsNs::PhaseCorrelationStepClass` | `tiles` : `Tiles` | `matches` : `PairMatches` |
-| `sift` | `StepsNs::SiftStepClass` | `tiles` : `Tiles` | `matches` : `PairMatches` |
-| `lightglue` | `StepsNs::LightGlueStepClass` | `tiles` : `Tiles` | `matches` : `PairMatches` |
+| `overlap-estimation` | `StepsNs::OverlapEstimationStepClass` | `tiles` : `Tiles` | `overlapEstimates` : `OverlapEstimates` |
+| `phase-correlation` | `StepsNs::PhaseCorrelationStepClass` | `tiles` : `Tiles` (+ `overlapEstimates` lue si présente) | `matches` : `PairMatches` |
+| `sift` | `StepsNs::SiftStepClass` | `tiles` : `Tiles` (+ `overlapEstimates` lue si présente) | `matches` : `PairMatches` |
+| `lightglue` | `StepsNs::LightGlueStepClass` | `tiles` : `Tiles` (+ `overlapEstimates` lue si présente) | `matches` : `PairMatches` |
+| `vote-2d` | `StepsNs::Vote2DStepClass` | `matches` : `PairMatches` | `matches` : `PairMatches` |
 | `manual-matches` | `StepsNs::ManualMatchesStepClass` | `tiles` : `Tiles`, `matches` : `PairMatches` | `matches` : `PairMatches` |
 | `absolute-pos` | `StepsNs::AbsolutePosStepClass` | `tiles` : `Tiles`, `matches` : `PairMatches` | `positions` : `Positions`, `pairResiduals` : `PairResiduals` |
+| `intensity-correction` | `StepsNs::IntensityCorrectionStepClass` | `tiles` : `Tiles`, `matches` : `PairMatches`, `positions` : `Positions` | `intensityCorrection` : `IntensityCorrection` |
 | `graphcut` | `StepsNs::GraphCutStepClass` | `tiles` : `Tiles`, `positions` : `Positions` | `territories` : `Territories` |
-| `intensity-correction` | `StepsNs::IntensityCorrectionStepClass` | `tiles` : `Tiles`, `matches` : `PairMatches` | `intensityCorrection` : `IntensityCorrection` |
-| `final-verification` | `StepsNs::FinalVerificationStepClass` | — (chemins configurés) | `verificationReport` : `VerificationReport` |
-| `dynamic-programming-dijkstra` | `StepsNs::DynamicProgrammingDijkstraStepClass` | `tiles` : `Tiles`, `positions` : `Positions`, `intensityCorrection` : `IntensityCorrection` | `seamlines` : `Seamlines` |
+| `dynamic-programming-dijkstra` | `StepsNs::DynamicProgrammingDijkstraStepClass` | `tiles` : `Tiles`, `positions` : `Positions`, `intensityCorrection` : `IntensityCorrection` | `seamlines` : `Seamlines`, `territories` : `Territories` |
 | `fusion` | `StepsNs::FusionStepClass` | `tiles` : `Tiles`, `positions` : `Positions`, `territories` : `Territories` (+ `intensityCorrection` lue si présente) | `mosaic` : `Mosaic` |
-| `export` | `StepsNs::ExportStepClass` | `mosaic` : `Mosaic` | — (publie `mosaic.tif`) |
+| `final-verification` | `StepsNs::FinalVerificationStepClass` | — (chemins configurés) | `verificationReport` : `VerificationReport` |
+| `export` | `StepsNs::ExportStepClass` | `mosaic` : `Mosaic` | — (publie `.tif` ou `.jpg`/`.jpeg`) |
 
-`phase-correlation`, `sift` et `lightglue` sont trois façons de produire `matches` : un pipeline en utilise une seule. `graphcut` et `dynamic-programming-dijkstra` sont deux méthodes de couture. Une fiche par step dans [docs/steps/](../steps/).
-`fusion` écrit la mosaïque sur disque, bloc par bloc ; `export`, terminal, la publie. `fusion` lit `intensityCorrection` sans la déclarer : le moteur n'a pas d'entrée facultative.
+`phase-correlation`, `sift` et `lightglue` sont trois façons de produire `matches` : un pipeline en utilise une seule (et lisent `overlapEstimates` en option si `overlap-estimation` précède). `graphcut` et `dynamic-programming-dijkstra` sont deux méthodes de couture. Une fiche par step dans [docs/steps/](../steps/).
+`fusion` écrit la mosaïque sur disque, bloc par bloc ; `export`, terminal, la publie. `fusion` lit `intensityCorrection` et les steps d'appariement lisent `overlapEstimates` sans les déclarer : le moteur n'a pas d'entrée facultative.
 
 ## Ajouter un step
 
 Marche à suivre complète, avec un exemple compilé et testé (en-tête, constructeur, `execute()`, registre, nouveau type et checkpoint, test GoogleTest, fiche) : [steps/AJOUTER_UN_STEP.md](../steps/AJOUTER_UN_STEP.md).
 
-En bref : une classe qui hérite de `StepNs::StepClass`, dont le constructeur par défaut fixe `name`, `parameters`, `inputs` et `outputs` ; une ligne dans `stepRegistry()` ; `REGISTERED_STEP_COUNT` + 1 dans `tests/core/test_pipeline.cpp`. **Le type C++ derrière une clé est le même pour tous les steps**, sinon `get<T>` lève `std::bad_any_cast` à l'exécution.
+En bref : une classe qui hérite de `StepNs::StepClass`, dont le constructeur par défaut fixe `name`, `parameters`, `inputs` et `outputs` ; une ligne dans `stepRegistry()` ; son nom ajouté à la liste `attendus` de `testerRegistre()` dans `tests/core/test_pipeline.cpp`. **Le type C++ derrière une clé est le même pour tous les steps**, sinon `get<T>` lève `std::bad_any_cast` à l'exécution.

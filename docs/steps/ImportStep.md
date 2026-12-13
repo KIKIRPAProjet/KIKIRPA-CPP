@@ -15,7 +15,7 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 
 - **Lit** les images données par la liste `tiles`, ou, si elle est vide, les images du dossier `path`. Le step n'a aucune entrée dans le DataStore : c'est le premier.
 - **Écrit** dans `tiles` une fiche par image, dans l'ordre ligne puis colonne. Une fiche ne contient aucun pixel : seulement l'identifiant, la case, les chemins de la source et du TIFF pyramidal, les dimensions, le type OpenCV et les voisines (voir « Ce que contient une fiche »).
-- **Écrit aussi sur le disque**, hors du DataStore, un TIFF pyramidal par image : `<cacheDirectory>/pyramids/<nom>_<empreinte>_pyramid.tif` — jamais dans le dossier des photos (issue #204), où l'empreinte (8 chiffres hexadécimaux) est calculée sur le chemin complet de l'image. Le nom est donc unique même pour deux images de même nom (`a.tif` et `a.tiff`, ou deux dossiers différents dans la liste), et ne dépend pas de la case : une grille réorganisée réutilise ses pyramides. À côté, `<pyramide>.source.json` garde la provenance (chemin, taille, date de la source). Les règles sont dans `core/io/pyramid_cache.h`, partagé avec l'interface, qui prépare les mêmes fichiers en arrière-plan dès l'import des tuiles.
+- **Écrit aussi sur le disque**, hors du DataStore, un TIFF pyramidal par image : `<cacheDirectory>/pyramids/<nom>_<empreinte>_pyramid.tif` — jamais dans le dossier des photos (issue #204), où l'empreinte (8 chiffres hexadécimaux) est calculée sur le chemin complet de l'image. Le nom est donc unique même pour deux images de même nom (`a.tif` et `a.tiff`, ou deux dossiers différents dans la liste), et ne dépend pas de la case : une grille réorganisée réutilise ses pyramides. À côté, `<pyramide>.source.json` garde la provenance (`source`, `formatVersion`, `lastRead`, `observedMaximum`). Les règles sont dans `core/io/pyramid_cache.h`, partagé avec l'interface, qui prépare les mêmes fichiers en arrière-plan dès l'import des tuiles.
 
 `getResult()` : `tiles` (nombre de tuiles créées), `placement` (d'où viennent les cases : `list`, `fileName` ou `nameOrder`), `warnings` (voir « Validation des tuiles »), `workerCount` (pyramides générées en même temps au plus ; `0` si tout vient du cache) et `removedCachedFiles` (fichiers retirés du cache par le ménage de fin), ou `error`.
 
@@ -51,6 +51,7 @@ Le nom des fichiers n'est **jamais exigé** : il sert seulement s'il donne la ca
 
 - `file` : relatif au dossier `path`, ou absolu.
 - `row`, `column` : la case, à partir de 0 (ligne 0 = en haut, colonne 0 = à gauche).
+- `effectiveBitDepth` *(optionnel)* : profondeur utile pour cette tuile (remplace le paramètre global).
 - Pas d'`id` dans la liste : le step le calcule à partir de la case (voir « Fonctionnement »), comme avec `format`.
 - L'ordre des entrées dans la liste ne compte pas.
 
@@ -70,7 +71,7 @@ Avec `1_….tif`, `2_….tif`, `3_….tif` et `4_….tif`, on obtient `1` et `2`
 
 1. Liste les images et leur case : celles de `tiles`, sinon les fichiers du dossier qui correspondent à `format`, sinon toutes les images TIFF du dossier, rangées dans l'ordre de leurs noms sur `columns` colonnes.
 2. Les trie **ligne par ligne, puis colonne par colonne**. L'identifiant d'une tuile (`TileClass::getId()`) est sa place dans cet ordre : 0, 1, 2… C'est cet identifiant que les autres steps utilisent (`tileIdA`, `tileIdB`, `tileId` des positions…). Deux tuiles dans la même case font échouer le step.
-3. Pour chaque image : si sa pyramide existe et que sa provenance est **identique** à l'empreinte actuelle de la source (même chemin, même taille, même date), la réutilise sans lire l'image (dimensions et type lus dans la pyramide). Sinon, lit l'image en entier (`cv::imread`, `IMREAD_UNCHANGED`, ce qui garde les 16 bits), écrit la pyramide (fichier temporaire puis renommage) et sa provenance, puis libère l'image. Une source remplacée, même par un fichier plus ancien, refait donc sa pyramide. Crée ensuite la fiche avec sa case (`setGridPosition`). Plusieurs images peuvent être en mémoire à la fois, dans la limite de `maximumWorkers` et de `memoryBudgetMiB` (voir « Génération des pyramides »).
+3. Pour chaque image : si sa pyramide existe et que sa provenance est **identique** à l'empreinte actuelle de la source et à `formatVersion`, la réutilise sans lire l'image (dimensions, type et `observedMaximum` lus dans la pyramide/provenance). Sinon, lit l'image (les orientations TIFF transposées 5–8 sont décodées et pivotées via `PyramidalTiffReaderClass`, les autres via `IONs::readImage(..., IMREAD_UNCHANGED)` avec conversion BGR→RGB / BGRA→RGBA), extrait le profil ICC et `observedMaximum` hors alpha, sonde la source (`probeSource`, pour omettre le niveau 0 si la source sait servir ses régions), écrit la pyramide (fichier temporaire puis `IONs::replaceFile`) et sa provenance, puis libère l'image. Une source remplacée, même par un fichier plus ancien, refait donc sa pyramide. Crée ensuite la fiche avec sa case (`setGridPosition`). Plusieurs images peuvent être en mémoire à la fois, dans la limite de `maximumWorkers` et de `memoryBudgetMiB` (voir « Génération des pyramides »).
 4. Relie les voisines (gauche, droite, haut, bas) d'après les cases. Une case vide de la grille donne une voisine nulle.
 
 ## Ce que contient une fiche
@@ -82,6 +83,7 @@ Avec `1_….tif`, `2_….tif`, `3_….tif` et `4_….tif`, on obtient `1` et `2`
 - `source` : chemin de l'image d'origine ;
 - `tiff` : chemin du TIFF pyramidal ;
 - `type` : type OpenCV de l'image, par exemple `CV_16UC3` = 18 ;
+- `observedMaximum`, `effectiveBitDepth` : dynamique des pixels (voir ci-dessous) ;
 - les dimensions des 4 niveaux de la pyramide (pleine résolution, 1/2, 1/4, 1/8) ;
 - les pointeurs vers les voisines.
 
@@ -125,7 +127,7 @@ L'interface a le même ménage à la demande, par le bouton « Libérer l'espace
 
 ## Empreinte et reprise
 
-`externalInputsFingerprint()` liste, pour chaque image retenue, son nom (son chemin complet avec la liste `tiles`), sa taille, sa date et la **présence** de sa pyramide. Ajouter, retirer ou modifier une image périme le checkpoint de l'import, et tous les steps suivants sont refaits. Modifier la liste `tiles` change les paramètres du step, ce qui périme aussi le checkpoint.
+`externalInputsFingerprint()` renvoie un objet JSON versionné (`{"importMetadataVersion": 1, "files": [[nom, taille, date, aPyramide], ...]}`) pour chaque image retenue (nom ou chemin complet avec la liste `tiles`). Ajouter, retirer ou modifier une image périme le checkpoint de l'import, et tous les steps suivants sont refaits. Modifier la liste `tiles` change les paramètres du step, ce qui périme aussi le checkpoint.
 
 Le cache compte dans l'empreinte pour que sa suppression soit **réparable** : sans ça, un cache effacé laissait le checkpoint valable, et la reprise échouait au chargement de `tiles` (« missing pyramidal TIFF »). Seule la présence du fichier est prise, jamais sa taille ni sa date : l'interface réécrit les pyramides à l'identique avec une date neuve, et le checkpoint serait périmé à chaque passage de sa tâche de fond.
 
@@ -137,12 +139,12 @@ Un checkpoint écrit avant l'ajout des paramètres `tiles` et `columns` est jug�
 
 - `path` n'est pas un dossier ;
 - `tiles` n'est pas un tableau, ou une entrée n'a pas la forme `{ file, row, column }` (fichier en texte, ligne et colonne en entiers positifs) ;
-- un fichier de la liste est absent ou listé deux fois ;
+- un fichier de la liste est absent, importé deux fois (même chemin canonique) ou a un `effectiveBitDepth` invalide ;
 - (sans liste) `format` n'est pas une expression valide ou a moins de 2 groupes ;
 - (sans liste) aucun nom ne correspond à `format` et `columns` n'est pas donné, ou le dossier ne contient aucune image TIFF ;
-- `columns` est négatif ;
+- `columns`, `maximumWorkers` ou `memoryBudgetMiB` est négatif, ou `row`/`column` est négatif ou vaut `INT_MAX` ;
 - deux tuiles occupent la même case ;
-- une image est illisible ;
+- une image est illisible, trop petite pour la pyramide (`< 8 × 8` px), d'un format non pris en charge, ou dépasse un `memoryBudgetMiB` fixé explicitement ;
 - un TIFF ne peut pas être écrit.
 
 ## Validation des tuiles
@@ -152,9 +154,10 @@ pyramides. Les coordonnées invalides, les TIFF illisibles et les formats
 non pris en charge sont signalés avec le chemin du fichier.
 
 Les tuiles dont les dimensions ou le type diffèrent de ceux de la majorité sont
-remontées dans `warnings` : `{ file, reason, found, expected }`. Elles ne sont
-pas automatiquement considérées comme des erreurs. L'interface affiche ces
-avertissements dans son journal.
+remontées dans `warnings` : `{ file, reason, found, expected }`. En cas de mémoire
+disponible faible, un avertissement `{ file, reason }` signale également le passage
+en génération séquentielle. Ces avertissements ne sont pas des erreurs. L'interface
+les affiche dans son journal.
 
 ## Dynamique des pixels
 
@@ -197,8 +200,7 @@ ne sont publiés qu’après la réussite de tout l’import.
 
 Le helper `effectiveMaximumOf(tile)` utilise une profondeur déclarée,
 ou le maximum du type de stockage lorsqu’elle est inconnue.
-
-Aucun step ne l'utilise encore.
+`intensity-correction` l'utilise pour détecter la fraction utile de dynamique.
 
 ## Tests
 

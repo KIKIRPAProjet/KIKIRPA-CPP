@@ -32,9 +32,13 @@ if (!writer.close(errorMessage)) { /* errorMessage */ }
 | Méthode | Ce qu'elle fait |
 |---|---|
 | `open(chemin, taille, type, erreur)` | crée le dossier si besoin et ouvre un fichier **temporaire** à côté de la destination |
+| `setIccProfile(iccProfile)` | attache un profil ICC avant l'ouverture/écriture (optionnel) |
+| `setResolution(resolution)` | attache la résolution physique `TiffResolution` (optionnel) |
 | `writeBlock(coin, bloc, erreur)` | écrit un bloc ; `coin` est un multiple de 512, le bloc a la taille du bloc de la grille (512, ou moins sur les bords droit et bas) |
 | `close(erreur)` | vérifie que **tous** les blocs de la grille ont été écrits, termine le TIFF, puis le renomme en destination |
 | `isBigTiff()` | format choisi à l'ouverture |
+
+Le header expose aussi `TiffResolution`, `readTiffResolution(path)` et `readDecodedTiffResolution(path)`.
 
 Types acceptés : `CV_8U` ou `CV_16U`, avec 1 canal (niveaux de gris) ou 3 canaux (déclarés RGB). Le writer écrit les canaux **dans l'ordre reçu** : c'est à l'appelant de passer de BGR (ordre d'OpenCV) à RGB. L'assemblage s'en sert pour trois fichiers : l'image (`CV_16UC3`), la provenance (`CV_16UC1`) et le masque (`CV_8UC1`).
 
@@ -54,7 +58,8 @@ La destination n'est remplacée **que par un fichier complet** :
 
 `IONs::copyRegionToTiledTiff(source, région, destination, errorMessage)` extrait une région du niveau 0 d'un TIFF
 tuilé (pyramidal ou non) vers un nouveau TIFF tuilé, **bloc par bloc** : la mémoire utilisée est celle d'un bloc,
-quelle que soit la taille de la région. Le type de la source est conservé et les canaux sont recopiés tels quels.
+quelle que soit la taille de la région. Le type de la source, ses canaux, son profil ICC (`readMetadata` + `setIccProfile`)
+et sa résolution physique (`readTiffResolution` + `setResolution`) sont conservés.
 La région doit être non vide et entièrement contenue dans le niveau 0 ; la destination est publiée par renommage,
 donc un échec en cours de route ne laisse ni fichier incomplet ni temporaire.
 
@@ -69,4 +74,4 @@ Le fichier produit se relit avec `IONs::PyramidalTiffReaderClass::readRegion(0, 
 
 ## Tests
 
-`tests/core/test_tiled_tiff_writer.cpp` : écriture dans le désordre puis relecture exacte pour les trois types utilisés (blocs de bord compris), fermeture refusée s'il manque un bloc (aucun fichier laissé), destruction sans `close()` (l'ancien fichier est gardé, le temporaire supprimé), blocs mal placés, mal dimensionnés ou écrits deux fois, types refusés, choix du BigTIFF pour une image de 40 000 × 40 000 pixels, et `copyRegionToTiledTiff` sur une région qui ne commence pas sur une frontière de bloc et ne mesure pas un multiple de 512 (plus les régions vides, négatives ou hors de l'image, qui ne laissent aucun fichier). Ce dernier test ne vérifie que le choix du format : écrire réellement plus de 4 Gio ne tient pas dans un test unitaire.
+`tests/core/test_tiled_tiff_writer.cpp` : écriture dans le désordre puis relecture exacte pour les trois types utilisés (blocs de bord compris), fermeture refusée s'il manque un bloc (aucun fichier laissé), destruction sans `close()` (l'ancien fichier est gardé, le temporaire supprimé), blocs mal placés, mal dimensionnés ou écrits deux fois, types refusés, choix du BigTIFF pour une image de 40 000 × 40 000 pixels (ce test ne vérifie que le choix du format : écrire réellement plus de 4 Gio ne tient pas dans un test unitaire), et `copyRegionToTiledTiff` sur une région qui ne commence pas sur une frontière de bloc et ne mesure pas un multiple de 512 (plus les régions vides, négatives ou hors de l'image, qui ne laissent aucun fichier).

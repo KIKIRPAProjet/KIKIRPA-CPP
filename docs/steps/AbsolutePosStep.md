@@ -7,8 +7,8 @@
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
-| Entrée | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift` ou `lightglue` |
-| Sortie | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `graphcut`, `dynamic-programming-dijkstra` |
+| Entrée | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift`, `lightglue`, `vote-2d` ou `manual-matches` |
+| Sortie | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `intensity-correction`, `graphcut`, `dynamic-programming-dijkstra`, `fusion` |
 | Sortie | `pairResiduals` | `PairResiduals` | `std::vector<DataNs::PairResidual>` | pas encore de consommateur |
 
 - **Lit** dans `tiles` l'identifiant de chaque tuile (`TileClass::getId()`), et, pour placer les tuiles isolées, sa case (`getGridRow()`, `getGridColumn()`) et la taille de la tuile de référence. Ni le nom du fichier ni l'image ne sont lus.
@@ -28,7 +28,7 @@
 | `manualPairsInConflict` | paires saisies à la main que les autres mesures contredisent de plus de `rejectionThreshold` : `{idA, idB, residual}`. Elles sont gardées, mais à revoir |
 | `error` | raison de l'échec, vide en cas de succès |
 
-`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface (`pipeline_results.cpp`, onglet Paire) les affiche « À vérifier » : une paire retirée ou une correction manuelle contredite avec son écart ; une paire qui touche une tuile isolée avec « placée à sa position nominale : aucune paire fiable ne la relie aux autres » (une paire en échec le reste, avec cette raison). Une paire de grille d'une tuile isolée qui n'apparaît nulle part est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile. Le type `Positions` est déjà pris en charge par les checkpoints et consommé par GraphCut.
+`rejectedPairs`, `isolatedTiles` et `manualPairsInConflict` disent à l'opérateur quelles paires vérifier ou saisir à la main (`manual-matches`). L'interface (`pipeline_results.cpp`, onglet Paire) les affiche « À vérifier » : une paire retirée ou une correction manuelle contredite avec son écart ; une paire qui touche une tuile isolée avec « placée à sa position nominale : aucune paire fiable ne la relie aux autres » (une paire en échec le reste, avec cette raison). Une paire de grille d'une tuile isolée qui n'apparaît nulle part est ajoutée en échec, pour que l'opérateur puisse la corriger et relier la tuile. Le type `Positions` est pris en charge par les checkpoints et consommé par `intensity-correction`, `graphcut`, `dynamic-programming-dijkstra` et `fusion`.
 
 Les identifiants numériques de `TileClass` relient les paires aux tuiles, et identifient aussi les positions produites. Ils doivent être uniques. Le nom des fichiers n'a aucune importance : la case de chaque tuile est fixée par `import` (voir [ImportStep.md](ImportStep.md)).
 
@@ -166,4 +166,4 @@ Pour #327 :
 ctest --test-dir build --output-on-failure -R 'AbsolutePosStep|PositionSolver'
 ```
 
-L'issue #18 ne définit pas de format d'entrée plus précis. Ce contrat utilise donc les types déjà présents sur `main`. Un futur step de rejet devra publier les translations filtrées dans `PairMatches`, ou un adaptateur devra être ajouté si son contrat final diffère. Un prototype `position` existe sur `feature/full-2x2-pipeline` ; ce step reste indépendant de cette branche et emploie l'ajustement global.
+Le step s'appuie sur le contrat `PairMatches` produit par l'appariement et filtré/enrichi en amont par `vote-2d` et `manual-matches`.

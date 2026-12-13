@@ -56,8 +56,8 @@ Pourquoi il est nécessaire : les œuvres présentent de légères déformations
 Le calage local est **un nouveau step** du pipeline, `local-calibration`. Il se place **après le rejet des aberrants et avant `absolute-pos`** ; le raisonnement est au [§4](#4-où-le-placer-dans-le-pipeline).
 
 ```
-import → appariement → rejet → local-calibration → absolute-pos → intensity-correction → graphcut → assemblage
-       (matches)       (à brancher)  (à écrire)      (translations)
+import → appariement → vote-2d → local-calibration → absolute-pos → intensity-correction → graphcut / dp-dijkstra → fusion
+       (matches)     (inliers)    (à écrire)        (translations)
 ```
 
 `absolute-pos` ne calcule que des translations : `rotationRadians` vaut toujours 0 et l'échelle n'est pas modélisée. Le calage local est le maillon qui manque entre des décalages mesurés et une image qui se superpose réellement.
@@ -421,7 +421,7 @@ Ces mesures portent sur des tuiles IRR, scan à capteur mobile, non corrigées p
 ### 4.1 Ce dont le calage local a besoin
 
 - **Des décalages mesurés à plusieurs endroits du recouvrement.** `matches` les contient déjà : `pointsInA[i] ↔ pointsInB[i]`, avec `pointsInA[i] − pointsInB[i] ≈ (translationX, translationY)`. L'écart résiduel d'un point est donc `pointsInA[i] − pointsInB[i] − (translationX, translationY)`. Le step n'a pas à relire les images ni à refaire les fenêtres du script.
-- **Des correspondances propres.** Un faux appariement ressemble à une distorsion ([§2.2](#22-ce-qui-ressemble-à-une-distorsion-sans-en-être-une)) et fausserait le champ estimé. Le rejet des aberrants (vote 2D) passe donc avant. Il n'est pas branché sur `main` aujourd'hui ; ce document suppose qu'il le sera.
+- **Des correspondances propres.** Un faux appariement ressemble à une distorsion ([§2.2](#22-ce-qui-ressemble-à-une-distorsion-sans-en-être-une)) et fausserait le champ estimé. Le rejet des aberrants (`vote-2d`) passe donc avant.
 - **Assez de points, bien répartis.** `phase-correlation` publie au plus `maximumPointCount` points locaux par paire (10 par défaut, un par petit patch) ; `sift` et `lightglue` en publient beaucoup plus. Le nombre de paramètres du modèle de distorsion doit rester petit devant le nombre de points, sinon le modèle ajuste le bruit.
 
 ### 4.2 Les positions possibles
@@ -451,8 +451,8 @@ Les positions 3 et 4 correspondent à ce que font les deux articles étudiés : 
 
 ### 4.4 Conséquences sur le reste du pipeline
 
-- **L'assemblage** doit appliquer le champ à chaque tuile (par pixel le plus proche, sans interpolation) avant de la placer par `positions`. Le contrat avec l'assemblage (PR #69) est à décider.
-- **`graphcut` et `intensity-correction`** lisent les pixels des tuiles source, sans le champ. Une déformation de 12 px en pleine résolution vaut 3 px à l'échelle 0,25 de `graphcut` et 1,5 px à la réduction 1/8 d'`intensity-correction`. L'effet est probablement faible pour l'intensité ; à vérifier pour les coutures.
+- **`fusion`** doit appliquer le champ à chaque tuile (par pixel le plus proche, sans interpolation) avant de la placer par `positions`. Le contrat avec `fusion` reste à définir.
+- **`graphcut`, `dp-dijkstra` et `intensity-correction`** lisent les pixels des tuiles source, sans le champ. Une déformation de 12 px en pleine résolution vaut 3 px à l'échelle 0,25 de `graphcut`, reste à 12 px en pleine résolution dans `dynamic-programming-dijkstra` (niveau 0, échelle 1,0), et vaut 1,5 px à la réduction 1/8 d'`intensity-correction`. L'effet est probablement faible pour l'intensité ; à vérifier pour les coutures.
 - **Les rotations propres à chaque tuile** (0,04 à 0,6° sur Blès) ne sont pas une distorsion commune : ce sont des **poses**, qui relèvent de la mise en position globale. `PairMatches` ne transporte pas d'angle relatif, donc `absolute-pos` ne peut pas les calculer. À décider séparément : étendre `PairMatches`, ou les traiter dans un autre step.
 - **La déformation du support** (Dürer 03→02) n'est pas commune aux tuiles : un champ commun ne la corrige pas. Elle demande un modèle local, par zone, dans une version ultérieure.
 - **Le script de diagnostic** reste un outil de validation indépendant : il mesure depuis les images, sans dépendre de `matches`.

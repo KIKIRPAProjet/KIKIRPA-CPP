@@ -1,4 +1,4 @@
-# Step `dynamic-programming-dijkstra`
+# Step `dynamic-programming-dijkstra` (`StepsNs::DynamicProgrammingDijkstraStepClass`)
 
 ## Rôle
 
@@ -12,10 +12,9 @@ Il produit deux sorties complémentaires :
 
 La construction des territoires conserve les coutures originales.
 
-Le step utilise `DynamicProgrammingDijkstraNs::SeamFinderClass` pour calculer
-les chemins et `DynamicProgrammingDijkstraNs::buildTerritories()` pour
-construire les territoires. Il ne réimplémente ni les cartes de coût ni les
-solveurs DP/Dijkstra.
+Le step appelle directement `DynamicProgrammingDijkstraNs::computeCost()`,
+`chooseJunctionPoint()`, `solveEdge()` et `buildTerritories()`. Il ne réimplémente
+ni les cartes de coût ni les solveurs DP/Dijkstra.
 
 Il est enregistré sous le nom `dynamic-programming-dijkstra` dans
 `pipeline_builder.cpp`.
@@ -160,7 +159,8 @@ Le step de couture utilise :
 Les autres champs sont conservés dans la donnée :
 
 - `fieldStrength` : coefficient du champ d'éclairage, appliqué par
-  `OutputClass::correctRegion()` comme dans FusionStep ;
+  `OutputClass::correctRegion()` (contrairement à `FusionStep`, il n'est pas sauté
+  pour `isolatedTileIndices`) ;
 - `isolatedTileIndices` : indices des tuiles sans mesure d'égalisation. Le step
   de couture applique leur gain comme celui des autres tuiles ; ce gain vaut
   normalement 1.
@@ -188,7 +188,7 @@ Pour une paire A/B :
    dans les blocs 2×2 complets, puis imposés aux extrémités des coutures qui
    les partagent.
 6. La transposition éventuelle est annulée et les points sont replacés dans
-   le repère absolu de la mosaïque.
+   le repère entier normalisé de la mosaïque (`computeMosaicCorners`, origine en `(0, 0)`).
 
 Une paire en échec ne bloque pas les autres : si son recouvrement géométrique
 existe, une couture de repli passe par son milieu, en respectant les jonctions
@@ -210,8 +210,9 @@ rabattues sur son bord.
 L'ordre de ces opérations est important. Arrondir les positions absolues avant
 de soustraire le minimum pourrait décaler les territoires d'un pixel.
 
-Les points d'une couture sont convertis dans ce repère relativement au coin
-entier de la tuile A. Les points originaux de `seamlines` restent inchangés.
+Les points d'une couture sont déjà dans ce repère de la mosaïque ; `buildTerritories()`
+leur soustrait donc directement `rectangleA.tl()` pour travailler dans le repère de la tuile A,
+sans modifier les points de `seamlines`.
 
 ### Découpage d'une paire
 
@@ -287,7 +288,7 @@ Chaque `DataNs::Seamline` contient :
 - `direction` : `DataNs::Direction::Right` ou
   `DataNs::Direction::Bottom` ;
 - `points` : coordonnées `cv::Point2d` du chemin, en pleine résolution et dans
-  le repère absolu de la mosaïque.
+  le repère entier normalisé de la mosaïque (`computeMosaicCorners`).
 
 Cette sortie est accessible dans le DataStore et via :
 
@@ -306,6 +307,7 @@ Chaque `DataNs::TileTerritory` contient :
 - `polygons` : contours extérieurs en coordonnées entières de la mosaïque ;
 - `holes[i]` : trous du polygone `polygons[i]`.
 
+Le champ `artworkMask` est laissé vide (calculé en secours par `FusionStep`).
 Les listes `polygons` et `holes` ont la même taille. Une tuile sans pixel
 attribué possède des listes vides.
 
@@ -326,7 +328,7 @@ En cas de succès, `getResult()` contient :
 - `territories` : nombre d'entrées de territoire ;
 - `method` : méthode utilisée ;
 - `costFunction` : fonction de coût utilisée.
-- `fallbackPairs` : paires d'identifiants auxquelles une couture par défaut a
+- `fallbackPairs` : couples `[tileIdA, tileIdB]` auxquels une couture par défaut a
   été attribuée (ou qui n'ont pas de recouvrement exploitable).
 
 Les deux sorties sont publiées après réussite du calcul des coutures et des
@@ -365,8 +367,9 @@ Le step échoue notamment si :
 - les positions ne correspondent pas aux identifiants des tuiles ;
 - une position n'est pas finie ;
 - le nombre de gains diffère du nombre de tuiles ;
-- un gain n'est pas fini ou n'est pas strictement positif ;
+- un gain n'est pas fini ou n'est pas strictement positif, ou `fieldStrength` n'est pas fini ;
 - le rayon du corridor est négatif ;
+- des coordonnées de grille sont négatives, dupliquées, ou incohérentes avec les voisines ;
 - une voisine référencée est absente de la liste des tuiles ;
 - les dimensions de la mosaïque dépassent les coordonnées entières acceptées ;
 - une couture invalide est fournie au constructeur de territoires.
@@ -408,8 +411,9 @@ jonctions entre quatre tuiles.
 - Step :
   `include/backend/steps/dynamic_programming_dijkstra_step.h` et
   `src/backend/steps/dynamic_programming_dijkstra_step.cpp`.
-- Calcul des chemins :
-  `include/backend/algorithms/seamline/dynamic_programming_dijkstra/seam_finder.h`.
+- Calcul des coûts, jonctions et solveurs :
+  `include/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h`,
+  `junctions.h` et `solver.h`.
 - Association des positions et construction des territoires :
   `include/backend/algorithms/seamline/dynamic_programming_dijkstra/territory_builder.h`
   et

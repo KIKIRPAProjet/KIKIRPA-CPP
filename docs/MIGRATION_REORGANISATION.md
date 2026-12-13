@@ -1,6 +1,6 @@
 # Migration : réorganisation du code (nov. 2026)
 
-Ce document décrit tout ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche existante une fois que `reformat-v3` sera fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026), l'issue #321 (corrélation de phase) au [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321), et l'issue #327 (positionnement robuste) au [§17](#17-positionnement-robuste-327-décembre-2026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
+Ce document décrit ce qui a changé dans la branche `reformat-v3` par rapport à l'ancien `main`, et comment adapter une branche antérieure depuis que `reformat-v3` a été fusionnée dans `main`. La migration des algorithmes, faite ensuite, est décrite au [§12](#12-migration-des-algorithmes-branche-refactoralgorithms-conventions), les changements apportés depuis par les PR mergées du 04 au 06/11 au [§13](#13-depuis-la-migration-04-au-06112026), ceux du 09 au 15/11 au [§14](#14-du-09-au-15112026), ceux du 17 et du 18/11 au [§15](#15-les-17-et-18112026), l'issue #321 (corrélation de phase) au [§16](#16-corrélation-de-phase--coût-et-cas-limites-issue-321), l'issue #327 (positionnement robuste) au [§17](#17-positionnement-robuste-327-décembre-2026), et les évolutions récentes jusqu'au 12/12 au [§18](#18-évolutions-récentes-novembre--12-décembre-2026). Les règles à suivre pour le nouveau code sont dans `docs/CONVENTIONS.md`.
 
 ## Résumé
 
@@ -144,7 +144,7 @@ Hors renommages :
 
 ## 10. Adapter une branche existante
 
-Une fois que `reformat-v3` sera fusionnée dans `main`, vous pourrez adapter votre branche ainsi :
+Pour adapter une branche antérieure à `reformat-v3` :
 
 1. Ramener `main` dans votre branche : `git fetch && git merge origin/main`.
 2. Remplacer les anciens includes : `core/Types.h` devient `core/data/algorithm_types.h`, etc. (tableau du §1).
@@ -384,7 +384,7 @@ Nouveau dossier `core/memory/` (`MemoryNs::MemoryScopeClass`). Il n'écrit plus 
 
 ### Build (#27, #89)
 
-- ONNX Runtime est maintenant **téléchargé à la configuration** s'il n'est pas fourni (`-DONNXRUNTIME_ROOT`) : LightGlue est toujours compilé, y compris par la CI. Le modèle du test `lightglue_model` est aussi téléchargé (`-DLIGHTGLUE_TEST_MODEL` pour en fournir un).
+- ONNX Runtime est **téléchargé à la configuration sous Windows** s'il n'est pas fourni (`-DONNXRUNTIME_ROOT`, requis sur Linux/macOS) : LightGlue est toujours compilé, y compris par la CI. Le modèle du test `lightglue_model` est aussi téléchargé (`-DLIGHTGLUE_TEST_MODEL` pour en fournir un).
 - Sous Windows, tout nouvel exécutable de test lié à `kikirpa_backend` appelle `kikirpa_copy_onnxruntime_dlls(<cible>)` dans son `CMakeLists.txt`.
 - La CI compile aussi sous Windows (MSVC, `build-test-windows.yml`).
 
@@ -427,7 +427,7 @@ Les tests qui fabriquent des tuiles `tile_r00_c01.tif` doivent passer au format 
 |---|---|
 | `export` lisait `compositeBlocks` (`DataNs::CompositeBlockList`, blocs en mémoire dans le DataStore) | `export` lit `mosaic` (`DataNs::Mosaic` : chemins de trois TIFF tuilés et `canvasSize`) et copie `mosaic_image.tif` vers `<outputDirectory>/mosaic.tif` (#118) |
 | `CompositeBlockList` dans le DataStore | **supprimé** : `DataNs::CompositeBlock` reste, mais seulement comme bloc en mémoire le temps de l'écrire (`fusion`) |
-| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<dossier des images>/.cache/mosaic/` par défaut |
+| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<cacheDirectory>/mosaic/` (ou `<Documents>/KIK-IRPA Assemblage/.cache/_default/mosaic/` par défaut) |
 
 Une branche qui produit ou lit des `CompositeBlocks` (par exemple l'ancienne #133, ou #69) doit repartir de `main`.
 
@@ -490,7 +490,7 @@ PR mergées : #149 et #151 (17/11), #152, #145, #137 et #150 (18/11). Une branch
 | trois identifiants (`getId()`, `rLL_cCC`, indice dans `tiles`) | un seul identifiant, `TileClass::getId()` = rang de la tuile ligne par ligne, puis colonne par colonne, calculé par `import`. L'**indice** dans `tiles` reste utilisé par `TileTerritory::tileIndex` et `IntensityCorrection::tileGains` |
 | ligne et colonne relues dans le nom du fichier par `absolute-pos`, `graphcut` et `fusion` (`parseTileName`) | `TileClass::getGridRow()` / `getGridColumn()`, fixées par `import` (`setGridPosition`). `parseTileName` ne sert plus qu'au code mort `computeTilePositions` |
 | fichiers `..._C<colonne>_R<ligne>.tif` exigés (#86) | noms libres : liste `tiles` d'`import` (`{ file, row, column }`, sans `id`), ou `format` |
-| TIFF pyramidal `<nom>_pyramid.tif` | `<id>_<nom>_pyramid.tif` : deux images de même nom (`a.tif`, `a.tiff`) ne s'écrasent plus |
+| TIFF pyramidal `<nom>_pyramid.tif` | `<nom>_<empreinte du chemin>_pyramid.tif` dans `<cacheDirectory>/pyramids/` : deux images de même nom (`a.tif`, `a.tiff`) ne s'écrasent plus |
 
 Un test qui fabriquait des positions avec `tileId = "r00_c01"` doit passer à l'entier de la tuile ; un test qui comptait sur le nom `_C_R` pour placer les tuiles peut garder ce nom (`format` reste le défaut d'`import`) ou donner la liste `tiles`.
 
@@ -509,7 +509,7 @@ Un test qui fabriquait des positions avec `tileId = "r00_c01"` doit passer à l'
 | positions supposées dans l'ordre de `tiles` | positions rangées par `tileId` (`DynamicProgrammingDijkstraNs::orderTilePositions`) ; une position manquante ou en double fait échouer le step |
 | — | nouveau module `algorithms/seamline/dynamic_programming_dijkstra/territory_builder.{h,cpp}` (`buildTerritories`) et test `tests/seamline/test_territory_builder.cpp` |
 
-Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territoire y compte plusieurs polygones adjacents. Dans le coin commun à quatre tuiles, l'attribution dépend de l'ordre des tuiles ; le réseau global (`junctions.h`) n'est pas encore branché.
+Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territoire y compte plusieurs polygones adjacents. Le réseau global des jonctions (`junctions.h`) est branché dans `dynamic-programming-dijkstra`.
 
 ### GraphCut et interface (#150, #152)
 
@@ -517,7 +517,7 @@ Les territoires de ce step sont découpés par blocs de `BLOCK_SIZE` : un territ
 |---|---|
 | `GraphCutInput::scale = 1` (défaut du paramètre `scale` de `graphcut`) | `scale = StepsNs::DEFAULT_GRAPH_CUT_SCALE` (0,25). Un script qui veut la pleine résolution doit écrire `scale` = 1 |
 | aperçu de l'export étiré au rectangle de la vue, pourcentage de zoom affiché | aperçu réduit à son ratio et centré (`ArtworkCanvas::paintEvent`), sans pourcentage de zoom |
-| panneaux du bas et de droite bloqués par leur taille minimale sur petit écran | redimensionnables (#152 : `kMinimumHeight` de `artworkcanvas.cpp` passe de 260 à 120, `right_panel`, `bottom_tabs`, `workspace_ui`) |
+| panneaux du bas et de droite bloqués par leur taille minimale sur petit écran | redimensionnables (#152 : `kMinimumHeight` de `artworkcanvas.cpp` passe de 260 à 120, `right_panel`, `workspace_ui`) |
 
 ### Build (18/11)
 
@@ -593,3 +593,13 @@ Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'
 | checkpoint valide si nom, paramètres et empreinte des entrées concordent | en plus la version de format : `StepClass::checkpointFormatVersion()` (0 par défaut), clé `"formatVersion"` du manifest, absente = 0. `manual-matches` passe en version 1 : son ancien checkpoint est refait. Un step qui change le sens de ce qu'il sauvegarde incrémente sa version |
 | `DataNs::PairMatches` sans origine | `PairMatches::source` (`MatchSource::Automatic` par défaut, `Manual` posé par `manual-matches`) ; clé `"source"` (`"automatic"` / `"manual"`) dans le checkpoint `PairMatches`, absente d'un ancien checkpoint = automatique. Un initialiseur agrégé `{a, b, direction, matches}` reste valide |
 | paramètre `referenceTileId` seul | en plus `overlap`, `verticalOverlap` (recouvrements nominaux, transmis par l'interface comme aux steps d'appariement), `huberIterations`, `huberThreshold`, `rejectionThreshold`. Un ancien script reste valide ; un ancien checkpoint d'`absolute-pos` n'est plus reconnu (paramètres différents) et le step est refait |
+
+## 18. Évolutions récentes (novembre – 12 décembre 2026)
+
+| Avant | Après |
+|---|---|
+| `intensity-correction` ne dépendait que de `tiles` et `matches`, et lisait le niveau 3 via `PhaseCorrelationStepClass::readPixels` | exige `"positions"` en entrée (`intensity_correction_step.cpp`), lit le niveau 0 par bandes via `TilePixelReaderClass::readRegion`, calcule la saturation avant réduction, échantillonne par réservoir (`maxSamplesPerPair`), résout par composante connexe et sérialise `disconnectedComponents` (#358) |
+| `fusion` utilisait `outputDirectory` | paramètre `cacheDirectory` (dossier de travail `<Documents>/KIK-IRPA Assemblage/.cache/`), lecteur `CachedTiffReaderClass`, préservation ICC et résolution TIFF (#204, #331) |
+| `sift` et `lightglue` sans `minConfidence` ni affinage | `sift` pyramidal (`chooseDetectionLevel`) + affinage pleine résolution ; `lightglue` expose `minConfidence` et affine en pleine résolution (#355) |
+| pas de saisie manuelle ni d'export 8 bits / JPEG | step `manual-matches`, export `export` non destructif avec `filename` et `.jpg`/`.jpeg`, et `exportTiffRegionToEightBitTiff` (#364) |
+| SVG du logo dans `Logo/` | SVG déplacés dans `resources/logo/` |

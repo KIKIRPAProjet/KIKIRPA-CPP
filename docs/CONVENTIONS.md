@@ -1,6 +1,6 @@
 # Conventions de code
 
-Règles à suivre pour tout nouveau code et toute modification. Elles sont appliquées dans `core/`, `steps/` et `frontend/` depuis la réorganisation (PR #50), et dans `algorithms/` depuis leur migration (voir [MIGRATION_REORGANISATION.md](MIGRATION_REORGANISATION.md) §12). Les tests ne les suivent pas encore entièrement (voir [§9](#9-ce-qui-nest-pas-encore-migré)).
+Règles à suivre pour tout nouveau code et toute modification du backend (`core/`, `steps/`, `algorithms/`). Elles y sont appliquées depuis la réorganisation (PR #50) et la migration des algorithmes (voir [MIGRATION_REORGANISATION.md](MIGRATION_REORGANISATION.md) §12). Le dossier `frontend/` suit les conventions Qt (`MainWindow`, préfixe `m_`, constantes `k...`) avec des `.clang-tidy` dédiés qui désactivent 9 règles (dont `readability-identifier-naming`), et les tests ne suivent pas encore entièrement ces conventions (voir [§9](#9-ce-qui-nest-pas-encore-migré)).
 
 En cas de doute, prendre pour modèle `include/backend/core/step/step.h`, `src/backend/steps/phase_correlation_step.cpp` et, pour un algorithme, `algorithms/stitching/phase_correlation/`.
 
@@ -26,7 +26,7 @@ En cas de doute, prendre pour modèle `include/backend/core/step/step.h`, `src/b
 - Puis `#pragma once` dans un header.
 - Un `.h` et un `.cpp` par classe, avec le même nom : `PhaseCorrelationStepClass` est dans `phase_correlation_step.h` / `.cpp`.
 - Le header contient l'**interface** (déclarations), le `.cpp` l'**implémentation**.
-- Un `.cpp` posé ailleurs que dans `src/backend/` n'est pas compilé (`GLOB_RECURSE` de `cmake/backend.cmake`).
+- Un `.cpp` posé ailleurs que dans `src/backend/`, `src/frontend/` ou un dossier déclaré de `tests/` n'est pas compilé (`GLOB_RECURSE` de `cmake/backend.cmake` et `cmake/frontend.cmake`).
 
 ## 3. Noms
 
@@ -47,12 +47,12 @@ La casse donne déjà une information : `TileClass` est un type, `tileCount` une
 | Élément | Règle | Exemple |
 |---|---|---|
 | Namespace | un par dossier, `PascalCase` + suffixe `Ns` | `DataNs`, `PipelineNs`, `StepsNs` |
-| Classe (avec un comportement) | `PascalCase` + suffixe `Class` | `PipelineClass`, `TileClass`, `ImportStepClass` |
+| Classe (avec un comportement, backend) | `PascalCase` + suffixe `Class` | `PipelineClass`, `TileClass`, `ImportStepClass` |
 | Structure de données (`struct`) | `PascalCase`, sans suffixe | `Matches`, `RunState`, `StepConfig`, `ImportInput` |
 | Énumération | `enum class` en `PascalCase`, valeurs en `PascalCase` | `RunStatus::Completed` |
 | Fonction, méthode | `camelCase`, un verbe | `buildPipeline`, `getParameter`, `setDataStore` |
-| Variable, paramètre, champ | `camelCase`, sans préfixe ni lettre seule | `configJson`, `tileIdA`, `levelIndex` |
-| Constante | `UPPER_SNAKE_CASE` | `BLOCK_SIZE`, `LEVEL_COUNT` |
+| Variable, paramètre, champ (backend) | `camelCase`, sans préfixe ni lettre seule | `configJson`, `tileIdA`, `levelIndex` |
+| Constante (backend) | `UPPER_SNAKE_CASE` | `BLOCK_SIZE`, `LEVEL_COUNT` |
 | Alias de type | `PascalCase` | `TileList` |
 | Clé JSON | `camelCase` | `skipCompletedSteps`, `pointsInA` |
 | Nom d'un step dans le JSON | minuscules, mots séparés par `-` | `"phase-correlation"` |
@@ -198,7 +198,7 @@ Jamais de `catch (...) { }` vide : une erreur avalée est introuvable. Quand on 
 - **Dépendances** : elles vont dans un seul sens, `frontend` → `steps` → `algorithms` → `core`. Le `core` ne connaît pas le contenu des steps ; seule exception, le registre des steps de `pipeline_builder.cpp`, endroit unique où on les déclare.
 
 **Images**
-- Ne jamais convertir 16 bits → 8 bits dans le pipeline : la perte est irréversible. Lire avec `cv::imread(path, cv::IMREAD_UNCHANGED)`.
+- Ne jamais convertir 16 bits → 8 bits dans le pipeline : la perte est irréversible. Lire avec `IONs::readImage(path, cv::IMREAD_UNCHANGED)`.
 - Les tuiles reçues par un algorithme sont `const` : on lit des régions, on ne modifie pas les pixels.
 - Une seule image pleine résolution en mémoire à la fois quand c'est possible.
 - Ouvrir une image avec `IONs::readImage(path, flags)` plutôt que `cv::imread` (voir « Chemins » ci-dessous).
@@ -218,7 +218,7 @@ Les algorithmes ont été migrés (noms anglais, un namespace par dossier, types
 - Retours d'erreur : `ImagePretreatmentClass::processImages` renvoie un `int` (1 ou -1) au lieu d'un `bool`. Ni le step `graphcut` ni ses algorithmes n'écrivent sur la console : la cause d'un échec est lue par `getErrorMessage()` puis placée dans `result["error"]`.
 - Noms gardés pour ne pas casser les scripts et les configurations :
   - les anciens noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `marge`…) : depuis l'issue #321, le step utilise les noms des champs C++ (`level`, `smoothingSigma`, `railMargin`…), mais `PhaseCorrelationStepClass::importConfig` lit encore les anciens ;
-  - les clés JSON lues par les algorithmes eux-mêmes, que les steps traduisent : SIFT (`max_features`, `lowe_ratio`, `contrast_threshold`, `clahe_clip_limit`, en `snake_case`), LightGlue (`model_path`), vote (`seuil`, `case`, et `ransacReprojThreshold` accepté comme ancien nom de `seuil`) ;
+  - les clés JSON lues par les algorithmes eux-mêmes, que les steps traduisent : SIFT (`max_features`, `lowe_ratio`, `contrast_threshold`, `clahe_clip_limit`, en `snake_case`), LightGlue (`model_path`, `min_confidence`), vote (`seuil`, `case`, et `ransacReprojThreshold` accepté comme ancien nom de `seuil`) ;
   - les valeurs texte : `"correlation_phase"` dans `PositioningNs::PositioningSettings::matcherName`, les options de `CostMapParameters` (`"noise"`, `"euclidian"`, `"caped"`…) et les noms du notebook (`"color_gradient"`, `"DP"`, `"Dijkstra-8"`).
 
   À renommer quand un step les exposera, avec l'accord de l'équipe.
@@ -322,7 +322,7 @@ namespace {
 ## 12. Tests
 
 - **GoogleTest**, un dossier `tests/<module>/` avec son `CMakeLists.txt`, label `unit`, sans images externes : on construit des images synthétiques dans le test (rapide et reproductible).
-- L'exécutable de test se lie à `kikirpa_backend` et `GTest::gtest_main` ; le dossier est déclaré par un `add_subdirectory` dans `cmake/tests_runner.cmake`.
+- L'exécutable de test se lie à `kikirpa_backend` et `GTest::gtest_main` (ou `kikirpa_frontend` et `GTest::gtest` pour les tests Qt), définit `ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}"` sur ses tests CTest (et appelle `kikirpa_copy_onnxruntime_dlls(<cible>)` sous Windows) ; le dossier est déclaré par un `add_subdirectory` dans `cmake/tests_runner.cmake`.
 - **Un comportement par test**, avec un nom qui le dit (`RejectsUnknownStatus`).
 - Structure **préparer, agir, vérifier**.
 - Tests **indépendants** et **déterministes**.
@@ -421,6 +421,6 @@ int tileCount = 8;   // version de main
 - [ ] `ctest` est vert.
 - [ ] Noms, commentaires et includes suivent ces conventions.
 - [ ] Pas de code mort, de `std::cout` de debug ni de fichier temporaire.
-- [ ] Tout nouveau `.cpp` est sous `src/backend/`.
+- [ ] Tout nouveau `.cpp` est sous `src/backend/`, `src/frontend/` ou `tests/`.
 
 En revue de code : le code est-il **lisible sans explication** ? Les noms disent-ils ce que c'est ? Les cas limites sont-ils testés ? Chaque fonction fait-elle une seule chose ? On commente le code, jamais la personne, et une remarque est une proposition d'amélioration.

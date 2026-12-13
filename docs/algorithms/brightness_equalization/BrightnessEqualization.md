@@ -4,7 +4,7 @@ Port C++ du notebook `egalisation_gain_champ_final.ipynb` (méthodes A et B), or
 
 ```
 include/backend/algorithms/brightness_equalization/     namespace BrightnessEqualizationNs
-├── brightness_equalizer.h            header façade : le seul que le pipeline inclut
+├── brightness_equalizer.h            header façade (le pipeline inclut aussi preparation.h et output.h directement)
 ├── brightness_equalization_types.h   structures échangées entre les modules
 ├── preparation.h                     1. luminances réduites
 ├── algorithm.h                       2. échantillons, moindres carrés, bilan
@@ -14,7 +14,9 @@ src/backend/algorithms/brightness_equalization/
 ├── preparation.cpp
 ├── algorithm.cpp
 └── output.cpp
-tests/brightness_equalization/test_brightness_equalization.cpp
+tests/brightness_equalization/
+├── test_brightness_equalization.cpp
+└── test_region_correction.cpp
 ```
 
 Seule dépendance : **OpenCV** (`core`, `imgproc`).
@@ -54,6 +56,8 @@ namespace BrightnessEqualizationNs {
 }
 ```
 
+Le module expose aussi directement `PreparationClass::reduceTile(cv::Size fullSize, const RegionReader& readRegion, const Parameters& parameters)` pour réduire une grande tuile par bandes horizontales sans la charger entièrement en mémoire.
+
 Utilisation type, **une tuile en mémoire à la fois** :
 
 ```cpp
@@ -87,7 +91,7 @@ for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
 - **Entrées** : tuiles 8 ou 16 bits, gris ou couleur **en RGB / RGBA**, l'ordre que rend `IONs::readTileLevel` (depuis le 24/11/2026 ; c'était le BGR de `cv::imread` avant). L'ordre compte : les poids de la luminance ne sont pas symétriques. Tailles éventuellement différentes. Les paires sont les voisins directs (droite, dessous) ; leur translation vient du stitching (aucun recalage n'est refait ici).
 - **`estimate`** : vide si les entrées sont invalides (moins de 2 tuiles, tuile vide, indice hors limites) ou si aucune paire n'a d'échantillon ; `getFailureReason()` donne la raison.
 - **`correctTile`** : tuile entière 8 ou 16 bits → **16 bits** (8 bits × 257, comme le notebook) ; flottant → même type. Même facteur sur les 3 canaux couleur (teinte conservée), canal alpha recopié.
-- **`OutputClass::correctRegion(region, {origine, taille de la tuile}, gain, c)`** : la même correction sur une **région** seulement, r² étant calculé dans le repère de la tuile entière ; corriger région par région redonne exactement `correctTile`. C'est ce qu'utilise `fusion`, qui ne lit d'une tuile que la partie qui tombe dans un bloc.
+- **`OutputClass::correctRegion(region, {origine, taille de la tuile}, gain, c)`** : la même correction sur une **région** seulement, r² étant calculé dans le repère de la tuile entière ; corriger région par région redonne exactement `correctTile`. C'est ce qu'utilise `fusion`, qui ne lit d'une tuile que la partie qui tombe dans un bloc. `OutputClass::correctRegionWithClipping(...)` retourne en plus un `CorrectedRegion` contenant `clippedMask` (pixels dont au moins un canal couleur est écrêté avant bornage, hors alpha).
 
 Sortie (`brightness_equalization_types.h`) :
 
@@ -100,6 +104,9 @@ struct EqualizationResult {
     std::vector<int> emptyPairs;           // paires sans échantillon (pas de recouvrement exploitable)
     std::size_t sampleCount;
     QualityReport before, afterA, afterB;  // qualité dans les recouvrements, en %
+
+    double getGain(int tileIndex, CorrectionMethod method) const;
+    double getFieldStrength(CorrectionMethod method) const;
 };
 ```
 
@@ -113,9 +120,11 @@ struct EqualizationResult {
 | `blurSigma` | 1,5 | Sigma (px de l'image réduite) du flou gaussien appliqué avant l'estimation. |
 | `borderMargin` | 40 | Pixels (pleine résolution) ignorés au bord de chaque tuile. |
 | `lowThreshold`, `highThreshold` | 0,03 ; 0,97 | Pixels trop sombres ou saturés (reflets) exclus, en fraction de la dynamique. |
+| `effectiveBitDepth` | 16 | Profondeur utile des pixels stockés en 16 bits (12, 14 ou 16). |
 | `iterationCount` | 6 | Itérations des moindres carrés repondérés (IRLS). |
 | `huberThreshold` | 1,5 | Seuil des poids de Huber, en écarts-types robustes (MAD × 1,4826). |
 | `gaugeWeight` | 1000 | Poids de la contrainte « moyenne des log g = 0 ». |
+| `maxSamplesPerPair` | 10 000 | Plafond d'échantillons par paire via échantillonnage par réservoir déterministe (`0` = tous les échantillons). |
 
 Une valeur hors domaine lève `std::invalid_argument` à la construction. Les valeurs par défaut sont celles du notebook.
 
@@ -135,9 +144,9 @@ Méthode A : même équation sans le terme `c`.
 
 ### 4.2 Étapes
 
-1. **Préparation** (`PreparationClass::reduceTile`) : la tuile est réduite au 1/8 (`INTER_AREA`) **avant** d'être convertie en luminance (RGB → gris pondéré par `COLOR_RGB2GRAY`, ramenée dans [0, 1]), puis floutée (σ = 1,5). Une tuile 8 bits passe d'abord en 16 bits pour que la moyenne ne soit pas arrondie au 1/255. Rien n'est jamais copié en flottant à pleine résolution.
-2. **Échantillons** (`AlgorithmClass::collectSamples`) : pour chaque pixel réduit de A, le point correspondant dans B (B placée à la translation de la paire) est lu par interpolation bilinéaire. Il est gardé s'il est dans les deux tuiles hors de la marge, et ni trop sombre ni saturé dans les deux. On note `r²_A`, `r²_B` et `d = log I_A − log I_B`.
-3. **Moindres carrés robustes** (`AlgorithmClass::solveGains`) : toutes les tuiles à la fois, contrainte de jauge (moyenne des log g nulle, ce qui conserve la luminosité globale de l'œuvre), puis 6 itérations IRLS avec des poids de Huber. Les **équations normales** (taille (n + 1)²) sont accumulées directement, au lieu du système complet (plusieurs millions de lignes) : chaque échantillon n'a que 2 ou 3 coefficients non nuls. Résolution par SVD.
+1. **Préparation** (`PreparationClass::reduceTile`) : la tuile est réduite au 1/8 (`INTER_AREA`) **avant** d'être convertie en luminance (RGB → gris pondéré par `COLOR_RGB2GRAY`, ramenée dans [0, 1] selon `effectiveBitDepth`), puis floutée (σ = 1,5) en ne propageant que les pixels valides (`validMask` calculé à partir des seuils avant réduction pour exclure les zones contaminées par un reflet ou trop sombres). Une tuile 8 bits passe d'abord en 16 bits pour que la moyenne ne soit pas arrondie au 1/255. La surcharge à `RegionReader` réduit par bandes sans charger la tuile pleine résolution en mémoire.
+2. **Échantillons** (`AlgorithmClass::collectSamples`) : pour chaque pixel réduit de A dont `validMask != 0`, le point correspondant dans B (B placée à la translation de la paire) est lu par interpolation bilinéaire (les quatre voisins doivent avoir `validMask != 0`). Il est gardé s'il est dans les deux tuiles hors de la marge, et ni trop sombre ni saturé dans les deux, dans la limite de `maxSamplesPerPair` (échantillonnage par réservoir). On note `r²_A`, `r²_B` et `d = log I_A − log I_B`.
+3. **Moindres carrés robustes** (`AlgorithmClass::solveGains`) : toutes les tuiles à la fois, contrainte de jauge **par composante connexe** (moyenne des log g nulle dans chaque groupe relié, ce qui conserve la luminosité sans inventer de lien entre composantes disjointes), puis 6 itérations IRLS avec des poids de Huber. Les **équations normales** (taille (n + 1)²) sont accumulées directement, au lieu du système complet (plusieurs millions de lignes) : chaque échantillon n'a que 2 ou 3 coefficients non nuls. Résolution par décomposition de Cholesky (`DECOMP_CHOLESKY`), avec repli sur SVD (`DECOMP_SVD`) si besoin.
 4. **Bilan** (`AlgorithmClass::computeResiduals`, `AlgorithmClass::measureOverlaps`) : avant, après A et après B (voir §5).
 5. **Correction** (`OutputClass::correctTile`) : `tuile / (g · exp(c · r²))`, ligne par ligne et en parallèle.
 
@@ -146,7 +155,7 @@ Méthode A : même équation sans le terme `c`.
 | Point | Notebook | C++ |
 |---|---|---|
 | Recalage des paires | SIFT (version égalisation seule) ou corrélation de phase (pipeline complet) | translations fournies par l'appelant (stitching), aucun recalage refait |
-| Système | `lstsq` sur toutes les équations | équations normales accumulées, SVD : même solution, mémoire constante |
+| Système | `lstsq` sur toutes les équations | équations normales accumulées, Cholesky puis repli SVD : même solution, mémoire constante |
 | Échelle de réduction | 1/8 nominal | échelle réelle de chaque tuile (taille pleine / taille réduite), un peu plus précise |
 | Tuile sans paire | gain issu de la solution de norme minimale | `log g = 0` imposé : gain exactement 1, signalée dans `isolatedTiles` |
 | Ordre réduction / luminance | luminance puis réduction | réduction puis luminance (identique au calcul près, sans copie flottante pleine résolution) |
@@ -172,7 +181,7 @@ Mesuré sur les luminances réduites, en % (plus petit = mieux) :
 - les gains B à 1 % de la vérité, les gains A à 3 %, et c à 0,005 près ;
 - l'écart moyen dans les recouvrements : avant > A > B, et B < 0,5 % ;
 - la tuile corrigée : 16 bits, même taille et mêmes canaux, même luminosité que sa voisine dans le recouvrement, teinte conservée en couleur ;
-- les cas limites : paramètre invalide, une seule tuile, indice hors limites, aucun recouvrement, tuile sans paire (gain 1), paire sans recouvrement ignorée, réduction depuis un niveau 1/8.
+- les cas limites : paramètre invalide, une seule tuile, indice hors limites, aucun recouvrement, tuile sans paire (gain 1), paire sans recouvrement ignorée, réduction depuis un niveau 1/8, réduction par bandes (`RegionReader`), échantillonnage par réservoir (`maxSamplesPerPair`), et correction régionale + comptage d'écrêtage (`test_region_correction.cpp`).
 
 Résultat : gains B à 0,01 % de la vérité, c = −0,1200 (vrai −0,1200), écart moyen dans les recouvrements 8,10 % → 1,42 % (A) → 0,12 % (B) en gris.
 
@@ -182,7 +191,7 @@ Mêmes 6 tuiles réelles (archive « modifié », 8 bits BGRA et 16 bits gris m�
 
 | Mesure | Notebook Python | C++ |
 |---|---|---|
-| Échantillons | 444 723 | 444 723 |
+| Échantillons (`maxSamplesPerPair = 0`) | 444 723 | 444 723 |
 | Champ c | −0,1153 | −0,1153 |
 | Écart moyen avant / A / B (%) | 11,08 / 1,58 / 1,21 | 11,08 / 1,58 / 1,21 |
 | Variation BF avant / A / B (%) | 13,59 / 14,06 / 8,73 | 13,60 / 14,07 / 8,74 |

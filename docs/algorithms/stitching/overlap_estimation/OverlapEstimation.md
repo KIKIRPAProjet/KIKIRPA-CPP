@@ -25,6 +25,7 @@ class OverlapEstimatorClass {
         std::optional<DataNs::OverlapEstimate> estimate(const cv::Mat& imageA, const cv::Mat& imageB,
                                                         const DataNs::PairContext& context);
         const std::string& getFailureReason() const;
+        const std::optional<PhaseCorrelationNs::OutOfMarginPeak>& getOutOfMarginPeak() const;
         static std::pair<cv::Rect, cv::Rect> computeCommonAreas(cv::Size sizeA, cv::Size sizeB, cv::Point2d translation);
 };
 ```
@@ -43,7 +44,7 @@ struct OverlapEstimate {
 };
 ```
 
-Le recouvrement réel est `1 − |ty| / hauteur` pour une paire haut/bas, `1 − |tx| / largeur` pour une paire gauche/droite. Le décalage en travers (`tx` pour une paire haut/bas) ne change pas le recouvrement, mais il réduit la zone commune sur l'autre axe : `computeCommonAreas` en tient compte.
+Le recouvrement réel est `(tileLength - startOfB) / tileLength`, où `tileLength` est la hauteur de `imageA` (et `startOfB = translationY`) pour une paire haut/bas, ou la largeur de `imageA` (et `startOfB = translationX`) pour une paire gauche/droite, dans le repère de la paire orientée (`B` en bas ou à droite de `A`). Le décalage en travers (`tx` pour une paire haut/bas) ne change pas le recouvrement, mais il réduit la zone commune sur l'autre axe : `computeCommonAreas` en tient compte.
 
 ## 3. Utilisation dans le pipeline
 
@@ -57,7 +58,7 @@ struct PairContext {
 };
 ```
 
-Enchaînement prévu pour un step de la première passe, placé avant le step `stitching` :
+Enchaînement dans le step `overlap-estimation` avant les steps d'appariement (`phase-correlation`, `sift`, `lightglue`) :
 
 ```cpp
 OverlapEstimationNs::OverlapEstimatorClass overlapEstimator;
@@ -82,7 +83,7 @@ Sans `context.estimatedTranslation`, `PhaseCorrelationMatcherClass::match` fait 
 - **Le résidu doit rester dans la marge du rail** (5 % de la tuile par défaut). Au-delà, `estimate` échoue, et `getFailureReason()` donne une estimation du recouvrement réel à essayer.
 - **Un faux pic franc dans la marge** (motif répétitif) donne une fausse position, sans que rien ne le signale. La deuxième passe de la corrélation de phase la refuse si elle est fausse de plus de 4 px, mais SIFT et LightGlue travailleraient sur une mauvaise zone.
 - **Une seule valeur par paire.** En cas de rotation ou de déformation, le recouvrement varie le long de la couture ; ce sont les points locaux qui le mesurent.
-- **Pas encore de step.** La classe est prête à être appelée par un step ; l'idée d'une médiane des recouvrements réels par rangée, pour corriger les paires qui échouent, n'est pas implémentée.
+- **Intégration dans le pipeline (`overlap-estimation`).** Le step `overlap-estimation` s'appuie sur `OverlapEstimatorClass`, agrège les mesures via `StepsNs::calibrateOverlap` (médiane par direction sur les paires mesurées et sur les pics francs hors marge concordants) et alimente la clé optionnelle `"overlapEstimates"` lue par `phase-correlation`, `sift` et `lightglue`. (Voir [`docs/steps/OverlapEstimationStep.md`](../../../steps/OverlapEstimationStep.md).)
 
 ## 5. Comment vérifier
 
