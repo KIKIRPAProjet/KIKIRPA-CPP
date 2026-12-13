@@ -31,6 +31,7 @@ Les paires **non** mesurées sont absentes de la sortie : elles ne sont pas publ
 |---|---|
 | `pairs` | nombre de paires effectivement estimées |
 | `failures` | une entrée `{ idA, idB, reason }` par paire non mesurée |
+| `overlapCalibration` | présent si un recouvrement nominal a été recalé (`[{"dir", "nominal", "calibrated", "recoveredPairs"}, ...]`) |
 | `error` | présent seulement quand `execute()` renvoie `false` |
 
 ## Paramètres
@@ -75,6 +76,8 @@ Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite
 
 Nouveau type `OverlapEstimates`, déclaré dans [`core/checkpoint/checkpoint_types.cpp`](../../src/backend/core/checkpoint/checkpoint_types.cpp). Fichier écrit : `overlapEstimates.json`.
 
+Un `peakRatio` infini (lorsque le test du second pic est sauté) est écrit `null` dans `overlapEstimates.json` et restauré en `+infinity` au chargement.
+
 ```json
 [
   {
@@ -117,4 +120,4 @@ Une paire absente de `overlapEstimates` (non mesurée) garde l'ancien comporteme
 `overlapEstimates` n'est pas une entrée déclarée de ces steps : un script sans `overlap-estimation` reste valide. C'est donc l'ordre du script qui compte : `overlap-estimation` doit venir **avant** l'appariement.
 
 ## Limites
-- Le step appelle `PhaseCorrelationStepClass::readPixels`, donc un step en appelle un autre, ce que [CONVENTIONS.md §8](../CONVENTIONS.md#8-structure-du-code) écarte. `intensity-correction` fait déjà la même chose : la lecture des pixels d'une tuile devrait remonter dans un utilitaire partagé.
+- Le step appelle `PhaseCorrelationStepClass::readPixels`, donc un step en appelle un autre, ce que [CONVENTIONS.md §8](../CONVENTIONS.md#8-structure-du-code) écarte : la lecture des pixels d'une tuile devrait remonter dans un utilitaire partagé.

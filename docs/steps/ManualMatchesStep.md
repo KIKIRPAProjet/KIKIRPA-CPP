@@ -2,7 +2,7 @@
 
 `StepsNs::ManualMatchesStepClass`, enregistré sous `manual-matches`, applique les corrections faites à la main sur les points de contrôle d'une paire de tuiles (tâche 7). Il remplace les points des paires corrigées, recalcule leur translation et laisse les autres paires inchangées. Une paire que l'appariement ou `vote-2d` a écartée est ajoutée : c'est ainsi qu'on relie à la main une tuile qu'aucune paire ne reliait plus, et qu'`absolute-pos` poserait sinon à sa seule position de grille nominale, en la signalant dans `isolatedTiles` (#327 ; avant, il échouait : « some tiles are disconnected from the reference »). Il se place après le step d'appariement et après `vote-2d` s'il est présent, juste avant `absolute-pos` : appariement → `vote-2d` → `manual-matches` → `absolute-pos`. Placé avant `vote-2d`, il verrait ses points saisis à la main refiltrés, voire la paire rejetée s'il en reste trop peu.
 
-Ce step est la partie backend de la tâche. L'écran de saisie des points viendra quand l'interface sera reliée au backend (R2) : il n'aura qu'à écrire les corrections dans le paramètre `corrections` du script, puis à relancer le run.
+Ce step est la partie backend de la tâche. L'interface graphique écrit les corrections saisies dans le paramètre `corrections` du script, puis relance le run.
 
 ## Entrées et sorties
 
@@ -42,7 +42,7 @@ Les corrections sont des paramètres du step, donc enregistrées dans le script.
 
 ## Erreurs
 
-Le step renvoie `false`, avec la raison dans `error`, si une correction :
+Le step renvoie `false`, avec la raison dans `error`, si aucun `DataStoreClass` n'est attaché, si `corrections` n'est pas un tableau, ou si une correction :
 
 - désigne une tuile absente de `tiles`, deux fois la même tuile, ou deux tuiles qui ne sont pas voisines (voisine de droite ou du bas de l'une ou de l'autre) ;
 - corrige une paire déjà corrigée, dans un sens ou dans l'autre ;

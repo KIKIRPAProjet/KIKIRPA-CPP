@@ -117,9 +117,9 @@ Les paramètres sont passés sous forme d'objet JSON (`nlohmann::json`) au const
 ## 4. Interface C++
 
 ```cpp
-namespace RejectionNs {
+namespace stitching::rejection {
 
-class VoteRejectorClass : public OutlierRejectorClass {
+class VoteRejectorClass : public RejectionNs::OutlierRejectorClass {
 public:
     VoteRejectorClass() = default;
     explicit VoteRejectorClass(const Json& parameters);
@@ -135,10 +135,18 @@ public:
 
     // Formate la translation de alignment.transformBToA en objet JSON.
     static Json toEqualizationJson(int tileIdA, int tileIdB, const DataNs::Alignment& alignment);
+
+private:
+    Json parameters = Json::object();
 };
 
 using VoteRejector = VoteRejectorClass;
 
+} // namespace stitching::rejection
+
+namespace RejectionNs {
+using VoteRejectorClass = stitching::rejection::VoteRejectorClass;
+using VoteRejector = stitching::rejection::VoteRejector;
 } // namespace RejectionNs
 ```
 
@@ -163,9 +171,10 @@ using VoteRejector = VoteRejectorClass;
 - **`collectInliersForCenter(deltas, center, thresholdPx)`** *(lignes 118–129)* : Sélectionne tous les déplacements `(deltaX[i], deltaY[i])` situés à une distance euclidienne (`std::hypot`) inférieure ou égale à `thresholdPx` du centre courant.
 - **`refineTranslation(deltas, initialMode, thresholdPx)`** *(lignes 132–146)* : Enchaîne 3 passes d'affinement en alternant `collectInliersForCenter` et `computeMedian` sur $X$ et sur $Y$.
 - **`markInliers(deltas, translation, thresholdPx, inlierMask)`** *(lignes 149–161)* : Met à `1` les entrées de `inlierMask` correspondant aux points situés à distance $\le \text{thresholdPx}$ de la translation finale et renvoie le nombre total d'*inliers*.
-- **`retainInlierPoints(matches, inlierMask)`** *(lignes 164–189)* : Supprime sur place dans `matches.pointsInA`, `matches.pointsInB` et `matches.confidenceScores` tous les points où `inlierMask[i] == 0`.
+- **`retainInlierPoints(matches, inlierMask)`** *(lignes 164–189)* : Supprime sur place dans `matches.pointsInA`, `matches.pointsInB` (et dans `matches.confidenceScores` si sa taille est égale à `pointsInA.size()`) tous les points où `inlierMask[i] == 0`.
 - **`VoteRejectorClass::estimate(matches, out)`** *(lignes 196–223)* : Point d'entrée principal de l'estimation ; lit les paramètres JSON (`minMatches`, `minInliers`, `seuil`, `case`), exécute les étapes 1 à 5, vérifie `inlierCount >= minInliers` et construit la matrice homogène $3 \times 3$ dans `out.transformBToA`.
 - **`VoteRejectorClass::filterMatches(matches, out)`** et **`filterPairMatches(pairMatches, out)`** *(lignes 225–237)* : Exécutent `estimate()`, filtrent les vecteurs de points via `retainInlierPoints` et mettent à jour `(translationX, translationY)` avec la translation estimée.
+- **`VoteRejectorClass::toEqualizationJson(tileIdA, tileIdB, alignment)`** *(lignes 239–253)* : Sérialise une paire alignée au format JSON pour l'égalisation (`tileIdA`, `tileIdB`, `translationX`, `translationY`).
 
 ---
 
@@ -175,7 +184,7 @@ using VoteRejector = VoteRejectorClass;
 |---|---|
 | [`include/backend/steps/vote_2d_step.h`](../../../../include/backend/steps/vote_2d_step.h) | Déclare la structure de paramètres `StepsNs::Vote2DInput` (`seuil = 1.5f`, `cellSize = 1.0f`, `minMatches = 3`, `minInliers = 3`), la structure de sortie `StepsNs::Vote2DOutput` (clé `"matches"`, type `"PairMatches"`) et la classe `StepsNs::Vote2DStepClass`. |
 | [`src/backend/steps/vote_2d_step.cpp`](../../../../src/backend/steps/vote_2d_step.cpp) | Implémente l'adaptateur de step `"vote-2d"` qui lit `"matches"` dans le `DataStoreClass`, applique `VoteRejectorClass` à chaque paire de tuiles et réécrit les paires filtrées dans `"matches"`. |
-| [`src/backend/core/pipeline/pipeline_builder.cpp`](../../../../src/backend/core/pipeline/pipeline_builder.cpp) | Enregistre la clé `"vote-2d"` dans `stepRegistry()` *(ligne 58)* pour permettre son instanciation depuis un script JSON de pipeline. |
+| [`src/backend/core/pipeline/pipeline_builder.cpp`](../../../../src/backend/core/pipeline/pipeline_builder.cpp) | Enregistre la clé `"vote-2d"` dans `stepRegistry()` *(ligne 61)* pour permettre son instanciation depuis un script JSON de pipeline. |
 | [`tests/steps/test_vote_2d_step.cpp`](../../../../tests/steps/test_vote_2d_step.cpp) | Suite de 7 tests unitaires GoogleTest vérifiant le filtrage des *outliers*, la mise à jour de la translation, le rejet des paramètres invalides ou des `NaN`/`Inf`, et la sauvegarde/reprise par checkpoint. |
 
 #### Détail des fonctions dans `src/backend/steps/vote_2d_step.cpp` :

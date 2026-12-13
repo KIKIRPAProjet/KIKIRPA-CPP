@@ -21,7 +21,7 @@ CMake du backend et du frontend.
 
 OpenCV 4 est utilisé pour le traitement d'image et le calcul matriciel (`core`, `imgproc`, `imgcodecs`, `stitching`, `dnn`), ce qui évite de réimplémenter des briques complexes et éprouvées :
 
-- **`core` / `imgproc` / `imgcodecs`** : fournit `cv::Mat` (gestion RAII, vues ROI sans copie, support natif 16 bits), la FFT (`cv::dft`), la résolution par SVD (`cv::solve`), la détection et l'appariement (`SIFT`, `BFMatcher`, `matchTemplate`), ainsi que le traitement d'image (`cvtColor`, `resize`, `CLAHE`, `floodFill`, `findContours`). Les TIFF pyramidaux restent gérés par `libtiff`.
+- **`core` / `imgproc` / `imgcodecs`** : fournit `cv::Mat` (gestion RAII, vues ROI sans copie, support natif 16 bits), la FFT (`cv::dft`), la résolution par Cholesky et SVD (`cv::solve`), la détection et l'appariement (`SIFT`, `BFMatcher`, `matchTemplate`), ainsi que le traitement d'image (`cvtColor`, `resize`, `CLAHE`, `floodFill`, `findContours`). Les TIFF pyramidaux restent gérés par `libtiff`.
 - **`stitching`** : fournit `GraphCutSeamFinder` pour le calcul des coutures par coupe de graphe.
 - **`dnn`** : utilisé uniquement pour préparer les tenseurs d'entrée de LightGlue (`cv::dnn::blobFromImage`), tandis que l'inférence du modèle est confiée à **ONNX Runtime 1.20.1**.
 
@@ -33,7 +33,7 @@ Qt 6 est utilisé uniquement dans la bibliothèque `kikirpa_frontend` (`cmake/fr
 
 - **`Qt6::Widgets`** : fournit tous les composants de l'interface (fenêtre principale, page d'accueil, grille de tuiles, onglets, boîtes de dialogue, canevas de prévisualisation).
 - **`Qt6::Gui` et plugin `qtimageformats`** : utilisés via `QImageReader` (avec `setAllocationLimit(0)` dans `src/main.cpp`) pour charger les miniatures, les images de référence et lire des fichiers TIFF côté interface.
-- **`Qt6::Concurrent` et `QThread`** : servent à ne pas bloquer l'interface pendant les opérations longues. Le pipeline tourne dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), tandis que les aperçus du canevas et l'export JPEG côté UI passent par `QtConcurrent::run` et `QFutureWatcher`.
+- **`Qt6::Concurrent` et `QThread`** : servent à ne pas bloquer l'interface pendant les opérations longues. Le pipeline tourne dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), tandis que les aperçus du canevas et les exports JPEG et TIFF 8 bits côté UI passent par `QtConcurrent::run` et `QFutureWatcher`.
 
 Qt 6 permet de développer une application de bureau native en C++17 directement liée au backend, compatible Windows, Linux et macOS avec un seul code source et des outils intégrés pour le multithreading (`QThread`, signaux/slots, `QtConcurrent`).
 
@@ -80,7 +80,7 @@ ONNX Runtime est utilisé par le backend pour exécuter l'inférence du step d'a
 
 - **Pourquoi ONNX plutôt que LibTorch / PyTorch** : Les algorithmes d'apprentissage profond pour l'extraction et l'appariement de points clés (LightGlue, ALIKED, SuperPoint, DISK) sont conçus sous PyTorch en Python. L'intégration de PyTorch C++ (LibTorch) aurait imposé une dépendance de plusieurs gigaoctets, complexe à compiler et à distribuer. ONNX permet d'exporter ces modèles sous un format standardisé et de les exécuter via un runtime C++ léger, autonome et multiplateforme.
 - **Modèle utilisé** : Le pipeline utilise des exports bout-en-bout issus de [fabio-sim/LightGlue-ONNX](https://github.com/fabio-sim/LightGlue-ONNX), combinant l'extracteur de descripteurs et le réseau d'appariement LightGlue - ce qui nous permet de ne pas devoir nous occuper de "donner" les points-clés à LightGlue. Le modèle de référence validé est `raco_aliked_lightglue_pipeline_k1024.onnx` (extracteur ALIKED avec 1024 points clés). Le code supporte également les formats d'export par paires pour SuperPoint et DISK (SuperPoint se débrouillait très bien pendant la phase de test).
-- **Intégration et portabilité** : ONNX Runtime est automatiquement récupéré par CMake via des binaires précompilés officiels pour Windows (x64), Linux (x64) et macOS (universal2). L'inférence est parallélisée sur CPU en limitant l'utilisation des cœurs pour préserver la réactivité du système, avec support optionnel de l'accélération matérielle CoreML sous macOS (très utile pour accélérer significativement la vitesse d'inférence).
+- **Intégration et portabilité** : sous Windows, ONNX Runtime est récupéré automatiquement par CMake via le paquet NuGet officiel `Microsoft.ML.OnnxRuntime` 1.20.1 ; sous Linux et macOS, le chemin d'une installation locale est fourni via `-DONNXRUNTIME_ROOT=<dossier>`. L'inférence est parallélisée sur CPU en limitant l'utilisation des cœurs pour préserver la réactivité du système, avec support optionnel de l'accélération matérielle CoreML sous macOS (désactivée pour les modèles `raco_aliked` incompatibles).
 
 ### nlohmann/json
 
@@ -88,7 +88,7 @@ nlohmann/json (version 3, `cmake/dependencies_manager.cmake`) est utilisé par l
 
 - **Script du pipeline** : lecture et écriture de la configuration (liste des steps, paramètres, entrées et sorties). Les structures C++ sont converties automatiquement avec `NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE` (`StepConfig`, `PipelineConfig` dans `core/config/pipeline_config.h`).
 - **État du run et reprise** : `RunState` (`run.json`), dont le statut est converti par `NLOHMANN_JSON_SERIALIZE_ENUM`.
-- **Checkpoints** : le `manifest.json` de chaque étape et la sérialisation des sorties des steps (`to_json` / `from_json`, par exemple `SiftOutput`, `PairMatches`).
+- **Checkpoints** : le `manifest.json` de chaque étape et la sérialisation des sorties des steps (`Tiles`, `PairMatches`, `Positions`, etc.).
 - **Résultats des steps** : `getResult()` renvoie un objet JSON (compteurs, verdicts, messages d'erreur), lu par l'interface et écrit dans le journal.
 
 **Pourquoi nlohmann/json :**
@@ -109,7 +109,6 @@ nlohmann/json (version 3, `cmake/dependencies_manager.cmake`) est utilisé par l
 GoogleTest est utilisé pour la mise en place et l'exécution des tests unitaires du projet. Il permet de vérifier automatiquement le bon fonctionnement des différentes fonctionnalités développées, de détecter les régressions et de fiabiliser les évolutions du code, sans avoir à développer un système de test spécifique :
 
 - **`gtest`** : fournit les mécanismes nécessaires à l'écriture des tests unitaires, notamment les assertions (`EXPECT_EQ`, `ASSERT_TRUE`, `EXPECT_NEAR`, etc.), les tests indépendants (`TEST`) et les tests avec initialisation commune (`TEST_F`).
-- **`gmock`** : permet de créer des objets simulés (*mocks*) afin de remplacer certaines dépendances lors des tests, de contrôler les interactions entre composants et de tester des comportements sans dépendre de leur implémentation réelle.
 - **Exécution et rapports** : permet de regrouper les tests en suites, de les exécuter automatiquement et d'obtenir des résultats détaillés en cas d'échec, facilitant ainsi l'identification des problèmes.
 
 GoogleTest a été choisi car il s'agit d'un framework de test largement utilisé dans l'écosystème C++, offrant une syntaxe claire, des mécanismes d'assertion complets et une intégration simple avec les systèmes de compilation et d'intégration continue. Il permet ainsi de garantir plus facilement la fiabilité du code et de limiter l'apparition de régressions lors des développements. Il est ce que pytest est à Python ou vitest à Node.js
@@ -184,13 +183,12 @@ toutes les suivantes sont recalculées pour éviter de mélanger des résultats
 incohérents. Le script conserve l'état d'exécution et les étapes terminées ;
 le répertoire de checkpoints conserve leurs sorties réutilisables.
 
-Le backend fournit déjà les mécanismes de reprise (`startFromStep`,
-`skipCompletedSteps` et checkpoints). En revanche, la reprise depuis
-l'interface — ouvrir le script, le modifier et sélectionner l'étape — reste
-à intégrer ; il ne s'agit pas encore d'un parcours utilisateur disponible.
-Les images sources et autres fichiers externes nécessaires doivent rester
-accessibles. Les détails du format, de la validation et des checkpoints sont
-décrits dans [Pipeline](core/Pipeline.md).
+Le backend et l'interface prennent en charge la reprise (`startFromStep`,
+`skipCompletedSteps` et checkpoints) : il est possible de rouvrir un projet
+`.kikproj`, d'inspecter les checkpoints valides et de relancer le pipeline à
+partir d'une étape choisie (« Relancer à partir d'ici »). Les images sources et
+autres fichiers externes nécessaires doivent rester accessibles. Les détails du
+format, de la validation et des checkpoints sont décrits dans [Pipeline](core/Pipeline.md).
 
 ## Construction et portabilité
 

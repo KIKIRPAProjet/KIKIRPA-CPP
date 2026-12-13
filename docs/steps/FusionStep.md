@@ -1,8 +1,8 @@
 # FusionStepClass
 
-Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step.cpp](../../src/backend/steps/fusion_step.cpp), namespace `StepsNs`. S'appuie sur `IONs::TiledTiffWriterClass` ([core/TiledTiffWriter.md](../core/TiledTiffWriter.md)), `IONs::PyramidalTiffReaderClass` ([core/PyramidalTiff.md](../core/PyramidalTiff.md)) et `BrightnessEqualizationNs::OutputClass::correctRegion` ([BrightnessEqualization.md](../algorithms/brightness_equalization/BrightnessEqualization.md)).
+Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step.cpp](../../src/backend/steps/fusion_step.cpp), namespace `StepsNs`. S'appuie sur `FusionRendererClass` ([fusion_renderer.h](../../include/backend/steps/fusion_renderer.h)), `IONs::TiledTiffWriterClass` ([core/TiledTiffWriter.md](../core/TiledTiffWriter.md)), `IONs::CachedTiffReaderClass`, `IONs::TilePixelReaderClass` ([core/TilePixelReader.md](../core/TilePixelReader.md)) et `BrightnessEqualizationNs::OutputClass::correctRegionWithClipping` ([BrightnessEqualization.md](../algorithms/brightness_equalization/BrightnessEqualization.md)).
 
-**Assemblage** : fabrique l'image finale de la mosaïque, en pleine résolution, **bloc par bloc**. Chaque pixel est pris dans la tuile dont le territoire (calculé par `graphcut`) le contient, corrigé en intensité. Chaque bloc de 512 × 512 est écrit sur disque dès qu'il est calculé : la mosaïque entière n'est jamais en mémoire.
+**Assemblage** : fabrique l'image finale de la mosaïque, en pleine résolution, **bloc par bloc**. Chaque pixel est pris dans la tuile dont le territoire (calculé par `graphcut` ou `dynamic-programming-dijkstra`) le contient, corrigé en intensité. Chaque bloc de 512 × 512 est écrit sur disque dès qu'il est calculé : la mosaïque entière n'est jamais en mémoire.
 
 ## Entrées et sorties
 
@@ -10,13 +10,13 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 |---|---|---|---|---|
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
 | Entrée | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `absolute-pos` |
-| Entrée | `territories` | `Territories` | `std::vector<DataNs::TileTerritory>` | `graphcut` |
+| Entrée | `territories` | `Territories` | `std::vector<DataNs::TileTerritory>` | `graphcut` ou `dynamic-programming-dijkstra` |
 | Entrée facultative | `intensityCorrection` | `IntensityCorrection` | `DataNs::IntensityCorrection` | `intensity-correction`, si placé avant |
 | Sortie | `mosaic` | `Mosaic` | `DataNs::Mosaic` | `export` |
 
 - **Lit** dans `tiles` la pleine résolution, dans la source ou dans le cache selon la disposition de la pyramide, **région par région**. Chaque bloc ne parcourt que les tuiles candidates et ne lit que les régions dont il retient des pixels. Le nom du fichier source ne sert jamais à retrouver une position.
 - **Lit** dans `positions` la position de chaque tuile, retrouvée par l'identifiant de la tuile (`tileId` = `TileClass::getId()`), comme `graphcut`. Le nom du fichier n'est pas lu. La rotation est ignorée, comme dans `graphcut`.
-- **Lit** dans `territories` les polygones et les trous de chaque tuile (`tileIndex` = place dans `tiles`).
+- **Lit** dans `territories` les polygones, les trous et le `artworkMask` éventuel de chaque tuile (`tileIndex` = place dans `tiles`).
 - **Lit**, si la clé existe, `intensityCorrection` : `tileGains`, `fieldStrength`, `isolatedTileIndices`. Elle n'est pas déclarée dans `inputs`, parce que le moteur n'a pas d'entrée facultative : la déclarer imposerait `intensity-correction` dans tout pipeline.
 - **Écrit** dans `mosaic` les chemins de trois TIFF tuilés et `canvasSize` :
 
@@ -66,7 +66,7 @@ Ce travail reprend la logique de rendu par bloc et de masque de territoire (poly
 - il n'y a aucune tuile, ou pas autant de positions (ou de gains) que de tuiles ;
 - une tuile n'a pas de position (aucune position avec son identifiant) ;
 - une tuile n'a pas de TIFF pyramidal, ou son identifiant dépasse 65535 (provenance sur 16 bits) ;
-- un territoire désigne une tuile inexistante, ou un gain n'est pas strictement positif ;
+- un territoire désigne une tuile inexistante, fournit un `artworkMask` d'un type autre que `CV_8UC1`, ou un gain n'est pas strictement positif ;
 - un TIFF de tuile ne peut pas être lu, ou un fichier de sortie ne peut pas être écrit.
 
 Au début de `execute()`, `mosaic` est remplacé par une description vide : après un échec, l'ancienne mosaïque n'est plus publiée. Si l'écriture échoue pendant la fermeture des trois fichiers, ceux déjà renommés restent sur le disque ; l'empreinte a changé, le step sera refait.
@@ -125,7 +125,7 @@ L'empreinte inclut une version de fusion : les anciennes mosaïques sont recalcu
 - Le rééchantillonnage sous-pixel reste à coordonner avec [#321](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/321) : les territoires et la fusion utilisent actuellement le même placement entier. Le fondu reste suivi dans [#302](https://github.com/KIKIRPAProjet/KIKIRPA-CPP/issues/302).
 - La rotation des positions est ignorée (comme `graphcut`, et `absolute-pos` donne toujours 0).
 - Un checkpoint `graphcut` écrit avant le passage à `DataNs::computeMosaicCorners` (minimum arrondi vers le bas) peut avoir des territoires décalés d'un pixel par rapport aux coins actuels. Le moteur ne le détecte pas : refaire `graphcut` (`startFromStep`) pour un run commencé avant.
-- Deux pipelines lancés en même temps **sur le même dossier d'images** avec le dossier par défaut écriraient au même endroit.
+- Deux pipelines lancés en même temps **depuis le même dossier de travail** avec le paramètre `cacheDirectory` vide écriraient au même endroit (`<travail>/.cache/_default/mosaic/`).
 - `fusion` dépose un fichier vide `.fusion-cache` (`DataNs::MOSAIC_CACHE_MARKER`) dans le dossier des trois TIFF : c'est à lui, et non au nom du dossier, qu'`export` reconnaît un cache qu'il peut supprimer (`removeMosaicCache`).
 
 ## Tests

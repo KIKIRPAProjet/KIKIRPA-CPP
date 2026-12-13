@@ -29,13 +29,15 @@ Il faut décider de cinq choses.
 | Clé | Type JSON | Type C++ | Produite par |
 |---|---|---|---|
 | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
-| `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift` ou `lightglue` |
+| `overlapEstimates` | `OverlapEstimates` | `DataNs::OverlapEstimates` | `overlap-estimation` |
+| `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift`, `lightglue`, `vote-2d`, `manual-matches` |
 | `positions` | `Positions` | `std::vector<DataNs::TilePositionData>` | `absolute-pos` |
 | `pairResiduals` | `PairResiduals` | `std::vector<DataNs::PairResidual>` | `absolute-pos` |
 | `intensityCorrection` | `IntensityCorrection` | `DataNs::IntensityCorrection` | `intensity-correction` |
-| `territories` | `Territories` | `std::vector<DataNs::TileTerritory>` | `graphcut` |
+| `territories` | `Territories` | `std::vector<DataNs::TileTerritory>` | `graphcut`, `dynamic-programming-dijkstra` |
 | `seamlines` | `Seamlines` | `DataNs::Seamlines` | `dynamic-programming-dijkstra` |
 | `mosaic` | `Mosaic` | `DataNs::Mosaic` | `fusion` |
+| `verificationReport` | `VerificationReport` | `DataNs::VerificationReport` | `final-verification` |
 
 Ce que contient chaque donnée : [COMPRENDRE_LE_PROJET.md §4](../COMPRENDRE_LE_PROJET.md#4-ce-que-chaque-step-reçoit-et-produit).
 
@@ -57,11 +59,11 @@ Ce que contient chaque donnée : [COMPRENDRE_LE_PROJET.md §4](../COMPRENDRE_LE_
 | `include/backend/steps/match_filter_step.h` | créer : la classe (§2) |
 | `src/backend/steps/match_filter_step.cpp` | créer : constructeur et `execute()` (§3, §4) |
 | `src/backend/core/pipeline/pipeline_builder.cpp` | un `#include` et une ligne dans `stepRegistry()` (§5) |
-| `tests/core/test_pipeline.cpp` | `REGISTERED_STEP_COUNT` + 1 (§5) |
+| `tests/core/test_pipeline.cpp` | ajouter le nom dans la liste `attendus` (§5) |
 | `tests/steps/test_match_filter_step.cpp` | créer : les tests (§7) |
 | `tests/steps/CMakeLists.txt` | quatre lignes pour le test (§7) |
 | `docs/steps/MatchFilterStep.md` | créer : la fiche (§9) |
-| `docs/steps/README.md`, `docs/COMPRENDRE_LE_PROJET.md` §4 | une ligne chacun (§9) |
+| `docs/steps/README.md`, `docs/core/Pipeline.md`, `docs/COMPRENDRE_LE_PROJET.md` §4 | une ligne chacun (§9) |
 | `include/backend/core/data/…`, `core/checkpoint/…` | seulement pour un nouveau type de donnée (§6) |
 
 **Aucun `CMakeLists.txt` à modifier pour le code du step** : `cmake/backend.cmake` prend tous les `.cpp` de `src/backend/` (`file(GLOB_RECURSE … CONFIGURE_DEPENDS)`). Si l'IDE ne voit pas le nouveau fichier, relancer `cmake --preset <preset>`.
@@ -177,8 +179,9 @@ Les règles que suivent tous les steps :
 5. **Écrire les sorties avec `dataStore->replace("clé", valeur)`**, comme tous les steps. `add` lève une exception si la clé existe déjà.
 6. **Ne pas publier un résultat faux.** Quand la sortie est une nouvelle clé, les autres steps la vident au début : `absolute-pos` commence par `dataStore->replace(output.key, std::vector<DataNs::TilePositionData>{})`. Après un échec, l'ancien résultat n'est donc plus publié. Ici, la sortie est aussi l'entrée, donc on ne la touche qu'en cas de succès.
 7. **Pas de `std::cout` ni de `std::cerr`.** Ce qui doit être lu par un humain va dans `result` : des compteurs, `failures` (une entrée `{idA, idB, reason}` par paire ignorée) et `error`. `getResult()` le renvoie, et le pipeline l'affiche.
-8. **Les images.** Un step qui lit des pixels les relit depuis `tile->getSource()`, **une ou deux images à la fois**, et les libère aussitôt. Il ne modifie jamais les fichiers source. Les ordres de grandeur sont dans [COMPRENDRE_LE_PROJET.md §6](../COMPRENDRE_LE_PROJET.md#6-la-mémoire--pourquoi-on-en-parle-autant).
-9. **Ce que le step lit hors du pipeline.** Si le step lit un fichier qui n'est pas une entrée du DataStore (un modèle ONNX, par exemple), redéfinir `externalInputsFingerprint()`. Elle renvoie par exemple le nom, la taille et la date du fichier. Sinon, un changement de ce fichier ne périme pas le checkpoint. Modèle : `ImportStepClass`. `lightglue` ne le fait pas encore pour son modèle.
+8. **Les images.** Un step qui lit des pixels passe par `IONs::TilePixelReaderClass(tile.getSource(), tile.getTiff())` ou `IONs::readTileLevel(...)` (`core/io/tile_pixel_reader.h`) pour respecter le cache pyramidal, les chemins UTF-8 sous Windows et l'ordre RGB, en ne gardant qu'**une ou deux images ou régions en mémoire à la fois**, sans jamais modifier les fichiers source. Les ordres de grandeur sont dans [COMPRENDRE_LE_PROJET.md §6](../COMPRENDRE_LE_PROJET.md#6-la-mémoire--pourquoi-on-en-parle-autant). `MemoryNs::MemoryScopeClass` (`core/memory/memory_scope.h`) permet de mesurer le pic mémoire RSS d'un bloc.
+9. **Ce que le step lit hors du pipeline.** Si le step lit un fichier qui n'est pas une entrée du DataStore (un modèle ONNX, par exemple), redéfinir `externalInputsFingerprint()` (par exemple avec `IONs::computeFileFingerprint` de `core/io/file_fingerprint.h`). Si la façon de sérialiser une sortie change à paramètres égaux, incrémenter `checkpointFormatVersion()`. Modèle : `ImportStepClass`. `lightglue` ne le fait pas encore pour son modèle.
+10. **Progression.** `reportProgress(StepNs::Progress{...})` permet de remonter l'avancement d'un step long vers le pipeline.
 
 ## 5. Enregistrer le step
 
@@ -200,7 +203,7 @@ const std::map<std::string, StepCreator>& stepRegistry() {
 
 C'est le seul endroit où le moteur connaît la liste des steps. Le nom doit être exactement celui de `stepConfig.name`. `tests/core/test_pipeline.cpp` vérifie que chaque nom du registre crée un step de ce nom.
 
-Dans `tests/core/test_pipeline.cpp`, ajouter le nom du step à la liste `attendus` de `testerRegistre()`. Sinon, le test du registre échoue en nommant le step en trop. Cette liste remplace l'ancien compteur `REGISTERED_STEP_COUNT` : deux PR qui ajoutent chacune un step touchent la même ligne, donc git signale un conflit au lieu de laisser passer un total faux.
+Dans `tests/core/test_pipeline.cpp`, ajouter le nom du step à la liste `attendus` de `testerRegistre()`. Sinon, le test du registre échoue en nommant le step en trop.
 
 ## 6. Si la sortie est d'un nouveau type
 
@@ -211,7 +214,7 @@ Dans `tests/core/test_pipeline.cpp`, ajouter le nom du step à la liste `attendu
 **2. Lui donner une sérialisation pour les checkpoints.** Sans elle, le pipeline marche, mais le step est **refait à chaque reprise**, avec le message `checkpoint incomplete` dans le journal. Il y a deux façons de faire :
 
 - une ligne dans `pipelineTypes()` (`src/backend/core/checkpoint/checkpoint_types.cpp`). C'est le cas de tous les types actuels, `IntensityCorrection` et `Seamlines` compris ;
-- un appel à `CheckpointClass::registerType` depuis le constructeur du step, pour garder la sérialisation à côté du step. Aucun step ne le fait sur main ; `tests/core/test_reprise.cpp` le fait pour son type de test `Compteur`.
+- un appel à `CheckpointClass::registerType` depuis le constructeur du step, pour garder la sérialisation à côté du step (`absolute-pos` le fait pour `PairResiduals`, et `final-verification` pour `VerificationReport`).
 
 Esquisse de la seconde façon (compilée, non testée) :
 
@@ -359,10 +362,12 @@ TEST(MatchFilterStep, IsRefusedWithoutAMatchingStep) {
 add_executable(test_match_filter_step test_match_filter_step.cpp)
 kikirpa_copy_onnxruntime_dlls(test_match_filter_step)
 target_link_libraries(test_match_filter_step PRIVATE kikirpa_backend GTest::gtest_main)
-gtest_discover_tests(test_match_filter_step PROPERTIES LABELS "unit")
+gtest_discover_tests(test_match_filter_step
+    PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}"
+)
 ```
 
-`kikirpa_copy_onnxruntime_dlls` est nécessaire même si le step n'utilise pas ONNX. Le backend en dépend, et sous Windows l'exécutable du test ne démarre pas sans ces DLL à côté de lui. Le label `unit` fait tourner le test dans la CI.
+`kikirpa_copy_onnxruntime_dlls` est nécessaire même si le step n'utilise pas ONNX. Le backend en dépend, et sous Windows l'exécutable du test ne démarre pas sans ces DLL à côté de lui. Le label `unit` fait tourner le test dans la CI. `ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}"` isole le répertoire de travail du test pour ne pas écrire dans le cache utilisateur.
 
 Ce qu'un test de step devrait couvrir :
 
@@ -428,7 +433,7 @@ Ici, `minPoints` vaut 4, et non 10, la valeur par défaut. En effet, `phase-corr
 
 **Ailleurs** :
 
-- une ligne dans le tableau de [docs/steps/README.md](README.md) ;
+- une ligne dans les tableaux de [docs/steps/README.md](README.md) et [docs/core/Pipeline.md](../core/Pipeline.md#steps-enregistrés) ;
 - une ligne dans le tableau de [COMPRENDRE_LE_PROJET.md §4](../COMPRENDRE_LE_PROJET.md#4-ce-que-chaque-step-reçoit-et-produit), et le step dans le schéma ;
 - la [carte de l'architecture](../CARTE_ARCHITECTURE.md) et [MIGRATION_REORGANISATION.md](../MIGRATION_REORGANISATION.md) sont mises à jour **après le merge**, dans une PR séparée : l'auteur du step n'a pas à le faire ([CONVENTIONS.md §10](../CONVENTIONS.md#10-documentation)).
 
@@ -443,6 +448,6 @@ Ici, `minPoints` vaut 4, et non 10, la valeur par défaut. En effet, `phase-corr
 - [ ] Pas de `std::cout` ni de `std::cerr`.
 - [ ] Les images sont lues une ou deux à la fois, et les fichiers source ne sont jamais modifiés.
 - [ ] Un nouveau type de donnée a sa sérialisation de checkpoint.
-- [ ] `REGISTERED_STEP_COUNT` est augmenté dans `tests/core/test_pipeline.cpp`.
-- [ ] Le test GoogleTest est dans `tests/steps/`, avec le label `unit`, et `ctest` passe.
-- [ ] La fiche est écrite dans `docs/steps/`, et une ligne est ajoutée dans `docs/steps/README.md` et dans `COMPRENDRE_LE_PROJET.md` §4.
+- [ ] Le nom du step est ajouté à la liste `attendus` de `testerRegistre()` dans `tests/core/test_pipeline.cpp`.
+- [ ] Le test GoogleTest est dans `tests/steps/`, avec le label `unit` et `ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}"`, et `ctest` passe.
+- [ ] La fiche est écrite dans `docs/steps/`, et une ligne est ajoutée dans `docs/steps/README.md`, `docs/core/Pipeline.md` et `COMPRENDRE_LE_PROJET.md` §4.
