@@ -11,6 +11,7 @@
 #include <tiff.h>
 #include <tiffio.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -184,13 +185,18 @@ namespace IONs {
         // fait, puis ses canaux remis dans l'ordre RGB — cv::imread rend du BGR.
         cv::Mat pixels = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
         for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction) {
-            // cv::resize lève une exception quand l'arrondi donne une dimension nulle : on s'arrête avant, et
-            // l'appelant (resizeSmallArea) ramène l'image restante à la taille réduite attendue. La réduction passe
-            // par les facteurs, comme dans le writer de pyramide : une taille explicite (64 / 129 au lieu de 0.5 pour
-            // une largeur impaire) donnerait d'autres pixels que le cache.
+            // La réduction passe par les facteurs, comme dans le writer de pyramide : une taille explicite (64 / 129
+            // au lieu de 0.5 pour une largeur impaire) donnerait d'autres pixels que le cache. cv::resize lève une
+            // exception quand l'arrondi donne une dimension nulle : une tuile fine garde alors 1 px dans cette
+            // dimension, et l'image rendue reste bien celle du niveau demandé (le writer, lui, ne sait pas écrire
+            // ce niveau, donc aucun cache ne peut le contredire).
             const cv::Size reduced(cvRound(pixels.cols * LEVEL_REDUCTION), cvRound(pixels.rows * LEVEL_REDUCTION));
-            if (reduced.width < 1 || reduced.height < 1) break;
-            cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
+            if (reduced.width >= 1 && reduced.height >= 1) {
+                cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
+            } else {
+                const cv::Size thinLevel(std::max(1, reduced.width), std::max(1, reduced.height));
+                cv::resize(pixels, pixels, thinLevel, 0.0, 0.0, cv::INTER_AREA);
+            }
         }
         if (pixels.channels() == 3) cv::cvtColor(pixels, pixels, cv::COLOR_BGR2RGB);
         if (pixels.channels() == 4) cv::cvtColor(pixels, pixels, cv::COLOR_BGRA2RGBA);

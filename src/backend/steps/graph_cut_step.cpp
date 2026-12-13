@@ -207,6 +207,7 @@ namespace StepsNs {
 
     bool GraphCutStepClass::execute() {
         output = {};
+        result = StepNs::Json::object();   // un échec ne garde ni le rapport ni l'erreur de l'exécution d'avant
         GraphCutInput resolvedInput;
         if (!readInputs(resolvedInput))
             return false;

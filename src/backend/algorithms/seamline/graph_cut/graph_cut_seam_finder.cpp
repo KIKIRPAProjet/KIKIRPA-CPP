@@ -60,6 +60,8 @@ namespace GraphCutNs {
         constexpr int REFINEMENT_SOBEL_MARGIN = 2;
         constexpr int MAX_REFINEMENT_PIXELS = 8000000;
         constexpr long long MAX_SMALL_MAP_PIXELS = 16000000;
+        constexpr double SCALE_16S_TO_16U = 2.0;          // comme toUnsigned16Bit du prétraitement
+        constexpr double MAX_16BIT_VALUE = 65535.0;       // flottants 0–1 → 16 bits non signés
         constexpr std::size_t NOT_USED = std::numeric_limits<std::size_t>::max();
         constexpr std::uint8_t SIDE_UNCHANGED = 0;
         constexpr std::uint8_t SIDE_A = 1;
@@ -501,6 +503,15 @@ namespace GraphCutNs {
             return rgb;
         }
 
+        // Même mise à l'échelle que le chargement réduit (toUnsigned16Bit) : flottants 0–1 et 16 bits signés passent
+        // en 16 bits non signés, pour être comparables aux tuiles entières et recevoir la même correction.
+        cv::Mat toCorrectableDepth(const cv::Mat& rgb) {
+            if (rgb.depth() == CV_8U || rgb.depth() == CV_16U) return rgb;
+            cv::Mat unsigned16;
+            rgb.convertTo(unsigned16, CV_16UC3, rgb.depth() == CV_16S ? SCALE_16S_TO_16U : MAX_16BIT_VALUE);
+            return unsigned16;
+        }
+
         struct TileRegionReadRequest {
             std::string sourcePath;
             std::string pyramidPath;
@@ -530,8 +541,7 @@ namespace GraphCutNs {
                 if (raw.channels() == 4) cv::cvtColor(raw, raw, cv::COLOR_BGRA2RGB);
             }
             if (raw.empty()) return {};
-            cv::Mat rgb = toThreeChannelsRgb(raw);
-            if (rgb.depth() != CV_8U && rgb.depth() != CV_16U) return rgb;
+            const cv::Mat rgb = toCorrectableDepth(toThreeChannelsRgb(raw));
             const BrightnessEqualizationNs::RegionInTile placement{request.regionInTile.tl(), request.fullTileSize};
             return BrightnessEqualizationNs::OutputClass::correctRegion(rgb, placement, request.correction.gain,
                                                                         request.correction.fieldStrength);
@@ -1275,6 +1285,18 @@ namespace GraphCutNs {
                             std::vector<std::size_t> overlapTiles;
                             for (std::size_t k = 0; k < localRects.size(); ++k)
                                 if (!(localRects[k] & overlap).empty()) overlapTiles.push_back(k);
+                            // La carte de la paire suit la taille du recouvrement, que la limite de la composante ne
+                            // borne pas : au-delà du budget d'une carte réduite, la couture garde son tracé réduit.
+                            const std::int64_t pairMapArea = static_cast<std::int64_t>(smallOverlapRegion.width) *
+                                                             smallOverlapRegion.height;
+                            if (pairMapArea > MAX_SMALL_MAP_PIXELS) {
+                                recordPairRefinement(skipPair("reduced overlap map of " + std::to_string(pairMapArea) +
+                                                              " pixels exceeds the limit of " +
+                                                              std::to_string(MAX_SMALL_MAP_PIXELS)),
+                                                     {static_cast<int>(comp[indexA]), static_cast<int>(comp[indexB])},
+                                                     {cuts, report});
+                                continue;
+                            }
                             cv::Mat smallOverlapMap(smallOverlapRegion.size(), CV_16U, cv::Scalar(NO_TILE));
                             paintSmallMasksInRegion(compReducedTiles, smallOverlapRegion, smallOverlapMap, &overlapTiles);
                             for (std::size_t k : overlapTiles) {
@@ -1461,6 +1483,7 @@ namespace GraphCutNs {
                 if (!r.empty()) covered(r).setTo(MASK_FILLED);
             }
             cv::Mat recomposed(blockRect.size(), CV_16U, cv::Scalar(NO_TILE));
+            cv::Mat overlapping = cv::Mat::zeros(blockRect.size(), CV_8U);
             if (polyIt != blockPolygons.end()) {
                 for (std::size_t entryIdx : polyIt->second) {
                     const PolygonEntry& entry = entries[entryIdx];
@@ -1476,12 +1499,13 @@ namespace GraphCutNs {
                     if (!allowed.empty()) allowedMask(allowed).setTo(MASK_FILLED);
                     check.differentPixelCount += cv::countNonZero(polyMask & ~allowedMask);
                     // Deux contours d'une même tuile peuvent se recouvrir : l'assemblage les réunit. Seul un pixel
-                    // déjà pris par une autre tuile est un chevauchement.
-                    check.overlapPixelCount += cv::countNonZero((recomposed != NO_TILE) &
-                                                                (recomposed != static_cast<int>(entry.tileId)) & polyMask);
+                    // déjà pris par une autre tuile est un chevauchement, compté une fois quel que soit le nombre
+                    // de tuiles qui le revendiquent.
+                    overlapping |= (recomposed != NO_TILE) & (recomposed != static_cast<int>(entry.tileId)) & polyMask;
                     recomposed.setTo(static_cast<std::uint16_t>(entry.tileId), polyMask);
                 }
             }
+            check.overlapPixelCount += cv::countNonZero(overlapping);
             check.gapPixelCount += cv::countNonZero((recomposed == NO_TILE) & covered);
             check.differentPixelCount += cv::countNonZero((recomposed != NO_TILE) & ~covered);
         }

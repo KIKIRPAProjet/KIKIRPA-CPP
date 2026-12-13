@@ -397,3 +397,20 @@ TEST(TilePixelReaderTest, ReadTileLevelRefusesAnImpossibleLevel) {
     const cv::Mat tooDeep = IONs::readTileLevel(source, entry.pyramidPath, DataNs::LEVEL_COUNT);
     if (!tooDeep.empty()) EXPECT_LT(tooDeep.cols, SOURCE_WIDTH);
 }
+
+// Une tuile sans cache de 5 px de large tombe à 2, 1 puis 0 px en trois réductions (arrondi au pair) : le niveau 3
+// doit garder 1 px de large, et non lever d'exception ni rendre le niveau 2 à la place.
+TEST(TilePixelReaderTest, ReadTileLevelKeepsTheRequestedLevelOfAThinTile) {
+    constexpr int THIN_WIDTH = 5;
+    constexpr int THIN_HEIGHT = 128;
+    constexpr int THIN_LEVEL = 3;
+    constexpr int THIN_LEVEL_HEIGHT = 16;   // 128 / 2^3
+    const TestDirectory directory;
+    const fs::path source = directory.path / "fine.tif";
+    ASSERT_TRUE(cv::imwrite(source.string(), cv::Mat(THIN_HEIGHT, THIN_WIDTH, CV_8UC3, cv::Scalar(10, 20, 30))));
+
+    const cv::Mat level = IONs::readTileLevel(source, {}, THIN_LEVEL);
+
+    ASSERT_FALSE(level.empty());
+    EXPECT_EQ(level.size(), cv::Size(1, THIN_LEVEL_HEIGHT));
+}

@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -327,6 +328,28 @@ TEST_F(GraphCutStepTest, ExecuteFailsWhenATileFileCannotBeRead) {
     EXPECT_FALSE(isSuccessful);
     EXPECT_TRUE(contains(step.getResult()["error"], "Image pretreatment error")) << step.getResult()["error"];
     EXPECT_TRUE(step.getOutput().territories.empty());
+}
+
+// Le rapport appartient à l'exécution : un échec après un succès ne garde pas l'ancien rapport, et un nouveau succès
+// ne garde pas l'erreur de l'échec.
+TEST_F(GraphCutStepTest, ExecuteResetsTheReportOfThePreviousRun) {
+    const StepsNs::GraphCutInput input = writeTiles(makePairSpecs(), DEFAULT_SCALE);
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_TRUE(step.getResult().contains("refinedSeams"));
+
+    const std::filesystem::path tilePath(input.tilePaths[1]);
+    const std::filesystem::path hiddenPath = tilePath.string() + ".hidden";
+    std::filesystem::rename(tilePath, hiddenPath);
+    EXPECT_FALSE(step.execute());
+    EXPECT_TRUE(step.getResult().contains("error"));
+    EXPECT_FALSE(step.getResult().contains("refinedSeams")) << step.getResult().dump();
+    EXPECT_FALSE(step.getResult().contains("warnings")) << step.getResult().dump();
+
+    std::filesystem::rename(hiddenPath, tilePath);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_FALSE(step.getResult().contains("error")) << step.getResult().dump();
+    EXPECT_TRUE(step.getResult().contains("refinedSeams"));
 }
 
 // Dans le pipeline, chaque position est associée à sa tuile par TileClass::getId() : une tuile sans position fait échouer le step.
@@ -722,6 +745,21 @@ TEST(GraphCutPolygonsTest, ExtractPolygonsReturnsNothingForZeroTiles) {
 // Nouvelles garanties : RAM bornée (100k x 100k), 300 tuiles (CV_16U), raffinement pleine résolution, intensité, pyramide
 // ---------------------------------------------------------------------------------------------------------------------
 
+namespace {
+
+// MemoryScopeClass écrit 0 quand la RSS est illisible : une différence nulle ne prouverait alors rien. Le contrôle
+// mémoire est signalé comme non fait au lieu de passer, et les contrôles fonctionnels du test restent actifs.
+void expectRssDeltaBelow(const nlohmann::json& measurement, double limitMib) {
+    const double beforeMib = measurement.at("beforeMib").get<double>();
+    if (beforeMib <= 0.0) {
+        std::cout << "[  SKIPPED ] RSS non mesurable sur cette plateforme : contrôle mémoire non effectué\n";
+        return;
+    }
+    EXPECT_LT(measurement.at("peakMib").get<double>() - beforeMib, limitMib) << measurement.dump();
+}
+
+}
+
 TEST_F(GraphCutStepTest, BoundedMemoryOn100kCanvas) {
     constexpr int HUGE_CANVAS = 100000;
     const cv::Point clusterOffset(HUGE_CANVAS - TILE_SIZE.width - OVERLAP_STEP_X,
@@ -746,9 +784,7 @@ TEST_F(GraphCutStepTest, BoundedMemoryOn100kCanvas) {
     for (std::size_t i = 0; i < 4; ++i)
         EXPECT_FALSE(step.getOutput().territories[i].polygons.empty());
 
-    const double deltaMib =
-        memoryJson["graphcut100k"]["peakMib"].get<double>() - memoryJson["graphcut100k"]["beforeMib"].get<double>();
-    EXPECT_LT(deltaMib, 150.0) << memoryJson.dump();
+    expectRssDeltaBelow(memoryJson["graphcut100k"], 150.0);
 
     GraphCutNs::PreprocessedTiles tiles;
     ASSERT_TRUE(prepareTiles(input, tiles));
@@ -773,9 +809,7 @@ TEST_F(GraphCutStepTest, BoundedMemoryOn100kCanvas) {
         MemoryNs::MemoryScopeClass memoryScope(extractMem, "extract100k");
         hugeTerritories = verifier.extractPolygons(smallMap, hugeRects, TINY_SCALE);
     }
-    const double extractDeltaMib =
-        extractMem["extract100k"]["peakMib"].get<double>() - extractMem["extract100k"]["beforeMib"].get<double>();
-    EXPECT_LT(extractDeltaMib, 100.0) << extractMem.dump();
+    expectRssDeltaBelow(extractMem["extract100k"], 100.0);
     EXPECT_TRUE(verifier.verifyTiling(hugeTerritories, hugeRects).isExactTiling);
 }
 
@@ -1200,6 +1234,19 @@ TEST(GraphCutVerifyTilingTest, AcceptsOverlappingOutlinesOfTheSameTile) {
 
     EXPECT_TRUE(check.isExactTiling);
     EXPECT_EQ(check.overlapPixelCount, 0);
+}
+
+// Trois tuiles revendiquent le même carré de 4 x 4 : 16 pixels se chevauchent, pas 32.
+TEST(GraphCutVerifyTilingTest, CountsEachOverlappingPixelOnce) {
+    GraphCutNs::GraphCutSeamFinderClass graphCut;
+    const cv::Rect square(0, 0, 4, 4);
+    const std::vector<cv::Rect> tileRects{square, square, square};
+
+    const GraphCutNs::SeamCheck check = graphCut.verifyTiling(
+        {makeRectTerritory(0, square), makeRectTerritory(1, square), makeRectTerritory(2, square)}, tileRects);
+
+    EXPECT_FALSE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, square.area());
 }
 
 // Un contour à cheval sur deux blocs (x = BLOCK_SIZE) est redessiné dans chacun : ses sommets et son trou ne
