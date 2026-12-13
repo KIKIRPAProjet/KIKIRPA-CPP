@@ -5,6 +5,7 @@
 
 #include <opencv2/core/types.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -15,15 +16,28 @@ namespace StepsNs {
     struct ExportInput {
         // Vide : dossier Téléchargements de l'utilisateur courant.
         std::string outputDirectory;
-        // Nom du fichier de sortie. Vide : "mosaic.tif".
+        // Nom du fichier de sortie. Vide : "mosaic" suivi de l'extension du format choisi.
         std::string filename;
         // Supprimer le cache de la mosaïque (les trois TIFF de `fusion`) après un export réussi. Faux par
         // défaut : voir le header pour ce que ça coûte à une reprise.
         bool removeMosaicCache = false;
+        // Format de sortie : "auto" (défaut : PSB si l'image dépasse PSB_THRESHOLD_BYTES, sinon TIFF), "tiff", "jpeg",
+        // "psd" ou "psb", sans tenir compte de la casse.
+        std::string format = "auto";
+        // En PSD/PSB, répartir les pixels dans un calque par tuile source.
+        bool splitLayers = true;
     };
 
+    // Taille brute (largeur x hauteur x 6 octets, RGB 16 bits) au-delà de laquelle le format "auto" choisit PSB
+    // plutôt que TIFF : 4 Gio, la limite d'un TIFF classique, au-delà de laquelle il faudrait un BigTIFF (issue 297).
+    constexpr std::uint64_t PSB_THRESHOLD_BYTES = 4ULL * 1024 * 1024 * 1024;
+
+    // Vrai si une mosaïque de cette taille doit être exportée en PSB plutôt qu'en TIFF. Partagé par le step (format
+    // "auto") et la fenêtre d'export de l'interface, qui présélectionne PSB dans ce cas.
+    bool shouldExportAsPsb(cv::Size canvasSize);
+
     struct ExportOutput {
-        std::filesystem::path imagePath;   // TIFF composite publié
+        std::filesystem::path imagePath;   // image exportée (TIFF, JPEG, PSD ou PSB)
         cv::Size canvasSize;               // dimensions globales en pixels
         bool isBigTiff = false;
     };
@@ -44,26 +58,34 @@ namespace StepsNs {
                                         const std::filesystem::path& outputPath,
                                         std::string& errorMessage);
 
-    // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename> (défaut mosaic.tif) : contrôle de son
-    // en-tête (dimensions, RGB 16 bits tuilé), puis copie sous un nom temporaire et renommage (ou conversion en JPEG
-    // Baseline 8 bits en streaming si filename se termine par .jpg / .jpeg). Les pixels ne sont jamais chargés en entier
-    // en mémoire. Si un export de ce nom existe déjà, le fichier prend le numéro qui suit le plus élevé présent :
-    // " (1)", " (2)"... Le checkpoint du step reste valable tant que ce dernier export est là, inchangé.
+    // Publie l'image de la mosaïque assemblée sous outputDirectory/<filename>, après contrôle de son en-tête
+    // (dimensions, RGB 16 bits tuilé). Selon le format :
+    //   - TIFF : copie exacte sous un nom temporaire, puis renommage ;
+    //   - JPEG : conversion Baseline 8 bits en streaming (format "jpeg", ou nom en .jpg/.jpeg) ;
+    //   - PSD / PSB : document Photoshop 16 bits (IONs::writePhotoshopDocument), un calque par tuile si splitLayers.
+    // Le format "auto" (défaut) choisit PSB dès que l'image dépasse PSB_THRESHOLD_BYTES, sinon TIFF ; un nom de
+    // fichier dont l'extension désigne un format (.tif, .jpg, .psd, .psb) l'emporte sur ce choix. L'extension du
+    // fichier est ensuite celle du format écrit. Les pixels ne sont jamais chargés en entier en mémoire. Si un export
+    // de ce nom existe déjà, le fichier prend le numéro qui suit le plus élevé présent : " (1)", " (2)"... Le
+    // checkpoint du step reste valable tant que ce dernier export est là, inchangé.
     //
-    // Avec removeMosaicCache (export TIFF uniquement, ignoré en JPEG), les trois TIFF de `fusion`
-    // (<dossier des images>/.cache/mosaic) sont supprimés après une copie réussie, et leur dossier s'il ne reste
-    // rien : l'image publiée est une copie exacte de la mosaïque, et `fusion` sait la refaire. Sur une grille
-    // 10 x 10, c'est 40 à 60 Gio récupérés. Jamais le fichier qui vient d'être publié : si le dossier de sortie
-    // tombe sur le cache, la destination peut être l'un des trois, et copyFileReplacing n'a alors rien copié. Deux
-    // conséquences à connaître, et la raison du défaut à faux :
+    // Avec removeMosaicCache (ignoré en JPEG, qui perd la précision 16 bits), les trois TIFF de `fusion`
+    // (<cacheDirectory>/mosaic) sont supprimés après un export réussi, et leur dossier s'il ne reste rien : le
+    // fichier publié garde tous les pixels 16 bits, et `fusion` sait refaire la mosaïque. Sur une grille 10 x 10,
+    // c'est 40 à 60 Gio récupérés. Jamais le fichier qui vient d'être publié : si le dossier de sortie tombe sur le
+    // cache, la destination peut être l'un des trois, et copyFileReplacing n'a alors rien copié. Deux conséquences
+    // à connaître, et la raison du défaut à faux :
     //   - une **reprise** (`--resume`) refait `fusion`, dont l'empreinte porte sur ces trois fichiers, puis refait
     //     l'export, qui écrit une copie de plus (" (1)") ;
     //   - l'aperçu de la mosaïque de l'interface n'a plus rien à lire.
     //
     // Nom : "export". Paramètres : outputDirectory (string, vide = Téléchargements), filename (string, vide =
-    // mosaic.tif), removeMosaicCache (bool, faux par défaut).
-    // Entrée : "Mosaic" ("mosaic"). Sortie de fichier : mosaic.tif/mosaic.jpg ou nom incrémenté (ni provenance ni masque).
-    // getResult() : "image", "canvasSize" et, avec removeMosaicCache sur TIFF, "removedMosaicCacheFiles".
+    // "mosaic" + extension du format), removeMosaicCache (bool, faux par défaut), format ("auto", "tiff", "jpeg",
+    // "psd" ou "psb", défaut "auto"), splitLayers (bool, vrai par défaut ; utilisé en PSD/PSB).
+    // Entrées : "Mosaic" ("mosaic") et, pour les calques PSD/PSB, "Tiles" ("tiles"). Sortie de fichier : l'image
+    // exportée seule (ni provenance ni masque).
+    // getResult() : "image" (path, bigTiff, format écrit), "canvasSize" et, avec removeMosaicCache hors JPEG,
+    // "removedMosaicCacheFiles".
     // Ce step est terminal : il ne publie pas de donnée pour un step suivant.
     class ExportStepClass : public StepNs::StepClass {
 

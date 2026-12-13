@@ -85,11 +85,6 @@ namespace StepsNs {
             if (!marker) throw std::runtime_error("cannot write the cache marker in " + IONs::pathToUtf8(directory));
         }
 
-        DataNs::Mosaic makeMosaicPaths(const fs::path& directory, cv::Size canvasSize) {
-            return {directory / "mosaic_image.tif", directory / "mosaic_provenance.tif", directory / "mosaic_mask.tif",
-                    canvasSize};
-        }
-
         // Position de chaque tuile, dans l'ordre de `tiles`, retrouvée par son identifiant (TileClass::getId()), comme
         // graphcut.
         std::vector<cv::Point2d> findTilePositions(const FusionInputs& inputs) {
@@ -331,6 +326,11 @@ namespace StepsNs {
     }
 
 
+    DataNs::Mosaic mosaicCachePaths(const std::filesystem::path& directory, cv::Size canvasSize) {
+        return {directory / "mosaic_image.tif", directory / "mosaic_provenance.tif", directory / "mosaic_mask.tif",
+                canvasSize};
+    }
+
     FusionStepClass::FusionStepClass(const FusionInput& initialInput) {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "fusion";
@@ -343,7 +343,7 @@ namespace StepsNs {
     // Le dossier ne dépend que de la configuration : l'empreinte est connue même avant le premier execute() d'un
     // nouveau processus, et une reprise saute fusion tant que les trois fichiers n'ont pas changé.
     Json FusionStepClass::externalInputsFingerprint() const {
-        const DataNs::Mosaic mosaic = makeMosaicPaths(resolveMosaicDirectory(configJson), {});
+        const DataNs::Mosaic mosaic = mosaicCachePaths(resolveMosaicDirectory(configJson), {});
         return Json::array({Json{{"fusionVersion", 3}}, IONs::computeFileFingerprint(mosaic.imagePath),
                             IONs::computeFileFingerprint(mosaic.provenancePath),
                             IONs::computeFileFingerprint(mosaic.maskPath)});
@@ -360,7 +360,7 @@ namespace StepsNs {
             const FusionContext context = buildFusionContext(inputs);
             const fs::path mosaicDirectory = resolveMosaicDirectory(configJson);
             markAsMosaicCache(mosaicDirectory);
-            output.value = makeMosaicPaths(mosaicDirectory, context.canvasSize);
+            output.value = mosaicCachePaths(mosaicDirectory, context.canvasSize);
             const auto statistics = writeMosaic(context, output.value);
             dataStore->replace(output.key, output.value);
             result["image"] = output.value.imagePath.u8string();

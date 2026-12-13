@@ -26,6 +26,8 @@ Code : [fusion_step.h](../../include/backend/steps/fusion_step.h) / [fusion_step
 | `mosaic_provenance.tif` | `CV_16UC1` | `TileClass::getId()` de la tuile d'où vient le pixel ; 0 là où le masque vaut 0 |
 | `mosaic_mask.tif` | `CV_8UC1` | 255 = pixel fourni par une tuile, 0 = aucun territoire |
 
+Ces trois noms viennent de `StepsNs::mosaicCachePaths(directory, canvasSize)` (`fusion_step.h`). La fenêtre d'export s'en sert pour retrouver la provenance et le masque à côté de l'image, quand elle découpe un PSD/PSB en calques ([ExportStep.md](ExportStep.md#documents-photoshop-psd-psb)).
+
 `getResult()` : `image` (chemin), `canvasSize`, `blockCount`, `warnings` et `rendering`, ou `error`.
 
 `warnings` est une liste d'objets `{ "file", "reason" }`, le format d'`import` que l'interface affiche : tuiles dont le profil ICC diffère (voir [Masques, couleurs et écrêtage](#masques-couleurs-et-écrêtage)) et hautes lumières écrêtées par la correction d'intensité.
