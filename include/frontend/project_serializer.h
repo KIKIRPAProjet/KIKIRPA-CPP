@@ -7,6 +7,12 @@
 #include <QStringList>
 #include <nlohmann/json.hpp>
 
+struct ProjectResultsConfiguration
+{
+    nlohmann::json script;
+    FrontendNs::PipelineChoices choices;
+};
+
 struct ProjectData
 {
     QString projectName;
@@ -19,6 +25,7 @@ struct ProjectData
     ProjectGrid::State gridState;
     int mode = 0;
     nlohmann::json backendScript;
+    ProjectResultsConfiguration resultsConfiguration;
 };
 
 // État consultable avant de lancer un calcul ; les checkpoints sont contrôlés sans les modifier.
@@ -29,7 +36,13 @@ struct ProjectResumeSummary
     QStringList neverRunSteps;
     QStringList issues;
     QString runStatus;
+    nlohmann::json backendScript; // configuration accompagnée de l'état le plus récent de run.json
+    int restoredStepCount = 0;
+    int totalStepCount = 0;
+    bool isComplete = false;
     bool canResume = false;
+    bool resultsNeedRecalculation = false;
+    bool usesResultsConfiguration = false;
     QString text() const;
 };
 
@@ -47,10 +60,15 @@ public:
     //   depuis une autre machine, ou modifié à la main) : le script est retiré, la clé est gardée.
     // Rend true si la clé a été tirée à nouveau : le projet doit alors être enregistré.
     static bool bindToProjectCache(ProjectData &projectData);
+    // Clé de cache enregistrée dans le fichier `path`, sans charger le projet. Vide si le fichier est illisible, si
+    // la clé manque (projet d'avant le dossier de travail) ou si elle n'est pas valide (IONs::isValidCacheKey) : une
+    // clé rendue ici ne désigne jamais qu'un sous-dossier direct de <travail>/.cache.
+    static QString readCacheKey(const QString &path);
     static bool saveToFile(const QString &path, const QString &projectName,
                            const QString &cacheKey, const QString &lastExportDirectory, int mode,
                            const ProjectGrid::State &gridState,
                            QString *errorMessage = nullptr,
-                           const nlohmann::json& backendScript = nullptr,
-                           const QString& assemblyReportJson = QString());
+                           const nlohmann::json &backendScript = nullptr,
+                           const ProjectResultsConfiguration &resultsConfiguration = {},
+                           const QString &assemblyReportJson = {});
 };

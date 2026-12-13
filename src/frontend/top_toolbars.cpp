@@ -26,7 +26,8 @@ TopToolbars::TopToolbars(MainWindow *mainWindow, ProjectGrid * /*projectGrid*/, 
 
     // Synchronise dynamiquement le texte du bouton principal avec le cycle de vie du calcul.
     if (m_pipelineRunner) {
-        connect(m_pipelineRunner, &PipelineRunnerClass::runStarted, this, &TopToolbars::updateRunButtonState);
+        connect(m_pipelineRunner, &PipelineRunnerClass::runDeferred, this, &TopToolbars::updateRunButtonState);
+        connect(m_pipelineRunner, &PipelineRunnerClass::runDispatched, this, &TopToolbars::updateRunButtonState);
         connect(m_pipelineRunner, &PipelineRunnerClass::runFinished, this, &TopToolbars::updateRunButtonState);
         connect(m_pipelineRunner, &PipelineRunnerClass::runCancelled, this, &TopToolbars::updateRunButtonState);
         connect(m_pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this, &TopToolbars::updateRunButtonState);
@@ -126,7 +127,7 @@ void TopToolbars::createModesBar()
 
 void TopToolbars::handleRunButtonClicked()
 {
-    if (!m_pipelineRunner) return;
+    if (!m_pipelineRunner || m_pipelineRunner->isWaitingForPyramids()) return;
 
     // Logique à 3 états :
     // 1. En cours d'exécution -> demande une mise en pause propre après l'étape active.
@@ -136,9 +137,7 @@ void TopToolbars::handleRunButtonClicked()
     if (m_pipelineRunner->isRunning()) {
         m_pipelineRunner->pauseRun();
     } else if (m_pipelineRunner->isPaused()) {
-        const int nextStep = m_pipelineRunner->pausedStep() + 1;
-        m_pipelineRunner->resetPausedState();
-        m_mainWindow->requestRun(nextStep);   
+        m_mainWindow->requestPausedRunContinuation();
     } else {
         m_mainWindow->requestRun(1);
     }
@@ -150,8 +149,8 @@ void TopToolbars::updateRunButtonState()
 
     // Met à jour l'icône et l'intitulé du bouton selon l'état réel du runner backend (+ afficher / masquer le bouton Stop).
     if (m_pipelineRunner->isRunning()) {
-        m_runButton->setText(tr("Pause"));
-        if (m_stopButton) m_stopButton->setVisible(false); // Masqué pendant le calcul : seul Pause est affiché
+        m_runButton->setText(m_pipelineRunner->isWaitingForPyramids() ? tr("En attente…") : tr("Pause"));
+        if (m_stopButton) m_stopButton->setVisible(true);
     } else if (m_pipelineRunner->isPaused()) {
         m_runButton->setText(tr("Reprendre"));
         if (m_stopButton) m_stopButton->setVisible(true);  // Affiché lorsque le calcul est en pause
@@ -224,6 +223,7 @@ void TopToolbars::updateTitle(const QString &/*projectName*/)
 
 void TopToolbars::setExportVisible(bool visible)
 {
+    m_exportVisible = visible;
     if (m_exportButton) {
         m_exportButton->setVisible(visible);
     }

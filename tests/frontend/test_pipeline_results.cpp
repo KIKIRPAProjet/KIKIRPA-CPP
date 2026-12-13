@@ -89,6 +89,17 @@ TEST(PipelineResultsTest, ReliablePairCarriesPointsSizesAndResidual) {
     EXPECT_DOUBLE_EQ(pair.nccScore.value_or(0.0), 0.9);
 }
 
+// Second pic non contrôlé (marge du rail trop étroite) : « corrélation fiable » le dit.
+TEST(PipelineResultsTest, SkippedAmbiguityTestIsMentioned) {
+    nlohmann::json result = phaseCorrelationResult("fiable");
+    result["confidence"][0]["ambiguityTestSkipped"] = true;
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)}, {result}, {});
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("second pic non fait"))) << pairs.at(0).statusReason.toStdString();
+    const auto checkedPairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                         {phaseCorrelationResult("fiable")}, {});
+    EXPECT_FALSE(checkedPairs.at(0).statusReason.contains(QStringLiteral("second pic")));
+}
+
 // Sans verdict ni résidu (SIFT, LightGlue, reprise) : NCC et écart restent « non mesurés », pas 1,00 et 0,00 px.
 TEST(PipelineResultsTest, MissingNccAndResidualStayUnmeasured) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)}, {}, {});
@@ -143,6 +154,14 @@ TEST(PipelineResultsTest, NewCorrectionReplacesTheSamePair) {
     EXPECT_EQ(corrections.at(1), reversed);
 }
 
+TEST(PipelineResultsTest, WithoutCorrectionRemovesBothDirections) {
+    const FrontendNs::ManualCorrection first{0, 1, {{1.0, 1.0}}, {{0.0, 0.0}}};
+    const FrontendNs::ManualCorrection other{1, 2, {{2.0, 2.0}}, {{0.0, 0.0}}};
+    const auto remaining = FrontendNs::withoutCorrection({first, other}, 1, 0);
+    ASSERT_EQ(remaining.size(), 1U);
+    EXPECT_EQ(remaining.at(0), other);
+}
+
 // Une paire citée dans `failures` mais absente de `matches` apparaît en échec, avec la raison du backend.
 TEST(PipelineResultsTest, FailedPairIsListedWithItsReason) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
@@ -164,6 +183,67 @@ TEST(PipelineResultsTest, AmbiguousVerdictMakesThePairDubious) {
 
 // Sans verdict (step repris d'un checkpoint, SIFT…), peu de points rend la paire douteuse, pas en échec : elle a servi
 // au positionnement.
+// Une paire retirée par absolute-pos (rejectedPairs) est à vérifier, avec son écart, même si l'appariement la jugeait fiable.
+TEST(PipelineResultsTest, PairRejectedByPositioningIsDubious) {
+    const nlohmann::json positioningResult = {{"rejectedPairs", {{{"idA", 0}, {"idB", 1}, {"residual", 200.26}}}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("200,3 px")));
+    EXPECT_TRUE(FrontendNs::describePairForOperator(pairs.at(0)).explanation.contains(QStringLiteral("contredit")));
+}
+
+// Une correction manuelle contredite par une autre (manualPairsInConflict) reste utilisée mais passe « à vérifier »,
+// avec son écart.
+TEST(PipelineResultsTest, ManualPairInConflictIsDubiousWithItsResidual) {
+    const nlohmann::json manualResult = {{"correctedPairs", {{{"idA", 0}, {"idB", 1}, {"added", false}}}}};
+    const nlohmann::json positioningResult = {{"manualPairsInConflict", {{{"idA", 0}, {"idB", 1}, {"residual", 20.04}}}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, 1)}, {manualResult, positioningResult}, {});
+    ASSERT_EQ(pairs.size(), 1);
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_TRUE(pairs.at(0).statusReason.contains(QStringLiteral("20,0 px")));
+    const PairOperatorText text = FrontendNs::describePairForOperator(pairs.at(0));
+    EXPECT_EQ(text.state, QObject::tr("À vérifier"));
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("contredit une autre correction manuelle")));
+}
+
+// Tuile 2 isolée (isolatedTiles) : sa paire en échec le dit, et sa paire avec la tuile 3, citée nulle part, est
+// ajoutée en échec pour pouvoir être corrigée. La paire 0-1, qui ne la touche pas, ne change pas.
+TEST(PipelineResultsTest, PairsOfAnIsolatedTileExplainItsNominalPlacement) {
+    DataNs::TileList tiles = makeTiles();
+    tiles.push_back(std::make_shared<DataNs::TileClass>(3, "photo_3.tif", "pyramide.tif", TILE_WIDTH, TILE_HEIGHT, CV_8UC3));
+    tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, tiles[3].get());
+    tiles[2]->setNeighbours(nullptr, tiles[3].get(), tiles[0].get(), nullptr);
+    tiles[3]->setNeighbours(tiles[2].get(), nullptr, tiles[1].get(), nullptr);
+    const nlohmann::json positioningResult = {{"isolatedTiles", {2}}};
+    const auto pairs = FrontendNs::buildPairInfos(tiles, {makePair(0, 1, POINT_COUNT), makePair(1, 3, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    ASSERT_EQ(pairs.size(), 4);
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Reliable);
+    const auto &failed = pairs.at(2);
+    EXPECT_EQ(failed.tileIndexB, 2);
+    EXPECT_EQ(failed.status, PairStatus::Failed);
+    EXPECT_TRUE(failed.statusReason.contains(QStringLiteral("different sizes")));
+    EXPECT_TRUE(failed.statusReason.contains(QStringLiteral("photo_2 placée à sa position nominale")));
+    const auto &added = pairs.at(3);
+    EXPECT_EQ(added.tileIndexA, 2);
+    EXPECT_EQ(added.tileIndexB, 3);
+    EXPECT_EQ(added.status, PairStatus::Failed);
+    const PairOperatorText text = FrontendNs::describePairForOperator(added);
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("position nominale")));
+    EXPECT_TRUE(text.explanation.contains(QStringLiteral("correspondances manuelles")));
+}
+
+// Une paire de matches entre deux tuiles d'un groupe isolé a servi, mais le groupe entier est posé sur la grille :
+// elle est à vérifier.
+TEST(PipelineResultsTest, MatchedPairInsideAnIsolatedGroupIsDubious) {
+    const nlohmann::json positioningResult = {{"isolatedTiles", {0, 1}}};
+    const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, POINT_COUNT)},
+                                                  {phaseCorrelationResult("fiable"), positioningResult}, {});
+    EXPECT_EQ(pairs.at(0).status, PairStatus::Dubious);
+    EXPECT_EQ(FrontendNs::describePairForOperator(pairs.at(0)).state, QObject::tr("À vérifier"));
+}
+
 TEST(PipelineResultsTest, FewPointsWithoutVerdictIsDubiousNotFailed) {
     const auto pairs = FrontendNs::buildPairInfos(makeTiles(), {makePair(0, 1, 2)}, {}, {});
     ASSERT_EQ(pairs.size(), 1);
@@ -220,6 +300,38 @@ TEST(PipelineResultsTest, DiagonalSeamIsNotTracedTwice) {
     ASSERT_FALSE(seams.isEmpty());
     EXPECT_GT(seamLength(seams), SIDE);
     EXPECT_LE(seamLength(seams), STAIRCASE_LENGTH);
+}
+
+// Frontière avec créneau à petite échelle d'aperçu : la couture garde la géométrie exacte sans raccourci diagonal.
+TEST(PipelineResultsTest, SeamLinesPreserveNotchesAtReducedPreviewScale) {
+    constexpr double SCALE = 0.1;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0, {{{0, 0}, {99, 0}, {99, 39}, {109, 39}, {109, 59}, {99, 59}, {99, 99}, {0, 99}}}, {{}}},
+        {1, {{{100, 0}, {199, 0}, {199, 99}, {100, 99}, {100, 60}, {110, 60}, {110, 40}, {100, 40}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(20, 10), SCALE);
+    ASSERT_EQ(seams.lines.size(), 1);
+    EXPECT_EQ(seams.lines.at(0).size(), 6);
+    EXPECT_NEAR(seamLength(seams), (100.0 + 20.0) * SCALE, 1e-6);
+}
+
+// Frontières de blocs de 512 px (Dijkstra) : deux blocs d'une même tuile ne créent pas de couture interne,
+// tandis qu'une couture exactement sur x = 512 ou y = 512 entre deux tuiles différentes est bien détectée.
+TEST(PipelineResultsTest, SeamLinesCrossBlockBoundaryWithoutSplittingSameTile) {
+    constexpr int BLOCK = DataNs::BLOCK_SIZE;
+    constexpr int DOUBLE_BLOCK = 2 * BLOCK;
+    const std::vector<DataNs::TileTerritory> territories = {
+        {0,
+         {{{0, 0}, {BLOCK - 1, 0}, {BLOCK - 1, BLOCK - 1}, {0, BLOCK - 1}},
+          {{BLOCK, 0}, {DOUBLE_BLOCK - 1, 0}, {DOUBLE_BLOCK - 1, BLOCK - 1}, {BLOCK, BLOCK - 1}}},
+         {{}, {}}},
+        {1, {{{0, BLOCK}, {BLOCK - 1, BLOCK}, {BLOCK - 1, DOUBLE_BLOCK - 1}, {0, DOUBLE_BLOCK - 1}}}, {{}}},
+        {2, {{{BLOCK, BLOCK}, {DOUBLE_BLOCK - 1, BLOCK}, {DOUBLE_BLOCK - 1, DOUBLE_BLOCK - 1}, {BLOCK, DOUBLE_BLOCK - 1}}}, {{}}}};
+    const SeamLines seams = FrontendNs::buildSeamLines(territories, QSize(DOUBLE_BLOCK, DOUBLE_BLOCK), 1.0);
+    ASSERT_FALSE(seams.isEmpty());
+    for (const QPolygonF &line : seams.lines)
+        for (const QPointF &point : line)
+            EXPECT_GE(point.y(), static_cast<double>(BLOCK)) << "aucune couture interne entre deux blocs de la tuile 0";
+    EXPECT_DOUBLE_EQ(seamLength(seams), static_cast<double>(DOUBLE_BLOCK + BLOCK));
 }
 
 // Toutes les tuiles, avec leur case de grille : la vue Alignement les place toutes.

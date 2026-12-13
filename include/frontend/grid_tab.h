@@ -20,6 +20,8 @@ public:
     explicit GridTab(MainWindow *mainWindow, ProjectGrid *projectGrid, ArtworkCanvas *canvas, QWidget *parent = nullptr);
 
     void updateState(const ProjectGrid::State &gridState);
+    // Fait défiler l'onglet vers la zone de validation et donne le focus au bouton si actif.
+    void focusValidationControls();
 
 
 private:
@@ -56,7 +58,6 @@ private:
     QPushButton *m_importFolderButton = nullptr;
     QPushButton *m_addTileButton = nullptr;
     QPushButton *m_removeTileButton = nullptr;
-    QPushButton *m_emptyCellButton = nullptr;
     QSpinBox *m_horizontalOverlapSpin = nullptr;
     QSpinBox *m_verticalOverlapSpin = nullptr;
     QCheckBox *m_linkedOverlapCheck = nullptr;
@@ -65,6 +66,7 @@ private:
     QLabel *m_referencePathLabel = nullptr;
     QPushButton *m_importReferenceButton = nullptr;
     QPushButton *m_compareReferenceButton = nullptr;
+    QLabel *m_emptyCellsLabel = nullptr;
     QPushButton *m_validateGridButton = nullptr;
     QPushButton *m_freeCacheButton = nullptr;
 };

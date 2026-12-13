@@ -50,9 +50,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
-            m_failedPreviewKey.clear();
-        } else {
-            m_failedPreviewKey = key;
+            m_failedPreviewKeys.clear();
+        } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
+            m_failedPreviewKeys.insert(key);
         }
         update();
     });
@@ -65,9 +65,9 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         if (!viewport.image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
-            m_failedViewportKey.clear();
-        } else {
-            m_failedViewportKey = key;
+            m_failedViewportKeys.clear();
+        } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
+            m_failedViewportKeys.insert(key);
         }
         update();
     });
@@ -76,12 +76,34 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
 {
-    imagePaths = paths;
-    m_imageCache.clear();
-    m_pyramidLevels.clear();
-    m_failedPreviewKey.clear();
-    m_failedViewportKey.clear();
+    const QString cacheDirectory = QString::fromStdString(IONs::pathToUtf8(FrontendUtils::projectCacheDirectory()));
+    // Une actualisation de la grille est le moment où une source a pu être remplacée : on relit les dates sans
+    // attendre, au lieu de les interroger à chaque dessin.
+    forgetFileRevisions();
+    // Sélectionner une case ou terminer une autre pyramide ne change pas les images déjà décodées.
+    if (paths != imagePaths || cacheDirectory != m_projectCacheDirectory) {
+        imagePaths = paths;
+        m_projectCacheDirectory = cacheDirectory;
+        m_imageCache.clear();
+        refreshPyramidCache();
+    }
     updateGridNavigation();
+}
+
+void ArtworkCanvas::refreshPyramidCache()
+{
+    // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
+    ++m_pyramidCacheGeneration;
+    m_pyramidLevels.clear();
+    forgetFileRevisions();
+    m_failedPreviewKeys.clear();
+    m_failedViewportKeys.clear();
+    update();
+}
+
+void ArtworkCanvas::forgetFileRevisions()
+{
+    m_fileRevisions.clear();
 }
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
@@ -99,13 +121,18 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedPreviewKey
+    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
+    // l'aperçu tout juste lu.
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
         || m_viewportWatcher->isRunning()) {
         return;
     }
 
     m_pendingPreviewKey = cacheKey;
+    m_pendingPreviewGeneration = m_pyramidCacheGeneration;
     m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
         return readPreviewImage(path, size);
     }));
@@ -114,13 +141,15 @@ void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const
 void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
                                    qreal zoom, const QString &cacheKey)
 {
-    if (path.isEmpty() || cacheKey.isEmpty() || cacheKey == m_failedViewportKey
+    if (path.isEmpty() || cacheKey.isEmpty() || m_failedViewportKeys.contains(cacheKey)
+        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
         || m_previewWatcher->isRunning()) {
         return;
     }
 
     m_pendingViewportKey = cacheKey;
+    m_pendingViewportGeneration = m_pyramidCacheGeneration;
     m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() {
         return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
     }));
@@ -337,6 +366,7 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         const QPoint scenePos = viewTransform().inverted().map(event->pos());   // repère de l'image non zoomée
         const QRect displayedImageRect = mosaicDisplayedRect();
         if (displayedImageRect.contains(scenePos)) {
+            m_cropStateAtPress = mosaicCropState();
             m_cropDragStart = scenePos;
             m_cropRectAtDragStart = m_cropSelectionRect;
             m_activeHandle = hitTestCropHandle(scenePos);
@@ -626,6 +656,10 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
         if (m_cropSelectionRect.width() < 15 || m_cropSelectionRect.height() < 15) {
             m_cropSelectionRect = QRect();
         }
+        const MosaicCropState after = mosaicCropState();
+        if (after != m_cropStateAtPress) {
+            emit cropStateEdited(tr("Sélection de recadrage"), m_cropStateAtPress, after);
+        }
         update();
         event->accept();
         return;
@@ -678,8 +712,8 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     }
     if (modeValue == kModePair && event->key() == Qt::Key_Escape) {
         if (m_pickingPoints) {
-            stopPointPicking();
             emit pointPickingCancelled();
+            stopPointPicking();
             event->accept();
             return;
         }
@@ -789,7 +823,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
     // Ligne de couture : la mosaïque et ses coutures suivent le zoom, le message et le pourcentage non.
     if (modeValue == kModeSeam) {
-        if (!drawInView([&] { return drawMosaicPreview(p, true); }))
+        if (!drawInView([&] { return drawMosaicPreview(p, seamModeLineVisible); }))
             drawCenteredMessage(p, tr("Lancez l'assemblage pour afficher les lignes de couture calculées."));
         return;
     }
@@ -816,10 +850,33 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     });
 }
 
+void ArtworkCanvas::setSeamLines(const SeamLines &seams)
+{
+    m_seamLines = seams;
+    m_seamCache.clear();
+    m_seamCache.reserve(seams.lines.size());
+    for (const QPolygonF &line : seams.lines) {
+        if (line.isEmpty()) continue;
+        QPainterPath path;
+        path.addPolygon(line);
+        m_seamCache.append({line.boundingRect(), path});
+    }
+    update();
+}
+
 void ArtworkCanvas::setSeamVisible(bool visible)
 {
     if (seamVisible != visible) {
         seamVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setSeamModeLineVisible(bool visible)
+{
+    if (seamModeLineVisible != visible) {
+        seamModeLineVisible = visible;
         update();
     }
 }
@@ -829,6 +886,7 @@ void ArtworkCanvas::setTileProvenanceVisible(bool visible)
     if (tileProvenanceVisible != visible) {
         tileProvenanceVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -837,6 +895,58 @@ void ArtworkCanvas::setAlignmentErrorVisible(bool visible)
     if (alignmentErrorVisible != visible) {
         alignmentErrorVisible = visible;
         update();
+        emit layerVisibilityChanged();
+    }
+}
+
+bool ArtworkCanvas::hasBrightnessCorrection() const
+{
+    return std::any_of(imageLayers.cbegin(), imageLayers.cend(),
+                       [](const ImageLayer &layer) { return !layer.correctedImage.isNull(); });
+}
+
+void ArtworkCanvas::setReferenceVisible(bool visible)
+{
+    if (referenceVisible != visible) {
+        referenceVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setExcludedMaskVisible(bool visible)
+{
+    if (excludedMaskVisible != visible) {
+        excludedMaskVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setTileOutlinesVisible(bool visible)
+{
+    if (tileOutlinesVisible != visible) {
+        tileOutlinesVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setControlPointsVisible(bool visible)
+{
+    if (controlPointsVisible != visible) {
+        controlPointsVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setBrightnessCorrectionVisible(bool visible)
+{
+    if (brightnessCorrectionVisible != visible) {
+        brightnessCorrectionVisible = visible;
+        update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -870,20 +980,26 @@ void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
     m_manualPointsB = initialPointsB.mid(0, count);
     setPairOverlayMode(false);
     setPairIsolated(true);
+    emit pointPickingStarted();
     emit manualPointsChanged();
     update();
 }
 
 void ArtworkCanvas::undoLastPickedPoint()
 {
+    const PointPickingState before = pointPickingState();
     if (m_pendingPointInA.has_value()) {
         m_pendingPointInA.reset();
     } else if (!m_manualPointsA.isEmpty() && !m_manualPointsB.isEmpty()) {
         m_manualPointsA.removeLast();
         m_manualPointsB.removeLast();
     }
+    const PointPickingState after = pointPickingState();
     emit manualPointsChanged();
     update();
+    if (after != before) {
+        emit pointPickingEdited(tr("Retirer un point"), before, after);
+    }
 }
 
 void ArtworkCanvas::stopPointPicking()
@@ -897,10 +1013,26 @@ void ArtworkCanvas::stopPointPicking()
     m_manualPointsA.clear();
     m_manualPointsB.clear();
     unsetCursor();
+    emit pointPickingStopped();
+    update();
+}
+
+ArtworkCanvas::PointPickingState ArtworkCanvas::pointPickingState() const
+{
+    return {m_manualPointsA, m_manualPointsB, m_pendingPointInA};
+}
+
+void ArtworkCanvas::setPointPickingState(const PointPickingState &state)
+{
+    m_manualPointsA = state.pointsInA;
+    m_manualPointsB = state.pointsInB;
+    m_pendingPointInA = state.pendingPointInA;
+    emit manualPointsChanged();
     update();
 }
 
 void ArtworkCanvas::setMosaicPreview(const QImage &image) {
+    ++m_mosaicRevision;
     m_mosaicPreview = image;
     m_originalMosaicPreview = image;
     m_isCropped = false;
@@ -920,8 +1052,8 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
         m_pyramidLevels.clear();
-        m_failedPreviewKey.clear();
-        m_failedViewportKey.clear();
+        m_failedPreviewKeys.clear();
+        m_failedViewportKeys.clear();
     }
     m_mosaicFilePath = path;
     m_mosaicFullDimensions = m_originalMosaicPreview.size();
@@ -935,6 +1067,33 @@ void ArtworkCanvas::setMosaicFilePath(const QString &path)
         update();
     else
         fitToWindow();
+}
+
+ArtworkCanvas::MosaicCropState ArtworkCanvas::mosaicCropState() const
+{
+    return {m_mosaicPreview, m_isCropped, m_cropNormalizedRect, m_cropSelectionRect, m_mosaicRevision};
+}
+
+void ArtworkCanvas::setMosaicCropState(const MosaicCropState &state)
+{
+    if (state.revision != m_mosaicRevision)
+        return;
+    m_mosaicPreview = state.mosaicPreview;
+    m_isCropped = state.isCropped;
+    m_cropNormalizedRect = state.cropNormalizedRect;
+    m_cropSelectionRect = state.cropSelectionRect;
+    update();
+}
+
+void ArtworkCanvas::restoreMosaicPreview(const QImage &original, const MosaicCropState &cropState)
+{
+    m_originalMosaicPreview = original;
+    m_mosaicPreview = cropState.mosaicPreview;
+    m_isCropped = cropState.isCropped;
+    m_cropNormalizedRect = cropState.cropNormalizedRect;
+    m_cropSelectionRect = cropState.cropSelectionRect;
+    m_mosaicRevision = cropState.revision;
+    update();
 }
 
 QRect ArtworkCanvas::mosaicDisplayedRect() const
@@ -1013,6 +1172,8 @@ void ArtworkCanvas::applyCrop()
     const QRect displayedImageRect = mosaicDisplayedRect();
     if (displayedImageRect.isEmpty()) return;
 
+    const MosaicCropState before = mosaicCropState();
+
     // Coordonnées relatives [0..1] par rapport à l'image actuellement affichée.
     const double relativeX = static_cast<double>(m_cropSelectionRect.left() - displayedImageRect.left()) / displayedImageRect.width();
     const double relativeY = static_cast<double>(m_cropSelectionRect.top() - displayedImageRect.top()) / displayedImageRect.height();
@@ -1046,23 +1207,37 @@ void ArtworkCanvas::applyCrop()
     m_mosaicPreview = m_mosaicPreview.copy(pixelX, pixelY, pixelWidth, pixelHeight);
     m_isCropped = true;
     m_cropSelectionRect = QRect();
+    const MosaicCropState after = mosaicCropState();
     update();
+    if (after != before) {
+        emit cropStateEdited(tr("Valider le recadrage"), before, after);
+    }
 }
 
 void ArtworkCanvas::cancelCropSelection()
 {
+    const MosaicCropState before = mosaicCropState();
     m_cropSelectionRect = QRect();
     m_isCropping = false;
+    const MosaicCropState after = mosaicCropState();
     update();
+    if (after != before) {
+        emit cropStateEdited(tr("Effacer la sélection de recadrage"), before, after);
+    }
 }
 
 void ArtworkCanvas::resetCrop()
 {
     if (!m_originalMosaicPreview.isNull()) {
+        const MosaicCropState before = mosaicCropState();
         m_mosaicPreview = m_originalMosaicPreview;
         m_isCropped = false;
         m_cropNormalizedRect = QRectF(0, 0, 1, 1);
         m_cropSelectionRect = QRect();
+        const MosaicCropState after = mosaicCropState();
         update();
+        if (after != before) {
+            emit cropStateEdited(tr("Annuler le recadrage"), before, after);
+        }
     }
 }

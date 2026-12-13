@@ -61,11 +61,7 @@ void WorkspaceCenter::createProjectMode()
         }
         if (newName == m_mainWindow->projectName)
             return;
-        m_mainWindow->projectName = newName;
-        m_mainWindow->markProjectModified();
-        m_mainWindow->refreshProjectInfo();
-        m_mainWindow->updateStatus(
-            tr("Projet renommé : %1").arg(m_mainWindow->projectName));
+        m_mainWindow->renameProject(newName);
         renameProject->setEnabled(false);
     };
 
@@ -127,6 +123,13 @@ void WorkspaceCenter::createCanvasAndControls()
     provenanceBtn->setObjectName(QStringLiteral("tileProvenanceButton"));
     provenanceBtn->setVisible(false);
 
+    auto *seamLineBtn = FrontendUtils::makeButton(tr("Ligne de couture"), canvasControls);
+    seamLineBtn->setCheckable(true);
+    seamLineBtn->setChecked(true);
+    seamLineBtn->setToolTip(tr("Afficher ou masquer les lignes de couture entre les tuiles"));
+    seamLineBtn->setObjectName(QStringLiteral("seamLineToggleButton"));
+    seamLineBtn->setVisible(false);
+
     canvasControlsLayout->addWidget(minus);
     canvasControlsLayout->addWidget(plus);
     canvasControlsLayout->addWidget(m_zoomLabel);
@@ -135,6 +138,7 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
     canvasControlsLayout->addWidget(provenanceBtn);
+    canvasControlsLayout->addWidget(seamLineBtn);
     canvasControlsLayout->addStretch();
 
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
@@ -168,7 +172,6 @@ void WorkspaceCenter::createCanvasAndControls()
     });
     connect(overviewBtn, &QPushButton::clicked, this, [this]() {
         if (m_canvas->isPickingPoints()) {
-            m_canvas->stopPointPicking();
             emit m_canvas->pointPickingCancelled();
         }
         m_canvas->setPairOverlayMode(false);
@@ -192,6 +195,18 @@ void WorkspaceCenter::createCanvasAndControls()
             ? tr("Provenance des tuiles affichée (une couleur par tuile).")
             : tr("Provenance des tuiles masquée."));
     });
+    connect(seamLineBtn, &QPushButton::toggled, this, [this](bool checked) {
+        m_canvas->setSeamModeLineVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Lignes de couture affichées.")
+            : tr("Lignes de couture masquées."));
+    });
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, [provenanceBtn, seamLineBtn, this]() {
+        const QSignalBlocker provenanceBlocker(provenanceBtn);
+        const QSignalBlocker seamBlocker(seamLineBtn);
+        provenanceBtn->setChecked(m_canvas->isTileProvenanceVisible());
+        seamLineBtn->setChecked(m_canvas->isSeamModeLineVisible());
+    });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
         if (m_canvas->hasActiveCropSelection()) {
             m_canvas->applyCrop();
@@ -209,9 +224,20 @@ void WorkspaceCenter::createCanvasAndControls()
     });
 }
 
+void WorkspaceCenter::setProjectNameText(const QString &projectName)
+{
+    m_lastSyncedProjectName = projectName;
+    if (!m_projectNameEdit)
+        return;
+    const QSignalBlocker blocker(m_projectNameEdit);
+    m_projectNameEdit->setText(projectName);
+}
+
 void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
 {
-    m_projectNameEdit->setText(projectName);
+    if (m_lastSyncedProjectName != projectName) {
+        setProjectNameText(projectName);
+    }
 
     m_projectFolderLabel->setText(gridState.tileDirectory.isEmpty()
             ? tr("Dossier sélectionné : aucun dossier")

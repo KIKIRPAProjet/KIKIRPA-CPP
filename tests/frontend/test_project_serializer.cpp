@@ -135,6 +135,19 @@ TEST_F(ProjectSerializerTestClass, LoadsAnEmptyCacheKeyFromAnOlderProject) {
     EXPECT_TRUE(loaded.lastExportDirectory.isEmpty());
 }
 
+// Suppression d'un projet (#383) : la clé lue désigne le cache à vider, elle ne doit viser rien d'autre.
+TEST_F(ProjectSerializerTestClass, ReadsOnlyAValidCacheKey) {
+    writeJson(projectPath(), {{"projectName", "Étude"}, {"cacheKey", "Etude_0123abcd"}});
+    EXPECT_EQ(ProjectSerializer::readCacheKey(projectPath()), QStringLiteral("Etude_0123abcd"));
+    for (const char *invalidKey : {"..", "../Autre_0123abcd", "C:/Windows", ""}) {
+        writeJson(projectPath(), {{"projectName", "Étude"}, {"cacheKey", invalidKey}});
+        EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty()) << invalidKey;
+    }
+    writeJson(projectPath(), {{"projectName", "Ancien"}});
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty());
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.kikproj"))).isEmpty());
+}
+
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {
     ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("checkpoints"))));
     writeJson(directory.filePath(QStringLiteral("checkpoints/run.json")), {{"invalid", true}});
@@ -231,7 +244,7 @@ TEST_F(ProjectSerializerTestClass, RoundTripsAssemblyHistoryWithoutChangingIt) {
         {"mosaicPlacements", {{{"tileId", 0}, {"x", 0}, {"y", 11}}}}};
     const QString snapshot = QString::fromStdString(history.dump());
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"), {}, {}, 0,
-        state, nullptr, script(), snapshot));
+        state, nullptr, script(), {}, snapshot));
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
     EXPECT_EQ(nlohmann::json::parse(loaded.assemblyReportJson.toStdString()), history);
@@ -241,7 +254,7 @@ TEST_F(ProjectSerializerTestClass, InvalidHistoryDoesNotOverwriteAnExistingProje
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Original"), {}, {}, 0, state));
     QString error;
     EXPECT_FALSE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Changed"), {}, {}, 0,
-        state, &error, script(), QStringLiteral("{invalid}")));
+        state, &error, script(), {}, QStringLiteral("{invalid}")));
     EXPECT_FALSE(error.isEmpty());
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
@@ -267,7 +280,7 @@ TEST_F(ProjectSerializerTestClass, UnknownHistoryVersionSurvivesSaveAndReload) {
 
     ASSERT_TRUE(ProjectSerializer::saveToFile(
         projectPath(), loaded.projectName, {}, {}, 0,
-        state, nullptr, script(), loaded.assemblyReportJson));
+        state, nullptr, script(), {}, loaded.assemblyReportJson));
 
     ProjectData reloaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &reloaded));
@@ -330,4 +343,23 @@ TEST(AssemblyReportTest, InvalidSnapshotProducesUnavailableNotice) {
     const auto html = FrontendNs::buildAssemblyReportHtml(QStringLiteral("broken"), info);
     EXPECT_TRUE(html.contains(QStringLiteral("Données de traitement non disponibles")));
     EXPECT_FALSE(html.contains(QStringLiteral("<h2>Synthèse du calcul</h2>")));
+}
+
+TEST(AssemblyReportTest, NonTiffExportsDoNotDisplayATiffReadError) {
+    FrontendNs::AssemblyReportExport info;
+    for (const QString &file : {QStringLiteral("export.jpg"), QStringLiteral("export.psd"),
+                                QStringLiteral("export.psb")}) {
+        info.imageFile = file;
+        info.tiffMetadata = FrontendNs::readReportTiffMetadata(file);
+        EXPECT_TRUE(info.tiffMetadata.isEmpty());
+        const auto html = FrontendNs::buildAssemblyReportHtml({}, info);
+        EXPECT_TRUE(html.contains(file));
+        EXPECT_FALSE(html.contains(QStringLiteral("Caractéristiques du TIFF exporté")));
+    }
+
+    info.imageFile = QStringLiteral("missing.TIFF");
+    info.tiffMetadata = FrontendNs::readReportTiffMetadata(info.imageFile);
+    EXPECT_TRUE(info.tiffMetadata.contains(QStringLiteral("error")));
+    EXPECT_TRUE(FrontendNs::buildAssemblyReportHtml({}, info).contains(
+        QStringLiteral("Caractéristiques du TIFF exporté")));
 }

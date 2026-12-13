@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QPixmap>
 #include <QStringList>
+#include <QStyle>
 #include <QTimer>
 #include <QTransform>
 #include <QVBoxLayout>
@@ -28,6 +29,54 @@ namespace
 QString translate(const char *text)
 {
     return QCoreApplication::translate("DialogHelpers", text);
+}
+
+constexpr int ERROR_ICON_SIZE_PX = 32;
+constexpr int ERROR_DIALOG_MIN_WIDTH_PX = 460;
+constexpr int INVALIDATION_DIALOG_MIN_WIDTH_PX = 540;
+constexpr int DIALOG_BUTTON_SPACING_PX = 8;
+
+QString formatPipelineErrorHeading(int stepNumber, const QString &stepDisplayName)
+{
+    if (stepNumber > 0 && !stepDisplayName.isEmpty())
+        return translate("Échec à l'étape %1 : %2").arg(stepNumber).arg(stepDisplayName);
+    return translate("Échec lors de l'exécution du pipeline"); // Erreur générique
+}
+
+QWidget *buildPipelineErrorBody(QWidget *parent, const DialogHelpers::PipelineErrorInfo &info)
+{
+    // QWidget structuré en 2 colonnes, à gauche icône d'erreur, à droite titre, explication en fr et note
+    auto *body = new QWidget(parent);
+    auto *row = new QHBoxLayout(body);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(14);
+
+    auto *iconLabel = new QLabel(body);
+    iconLabel->setPixmap(body->style()->standardIcon(QStyle::SP_MessageBoxCritical)
+                             .pixmap(ERROR_ICON_SIZE_PX, ERROR_ICON_SIZE_PX));
+    iconLabel->setAlignment(Qt::AlignTop);
+    row->addWidget(iconLabel); // Ajouté en premier donc colonne de gauche
+
+    auto *textColumn = new QVBoxLayout;
+    textColumn->setSpacing(8);
+    auto *heading = new QLabel(formatPipelineErrorHeading(info.stepNumber, info.stepDisplayName), body);
+    QFont headingFont = heading->font();
+    headingFont.setBold(true);
+    heading->setFont(headingFont);
+    heading->setWordWrap(true);
+
+    auto *explanation = new QLabel(info.explanation, body);
+    explanation->setWordWrap(true);
+
+    auto *journalHint = FrontendUtils::mutedLabel(
+        translate("Consultez le panneau Journal pour obtenir les détails techniques complets."), body);
+    journalHint->setWordWrap(true);
+
+    textColumn->addWidget(heading);
+    textColumn->addWidget(explanation);
+    textColumn->addWidget(journalHint);
+    row->addLayout(textColumn, 1); // Ajouté en deuxième, donc à droite. 1 = stretchfactor (s'étire pour prendre tout l'espace)
+    return body;
 }
 
 // Widget d'animation des crédits avec perspective fuyante façon générique d'ouverture Star Wars.
@@ -299,26 +348,29 @@ void DialogHelpers::showComparisonDialog(QWidget *parent,
     dialog.exec();
 }
 
-bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep, int stepCount)
+bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep,
+                                      const std::vector<FrontendUtils::PipelineStepInfo> &steps)
 {
     QDialog confirmation(parent);
     confirmation.setWindowTitle(
-        translate("Relancer à partir de l'étape %1").arg(firstStep));
+        translate("Relancer à partir de « %1 »")
+            .arg(steps.at(static_cast<std::size_t>(firstStep - 1)).displayName));
     auto *layout = new QVBoxLayout(&confirmation);
     layout->addWidget(new QLabel(
         translate("Les étapes précédentes seront réutilisées sans recalcul."),
         &confirmation));
     auto *reused = new QListWidget(&confirmation);
     for (int step = 1; step < firstStep; ++step)
-        reused->addItem(translate(" Étape %1 : résultat conservé").arg(step));
+        reused->addItem(translate("%1 : résultat conservé")
+                            .arg(steps.at(static_cast<std::size_t>(step - 1)).displayName));
     layout->addWidget(reused);
     auto *recalculated = new QListWidget(&confirmation);
-    for (int step = firstStep; step <= stepCount; ++step)
-        recalculated->addItem(translate("Étape %1 : résultat recalculé").arg(step));
+    for (int step = firstStep; step <= static_cast<int>(steps.size()); ++step)
+        recalculated->addItem(translate("%1 : résultat recalculé")
+                                  .arg(steps.at(static_cast<std::size_t>(step - 1)).displayName));
     layout->addWidget(recalculated);
     layout->addWidget(FrontendUtils::mutedLabel(
-        translate("Les résultats actuels seront conservés dans l'historique. "
-                  "Cette maquette ne lance pas de calcul backend."),
+        translate("Les résultats actuels seront conservés dans l'historique."),
         &confirmation));
     auto *buttons = new QDialogButtonBox(
         QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &confirmation);
@@ -331,7 +383,82 @@ bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep, int stepCo
     return confirmation.exec() == QDialog::Accepted;
 }
 
+bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(translate("Annulation des résultats du pipeline"));
+    dialog.setMinimumWidth(INVALIDATION_DIALOG_MIN_WIDTH_PX);
 
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18, 18, 18, 16);
+    layout->setSpacing(16);
+
+    auto *bodyRow = new QHBoxLayout;
+    bodyRow->setSpacing(14);
+
+    auto *iconLabel = new QLabel(&dialog);
+    iconLabel->setPixmap(dialog.style()->standardIcon(QStyle::SP_MessageBoxWarning)
+                             .pixmap(ERROR_ICON_SIZE_PX, ERROR_ICON_SIZE_PX));
+    iconLabel->setAlignment(Qt::AlignTop);
+    bodyRow->addWidget(iconLabel);
+
+    auto *textColumn = new QVBoxLayout;
+    textColumn->setSpacing(10);
+
+    const QString headlineText = actionDescription.isEmpty()
+        ? translate("Êtes-vous sûr de vouloir appliquer cette modification ?")
+        : translate("Êtes-vous sûr de vouloir effectuer l'action suivante : « %1 » ?")
+              .arg(actionDescription);
+    auto *headline = new QLabel(headlineText, &dialog);
+    QFont headlineFont = headline->font();
+    headlineFont.setBold(true);
+    headline->setFont(headlineFont);
+    headline->setWordWrap(true);
+
+    auto *details = new QLabel(
+        translate("Attention : cette modification annulera la validation de la grille ainsi que "
+                  "tous les résultats du pipeline (alignement, lignes de couture et mosaïque finale).\n\n"
+                  "La navigation vers les étapes suivantes sera verrouillée jusqu'à ce que vous "
+                  "relanciez le pipeline."),
+        &dialog);
+    details->setWordWrap(true);
+
+    textColumn->addWidget(headline);
+    textColumn->addWidget(details);
+    bodyRow->addLayout(textColumn, 1);
+    layout->addLayout(bodyRow);
+
+    // Boutons groupés à droite sans espace superflu : « Annuler » à gauche de « Appliquer et invalider ».
+    auto *buttonsRow = new QHBoxLayout;
+    buttonsRow->setSpacing(DIALOG_BUTTON_SPACING_PX);
+    buttonsRow->addStretch(1);
+
+    auto *cancelButton = new QPushButton(translate("Annuler"), &dialog);
+    // Annuler par défaut évite une perte de résultats sur un appui involontaire sur Entrée.
+    cancelButton->setDefault(true);
+    cancelButton->setCursor(Qt::PointingHandCursor);
+    cancelButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background:transparent; border:1px solid #484848; color:#9e9e9e;"
+        " padding:5px 14px; border-radius:4px; }"
+        "QPushButton:hover { background:#333333; color:#d5d5d5; border-color:#5a5a5a; }"));
+
+    auto *confirmButton = new QPushButton(translate("Appliquer et invalider"), &dialog);
+    confirmButton->setCursor(Qt::PointingHandCursor);
+    confirmButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#a83838; border:1px solid #c94c4c; color:#ffffff;"
+        " padding:5px 14px; border-radius:4px; }"
+        "QPushButton:hover { background:#bf4242; }"
+        "QPushButton:pressed { background:#8f2e2e; }"));
+
+    buttonsRow->addWidget(cancelButton);
+    buttonsRow->addWidget(confirmButton);
+    layout->addLayout(buttonsRow);
+
+    QObject::connect(cancelButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(confirmButton, &QPushButton::clicked, &dialog, &QDialog::accept);
+
+    return dialog.exec() == QDialog::Accepted;
+}
 
 void DialogHelpers::showCreditsDialog(QWidget *parent)
 {
@@ -384,4 +511,47 @@ void DialogHelpers::showCreditsDialog(QWidget *parent)
 
     dialog.showMaximized();
     dialog.exec();
+}
+
+// Garde DialogHelpers découplé de MainWindow en retournant l'action choisie (Close par défaut si annulé/fermé).
+// Affiche une fenêtre d'alerte modale quand la pipeline échoue et retourne à l'appelant l'action choisie
+DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
+    QWidget *parent, const PipelineErrorInfo &info)
+{
+    // Config. de la boîte de dialogue
+    QDialog dialog(parent);
+    dialog.setWindowTitle(translate("Échec du pipeline"));
+    dialog.setMinimumWidth(ERROR_DIALOG_MIN_WIDTH_PX);
+
+    // Construction du contenu
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setSpacing(14);
+    layout->addWidget(buildPipelineErrorBody(&dialog, info));
+
+    // Création des boutons d'action (Afficher journal, Voir alignement, Fermer)
+    auto *buttons = new QDialogButtonBox(&dialog);
+    auto *logButton = buttons->addButton(translate("Afficher le journal"), QDialogButtonBox::ActionRole);
+    QPushButton *alignmentButton = info.canOpenAlignment
+        ? buttons->addButton(translate("Voir l'alignement"), QDialogButtonBox::ActionRole)
+        : nullptr; // Uniquement si des paires ont été remontées
+    auto *closeButton = buttons->addButton(translate("Fermer"), QDialogButtonBox::RejectRole);
+    closeButton->setDefault(true);
+    layout->addWidget(buttons);
+
+    // Capture du choix et exécution modale
+    PipelineErrorAction chosenAction = PipelineErrorAction::Close;
+    QObject::connect(logButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
+        chosenAction = PipelineErrorAction::OpenLog;
+        dialog.accept();
+    });
+    if (alignmentButton) {
+        QObject::connect(alignmentButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
+            chosenAction = PipelineErrorAction::OpenAlignment;
+            dialog.accept();
+        });
+    }
+    QObject::connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+
+    dialog.exec();
+    return chosenAction;
 }

@@ -159,6 +159,10 @@ void validateSettings(const ProjectSetup &setup,
   if (setup.pyramidLevel < 0 || setup.pyramidLevel > MAX_PYRAMID_LEVEL)
     errors.emplace_back(
         "Le niveau de pyramide doit être compris entre 0 et 5.");
+  const double minConfidence = setup.pipelineChoices.lightGlueMinConfidence;
+  if (!std::isfinite(minConfidence) || minConfidence < 0.0 || minConfidence > 1.0)
+    errors.emplace_back(
+        "Le seuil de confiance LightGlue doit être compris entre 0 et 1.");
 }
 
 // La case de chaque tuile vient de la grille, et non de son nom de fichier : les noms sont libres.
@@ -243,9 +247,9 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
   } else if (stepName == "phase-correlation") {
     replaceParameter(stepJson, "overlap", setup.overlap);
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
-    replaceParameter(stepJson, "niveau", setup.pyramidLevel);
+    replaceParameter(stepJson, "level", setup.pyramidLevel);
     // La marge de ce step est en px du niveau analysé : celle du projet est en px de pleine résolution.
-    replaceParameter(stepJson, "marge", setup.railMargin / static_cast<double>(1 << setup.pyramidLevel));
+    replaceParameter(stepJson, "railMargin", setup.railMargin / std::pow(2.0, setup.pyramidLevel));
   } else if (stepName == "overlap-estimation" || stepName == "sift") {
     replaceParameter(stepJson, "overlap", setup.overlap);
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
@@ -255,6 +259,11 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
     replaceParameter(stepJson, "railMargin", setup.railMargin);
     replaceParameter(stepJson, "modelPath", IONs::pathToUtf8(setup.lightGlueModelPath));
+    replaceParameter(stepJson, "minConfidence", setup.pipelineChoices.lightGlueMinConfidence);
+  } else if (stepName == "absolute-pos") {
+    // Recouvrements nominaux : ils placent sur la grille les tuiles qu'aucune paire ne relie à la référence.
+    replaceParameter(stepJson, "overlap", setup.overlap);
+    replaceParameter(stepJson, "verticalOverlap", setup.verticalOverlap);
   } else if (stepName == "manual-matches") {
     replaceParameter(stepJson, "corrections", createCorrectionsJson(setup.pipelineChoices.manualCorrections));
   } else if (stepName == "intensity-correction") {
@@ -269,6 +278,9 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     replaceParameter(
         stepJson, "outputDirectory",
         IONs::pathToUtf8(fs::absolute(setup.cacheDirectory).lexically_normal()));
+    // Copie TIFF seulement : le format choisi par l'utilisateur (PSB au-delà de 4 Go compris) est écrit par la
+    // fenêtre d'export. Le format "auto" du step écrirait ici un PSB de plusieurs dizaines de Gio dans le cache.
+    replaceParameter(stepJson, "format", "tiff");
   }
   return stepJson;
 }
@@ -314,6 +326,10 @@ PipelineChoices validatedChoices(const PipelineChoices &choices) {
   valid.matchingStep = oneOf(choices.matchingStep, {"phase-correlation", "sift", "lightglue"}, defaults.matchingStep);
   valid.intensityMethod = oneOf(choices.intensityMethod, {"gain-and-field", "gain"}, defaults.intensityMethod);
   valid.seamStep = oneOf(choices.seamStep, {"graphcut", "dynamic-programming-dijkstra"}, defaults.seamStep);
+  if (!std::isfinite(choices.lightGlueMinConfidence) ||
+      choices.lightGlueMinConfidence < 0.0 || choices.lightGlueMinConfidence > 1.0) {
+    valid.lightGlueMinConfidence = defaults.lightGlueMinConfidence;
+  }
   return valid;
 }
 
@@ -390,7 +406,10 @@ Json ProjectSetupModelClass::createBackendScript() const {
 }
 
 fs::path ProjectSetupModelClass::writeBackendScript() const {
-  const Json script = createBackendScript();
+  return writeBackendScript(createBackendScript());
+}
+
+fs::path ProjectSetupModelClass::writeBackendScript(const Json &script) const {
   const fs::path cacheDirectory =
       fs::absolute(setup.cacheDirectory).lexically_normal();
   fs::create_directories(cacheDirectory);

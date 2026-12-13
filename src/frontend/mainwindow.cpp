@@ -34,8 +34,12 @@
 #include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "alignment_tab.h"
+#include "grid_tab.h"
+#include "masks_tab.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
+#include "undo_commands.h"
+#include "workspace_center.h"
 #include "workspace_status_bar.h"
 
 #include <iostream>
@@ -43,9 +47,12 @@
 
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
+#include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -65,6 +72,8 @@
 #include <QStatusBar>
 #include <QSplitter>
 #include <QTimer>
+#include <QUndoGroup>
+#include <QUndoStack>
 #include <QtMath>
 #include <QProgressDialog>
 #include <QDialog>
@@ -86,9 +95,16 @@
 #endif
 
 namespace {
+
+bool samePipelineConfiguration(const nlohmann::json &current, const nlohmann::json &saved)
+{
+    return PipelineNs::buildPipeline(current).exportConfig()
+        == PipelineNs::buildPipeline(saved).exportConfig();
+}
 using FrontendUtils::kModeExport;
 using FrontendUtils::kModeGrid;
 using FrontendUtils::kModePair;
+using FrontendUtils::kModeSeam;
 
 bool hasVisibleParameterTab(const QTabWidget *tabs)
 {
@@ -137,8 +153,31 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     projectGrid = new ProjectGrid(this);
     pipelineRunner = new PipelineRunnerClass(this);
     workspaceUI = new WorkspaceUI(this, new HomePage, projectGrid, pipelineRunner);
+
+    m_undoGroup = new QUndoGroup(this);
+    m_projectUndoStack = new QUndoStack(m_undoGroup);
+    m_projectUndoStack->setUndoLimit(100);
+    m_pickingUndoStack = new QUndoStack(m_undoGroup);
+    m_undoAction = m_undoGroup->createUndoAction(this, tr("Annuler"));
+    m_undoAction->setShortcut(QKeySequence::Undo);
+    m_redoAction = new QAction(tr("Rétablir"), this);
+    connect(m_redoAction, &QAction::triggered, this, [this]() {
+        if (auto *stack = redoStack())
+            stack->redo();
+    });
+    connect(m_undoGroup, &QUndoGroup::canRedoChanged, this, &MainWindow::updateRedoAction);
+    connect(m_undoGroup, &QUndoGroup::redoTextChanged, this, &MainWindow::updateRedoAction);
+    connect(m_projectUndoStack, &QUndoStack::indexChanged, this, &MainWindow::updateRedoAction);
+    QList<QKeySequence> redoShortcuts = QKeySequence::keyBindings(QKeySequence::Redo);
+    const QKeySequence ctrlShiftZ(QStringLiteral("Ctrl+Shift+Z"));
+    if (!redoShortcuts.contains(ctrlShiftZ))
+        redoShortcuts.append(ctrlShiftZ);
+    m_redoAction->setShortcuts(redoShortcuts);
+    addAction(m_undoAction);
+    addAction(m_redoAction);
+
     menuBarManager = new MenuBarManager(this);
-    menuBarManager->setupMenus(menuBar());
+    menuBarManager->setupMenus(menuBar(), m_undoAction, m_redoAction);
     refreshGrid();
     refreshProjectInfo();
     setupProjectGridConnections();
@@ -147,6 +186,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     setupMenuConnections();
     setupPageConnections();
     setupPairAlignmentConnections();
+    setupUndoConnections();
+    updateActiveUndoStack();
 
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         connect(canvasView, &ArtworkCanvas::pairClicked, this, &MainWindow::selectPair);
@@ -167,8 +208,35 @@ void MainWindow::applyStyleSheet()
         "QMenu::item { padding:5px 32px 5px 24px; }"
         "QMenuBar::item:selected,QMenu::item:selected { background:#3d6e9d; }"
         "QToolBar { background:#2c2c2c; border:0; spacing:4px; }"
-        "QPushButton,QComboBox,QSpinBox,QLineEdit { background:#3b3b3b;"
+        "QPushButton,QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit { background:#3b3b3b;"
         " color:#dedede; border:1px solid #4a4a4a; border-radius:3px; padding:5px 8px; }"
+        // Flèches des listes et champs numériques unifiées macOS/Windows/Linux (chevrons PNG via resources.qrc).
+        "QComboBox,QSpinBox,QDoubleSpinBox { padding-right:24px; }"
+        // Désactive le popup natif macOS (QComboBoxPrivateContainer) qui affiche des bandes blanches en thème sombre.
+        "QComboBox { combobox-popup:0; }"
+        "QComboBox QAbstractItemView { background:#2b2b2b; color:#dedede; border:1px solid #4a4a4a;"
+        " selection-background-color:#3d6e9d; selection-color:#ffffff; outline:0; }"
+        "QComboBox QAbstractItemView::item { padding:5px 8px; }"
+        "QComboBox::drop-down { subcontrol-origin:border; subcontrol-position:top right; width:20px;"
+        " margin:1px 1px 1px 0; border-left:1px solid #4a4a4a; border-top-right-radius:2px;"
+        " border-bottom-right-radius:2px; background:#343434; }"
+        "QComboBox::drop-down:hover { background:#4a4a4a; }"
+        "QComboBox::drop-down:disabled { background:#2a2a2a; border-color:#3a3a3a; }"
+        "QComboBox::down-arrow { image:url(:/icons/chevron_down.png); width:10px; height:10px; }"
+        "QSpinBox::up-button,QDoubleSpinBox::up-button { subcontrol-origin:border; subcontrol-position:top right;"
+        " width:20px; margin:1px 1px 0 0; border-left:1px solid #4a4a4a; border-bottom:1px solid #424242;"
+        " border-top-right-radius:2px; background:#343434; }"
+        "QSpinBox::down-button,QDoubleSpinBox::down-button { subcontrol-origin:border; subcontrol-position:bottom right;"
+        " width:20px; margin:0 1px 1px 0; border-left:1px solid #4a4a4a;"
+        " border-bottom-right-radius:2px; background:#343434; }"
+        "QSpinBox::up-button:hover,QDoubleSpinBox::up-button:hover,"
+        "QSpinBox::down-button:hover,QDoubleSpinBox::down-button:hover { background:#4a4a4a; }"
+        "QSpinBox::up-button:pressed,QDoubleSpinBox::up-button:pressed,"
+        "QSpinBox::down-button:pressed,QDoubleSpinBox::down-button:pressed { background:#397fb8; }"
+        "QSpinBox::up-button:disabled,QDoubleSpinBox::up-button:disabled,"
+        "QSpinBox::down-button:disabled,QDoubleSpinBox::down-button:disabled { background:#2a2a2a; border-color:#3a3a3a; }"
+        "QSpinBox::up-arrow,QDoubleSpinBox::up-arrow { image:url(:/icons/chevron_up.png); width:10px; height:10px; }"
+        "QSpinBox::down-arrow,QDoubleSpinBox::down-arrow { image:url(:/icons/chevron_down.png); width:10px; height:10px; }"
         "QToolButton { background:#3b3b3b; color:#dedede; border:1px solid #4a4a4a; border-radius:3px; padding:5px 5px; }"
         "TopToolbars QPushButton { padding:5px 12px; }"
         "QPushButton:hover,QToolButton:hover { background:#4a4a4a; }"
@@ -192,12 +260,58 @@ void MainWindow::applyStyleSheet()
         "QSplitter::handle { background:#202020; }"
         "QSplitter::handle:hover { background:#438bca; }"
         "QLabel[muted=\"true\"] { color:#999; }"
+        // Transparence : évite que les labels, cases et curseurs peignent un fond #303030 par-dessus les QGroupBox.
+        "QLabel,QCheckBox,QSlider,QWidget[transparent=\"true\"] { background:transparent; }"
+        // QTipLabel, la bulle d'aide de Qt, dérive de QLabel : sans cette règle, la transparence ci-dessus
+        // efface le fond que QStyle peignait (PE_PanelTipLabel) et laisse le texte sur du vide.
+        "QToolTip { background:#242424; color:#dedede; border:1px solid #4a4a4a; padding:4px; }"
+        // Cartes de section creusées (#272727) avec marge haute explicite pour éviter que le titre soit rogné sous macOS.
+        "QGroupBox { background:#272727; border:1px solid #3f3f3f; border-radius:6px;"
+        " margin-top:16px; padding:14px 10px 10px 10px; }"
+        "QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left;"
+        " left:10px; padding:0 6px; background:#303030; color:#c8c8c8; font-weight:600; }"
+        // Coche PNG embarquée via resources.qrc (Qt est compilé sans le module SVG).
         "QCheckBox { spacing:7px; }"
-        // Un élément désactivé doit se voir : texte et bordure atténués, entrées de menu grisées.
-        "QWidget:disabled { color:#6f6f6f; }"
-        "QPushButton:disabled,QToolButton:disabled,QComboBox:disabled,QSpinBox:disabled,QLineEdit:disabled {"
-        " background:#333; border-color:#3d3d3d; }"
-        "QComboBox QAbstractItemView::item:disabled { color:#6f6f6f; }"));
+        "QCheckBox::indicator { width:14px; height:14px; border:1px solid #5c5c5c;"
+        " border-radius:3px; background:#2b2b2b; }"
+        "QCheckBox::indicator:hover { border-color:#7ea8ce; }"
+        "QCheckBox::indicator:checked { background:#397fb8; border:1px solid #438bca;"
+        " image:url(:/icons/check.png); }"
+        "QCheckBox::indicator:disabled { background:#2b2b2b; border:1px solid #4c4c4c; }"
+        "QCheckBox::indicator:checked:disabled { background:#3c5368; border:1px solid #4c647a;"
+        " image:url(:/icons/check.png); }"
+        // Barres de défilement style VS Code : masquées hors survol quand autoHide="true", fines (4 px) au survol,
+        // épaissies (8 px) et éclaircies au survol/clic de la poignée, sans saut de mise en page.
+        "QWidget#qt_scrollarea_vcontainer,QWidget#qt_scrollarea_hcontainer,"
+        "QAbstractScrollArea::corner { background:transparent; }"
+        "QScrollBar:vertical { background:transparent; width:12px; margin:0; border:none; }"
+        "QScrollBar:horizontal { background:transparent; height:12px; margin:0; border:none; }"
+        "QScrollBar::add-line,QScrollBar::sub-line { width:0; height:0; border:none; background:none; }"
+        "QScrollBar::add-page,QScrollBar::sub-page { background:none; }"
+        "QScrollBar::handle:vertical { background:#585858; min-height:28px; margin:2px 4px; border-radius:2px; }"
+        "QScrollBar::handle:horizontal { background:#585858; min-width:28px; margin:4px 2px; border-radius:2px; }"
+        "QScrollBar[autoHide=\"true\"]::handle:vertical,"
+        "QScrollBar[autoHide=\"true\"]::handle:horizontal { background:transparent; }"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal { background:#585858; }"
+        "QScrollBar::handle:vertical:hover,QScrollBar[autoHide=\"true\"]::handle:vertical:hover,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical:hover {"
+        " background:#787878; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:horizontal:hover,QScrollBar[autoHide=\"true\"]::handle:horizontal:hover,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal:hover {"
+        " background:#787878; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:vertical:pressed,QScrollBar[autoHide=\"true\"]::handle:vertical:pressed,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:vertical:pressed {"
+        " background:#909090; margin:2px 2px; border-radius:4px; }"
+        "QScrollBar::handle:horizontal:pressed,QScrollBar[autoHide=\"true\"]::handle:horizontal:pressed,"
+        "QScrollBar[autoHide=\"true\"][hostHovered=\"true\"]::handle:horizontal:pressed {"
+        " background:#909090; margin:2px 2px; border-radius:4px; }"
+        // Un élément désactivé doit rester lisible sur #272727 et #303030 tout en restant distinct de l'état actif.
+        "QWidget:disabled { color:#868686; }"
+        "QGroupBox::title:disabled { color:#7a7a7a; }"
+        "QPushButton:disabled,QToolButton:disabled,QComboBox:disabled,QSpinBox:disabled,"
+        "QDoubleSpinBox:disabled,QLineEdit:disabled { background:#2c2c2c; border-color:#3a3a3a; color:#7a7a7a; }"
+        "QComboBox QAbstractItemView::item:disabled { color:#868686; }"));
 }
 
 void MainWindow::setupProjectGridConnections()
@@ -211,9 +325,38 @@ void MainWindow::setupProjectGridConnections()
             markProjectModified();
         refreshProjectInfo();
     });
+    connect(projectGrid, &ProjectGrid::pyramidCacheUpdated, this, [this]() {
+        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+            canvas->refreshPyramidCache();
+        refreshProjectInfo();
+    });
     connect(projectGrid, &ProjectGrid::gridChanged, this, [this]() {
-        if (!switchingProject)
+        if (!switchingProject && !m_restoringUndoState) {
             invalidatePipelineResults();
+            if (!pendingResumeScriptJson.isEmpty() || savedLoad.resume) {
+                pendingResumeScriptJson.clear();
+                savedLoad.resume = false;
+                updateStatus(tr("La grille a changé : la reprise sauvegardée est annulée. "
+                                "Vous pouvez lancer un nouveau calcul."));
+            }
+        }
+    });
+    connect(projectGrid, &ProjectGrid::pipelineChoicesChanged, this, [this]() {
+        // Un choix modifié (point ajouté, méthode changée) ne périme pas les résultats : la mosaïque, les coutures et
+        // l'export restent disponibles, à recalculer. Pendant un calcul, le TIFF qu'il produit est gardé de même, et
+        // sa fin compare ses choix aux choix actuels (runSucceeded). Seul un changement de grille les invalide.
+        // Revenir aux choix de l'image affichée ne laisse rien à recalculer (#289).
+        resultsNeedRecalculation = !finalMosaicMatchesChoices();
+        // Une reprise après pause doit repartir des choix actuels, pas de la reprise validée.
+        continuingFromValidatedCheckpoint = false;
+        if (hasFinalMosaic && !pipelineRunner->isRunning())
+            updateStatus(resultsNeedRecalculation
+                ? tr("Choix modifié : l'image affichée ne le prend pas encore en compte. "
+                     "Relancez le calcul pour l'appliquer.")
+                : tr("Les choix sont de nouveau ceux de l'image affichée : rien à recalculer."));
+        pendingResumeScriptJson.clear();
+        savedLoad.resume = false;
+        refreshManualCorrectionState();
     });
     connect(projectGrid, &ProjectGrid::gridValidated,
             this, [this](bool) {
@@ -225,7 +368,7 @@ void MainWindow::setupProjectGridConnections()
             this, [this]() {
                 if (!switchingProject)
                     markProjectModified();
-                refreshProjectInfo();
+                refreshProjectInfo(true);
             });
     connect(projectGrid, &ProjectGrid::messageRequested,
             this, &MainWindow::showGridMessage);
@@ -255,6 +398,35 @@ void MainWindow::setupProjectGridConnections()
 
 void MainWindow::setupPipelineConnections()
 {
+    setupSavedResultsConnections();
+    connect(pipelineRunner, &PipelineRunnerClass::runDispatched, this, [this]() {
+        // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin.
+        clearUndoHistory();
+        if (!pipelineResultsStale) {
+            // Le projet doit conserver le script qui réécrit les checkpoints du cache, même si le calcul est interrompu.
+            resultsConfiguration = {runScript, runPipelineChoices};
+            validResultStepCount = 0;
+        }
+        refreshManualCorrectionState();
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::runScheduled, this, [this]() {
+        pipelineResultsStale = false;
+        updateActiveUndoStack();
+        if (projectGrid->isGeneratingPyramids())
+            pipelineRunner->deferScheduledRun();
+        projectGrid->cancelBackgroundPyramidGeneration();
+    });
+    connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, [this]() {
+        if (!projectGrid->isGeneratingPyramids())
+            pipelineRunner->startDeferredRun();
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::runStarted,
+            this, [this]() {
+                if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
+                    workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
+                refreshManualCorrectionState();
+                updateActiveUndoStack();
+            });
     connect(pipelineRunner, &PipelineRunnerClass::mosaicFileReady,
         this, [this](const QString& imagePath) {
             if (pipelineResultsStale)
@@ -265,22 +437,25 @@ void MainWindow::setupPipelineConnections()
             }
         });
 
-    // Au lancement du calcul, la préparation des vignettes s'arrête après son image en cours : l'import du backend
-    // crée les pyramides manquantes, sans que deux images pleine résolution soient lues en même temps.
+    // Le worker ne démarre qu'après la fin des préparations de pyramides, même si la reprise saute l'import.
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
-        pipelineResultsStale = false;
         mosaicFilePath.clear();
         m_assemblyReportJson.clear();
         markProjectModified();
-        if (auto* canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas()))
+        hasFinalMosaic = false;
+        refreshResultNavigation();
+        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
             canvas->setMosaicFilePath(QString());
         workspaceUI->setImageLayers({});
-        projectGrid->cancelBackgroundPyramidGeneration();
         updateProgress(tr("Démarrage du calcul…"), 0);
         setLogVisible(true);
         });
-    connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced,
-            workspaceUI->progressBar(), &QProgressBar::setValue);
+    connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced, this, [this](int percentage) {
+        // Seul un calcul pilote la barre commune. Le chargement des résultats enregistrés ne change pas le libellé :
+        // son pourcentage écraserait celui de la préparation des pyramides affichée à côté (ex. « prêts » à 0 %).
+        if (pipelineRunner->isRunning())
+            workspaceUI->progressBar()->setValue(percentage);
+    });
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
             this, [this](int stepNumber, const QString &stepName) {
                 workspaceUI->currentStepLabel()->setText(stepName);
@@ -288,19 +463,58 @@ void MainWindow::setupPipelineConnections()
     });
     connect(pipelineRunner, &PipelineRunnerClass::statusChanged,
             this, &MainWindow::updateStatus);
-    connect(pipelineRunner, &PipelineRunnerClass::cancellationAvailable,
-            this, &MainWindow::showCancelRunButton);
+    connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
+        if (pipelineResultsStale)
+            return;
+        // Le calcul a appliqué les choix de son script, que l'opérateur a pu modifier depuis (pendant le calcul ou
+        // pendant une pause dont la reprise a gardé ce script).
+        const FrontendNs::PipelineChoices &choices = runPipelineChoices;
+        const auto steps = FrontendUtils::pipelineSteps(choices);
+        const auto correctionStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
+            return step.technicalName == (choices.manualCorrections.empty() ? "absolute-pos" : "manual-matches");
+        });
+        if (correctionStep != steps.cend() && pipelineRunner->firstStep() <= correctionStep - steps.cbegin() + 1)
+            appliedManualCorrections = choices.manualCorrections;
+        // Un calcul relancé après manual-matches garde les corrections appliquées avant lui.
+        resultsConfiguration.choices.manualCorrections = appliedManualCorrections;
+        validResultStepCount = static_cast<int>(steps.size());
+        // Des choix ajoutés puis retirés pendant le calcul reviennent à ceux du script : rien à recalculer.
+        if (hasFinalMosaic)
+            resultsNeedRecalculation = !(resultsConfiguration.choices == projectGrid->state().pipelineChoices);
+        refreshManualCorrectionState();
+    });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
-            this, &MainWindow::removeCancelRunButton);
+            this, &MainWindow::updateActiveUndoStack);
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
-            this, &MainWindow::removeCancelRunButton);
+            this, [this]() {
+                pendingResumeScriptJson.clear();
+                continuingFromValidatedCheckpoint = false;
+                updateActiveUndoStack();
+            });
+    // Un calcul échoué ou arrêté a effacé l'image finale sans la remplacer : il reste à refaire, même si les choix
+    // n'ont pas changé depuis.
+    const auto requireCalculationWithoutMosaic = [this]() {
+        if (hasFinalMosaic)
+            return;
+        resultsNeedRecalculation = true;
+        refreshManualCorrectionState();
+    };
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, this, requireCalculationWithoutMosaic);
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, this, requireCalculationWithoutMosaic);
+    connect(pipelineRunner, &PipelineRunnerClass::runFailed,
+            this, &MainWindow::showPipelineError);
+    // Émis aussi à la fin, à l'arrêt et au chargement des résultats enregistrés : le bouton de relance suit l'état.
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this, [this](bool) {
+        updateActiveUndoStack();
+        refreshManualCorrectionState();
+    });
     connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
             this, &MainWindow::showComparisonDialog);
     connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
             this, [this](bool visible) {
         static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setComparisonVisible(visible);
     });
-    connect(pipelineRunner, &PipelineRunnerClass::logMessage,
+    connect(pipelineRunner, &PipelineRunnerClass::logMessageWithSeverity,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(pipelineRunner, &PipelineRunnerClass::intermediatePreviewReady,
             this, [this](const QImage &image) {
@@ -311,26 +525,87 @@ void MainWindow::setupPipelineConnections()
                 }
             });
     connect(pipelineRunner, &PipelineRunnerClass::imageLayersReady,
-            workspaceUI, &WorkspaceUI::setImageLayers);
+            this, [this](const QVector<ImageLayer> &layers, const QRectF &bounds) {
+        if (!pipelineResultsStale || layers.isEmpty())
+            workspaceUI->setImageLayers(layers, bounds);
+    });
     connect(pipelineRunner, &PipelineRunnerClass::resultsReady,
             this, &MainWindow::applyPipelineResults);
     connect(pipelineRunner, &PipelineRunnerClass::mosaicReady,
             this, [this](const QImage &image) {
                 if (pipelineResultsStale || image.isNull())
                     return;
-
-                // Débloque les modes finaux et l'export :
-                if (auto *top = workspaceUI->topToolbars()) {
-                    top->setModeEnabled(kModeExport, true);
-                    top->setExportVisible(true);
-                }
-
+                if (auto *top = workspaceUI->topToolbars())
+                    top->setExportVisible(!mosaicFilePath.isEmpty());
                 if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
                     canvas->setMosaicPreview(image);
+                    hasFinalMosaic = !image.isNull();
+                    refreshResultNavigation();
                     setMode(kModeExport); // Image finale : forcera l'affichage de l'image
                     updateStatus(tr("Mosaïque finale générée."));
                     // L'export est accessible via le bouton "Exporter…" dans la barre supérieure.
                 }
+    });
+}
+
+void MainWindow::setupSavedResultsConnections()
+{
+    connect(pipelineRunner, &PipelineRunnerClass::savedPreviewReady, this, [this](const QImage &image) {
+        if (!pipelineResultsStale)
+            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setMosaicPreview(image);
+    });
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, this,
+            [this](bool success, bool complete, const QString &error, int restoredSteps) {
+        const SavedResultsLoad load = savedLoad;
+        savedLoad = {};
+        // resultsConfiguration a été fixé au lancement de la lecture (applyLoadedProject) : une grille changée
+        // entre-temps l'a vidé, et il ne doit pas être rétabli (pipelineResultsStale).
+        if (pipelineResultsStale) {
+            refreshManualCorrectionState();
+            return;
+        }
+        validResultStepCount = success ? restoredSteps : 0;
+        const auto *canvas = static_cast<ArtworkCanvas *>(workspaceUI->canvas());
+        hasFinalMosaic = success && !mosaicFilePath.isEmpty() && !canvas->mosaicPreview().isNull();
+        if (success && load.resultsConfiguration.script.is_object()) {
+            appliedManualCorrections = load.resultsConfiguration.choices.manualCorrections;
+            resultsNeedRecalculation =
+                !(load.resultsConfiguration.choices == projectGrid->state().pipelineChoices);
+        }
+        refreshManualCorrectionState();
+        auto *top = workspaceUI->topToolbars();
+        if (top)
+            top->setExportVisible(hasFinalMosaic);
+        refreshResultNavigation();
+        // setMode afficherait l'espace de travail : pas si l'utilisateur est revenu à l'accueil.
+        if (load.mode >= 0 && workspaceUI->pages()->currentWidget() == workspaceUI->workspace()) {
+            switchingProject = true;
+            setMode(top && top->isModeEnabled(load.mode) ? load.mode : 0);
+            switchingProject = false;
+        }
+        if (!success)
+            updateStatus(tr("Chargement des résultats impossible : %1").arg(error));
+        else if (complete)
+            updateStatus(tr("Projet terminé : résultats chargés sans recalcul."));
+        else if (restoredSteps == 0)
+            updateStatus(tr("Aucun résultat enregistré : validez la grille puis lancez le calcul."));
+        else
+            updateStatus(tr("Résultats disponibles chargés. Le calcul peut être repris."));
+        if (success && load.resume && resultsNeedRecalculation) {
+            startPipeline(1, true);
+            return;
+        }
+        if (!success || complete)
+            return;
+        // Une sortie illisible arrête la lecture avant ce qu'annonçaient les manifestes : les steps suivants seront
+        // recalculés, la grille doit donc être validée. La reprise passe par le contrôle de grille de #287.
+        const bool damaged = restoredSteps < load.expectedSteps;
+        if (load.resume) {
+            resumeLoadedProject(load.scriptJson, load.resumeValidated && !damaged);
+        } else if (damaged && !resultsNeedRecalculation) {
+            pendingResumeScriptJson = load.scriptJson;
+            updateStatus(tr("Des résultats enregistrés sont illisibles : lancez le calcul ou validez la grille pour reprendre."));
+        }
     });
 }
 
@@ -342,6 +617,8 @@ void MainWindow::setupHomePageConnections()
             this, &MainWindow::applyLoadedProject);
     connect(workspaceUI->homePage(), &HomePage::currentProjectRequested,
             this, &MainWindow::openCurrentProjectFromHome);
+    connect(workspaceUI->homePage(), &HomePage::recentProjectDeletionRequested,
+            this, &MainWindow::deleteRecentProject);
     // Tout retour à l'espace de travail reprend le projet (carte « Projet courant », fin d'un calcul…) :
     // la réponse « Ne pas enregistrer » donnée depuis l'accueil ne vaut plus.
     connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this]() {
@@ -369,13 +646,54 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::exportRequested,
             this, &MainWindow::showExportDialog);
     connect(menuBarManager, &MenuBarManager::homeRequested, this, [this]() {
-        if (workspaceUI->pages()->currentWidget() != workspaceUI->homePage()) {
-            if (!confirmDiscardUnsavedChanges())
-                return;
+        if (workspaceUI->pages()->currentWidget() == workspaceUI->homePage())
+            return;
+
+        if (!confirmDiscardUnsavedChanges())
+            return;
+
+        auto goHome = [this]() {
             // Le projet reste ouvert derrière l'accueil : s'il n'a pas été enregistré, il est encore modifié.
             unsavedChangesDiscarded = projectModified;
+            workspaceUI->pages()->setCurrentIndex(0);
+        };
+
+        // Un moteur occupé laissé derrière soi bloque la création et l'ouverture d'un projet, et leur refus
+        // passe par la barre d'état, masquée sur l'accueil : le clic restait sans effet visible (#387).
+        // Deux états l'occupent : un calcul, qu'on met en pause, et une lecture des résultats enregistrés,
+        // qu'on laisse finir puisqu'elle ne s'interrompt pas.
+        if (!pipelineRunner || !pipelineRunner->isBusy()) {
+            goHome();
+            return;
         }
-        workspaceUI->pages()->setCurrentIndex(0);
+
+        if (pipelineRunner->isRunning()) {
+            const QMessageBox::StandardButton reply = QMessageBox::question(
+                this,
+                tr("Calcul en cours"),
+                tr("Un calcul du pipeline est en cours d'exécution.\n"
+                   "Voulez-vous le mettre en pause après l'étape en cours et revenir à l'accueil ?"),
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+
+            if (reply != QMessageBox::Yes)
+                return;
+
+            // La question a sa propre boucle d'événements : le calcul a pu s'y terminer.
+            if (!pipelineRunner->isBusy()) {
+                goHome();
+                return;
+            }
+
+            pipelineRunner->pauseRun();
+            runWhenPipelineIdle(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                   "Veuillez patienter."),
+                                goHome);
+            return;
+        }
+
+        // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
+        runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
     connect(menuBarManager, &MenuBarManager::quitRequested,
             qApp, &QApplication::quit);
@@ -403,6 +721,10 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
     connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
             [this]() { setLogVisible(false); });
+    if (WorkspaceStatusBar *bar = workspaceUI->workspaceStatusBar()) {
+        connect(bar, &WorkspaceStatusBar::openLogRequested, this,
+                [this]() { setLogVisible(true); });
+    }
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
             tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
@@ -421,6 +743,7 @@ void MainWindow::setupPageConnections()
     connect(workspaceUI->pages(), &QStackedWidget::currentChanged, this, [this](int index) {
         menuBar()->setVisible(index != 0);
         statusBar()->setVisible(index != 0);
+        updateActiveUndoStack();
     });
     menuBar()->setVisible(false);
     statusBar()->setVisible(false);
@@ -447,8 +770,14 @@ void MainWindow::setupPairAlignmentConnections()
                     this, &MainWindow::validatePair);
             connect(alignTab, &AlignmentTab::manualOffsetApplied,
                     this, &MainWindow::applyManualPairOffset);
-            connect(alignTab, &AlignmentTab::manualPointsApplied,
-                    this, &MainWindow::applyManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPointsUpdated,
+                    this, &MainWindow::updateManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPointsCleared,
+                    this, &MainWindow::clearManualPairPoints);
+            connect(alignTab, &AlignmentTab::manualPairEditReverted,
+                    this, &MainWindow::revertManualPairEdit);
+            connect(alignTab, &AlignmentTab::relaunchWithCorrectionsRequested,
+                    this, &MainWindow::relaunchFromManualCorrections);
         }
     }
 
@@ -461,7 +790,7 @@ void MainWindow::selectPair(int pairIndex)
     if (m_pairs.isEmpty())
         return;
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
-    refreshPairViews();
+    refreshCurrentPairSelection();
 
     if (currentMode == kModePair && workspaceUI->rightPanel()) {
         workspaceUI->rightPanel()->showPairTab();
@@ -476,11 +805,12 @@ void MainWindow::selectNextDubiousPair()
 {
     if (m_pairs.isEmpty())
         return;
-    setMode(kModePair);
+    if (currentMode != kModePair)
+        setMode(kModePair);
     for (int offset = 1; offset <= m_pairs.size(); ++offset) {
         const int idx = (m_currentPairIndex + offset) % m_pairs.size();
-        // Paires à vérifier et paires en échec, comme le filtre « À vérifier seulement » de l'onglet Paire.
-        if (m_pairs.at(idx).isDubious() || m_pairs.at(idx).status == FrontendUtils::PairStatus::Failed) {
+        // Seules les paires avec 0 point trouvé nécessitent une vérification manuelle.
+        if (m_pairs.at(idx).totalMatches == 0) {
             selectPair(idx);
             return;
         }
@@ -491,23 +821,113 @@ void MainWindow::selectNextDubiousPair()
 //une fois une paire validée, mise à jour du status
 void MainWindow::validatePair(int pairIndex)
 {
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Attendez la fin du calcul ou du chargement avant de valider une paire."));
+        return;
+    }
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
+    const FrontendUtils::PairAlignmentInfo beforePair = m_pairs.at(pairIndex);
     auto &pair = m_pairs[pairIndex];
     pair.status = FrontendUtils::PairStatus::Validated;
     pair.intervention = tr("validée par l'opérateur");
+    const FrontendUtils::PairAlignmentInfo afterPair = pair;
     refreshPairViews();
     updateStatus(tr("Paire %1 validée par l'opérateur ; les étapes suivantes sont à refaire.")
                      .arg(pair.pairLabel()));
+
+    if (!m_restoringUndoState && m_projectUndoStack) {
+        const QString label = tr("Valider la paire %1").arg(afterPair.pairLabel());
+        m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+            label,
+            [this, pairIndex, beforePair, label]() {
+                if (pairIndex >= 0 && pairIndex < m_pairs.size()) {
+                    m_pairs[pairIndex] = beforePair;
+                    m_currentPairIndex = pairIndex;
+                    refreshPairViews();
+                    updateStatus(tr("Annulé : %1").arg(label));
+                }
+            },
+            [this, pairIndex, afterPair, label]() {
+                if (pairIndex >= 0 && pairIndex < m_pairs.size()) {
+                    m_pairs[pairIndex] = afterPair;
+                    m_currentPairIndex = pairIndex;
+                    refreshPairViews();
+                    updateStatus(tr("Rétabli : %1").arg(label));
+                }
+            }));
+    }
 }
 
+namespace {
+
+FrontendNs::ManualCorrection manualCorrectionFromPoints(int tileIdA, int tileIdB,
+                                                        const QVector<QPointF> &pointsInA,
+                                                        const QVector<QPointF> &pointsInB)
+{
+    FrontendNs::ManualCorrection correction;
+    correction.tileIdA = tileIdA;
+    correction.tileIdB = tileIdB;
+    const int count = static_cast<int>(qMin(pointsInA.size(), pointsInB.size()));
+    correction.pointsInA.reserve(static_cast<std::size_t>(count));
+    correction.pointsInB.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const QPointF &ptA = pointsInA.at(i);
+        const QPointF &ptB = pointsInB.at(i);
+        correction.pointsInA.push_back({ptA.x(), ptA.y()});
+        correction.pointsInB.push_back({ptB.x(), ptB.y()});
+    }
+    return correction;
+}
+
+std::vector<FrontendNs::ManualCorrection> restorePairCorrection(
+    std::vector<FrontendNs::ManualCorrection> current,
+    const std::vector<FrontendNs::ManualCorrection> &saved,
+    const FrontendUtils::PairAlignmentInfo &pair)
+{
+    const auto matchesPair = [&pair](const FrontendNs::ManualCorrection &entry) {
+        return (entry.tileIdA == pair.tileIndexA && entry.tileIdB == pair.tileIndexB)
+            || (entry.tileIdA == pair.tileIndexB && entry.tileIdB == pair.tileIndexA);
+    };
+    const auto savedEntry = std::find_if(saved.cbegin(), saved.cend(), matchesPair);
+    if (savedEntry == saved.cend())
+        return FrontendNs::withoutCorrection(std::move(current), pair.tileIndexA, pair.tileIndexB);
+
+    const auto currentEntry = std::find_if(current.cbegin(), current.cend(), matchesPair);
+    if (currentEntry != current.cend() && *currentEntry == *savedEntry)
+        return current;
+    return FrontendNs::withCorrection(std::move(current), *savedEntry);
+}
+
+double medianValue(std::vector<double> values)
+{
+    const std::size_t mid = values.size() / 2;
+    std::sort(values.begin(), values.end());
+    return (values.size() % 2 == 1) ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
+}
+
+std::pair<int, int> pairIssueCounts(const QVector<FrontendUtils::PairAlignmentInfo> &pairs)
+{
+    int failedCount = 0;
+    for (const auto &p : pairs) {
+        if (p.totalMatches == 0)
+            ++failedCount;
+    }
+    return {0, failedCount};
+}
+
+} // namespace
+
 //met à jours les variables après modification manuelle
-// La correction devient une donnée du projet : le step manual-matches remplace les points de la paire, puis le calcul
-// repart de ce step (l'import et l'appariement sont repris de leurs checkpoints).
+// La correction devient une donnée du projet : elle est enregistrée tout de suite pour pouvoir corriger plusieurs
+// paires d'affilée avant de relancer le calcul à partir de manual-matches.
 void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
 {
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
+    const ProjectGrid::State beforeGrid = projectGrid->state();
+    const PipelineViewSnapshot beforeResults = capturePipelineViewSnapshot();
+
     auto &pair = m_pairs[pairIndex];
     pair.dx = dx;
     pair.dy = dy;
@@ -516,12 +936,26 @@ void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
                                  QString::number(dy, 'f', 1).replace('.', ','));
     const FrontendNs::ManualCorrection correction = FrontendNs::manualCorrectionFor(pair, dx, dy);
     const QString pairLabel = pair.pairLabel();
-    refreshPairViews();
     submitManualCorrection(pairLabel, correction);
+    refreshEditedPairViews(pairIndex);
+
+    if (!m_restoringUndoState && m_projectUndoStack) {
+        const ProjectGrid::State afterGrid = projectGrid->state();
+        const PipelineViewSnapshot afterResults = capturePipelineViewSnapshot();
+        const QString label = tr("Corriger la paire %1").arg(pairLabel);
+        m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+            label,
+            [this, beforeGrid, beforeResults, label]() {
+                restoreProjectSnapshot(beforeGrid, beforeResults, tr("Annulé : %1").arg(label));
+            },
+            [this, afterGrid, afterResults, label]() {
+                restoreProjectSnapshot(afterGrid, afterResults, tr("Rétabli : %1").arg(label));
+            }));
+    }
 }
 
-void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA,
-                                       const QVector<QPointF> &pointsInB)
+void MainWindow::updateManualPairPoints(int pairIndex, const QVector<QPointF> &pointsInA,
+                                          const QVector<QPointF> &pointsInB)
 {
     if (pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
@@ -529,30 +963,20 @@ void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &po
         return;
 
     auto &pair = m_pairs[pairIndex];
-    FrontendNs::ManualCorrection correction;
-    correction.tileIdA = pair.tileIndexA;
-    correction.tileIdB = pair.tileIndexB;
+    const FrontendNs::ManualCorrection correction =
+        manualCorrectionFromPoints(pair.tileIndexA, pair.tileIndexB, pointsInA, pointsInB);
+    const int count = static_cast<int>(pointsInA.size());
     std::vector<double> offsetsX;
     std::vector<double> offsetsY;
-    const int count = static_cast<int>(pointsInA.size());
-    offsetsX.reserve(count);
-    offsetsY.reserve(count);
+    offsetsX.reserve(static_cast<std::size_t>(count));
+    offsetsY.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
-        const QPointF &ptA = pointsInA.at(i);
-        const QPointF &ptB = pointsInB.at(i);
-        correction.pointsInA.push_back({ptA.x(), ptA.y()});
-        correction.pointsInB.push_back({ptB.x(), ptB.y()});
-        offsetsX.push_back(ptA.x() - ptB.x());
-        offsetsY.push_back(ptA.y() - ptB.y());
+        offsetsX.push_back(pointsInA.at(i).x() - pointsInB.at(i).x());
+        offsetsY.push_back(pointsInA.at(i).y() - pointsInB.at(i).y());
     }
-    const auto medianOf = [](std::vector<double> values) {
-        const std::size_t mid = values.size() / 2;
-        std::sort(values.begin(), values.end());
-        return (values.size() % 2 == 1) ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
-    };
 
-    pair.dx = medianOf(std::move(offsetsX));
-    pair.dy = medianOf(std::move(offsetsY));
+    pair.dx = medianValue(std::move(offsetsX));
+    pair.dy = medianValue(std::move(offsetsY));
     pair.pointsInA = pointsInA;
     pair.pointsInB = pointsInB;
     pair.isInlier = QVector<bool>(count, true);
@@ -560,12 +984,54 @@ void MainWindow::applyManualPairPoints(int pairIndex, const QVector<QPointF> &po
     pair.inlierCount = count;
     pair.shownInliers = count;
     pair.shownOutliers = 0;
+    pair.optimizationErrorPx.reset();
     pair.status = FrontendUtils::PairStatus::Validated;
     pair.statusReason = tr("corrigée à la main");
     pair.intervention = tr("manuelle (%1 point(s))").arg(count);
     const QString pairLabel = pair.pairLabel();
-    refreshPairViews();
     submitManualCorrection(pairLabel, correction);
+    refreshEditedPairViews(pairIndex);
+}
+
+void MainWindow::clearManualPairPoints(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                         bool hadManualBefore)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    auto &pair = m_pairs[pairIndex];
+    const int tileIdA = pair.tileIndexA;
+    const int tileIdB = pair.tileIndexB;
+    const QString pairLabel = pair.pairLabel();
+    if (!hadManualBefore) {
+        pair = backupPair;
+    } else {
+        pair.pointsInA.clear();
+        pair.pointsInB.clear();
+        pair.isInlier.clear();
+        pair.totalMatches = 0;
+        pair.inlierCount = 0;
+        pair.shownInliers = 0;
+        pair.shownOutliers = 0;
+        pair.optimizationErrorPx.reset();
+        pair.status = FrontendUtils::PairStatus::Failed;
+        pair.statusReason = tr("points manuels retirés");
+        pair.intervention = tr("aucune");
+    }
+    removeManualCorrection(pairLabel, tileIdA, tileIdB);
+    refreshEditedPairViews(pairIndex);
+}
+
+void MainWindow::revertManualPairEdit(int pairIndex, const FrontendUtils::PairAlignmentInfo &backupPair,
+                                   const std::vector<FrontendNs::ManualCorrection> &correctionsBefore)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    m_pairs[pairIndex] = backupPair;
+    auto choices = projectGrid->state().pipelineChoices;
+    choices.manualCorrections = restorePairCorrection(std::move(choices.manualCorrections), correctionsBefore, backupPair);
+    projectGrid->setPipelineChoices(choices);
+    refreshEditedPairViews(pairIndex);
+    updateStatus(tr("Modifications sur %1 annulées.").arg(backupPair.pairLabel()));
 }
 
 void MainWindow::submitManualCorrection(const QString &pairLabel, const FrontendNs::ManualCorrection &correction)
@@ -573,44 +1039,61 @@ void MainWindow::submitManualCorrection(const QString &pairLabel, const Frontend
     FrontendNs::PipelineChoices choices = projectGrid->state().pipelineChoices;
     choices.manualCorrections = FrontendNs::withCorrection(choices.manualCorrections, correction);
     projectGrid->setPipelineChoices(choices);
+    updateStatus(tr("Correction de %1 enregistrée (%2 paire(s) corrigée(s)).")
+                     .arg(pairLabel)
+                     .arg(choices.manualCorrections.size()));
+}
+
+void MainWindow::removeManualCorrection(const QString &pairLabel, int tileIdA, int tileIdB)
+{
+    FrontendNs::PipelineChoices choices = projectGrid->state().pipelineChoices;
+    const std::size_t before = choices.manualCorrections.size();
+    choices.manualCorrections = FrontendNs::withoutCorrection(choices.manualCorrections, tileIdA, tileIdB);
+    if (choices.manualCorrections.size() == before)
+        return;
+    projectGrid->setPipelineChoices(choices);
+    updateStatus(tr("Correction de %1 retirée.").arg(pairLabel));
+}
+
+void MainWindow::relaunchFromManualCorrections()
+{
+    const FrontendNs::PipelineChoices &choices = projectGrid->state().pipelineChoices;
+    if (choices.manualCorrections.empty()) {
+        if (resultsNeedRecalculation || !appliedManualCorrections.empty())
+            requestRun(1);
+        return;
+    }
     const auto steps = FrontendUtils::pipelineSteps(choices);
     const auto manualStep = std::find_if(steps.begin(), steps.end(), [](const FrontendUtils::PipelineStepInfo &step) {
         return step.technicalName == "manual-matches";
     });
-    updateStatus(tr("Correction de %1 ajoutée au calcul : relancez-le pour l'appliquer.").arg(pairLabel));
-    if (manualStep != steps.end())
-        requestRun(static_cast<int>(manualStep - steps.begin()) + 1);
+    if (manualStep == steps.end())
+        return;
+    // Le backend refuse de partir de manual-matches si un step qui le précède n'a pas de checkpoint valide (projet
+    // rouvert dont une sortie est illisible, calcul interrompu) : le calcul reprend alors au premier step à refaire.
+    const int manualIndex = static_cast<int>(manualStep - steps.begin());
+    if (validResultStepCount >= manualIndex)
+        requestRun(manualIndex + 1);
+    else
+        startPipeline(1, true);
 }
 
-//comptage du nombre de paire douteuse et en échec, mise à jour des tables 
-void MainWindow::refreshPairViews()
+void MainWindow::refreshCurrentPairSelection()
 {
-    // Sans paire (aucun calcul fait), les vues sont vidées : le canevas invite à lancer l'assemblage.
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
         m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
 
-    int dubiousCount = 0;
-    int failedCount = 0;
-    for (const auto &p : m_pairs) {
-        if (p.status == FrontendUtils::PairStatus::Dubious)
-            ++dubiousCount;
-        else if (p.status == FrontendUtils::PairStatus::Failed)
-            ++failedCount;
-    }
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
 
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (AlignmentTab *alignTab = right->alignmentTab()) {
-            alignTab->setPairs(m_pairs, m_currentPairIndex);
+            alignTab->setCurrentPair(currentPair);
         }
     }
 
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setCurrentPair(currentPair);
-    }
-
-    if (TopToolbars *top = workspaceUI->topToolbars()) {
-        top->updateDubiousState(dubiousCount);
     }
 
     if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
@@ -623,6 +1106,86 @@ void MainWindow::refreshPairViews()
                                .arg(currentPair.tileA, currentPair.tileB));
         }
     }
+}
+
+void MainWindow::refreshEditedPairViews(int pairIndex)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            alignTab->updatePair(m_pairs.at(pairIndex));
+        }
+    }
+
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setCurrentPair(m_pairs.at(m_currentPairIndex));
+    }
+
+    if (TopToolbars *top = workspaceUI->topToolbars()) {
+        top->updateDubiousState(dubiousCount + failedCount);
+    }
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    refreshManualCorrectionState();
+}
+
+void MainWindow::refreshManualCorrectionState()
+{
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            const auto &corrections = projectGrid->state().pipelineChoices.manualCorrections;
+            // requestRun refuse une relance tant qu'un calcul tourne ou attend en pause : le bouton est grisé.
+            const bool canRelaunch = !pipelineRunner || (!pipelineRunner->isBusy() && !pipelineRunner->isPaused());
+            alignTab->setManualCorrectionState(static_cast<int>(corrections.size()),
+                                               resultsNeedRecalculation || corrections != appliedManualCorrections,
+                                               canRelaunch);
+        }
+    }
+}
+
+//comptage du nombre de paire douteuse et en échec, mise à jour des tables 
+void MainWindow::refreshPairViews()
+{
+    // Sans paire (aucun calcul fait), les vues sont vidées : le canevas invite à lancer l'assemblage.
+    m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
+    const FrontendUtils::PairAlignmentInfo currentPair =
+        m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
+
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            alignTab->setPairs(m_pairs, m_currentPairIndex);
+        }
+    }
+
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setCurrentPair(currentPair);
+    }
+
+    if (TopToolbars *top = workspaceUI->topToolbars()) {
+        top->updateDubiousState(dubiousCount + failedCount);
+    }
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
+        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
+            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
+                               .arg(currentPair.tileA, currentPair.tileB));
+        }
+    }
+
+    refreshManualCorrectionState();
 }
 
 void MainWindow::applyPipelineResults(const PipelineResults &results)
@@ -649,47 +1212,61 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         }
     }
     m_pairs = results.pairs;
+    hasResultTiles = !results.tiles.isEmpty();
+    hasSeamResults = !results.seams.isEmpty();
     m_currentPairIndex = selectedPairPreserved ? preservedPairIndex : 0;
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
-    refreshPairViews();
-
-    if (auto *top = workspaceUI->topToolbars()) {
-        // Si le calcul a produit des tuiles
-        if (!results.tiles.isEmpty()) {
-            top->setModeEnabled(1, true); // Tuiles
-        }
-
-        // Si le calcul a produit des correspondances de paires
-        if (!results.pairs.isEmpty()) {
-            top->setModeEnabled(kModePair, true);
-        }
-        // Si le calcul a produit des lignes de couture
-        if (!results.seams.isEmpty()) {
-            top->setModeEnabled(3, true); // Ligne de couture
-        }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
     }
+    refreshPairViews();
+    refreshResultNavigation();
+}
+
+void MainWindow::markPipelineResultsStale()
+{
+    pipelineResultsStale = true;
+    resultsNeedRecalculation = true;
+    hasSeamResults = false;
+    hasFinalMosaic = false;
+    continuingFromValidatedCheckpoint = false;
+    pipelineRunner->invalidateImageLayers();
+    workspaceUI->setImageLayers({}, {});
+    mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
+    if (auto *top = workspaceUI->topToolbars())
+        top->setExportVisible(false);
+    if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvas->setSeamLines(SeamLines());
+        canvas->setMosaicPreview(QImage());
+        canvas->setMosaicFilePath(QString());
+    }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(QImage());
+    }
+    refreshResultNavigation();
 }
 
 void MainWindow::invalidatePipelineResults()
 {
-    pipelineResultsStale = true;
-    pipelineRunner->invalidateImageLayers();
+    markPipelineResultsStale();
+    appliedManualCorrections.clear();
+    // Une autre grille rend caducs les résultats du cache : le projet enregistré ne les relira plus. Un choix du
+    // pipeline modifié les garde au contraire, à recalculer (voir pipelineChoicesChanged).
+    resultsConfiguration = {};
+    validResultStepCount = 0;
+    hasResultTiles = false;
     m_pairs.clear();
+    refreshResultNavigation();
     m_currentPairIndex = 0;
-    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
-        canvasView->setSeamLines(SeamLines());
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
         canvasView->setAlignmentOverview({}, {});
-    }
     refreshPairViews();
-    mosaicFilePath.clear();
-    m_assemblyReportJson.clear();
-    if (auto* canvasView = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
-        canvasView->setMosaicPreview(QImage());
-        canvasView->setMosaicFilePath(QString());
-    }
     if (auto *top = workspaceUI->topToolbars()) {
         top->setExportVisible(false);
         top->resetModesAvailability();
@@ -709,7 +1286,23 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
 {
     if (!confirmDiscardUnsavedChanges())
         return;
+    if (pipelineRunner->isBusy()) {
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant de créer un projet."));
+        return;
+    }
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
     switchingProject = true;
+    resultsConfiguration = {};
+    validResultStepCount = 0;
+    appliedManualCorrections.clear();
+    pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
+    hasFinalMosaic = false;
+    pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
@@ -718,6 +1311,10 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
         canvasView->setMosaicFilePath(QString());
     }
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
+    if (LogPanel *log = workspaceUI->logPanel()) {
+        // Efface le journal du projet précédent avant d'enregistrer les événements du nouveau projet.
+        log->clearLog();
+    }
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a généré de mosaïque pour ce nouveau projet.
         top->setExportVisible(false);
@@ -725,6 +1322,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     }
 
     projectName = name;
+    workspaceUI->centerArea()->setProjectNameText(projectName);
     // Avant createNewProject, qui lance la préparation des pyramides : elles doivent aller dans ce cache-là.
     useProjectCache(QString::fromStdString(IONs::newProjectCacheKey(name.toStdString())));
     lastExportDirectory.clear();
@@ -744,6 +1342,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     updateStatus(tr("Projet créé. Importez les tuiles dans le mode Tuiles."));
     switchingProject = false;
     projectModified = false;
+    clearUndoHistory();
     refreshWindowTitle();
 }
 
@@ -751,8 +1350,11 @@ void MainWindow::applyLoadedProject(const QString &path)
 {
     if (!confirmDiscardUnsavedChanges())
         return;
-    if (pipelineRunner->isRunning()) {
-        updateStatus(tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
+    if (pipelineRunner->isBusy()) {
+        // Sur l'accueil, la barre d'état et le libellé de statut sont masqués : un updateStatus n'y serait
+        // pas lu et le bouton paraîtrait mort (#387).
+        QMessageBox::information(this, tr("Calcul en cours"),
+            tr("Attendez la fin ou la mise en pause du calcul avant d'ouvrir un projet."));
         return;
     }
     ProjectData projectData;
@@ -814,6 +1416,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     auto *resumeBtn = new QPushButton(tr("Ouvrir et reprendre"), &dialog);
     resumeBtn->setCursor(Qt::PointingHandCursor);
     resumeBtn->setEnabled(summary.canResume);
+    resumeBtn->setVisible(!summary.isComplete || summary.resultsNeedRecalculation);
     if (summary.canResume) {
         resumeBtn->setProperty("primary", true);
     }
@@ -839,7 +1442,16 @@ void MainWindow::applyLoadedProject(const QString &path)
     if (dialog.exec() != QDialog::Accepted || !accepted)
         return;
 
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
     switchingProject = true;
+    resultsConfiguration = {};
+    validResultStepCount = 0;
+    appliedManualCorrections = projectData.gridState.pipelineChoices.manualCorrections;
+    pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
+    hasFinalMosaic = false;
+    pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
@@ -848,12 +1460,17 @@ void MainWindow::applyLoadedProject(const QString &path)
         canvasView->setMosaicFilePath(QString());
     }
     applyPipelineResults(PipelineResults());   // les paires et coutures du projet précédent ne s'appliquent plus
+    if (LogPanel *log = workspaceUI->logPanel()) {
+        // Efface le journal du projet précédent avant de charger et éventuellement reprendre celui-ci.
+        log->clearLog();
+    }
     if (auto *top = workspaceUI->topToolbars()) {
         // Masque le bouton d'export tant qu'aucun calcul n'a été exécuté dans la session.
         top->setExportVisible(false);
         top->resetModesAvailability();
     }
     projectName = projectData.projectName;
+    workspaceUI->centerArea()->setProjectNameText(projectName);
     // Clé validée (ou tirée à nouveau) par bindToProjectCache : elle ne désigne qu'un sous-dossier du cache.
     useProjectCache(projectData.cacheKey);
     if (newCacheKey)
@@ -862,8 +1479,14 @@ void MainWindow::applyLoadedProject(const QString &path)
     lastExportDirectory = projectData.lastExportDirectory;
     const bool hasSavedGrid = !projectData.gridState.gridTiles.isEmpty();
     projectGrid->setState(projectData.gridState);
-    if (!hasSavedGrid)
+    if (!hasSavedGrid) {
         projectGrid->initializeGridFromPaths();
+    } else if (!resume) {
+        // Une grille sauvegardée peut avoir un cache absent ou purgé : on lance la même préparation
+        // en tâche de fond qu'à la création. Pas en reprise : une pyramide manquante invalide le checkpoint
+        // d'import (son empreinte en tient compte), et l'import refait du calcul affiche lui-même l'avancement.
+        projectGrid->startBackgroundPyramidGeneration();
+    }
     m_assemblyReportJson = projectData.assemblyReportJson;
     projectPath = path;
     projectCreated = true;
@@ -880,14 +1503,55 @@ void MainWindow::applyLoadedProject(const QString &path)
         projectCreated, projectPath, projectName, projectGrid->state().tilePaths.size());
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet ouvert sans recalcul. Vérifiez les chemins des tuiles."));
+    savedLoad = {};
     if (resume) {
-        pipelineRunner->setScriptJson(QString::fromStdString(projectData.backendScript.dump()));
-        pipelineRunner->setStartFromStepName(QString());
-        pipelineRunner->startRun(1, true);
+        bool hasValidatedCheckpoint = false;
+        if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
+            try {
+                const auto currentScript = nlohmann::json::parse(generatePipelineScript(1).toStdString());
+                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, projectData.backendScript);
+            } catch (const std::exception &exception) {
+                workspaceUI->appendLog(tr("Validation préalable du calcul sauvegardé impossible : %1")
+                    .arg(QString::fromUtf8(exception.what())));
+            }
+        }
+        // Lancée par resumeLoadedProject quand les résultats enregistrés sont chargés (voir savedResultsLoaded).
+        savedLoad.resume = true;
+        savedLoad.resumeValidated = hasValidatedCheckpoint;
     }
     switchingProject = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
+    clearUndoHistory();
     refreshWindowTitle();
+    // Même « Ouvrir » recharge les données calculées ; seule la reprise exécute les étapes restantes.
+    if (!summary.backendScript.is_null())
+    {
+        savedLoad.scriptJson = QString::fromStdString(summary.backendScript.dump());
+        if (summary.usesResultsConfiguration)
+            savedLoad.resultsConfiguration = projectData.resultsConfiguration;
+        else
+            savedLoad.resultsConfiguration = {summary.backendScript, projectData.gridState.pipelineChoices};
+        // Ce sont les résultats du cache dès maintenant : un enregistrement pendant la lecture doit les garder.
+        resultsConfiguration = savedLoad.resultsConfiguration;
+        savedLoad.mode = projectData.mode;
+        savedLoad.expectedSteps = summary.restoredStepCount;
+        pipelineRunner->loadSavedResults(savedLoad.scriptJson);
+    }
+}
+
+void MainWindow::resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint)
+{
+    if (!projectGrid->state().gridValidated && !hasValidatedCheckpoint) {
+        pendingResumeScriptJson = scriptJson;
+        updateStatus(tr("Projet ouvert. Lancez le calcul ou validez la grille pour reprendre le calcul sauvegardé."));
+        return;
+    }
+
+    pendingResumeScriptJson.clear();
+    continuingFromValidatedCheckpoint = hasValidatedCheckpoint;
+    setRunScript(scriptJson);
+    pipelineRunner->setStartFromStepName(QString());
+    pipelineRunner->startRun(1, true);
 }
 
 void MainWindow::openCurrentProjectFromHome()
@@ -897,12 +1561,120 @@ void MainWindow::openCurrentProjectFromHome()
     updateStatus(tr("Projet courant : %1").arg(projectName));
 }
 
+void MainWindow::deleteRecentProject(const QString &path)
+{
+    // Avant la suppression : un chemin canonique n'existe que pour un fichier présent.
+    const QString deletedPath = QFileInfo(path).canonicalFilePath();
+    const bool deletesOpenProject = projectCreated && !projectPath.isEmpty() && !deletedPath.isEmpty()
+                                    && QFileInfo(projectPath).canonicalFilePath() == deletedPath;
+    // Projet ouvert : sa clé active, que le fichier n'a pas forcément (projet ancien ouvert, puis non enregistré).
+    const QString deletedCacheKey = deletesOpenProject ? cacheKey : ProjectSerializer::readCacheKey(path);
+    // Un .kikproj copié garde la clé de l'original : son cache est alors celui du projet ouvert.
+    const bool usesOpenCache = deletesOpenProject || (!deletedCacheKey.isEmpty() && deletedCacheKey == cacheKey);
+    if (usesOpenCache && pipelineRunner->isBusy()) {
+        QMessageBox::warning(this, tr("Suppression impossible"),
+                             tr("Un calcul est en cours sur ce projet. Attendez sa fin ou mettez-le en pause "
+                                "avant de le supprimer."));
+        return;
+    }
+
+    // Le fichier d'abord : s'il résiste, rien d'autre n'a changé, ni la liste, ni le projet ouvert, ni le cache.
+    if (!QFile::remove(path)) {
+        QMessageBox::warning(this, tr("Suppression impossible"),
+                             tr("Le fichier du projet n'a pas pu être supprimé :\n%1")
+                                 .arg(QDir::toNativeSeparators(path)));
+        return;
+    }
+    workspaceUI->homePage()->forgetRecentProject(path);
+    // Fermé, et non laissé ouvert sur un fichier disparu : un Ctrl+S le recréerait sans rien dire, et l'accueil
+    // n'aurait plus de carte pour y revenir.
+    if (deletesOpenProject)
+        closeProject();
+
+    if (deletedCacheKey.isEmpty()) {
+        updateStatus(tr("Projet supprimé."));
+        return;   // projet d'avant le dossier de travail, ou clé invalide : aucun cache ne lui appartient
+    }
+    if (usesOpenCache && !deletesOpenProject) {
+        updateStatus(tr("Projet supprimé. Son cache, partagé avec le projet ouvert, est conservé."));
+        return;
+    }
+    const std::filesystem::path cacheDirectory = IONs::cacheDirectoryForKey(deletedCacheKey.toStdString());
+    std::error_code existsError;
+    // Garde de la suppression, comme « Libérer l'espace » : seul un sous-dossier direct de <travail>/.cache.
+    if (!std::filesystem::exists(cacheDirectory, existsError) || !IONs::isProjectCacheDirectory(cacheDirectory)) {
+        updateStatus(tr("Projet supprimé."));
+        return;
+    }
+    // Une préparation de pyramides annulée au changement de projet peut encore écrire dans ce cache.
+    projectGrid->waitForCancelledPyramidTasks();
+    bool failed = false;
+    FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    std::error_code removeError;
+    if (!failed)
+        std::filesystem::remove(cacheDirectory, removeError);   // vide : le dossier lui-même
+    if (failed || removeError) {
+        QMessageBox::warning(this, tr("Cache non vidé"),
+                             tr("Le projet a été supprimé, mais une partie de son cache n'a pas pu l'être. "
+                                "Vous pouvez supprimer ce dossier vous-même :\n%1")
+                                 .arg(QDir::toNativeSeparators(
+                                     QString::fromStdString(IONs::pathToUtf8(cacheDirectory)))));
+        return;
+    }
+    updateStatus(tr("Projet supprimé, son cache de calcul est vidé."));
+}
+
+void MainWindow::closeProject()
+{
+    // Plus rien ne doit écrire dans le cache du projet : il va être vidé.
+    projectGrid->stopBackgroundPyramidGeneration();
+    if (pipelineRunner->isPaused())
+        pipelineRunner->cancelRun();
+    switchingProject = true;
+    appliedManualCorrections.clear();
+    pipelineResultsStale = false;
+    resultsNeedRecalculation = false;
+    hasFinalMosaic = false;
+    pendingResumeScriptJson.clear();
+    savedLoad = {};
+    mosaicFilePath.clear();
+    m_assemblyReportJson.clear();
+    pipelineRunner->invalidateImageLayers();
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
+        canvasView->setMosaicPreview(QImage());
+        canvasView->setMosaicFilePath(QString());
+    }
+    applyPipelineResults(PipelineResults());
+    if (LogPanel *log = workspaceUI->logPanel())
+        log->clearLog();
+    if (auto *top = workspaceUI->topToolbars()) {
+        top->setExportVisible(false);
+        top->resetModesAvailability();
+    }
+    projectName = QStringLiteral("Polyptik");
+    workspaceUI->centerArea()->setProjectNameText(projectName);
+    useProjectCache(QString());
+    lastExportDirectory.clear();
+    projectPath.clear();
+    projectCreated = false;
+    projectGrid->setState(ProjectGrid::State{});
+    refreshProjectInfo();
+    workspaceUI->homePage()->setCurrentProjectInfo(false, QString(), QString(), 0);
+    switchingProject = false;
+    projectModified = false;
+    unsavedChangesDiscarded = false;
+    clearUndoHistory();
+    refreshWindowTitle();
+}
+
 void MainWindow::setMode(int mode)
 {
     if (workspaceUI->topToolbars() && !workspaceUI->topToolbars()->isModeEnabled(mode)) {
         return; // Le mode n'a pas encore de résultats calculés : on bloque la navigation
     }
 
+    if (!switchingProject)
+        savedLoad.mode = -1;   // navigation de l'utilisateur : le mode enregistré ne la remplace plus
     if (!switchingProject && currentMode != mode)
         markProjectModified();
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
@@ -969,6 +1741,10 @@ void MainWindow::setMode(int mode)
     if (auto *provenanceBtn = workspaceUI->workspace()->findChild<QWidget *>(
             QStringLiteral("tileProvenanceButton"))) {
         provenanceBtn->setVisible(isSeamMode);
+    }
+    if (auto *seamLineBtn = workspaceUI->workspace()->findChild<QWidget *>(
+            QStringLiteral("seamLineToggleButton"))) {
+        seamLineBtn->setVisible(isSeamMode);
     }
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
@@ -1041,16 +1817,36 @@ void MainWindow::refreshRightPanelVisibility()
     splitter->setSizes(sizes);
 }
 
-void MainWindow::refreshProjectInfo()
+void MainWindow::refreshProjectInfo(bool reloadReference)
 {
     refreshWindowTitle();
     workspaceUI->updateFromGridState(projectName, projectGrid->state());
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab()) {
+            if (reloadReference)
+                masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
+            else
+                masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+        }
+    }
 
     const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
     const QString lockedTip = hasTiles ? QString() : tr("Importez d'abord un dossier de tuiles");
+    refreshResultNavigation();
     if (auto *runBtn = workspaceUI->workspace()->findChild<QPushButton *>(QStringLiteral("runPipelineButton"))) {
         runBtn->setEnabled(hasTiles);
         runBtn->setToolTip(lockedTip);
+    }
+}
+
+void MainWindow::refreshResultNavigation()
+{
+    if (auto *top = workspaceUI->topToolbars()) {
+        // Tuiles reste ouvert dès qu'un projet existe : c'est là qu'on importe les tuiles (#182).
+        top->setModeEnabled(kModeGrid, projectCreated || hasResultTiles);
+        top->setModeEnabled(kModePair, !m_pairs.isEmpty());
+        top->setModeEnabled(kModeSeam, hasSeamResults);
+        top->setModeEnabled(kModeExport, hasFinalMosaic);
     }
 }
 
@@ -1069,8 +1865,11 @@ void MainWindow::chooseTilesDirectory()
     const QString directoryPath = QFileDialog::getExistingDirectory(
         this, tr("Sélectionner un dossier de tuiles"), QString(),
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
-    if (!directoryPath.isEmpty())
-        projectGrid->importTiles(directoryPath);
+    if (!directoryPath.isEmpty()) {
+        applyGridChange(tr("Importer des tuiles"), [this, directoryPath]() {
+            projectGrid->importTiles(directoryPath);
+        });
+    }
 }
 
 bool MainWindow::chooseReferenceImage()
@@ -1078,8 +1877,12 @@ bool MainWindow::chooseReferenceImage()
     const QString path = QFileDialog::getOpenFileName(
         this, tr("Importer une image de référence"), QString(),
         tr("Images (*.tif *.tiff *.png *.jpg *.jpeg *.bmp);;Tous les fichiers (*)"));
-    if (!path.isEmpty())
-        projectGrid->importReferenceImage(path);
+    if (!path.isEmpty()) {
+        applyGridChange(
+            tr("Importer une image de référence"),
+            [this, path]() { projectGrid->importReferenceImage(path); },
+            false);
+    }
     return !projectGrid->state().referenceImagePath.isEmpty();
 }
 
@@ -1100,38 +1903,111 @@ void MainWindow::showGridMessage(const QString &title, const QString &message, b
         QMessageBox::information(this, title, message);
 }
 
-void MainWindow::handleGridValidation(bool valid, int activeTileCount,
-                                      const QStringList &errors)
+void MainWindow::focusGridValidation()
+{
+    workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
+    if (workspaceUI->topToolbars() && workspaceUI->topToolbars()->isModeEnabled(kModeGrid)) {
+        setMode(kModeGrid);
+    }
+    sideBarVisible = true;
+    refreshRightPanelVisibility();
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->showGridTab();
+        if (GridTab *gridTab = right->gridTab()) {
+            gridTab->focusValidationControls();
+        }
+    }
+}
+
+bool MainWindow::finalizeGridValidation(bool valid, int activeTileCount,
+                                        const QStringList &errors, bool interactive,
+                                        nlohmann::json *validatedScript)
 {
     const ProjectGrid::State &gridState = projectGrid->state();
     if (!valid) {
+        if (!interactive)
+            focusGridValidation();
         QMessageBox::warning(this, tr("Grille à corriger"), errors.join(QLatin1Char('\n')));
         updateStatus(tr("La grille n'est pas valide : %1 problème(s).").arg(errors.size()));
-        return;
+        return false;
     }
 
-    FrontendNs::ProjectSetup setup = buildCurrentProjectSetup();
-
-    std::filesystem::path scriptPath;
+    FrontendNs::ProjectSetupModelClass model;
+    nlohmann::json currentScript;
     try {
-        FrontendNs::ProjectSetupModelClass model;
-        model.setSetup(std::move(setup));
-        scriptPath = model.writeBackendScript();
+        model.setSetup(buildCurrentProjectSetup());
+        currentScript = model.createBackendScript();
     } catch (const std::exception &exception) {
-        QMessageBox::warning(this, tr("JSON non généré"),
-            tr("La grille est valide, mais le JSON backend n'a pas pu être généré :\n%1")
+        projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
+        QMessageBox::warning(this, tr("Configuration invalide"),
+            tr("La configuration du pipeline est invalide : %1")
                 .arg(QString::fromUtf8(exception.what())));
-        updateStatus(tr("La génération du JSON backend a échoué."));
-        return;
+        updateStatus(tr("La validation de la configuration du pipeline a échoué."));
+        return false;
+    }
+
+    QString validationMessage = tr("La grille et ses paramètres sont valides.");
+    try {
+        const auto scriptPath = model.writeBackendScript(currentScript);
+        validationMessage += tr("\n\nJSON backend généré :\n%1")
+            .arg(QString::fromStdString(IONs::pathToUtf8(scriptPath)));
+    } catch (const std::exception &exception) {
+        const QString message = tr("Écriture du JSON backend impossible : %1")
+            .arg(QString::fromUtf8(exception.what()));
+        workspaceUI->appendLog(message);
+        projectGrid->invalidateGrid();
+        if (!interactive)
+            focusGridValidation();
+        updateStatus(message);
+        QMessageBox::warning(this, tr("Validation de la grille impossible"), message);
+        return false;
     }
 
     updateStatus(tr("Grille validée : %1 tuile(s), %2 × %3.")
         .arg(activeTileCount)
         .arg(gridState.gridRows)
         .arg(gridState.gridColumns));
-    QMessageBox::information(this, tr("Grille validée"),
-        tr("La grille et ses paramètres sont valides.\n\nJSON backend généré :\n%1")
-            .arg(QString::fromStdString(IONs::pathToUtf8(scriptPath))));
+    if (interactive) {
+        QMessageBox::information(this, tr("Grille validée"), validationMessage);
+    }
+    if (validatedScript) {
+        *validatedScript = std::move(currentScript);
+    }
+    return true;
+}
+
+bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
+{
+    const QString savedScript = std::exchange(pendingResumeScriptJson, QString{});
+    if (savedScript.isEmpty())
+        return false;
+
+    try {
+        if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
+            resumeLoadedProject(savedScript, false);
+            return true;
+        }
+    } catch (const std::exception &exception) {
+        workspaceUI->appendLog(tr("Vérification du calcul sauvegardé impossible : %1")
+            .arg(QString::fromUtf8(exception.what())));
+    }
+    const QString message = tr("La reprise sauvegardée est annulée : sa configuration ne correspond pas "
+                               "à la grille validée. Vous pouvez lancer un nouveau calcul.");
+    workspaceUI->appendLog(message);
+    updateStatus(message);
+    return false;
+}
+
+void MainWindow::handleGridValidation(bool valid, int activeTileCount,
+                                      const QStringList &errors)
+{
+    nlohmann::json currentScript;
+    if (!finalizeGridValidation(valid, activeTileCount, errors, true, &currentScript))
+        return;
+
+    tryResumePendingProject(currentScript);
 }
 
 void MainWindow::handleTilesImported(const QString &directory, int importedCount)
@@ -1144,7 +2020,7 @@ void MainWindow::handleTilesImported(const QString &directory, int importedCount
     const QString msg = tr("%1 tuile(s) importée(s) depuis « %2 ».")
         .arg(importedCount).arg(QFileInfo(directory).fileName());
     updateStatus(msg);
-    workspaceUI->appendLog(msg);
+    workspaceUI->appendLog(msg, QStringLiteral("success"));
 }
 
 void MainWindow::saveProject()
@@ -1174,12 +2050,12 @@ bool MainWindow::saveProjectToFile()
     } catch (const std::exception &exception) {
         // Un projet en cours de configuration reste enregistrable sans script exécutable.
         workspaceUI->appendLog(tr("Projet enregistré sans script exécutable : %1")
-                                   .arg(QString::fromUtf8(exception.what())));
+                                   .arg(QString::fromUtf8(exception.what())),
+                               QStringLiteral("warning"));
     }
     if (!ProjectSerializer::saveToFile(
-        path, projectName, cacheKey, lastExportDirectory, currentMode,
-        gridState, &errorMessage, backendScript,
-        m_assemblyReportJson)) {
+            path, projectName, cacheKey, lastExportDirectory, currentMode, gridState, &errorMessage,
+            backendScript, resultsConfiguration, m_assemblyReportJson)) {
         QMessageBox::warning(this, tr("Enregistrement impossible"),
             tr("Le projet n'a pas pu être enregistré : %1").arg(errorMessage));
         return false;
@@ -1311,10 +2187,56 @@ QString MainWindow::generatePipelineScript(int firstStep) const
     return QString::fromStdString(script.dump(2));
 }
 
+void MainWindow::requestPausedRunContinuation()
+{
+    if (pipelineRunner->isBusy() || !pipelineRunner->isPaused())
+        return;
+
+    if (continuingFromValidatedCheckpoint) {
+        pipelineRunner->resumeRun();
+        return;
+    }
+    if (projectGrid->state().tilePaths.isEmpty()) {
+        QMessageBox::warning(this, tr("Aucune tuile importée"),
+            tr("Veuillez importer des tuiles avant de reprendre le pipeline de calcul."));
+        return;
+    }
+    if (!projectGrid->state().gridValidated) {
+        QMessageBox::warning(this, tr("Grille non validée"),
+            tr("Veuillez valider la grille (onglet Grille, « Valider la grille ») avant de reprendre le calcul."));
+        return;
+    }
+    if (!pipelineRunner->getStartFromStepName().isEmpty()) {
+        pipelineRunner->resumeRun();
+        return;
+    }
+    QString scriptJson;
+    try {
+        scriptJson = generatePipelineScript(1);
+    } catch (const std::exception &exception) {
+        QMessageBox::critical(this, tr("Erreur de configuration"),
+            tr("Impossible de reprendre : pipeline invalide : %1").arg(exception.what()));
+        return;
+    }
+    if (scriptJson.isEmpty())
+        return;
+    setRunScript(scriptJson);
+    pipelineRunner->resumeRun();
+}
+
 void MainWindow::requestRun(int firstStep)
 {
-    if (pipelineRunner->isRunning()) {
+    startPipeline(firstStep, false);
+}
+
+void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
+{
+    if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+    if (pipelineRunner->isPaused()) {
+        updateStatus(tr("Un pipeline est en pause. Reprenez-le ou arrêtez-le avant d'en lancer un autre."));
         return;
     }
     // Vérification préalable : au moins une tuile doit être chargée dans la grille.
@@ -1322,6 +2244,15 @@ void MainWindow::requestRun(int firstStep)
         QMessageBox::warning(this, tr("Aucune tuile importée"),
             tr("Veuillez importer des tuiles avant de lancer le pipeline de calcul."));
         return;
+    }
+    // Validation automatique de la grille au lancement ; en cas d'erreur, l'utilisateur est redirigé vers l'onglet Grille.
+    nlohmann::json validatedScript;
+    if (!projectGrid->state().gridValidated) {
+        const ProjectGrid::ValidationResult validation = projectGrid->checkAndMarkGridValidated();
+        if (!finalizeGridValidation(validation.valid, validation.activeTileCount,
+                                    validation.errors, false, &validatedScript)) {
+            return;
+        }
     }
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
@@ -1351,8 +2282,29 @@ void MainWindow::requestRun(int firstStep)
         return;
     }
     // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure.
-    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, static_cast<int>(steps.size()))) {
+    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, steps)) {
         return;
+    }
+
+    if (pipelineRunner->isBusy()) {
+        updateStatus(tr("Une exécution du pipeline est déjà en cours."));
+        return;
+    }
+
+    if (firstStep == 1 && !pendingResumeScriptJson.isEmpty()) {
+        if (validatedScript.is_null()) {
+            try {
+                FrontendNs::ProjectSetupModelClass model;
+                model.setSetup(buildCurrentProjectSetup());
+                validatedScript = model.createBackendScript();
+            } catch (const std::exception& exception) {
+                QMessageBox::critical(this, tr("Erreur de configuration"),
+                    tr("Pipeline invalide : %1").arg(exception.what()));
+                return;
+            }
+        }
+        if (tryResumePendingProject(validatedScript))
+            return;
     }
 
     QString scriptJson;
@@ -1365,14 +2317,24 @@ void MainWindow::requestRun(int firstStep)
     }
     if (scriptJson.isEmpty()) return;
 
-    const QString startStep = (firstStep > 1 && firstStep <= static_cast<int>(steps.size()))
-        ? QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName)
-        : QString();
+    // firstStep est déjà borné à [1, steps.size()] plus haut : l'étape de départ existe toujours.
+    const QString startStep = QString::fromStdString(steps[static_cast<std::size_t>(firstStep - 1)].technicalName);
 
     // Transmet la configuration à la façade asynchrone puis démarre le calcul.
+    pendingResumeScriptJson.clear();
+    setRunScript(scriptJson);
+    pipelineRunner->setStartFromStepName(reuseCheckpoints ? QString() : startStep);
+    continuingFromValidatedCheckpoint = false;
+    pipelineRunner->startRun(firstStep, reuseCheckpoints);
+}
+
+void MainWindow::setRunScript(const QString &scriptJson)
+{
+    // Les scripts transmis ici sont tirés des choix actuels : celui d'un projet rouvert a été comparé à la
+    // configuration validée (tryResumePendingProject), et toute modification des choix annule la reprise.
+    runPipelineChoices = projectGrid->state().pipelineChoices;
+    runScript = nlohmann::json::parse(scriptJson.toStdString());
     pipelineRunner->setScriptJson(scriptJson);
-    pipelineRunner->setStartFromStepName(startStep);
-    pipelineRunner->startRun(firstStep);
 }
 
 void MainWindow::showComparisonDialog()
@@ -1380,39 +2342,93 @@ void MainWindow::showComparisonDialog()
     DialogHelpers::showComparisonDialog(this, pipelineRunner);
 }
 
-void MainWindow::showCancelRunButton()
+void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
 {
-    if (workspaceUI->cancelRunButton())
+    // Lors d'une fermeture volontaire de la fenêtre, ne pas bloquer la sortie par une boîte modale.
+    if (isClosing)
         return;
-    auto *cancelRunButton = FrontendUtils::makeButton(tr("Annuler"), this);
-    workspaceUI->setCancelRunButton(cancelRunButton);
-    cancelRunButton->setObjectName(QStringLiteral("cancelRunButton"));
-    statusBar()->addPermanentWidget(cancelRunButton);
-    connect(cancelRunButton, &QPushButton::clicked,
-            pipelineRunner, &PipelineRunnerClass::cancelRun);
+
+    const QString stepLabel = stepTechnicalName.isEmpty()
+        ? QString()
+        : FrontendUtils::stepDisplayName(stepTechnicalName.toStdString());
+
+    const DialogHelpers::PipelineErrorInfo info{
+        stepNumber,
+        stepLabel,
+        explanation,
+        !m_pairs.isEmpty()
+    };
+
+    const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
+    if (action == DialogHelpers::PipelineErrorAction::OpenLog && workspaceUI->logPanel()) {
+        workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
+        setLogVisible(true);
+        workspaceUI->logPanel()->setFocus();
+    } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
+        setMode(kModePair);
+    }
 }
 
-void MainWindow::removeCancelRunButton()
+void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
 {
-    QPushButton *cancelRunButton = workspaceUI->cancelRunButton();
-    if (!cancelRunButton)
-        return;
-    statusBar()->removeWidget(cancelRunButton);
-    cancelRunButton->deleteLater();
-    workspaceUI->setCancelRunButton(nullptr);
+    auto *waitDialog = new QProgressDialog(waitMessage, tr("Rester dans l'espace de travail"), 0, 0, this);
+    waitDialog->setWindowTitle(tr("Retour à l'accueil"));
+    waitDialog->setWindowModality(Qt::WindowModal);
+    waitDialog->setMinimumDuration(0);
+    waitDialog->setAttribute(Qt::WA_DeleteOnClose);
+
+    // La boîte est le contexte des connexions. Sa fermeture annule la navigation et sa destruction
+    // déconnecte les signaux du moteur.
+    connect(waitDialog, &QProgressDialog::canceled, waitDialog, &QWidget::close);
+
+    const auto finish = [this, waitDialog, action]() {
+        if (!waitDialog->isVisible() || pipelineRunner->isBusy())
+            return;
+        waitDialog->hide();
+        waitDialog->deleteLater();
+        action();
+    };
+
+    connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, waitDialog,
+            [finish](bool isPaused) {
+                if (isPaused)
+                    finish();
+            });
+    connect(pipelineRunner, &PipelineRunnerClass::runCancelled, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::runFinished, waitDialog, finish);
+    connect(pipelineRunner, &PipelineRunnerClass::savedResultsLoaded, waitDialog,
+            [this, waitDialog, finish]() {
+                if (!waitDialog->isVisible())
+                    return;
+                // Le gestionnaire de restauration peut avoir déclenché une reprise automatique.
+                if (pipelineRunner->isRunning()) {
+                    waitDialog->setLabelText(tr("Mise en pause du pipeline après l'étape en cours…\n"
+                                                "Veuillez patienter."));
+                    pipelineRunner->pauseRun();
+                    return;
+                }
+                finish();
+            });
+    waitDialog->show();
 }
 
 void MainWindow::setLogVisible(bool visible)
 {
-    // Un changement explicite (menu, « − », lancement d'un calcul) annule la restauration attendue par Tab.
+    // Un changement explicite (menu, « − », bouton Journal, lancement d'un calcul) annule la restauration attendue par Tab.
     logHiddenByTab = false;
+    if (!visible) {
+        if (QWidget *focused = focusWidget(); focused && workspaceUI->logPanel()->isAncestorOf(focused))
+            focused->clearFocus();
+    }
     workspaceUI->logPanel()->setVisible(visible);
     menuBarManager->setLogVisible(visible);
+    if (WorkspaceStatusBar *bar = workspaceUI->workspaceStatusBar())
+        bar->setLogOpenButtonVisible(!visible);
 }
 
 void MainWindow::updateStatus(const QString &message)
 {
-    if (workspaceUI->statusLabel())
+    if (workspaceUI && workspaceUI->statusLabel())
         workspaceUI->statusLabel()->setText(message);
     statusBar()->showMessage(message, 5000);
 }
@@ -1553,4 +2569,362 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
 
     event->accept();
+}
+
+void MainWindow::setupUndoConnections()
+{
+    if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
+        connect(canvasView, &ArtworkCanvas::pointPickingStarted, this, [this]() {
+            m_redoPickingCancellation = false;
+            if (m_pickingUndoStack)
+                m_pickingUndoStack->clear();
+            updateActiveUndoStack();
+        });
+        connect(canvasView, &ArtworkCanvas::pointPickingStopped, this, [this]() {
+            m_redoPickingCancellation = false;
+            if (m_pickingUndoStack)
+                m_pickingUndoStack->clear();
+            updateActiveUndoStack();
+        });
+        connect(canvasView, &ArtworkCanvas::pointPickingEdited, this,
+                [this, canvasView](const QString &description,
+                                   const ArtworkCanvas::PointPickingState &before,
+                                   const ArtworkCanvas::PointPickingState &after) {
+                    if (m_restoringUndoState || !m_pickingUndoStack)
+                        return;
+                    m_redoPickingCancellation = false;
+                    m_pickingUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                        description,
+                        [this, canvasView, before, description]() {
+                            if (!canvasView->isPickingPoints())
+                                return;
+                            canvasView->setPointPickingState(before);
+                            updateStatus(tr("Annulé : %1").arg(description));
+                        },
+                        [this, canvasView, after, description]() {
+                            if (!canvasView->isPickingPoints())
+                                return;
+                            canvasView->setPointPickingState(after);
+                            updateStatus(tr("Rétabli : %1").arg(description));
+                        }));
+                });
+        connect(canvasView, &ArtworkCanvas::cropStateEdited, this,
+                [this, canvasView](const QString &description,
+                                   const ArtworkCanvas::MosaicCropState &before,
+                                   const ArtworkCanvas::MosaicCropState &after) {
+                    if (m_restoringUndoState || !m_projectUndoStack)
+                        return;
+                    m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                        description,
+                        [this, canvasView, before, description]() {
+                            canvasView->setMosaicCropState(before);
+                            updateStatus(tr("Annulé : %1").arg(description));
+                        },
+                        [this, canvasView, after, description]() {
+                            canvasView->setMosaicCropState(after);
+                            updateStatus(tr("Rétabli : %1").arg(description));
+                        }));
+                });
+    }
+}
+
+void MainWindow::updateActiveUndoStack()
+{
+    if (!m_undoGroup)
+        return;
+    const bool inWorkspace = workspaceUI && workspaceUI->pages() && workspaceUI->pages()->currentIndex() != 0;
+    const bool pipelineRunning = pipelineRunner && pipelineRunner->isRunning();
+    if (!inWorkspace || pipelineRunning) {
+        m_undoGroup->setActiveStack(nullptr);
+        updateRedoAction();
+        return;
+    }
+    auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
+    if (canvasView && canvasView->isPickingPoints()) {
+        m_undoGroup->setActiveStack(m_pickingUndoStack);
+    } else {
+        m_undoGroup->setActiveStack(m_projectUndoStack);
+    }
+    updateRedoAction();
+}
+
+QUndoStack *MainWindow::redoStack() const
+{
+    auto *activeStack = m_undoGroup->activeStack();
+    if (activeStack == m_pickingUndoStack && m_redoPickingCancellation)
+        return m_projectUndoStack;
+    return activeStack;
+}
+
+void MainWindow::updateRedoAction()
+{
+    const auto *stack = redoStack();
+    const QString text = stack ? stack->redoText() : QString();
+    m_redoAction->setEnabled(stack && stack->canRedo());
+    m_redoAction->setText(text.isEmpty() ? tr("Rétablir") : tr("Rétablir %1").arg(text));
+}
+
+void MainWindow::clearUndoHistory()
+{
+    m_redoPickingCancellation = false;
+    if (m_pickingUndoStack)
+        m_pickingUndoStack->clear();
+    if (m_projectUndoStack)
+        m_projectUndoStack->clear();
+    updateActiveUndoStack();
+}
+
+MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
+{
+    PipelineViewSnapshot snapshot;
+    snapshot.pairs = m_pairs;
+    snapshot.currentPairIndex = m_currentPairIndex;
+    snapshot.mosaicFilePath = mosaicFilePath;
+    snapshot.assemblyReportJson = m_assemblyReportJson;
+    snapshot.pipelineResultsStale = pipelineResultsStale;
+    snapshot.resultsNeedRecalculation = resultsNeedRecalculation;
+    snapshot.appliedManualCorrections = appliedManualCorrections;
+    snapshot.resultsConfiguration = resultsConfiguration;
+    if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
+        snapshot.seams = canvasView->seamLines();
+        snapshot.resultTiles = canvasView->resultTiles();
+        snapshot.cropState = canvasView->mosaicCropState();
+        snapshot.originalMosaicPreview = canvasView->originalMosaicPreview();
+        snapshot.excludedMaskOverlay = canvasView->excludedMaskOverlay();
+        snapshot.excludedMaskVisible = canvasView->isExcludedMaskVisible();
+    }
+    if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
+        snapshot.exportVisible = top->isExportVisible();
+    }
+    return snapshot;
+}
+
+void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
+                                        const PipelineViewSnapshot &results,
+                                        const QString &statusMessage)
+{
+    m_restoringUndoState = true;
+    projectGrid->setState(gridState);
+    m_pairs = results.pairs;
+    m_currentPairIndex = results.currentPairIndex;
+    pipelineResultsStale = results.pipelineResultsStale;
+    resultsNeedRecalculation = results.resultsNeedRecalculation;
+    appliedManualCorrections = results.appliedManualCorrections;
+    resultsConfiguration = results.resultsConfiguration;
+    hasResultTiles = !results.resultTiles.isEmpty();
+    hasSeamResults = !results.seams.isEmpty();
+    hasFinalMosaic = !results.originalMosaicPreview.isNull();
+    pendingResumeScriptJson.clear();
+    savedLoad.resume = false;
+    continuingFromValidatedCheckpoint = false;
+    mosaicFilePath = results.mosaicFilePath;
+    m_assemblyReportJson = results.assemblyReportJson;
+    if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
+        canvasView->setSeamLines(results.seams);
+        canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
+        canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
+        canvasView->setMosaicFilePath(mosaicFilePath);
+        if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
+            if (MasksTab *masks = right->masksTab()) {
+                masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+                canvasView->setExcludedMaskVisible(results.excludedMaskVisible);
+            }
+        }
+    }
+    if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
+        top->setExportVisible(results.exportVisible);
+    }
+    refreshPairViews();
+    refreshProjectInfo();
+    m_restoringUndoState = false;
+    updateStatus(statusMessage);
+}
+
+bool MainWindow::hasResultsToInvalidate() const
+{
+    // Résultats d'un projet rouvert encore en lecture : une grille modifiée avant la fin les ferait ignorer.
+    const bool savedResultsLoading = savedLoad.expectedSteps > 0 && !pipelineResultsStale;
+    return hasResultTiles || !m_pairs.isEmpty() || hasSeamResults || hasFinalMosaic ||
+           !pendingResumeScriptJson.isEmpty() || savedLoad.resume || savedResultsLoading;
+}
+
+bool MainWindow::finalMosaicMatchesChoices() const
+{
+    return hasFinalMosaic && resultsConfiguration.script.is_object() &&
+           resultsConfiguration.choices == projectGrid->state().pipelineChoices;
+}
+
+void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation,
+                                 bool invalidatesResults)
+{
+    if (m_restoringUndoState) {
+        if (operation)
+            operation();
+        return;
+    }
+    if (invalidatesResults && hasResultsToInvalidate()) {
+        const bool confirmed = m_invalidationConfirmer
+            ? m_invalidationConfirmer(description)
+            : DialogHelpers::confirmPipelineInvalidation(this, description);
+        if (!confirmed) {
+            // Rétablit visuellement les contrôles (champs, cases à cocher) à leur valeur précédente.
+            refreshGridControls();
+            updateStatus(tr("Modification annulée : les résultats du pipeline sont conservés."));
+            return;
+        }
+    }
+    const ProjectGrid::State beforeGrid = projectGrid->state();
+    const PipelineViewSnapshot beforeResults = capturePipelineViewSnapshot();
+    if (operation)
+        operation();
+    const ProjectGrid::State afterGrid = projectGrid->state();
+    const PipelineViewSnapshot afterResults = capturePipelineViewSnapshot();
+    if (afterGrid == beforeGrid)
+        return;
+
+    if (m_projectUndoStack) {
+        m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+            description,
+            [this, beforeGrid, beforeResults, description]() {
+                restoreProjectSnapshot(beforeGrid, beforeResults, tr("Annulé : %1").arg(description));
+            },
+            [this, afterGrid, afterResults, description]() {
+                restoreProjectSnapshot(afterGrid, afterResults, tr("Rétabli : %1").arg(description));
+            }));
+    }
+}
+
+void MainWindow::renameProject(const QString &newName)
+{
+    const QString trimmed = newName.trimmed();
+    if (trimmed.isEmpty() || trimmed == projectName)
+        return;
+    const QString oldName = projectName;
+    const auto applyName = [this](const QString &name, const QString &status) {
+        projectName = name;
+        if (workspaceUI && workspaceUI->centerArea()) {
+            workspaceUI->centerArea()->setProjectNameText(name);
+        }
+        markProjectModified();
+        refreshProjectInfo();
+        updateStatus(status);
+    };
+
+    applyName(trimmed, tr("Projet renommé : %1").arg(trimmed));
+    if (!m_restoringUndoState && m_projectUndoStack) {
+        const QString label = tr("Renommer le projet");
+        m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+            label,
+            [this, applyName, oldName, label]() {
+                applyName(oldName, tr("Annulé : %1 (%2)").arg(label, oldName));
+            },
+            [this, applyName, trimmed, label]() {
+                applyName(trimmed, tr("Rétabli : %1 (%2)").arg(label, trimmed));
+            }));
+    }
+}
+
+void MainWindow::applyLayerVisibilityChange(const QString &description,
+                                            bool seamVisible,
+                                            bool alignmentErrorVisible)
+{
+    auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
+    if (!canvasView)
+        return;
+    const bool beforeSeam = canvasView->isSeamVisible();
+    const bool beforeAlign = canvasView->isAlignmentErrorVisible();
+    if (beforeSeam == seamVisible && beforeAlign == alignmentErrorVisible)
+        return;
+
+    const auto applyLayers = [this, canvasView](bool seam, bool alignError, const QString &status) {
+        canvasView->setSeamVisible(seam);
+        canvasView->setAlignmentErrorVisible(alignError);
+        updateStatus(status);
+    };
+
+    applyLayers(seamVisible, alignmentErrorVisible, description);
+    if (!m_restoringUndoState && m_projectUndoStack) {
+        m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+            description,
+            [applyLayers, beforeSeam, beforeAlign, description]() {
+                applyLayers(beforeSeam, beforeAlign, tr("Annulé : %1").arg(description));
+            },
+            [applyLayers, seamVisible, alignmentErrorVisible, description]() {
+                applyLayers(seamVisible, alignmentErrorVisible, tr("Rétabli : %1").arg(description));
+            }));
+    }
+}
+
+void MainWindow::recordCompletedPointPicking(int pairIndex, const FrontendUtils::PairAlignmentInfo &beforePair,
+                                             const std::vector<FrontendNs::ManualCorrection> &beforeCorrections)
+{
+    if (m_restoringUndoState || !m_projectUndoStack || pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    const auto afterCorrections = projectGrid->state().pipelineChoices.manualCorrections;
+    if (beforeCorrections == afterCorrections)
+        return;
+
+    const auto afterPair = m_pairs.at(pairIndex);
+    const auto apply = [this, pairIndex](const FrontendUtils::PairAlignmentInfo &pair,
+                                        const std::vector<FrontendNs::ManualCorrection> &corrections) {
+        if (pairIndex >= m_pairs.size() || m_pairs.at(pairIndex).tileIndexA != pair.tileIndexA
+            || m_pairs.at(pairIndex).tileIndexB != pair.tileIndexB)
+            return;
+        auto choices = projectGrid->state().pipelineChoices;
+        choices.manualCorrections = restorePairCorrection(std::move(choices.manualCorrections), corrections, pair);
+        m_pairs[pairIndex] = pair;
+        projectGrid->setPipelineChoices(choices);
+        refreshEditedPairViews(pairIndex);
+    };
+    m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+        tr("Corriger manuellement la paire %1").arg(afterPair.pairLabel()),
+        [apply, beforePair, beforeCorrections]() { apply(beforePair, beforeCorrections); },
+        [apply, afterPair, afterCorrections]() { apply(afterPair, afterCorrections); }));
+}
+
+void MainWindow::recordCancelledPointPicking(int pairIndex,
+                                             const QVector<QPointF> &pointsInA,
+                                             const QVector<QPointF> &pointsInB,
+                                             const std::optional<QPointF> &pendingPointInA)
+{
+    if (m_restoringUndoState || !m_projectUndoStack || pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    // L'appelant a déjà annulé la saisie : ces valeurs représentent l'état d'origine,
+    // même si tous les points de la version éditée avaient été retirés.
+    const auto originalPair = m_pairs.at(pairIndex);
+    const auto originalCorrections = projectGrid->state().pipelineChoices.manualCorrections;
+    const QString label = tr("Annuler le placement de points");
+    m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+        label,
+        [this, pairIndex, pointsInA, pointsInB, pendingPointInA, label]() {
+            resumePointPicking(pairIndex, pointsInA, pointsInB, pendingPointInA);
+            m_redoPickingCancellation = m_undoGroup->activeStack() == m_pickingUndoStack;
+            updateRedoAction();
+            updateStatus(tr("Annulé : %1").arg(label));
+        },
+        [this, pairIndex, originalPair, originalCorrections, label]() {
+            if (pairIndex >= m_pairs.size() || m_pairs.at(pairIndex).tileIndexA != originalPair.tileIndexA
+                || m_pairs.at(pairIndex).tileIndexB != originalPair.tileIndexB)
+                return;
+            if (auto *alignTab = workspaceUI->rightPanel()->alignmentTab())
+                alignTab->cancelPointPickingUi();
+            revertManualPairEdit(pairIndex, originalPair, originalCorrections);
+            updateStatus(tr("Rétabli : %1").arg(label));
+        }));
+}
+
+void MainWindow::resumePointPicking(int pairIndex,
+                                      const QVector<QPointF> &pointsInA,
+                                      const QVector<QPointF> &pointsInB,
+                                      const std::optional<QPointF> &pendingPointInA)
+{
+    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+        return;
+    setMode(kModePair);
+    selectPair(pairIndex);
+    if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
+        if (AlignmentTab *alignTab = right->alignmentTab()) {
+            alignTab->resumeInteractiveCorrection(pointsInA, pointsInB, pendingPointInA);
+        }
+    }
 }

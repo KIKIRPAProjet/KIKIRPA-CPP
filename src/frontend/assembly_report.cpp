@@ -790,6 +790,10 @@ void readTiffTags(TIFF *tiff, QJsonObject &metadata) {
 }
 
 QJsonObject readReportTiffMetadata(const QString &imagePath) {
+    const QString suffix = QFileInfo(imagePath).suffix();
+    if (suffix.compare(QStringLiteral("tif"), Qt::CaseInsensitive) != 0 &&
+        suffix.compare(QStringLiteral("tiff"), Qt::CaseInsensitive) != 0)
+        return {};
     QJsonObject metadata;
     const auto path = IONs::pathFromUtf8(imagePath.toStdString());
 
@@ -893,7 +897,8 @@ QString buildAssemblyReportHtml(const QString &snapshotJson, const AssemblyRepor
     } else {
         html += QStringLiteral("<p>Aucun recadrage appliqué lors de cet export.</p>");
     }
-    html += tiffMetadataHtml(exportInfo.tiffMetadata);
+    if (!exportInfo.tiffMetadata.isEmpty())
+        html += tiffMetadataHtml(exportInfo.tiffMetadata);
     if (available) {
         html += QStringLiteral("<h2>Annexe technique</h2><details><summary>Paramètres "
                                "techniques du calcul</summary>") +

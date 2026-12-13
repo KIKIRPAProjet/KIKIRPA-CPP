@@ -11,6 +11,7 @@
 #include <tiff.h>
 #include <tiffio.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 
@@ -54,6 +56,7 @@ namespace IONs {
         // du décodage d'OpenCV : ce qui les sépare donne une pyramide dont les niveaux ne montrent pas la même chose,
         // **sans aucune erreur**. Dire non ne coûte que la place du niveau 0 dans le cache, écrit par ce même
         // décodage que les niveaux réduits — donc cohérent.
+        // NOLINTNEXTLINE(readability-function-size)
         bool hasReadableFormat(TIFF* tiffFile) {
             std::uint16_t bitsPerSample = 0;
             std::uint16_t samplesPerPixel = 0;
@@ -181,8 +184,20 @@ namespace IONs {
         // Pas de cache, ou cache illisible : l'image de l'œuvre, réduite ici exactement comme le writer l'aurait
         // fait, puis ses canaux remis dans l'ordre RGB — cv::imread rend du BGR.
         cv::Mat pixels = readImage(sourcePath, cv::IMREAD_UNCHANGED);   // IMREAD_UNCHANGED garde les 16 bits
-        for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction)
-            cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
+        for (int reduction = 0; reduction < level && !pixels.empty(); ++reduction) {
+            // La réduction passe par les facteurs, comme dans le writer de pyramide : une taille explicite (64 / 129
+            // au lieu de 0.5 pour une largeur impaire) donnerait d'autres pixels que le cache. cv::resize lève une
+            // exception quand l'arrondi donne une dimension nulle : une tuile fine garde alors 1 px dans cette
+            // dimension, et l'image rendue reste bien celle du niveau demandé (le writer, lui, ne sait pas écrire
+            // ce niveau, donc aucun cache ne peut le contredire).
+            const cv::Size reduced(cvRound(pixels.cols * LEVEL_REDUCTION), cvRound(pixels.rows * LEVEL_REDUCTION));
+            if (reduced.width >= 1 && reduced.height >= 1) {
+                cv::resize(pixels, pixels, cv::Size(), LEVEL_REDUCTION, LEVEL_REDUCTION, cv::INTER_AREA);
+            } else {
+                const cv::Size thinLevel(std::max(1, reduced.width), std::max(1, reduced.height));
+                cv::resize(pixels, pixels, thinLevel, 0.0, 0.0, cv::INTER_AREA);
+            }
+        }
         if (pixels.channels() == 3) cv::cvtColor(pixels, pixels, cv::COLOR_BGR2RGB);
         if (pixels.channels() == 4) cv::cvtColor(pixels, pixels, cv::COLOR_BGRA2RGBA);
         return pixels;

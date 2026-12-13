@@ -11,6 +11,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <QMetaType>
+#include <QImage>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QRectF>
@@ -47,6 +48,7 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
+    QImage excludedMaskOverlay;   // zones sans pixel source valide, à la taille de l'aperçu final
     // Historique du calcul terminé, destiné au rapport et à la sauvegarde.
     // Vide pour les résultats intermédiaires ou si la collecte échoue.
     QString assemblyReportJson;
@@ -71,6 +73,10 @@ namespace FrontendNs {
     // phase-correlation : fiable, ambigu, non vérifié, rejeté), sinon des points eux-mêmes. Une paire corrigée par
     // manual-matches (`correctedPairs`) est « validée ». L'erreur affichée est
     // l'écart de la paire après positionnement (`pairResiduals` d'absolute-pos), 0 s'il n'est pas calculé.
+    // Résultat d'absolute-pos : une paire retirée (`rejectedPairs`) ou une correction manuelle contredite
+    // (`manualPairsInConflict`) est « à vérifier », avec son écart. Une paire qui touche une tuile posée sur la grille
+    // nominale (`isolatedTiles`) est à vérifier, ou reste en échec, avec la raison ; une paire de grille d'une telle
+    // tuile qui n'apparaît nulle part est ajoutée en échec, pour pouvoir être corrigée à la main.
     QVector<FrontendUtils::PairAlignmentInfo> buildPairInfos(const DataNs::TileList &tiles,
                                                              const std::vector<DataNs::PairMatches> &matches,
                                                              const std::vector<nlohmann::json> &stepResults,
@@ -86,6 +92,9 @@ namespace FrontendNs {
 
     // `corrections` avec `correction` à la place de celle de la même paire (dans un sens ou l'autre), ou ajoutée.
     std::vector<ManualCorrection> withCorrection(std::vector<ManualCorrection> corrections, const ManualCorrection &correction);
+
+    // `corrections` sans la correction de la paire (tileIdA, tileIdB), dans un sens ou l'autre.
+    std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB);
 
     // Texte de la paire pour l'opérateur : la raison des steps (phase-correlation, contrôle de confiance, interface) est
     // reconnue par mots-clés et reformulée ; une raison inconnue est reprise telle quelle.
