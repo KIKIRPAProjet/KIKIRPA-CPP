@@ -63,9 +63,11 @@ namespace StepsNs {
         }
 
         // Poids d'une paire automatique qui a des points : confiance moyenne de ses points (scores entre 0 et 1 des
-        // matchers) × √(min(1, points / POINT_COUNT_FOR_FULL_WEIGHT)). Une paire sans point est traitée par
-        // assignPairWeights. Une confiance propre à la paire (vote 2D, #325) s'ajoutera ici.
-        double computePointWeight(const DataNs::Matches& matches) {
+        // matchers) × √(min(1, points / POINT_COUNT_FOR_FULL_WEIGHT)) × confiance de la paire (PairMatches::confidence,
+        // posée par vote-2d : part d'inliers × (1 − second pic / premier pic), #325 ; 1 si aucun step ne l'a calculée).
+        // Une paire sans point est traitée par assignPairWeights.
+        double computePointWeight(const DataNs::PairMatches& pair) {
+            const DataNs::Matches& matches = pair.featureMatches;
             const std::size_t pointCount = matches.pointsInA.size();
             double meanConfidence = 1.0;   // scores absents ou incohérents : seule la quantité de points compte
             if (matches.confidenceScores.size() == pointCount) {
@@ -75,7 +77,8 @@ namespace StepsNs {
                 meanConfidence = confidenceSum / static_cast<double>(pointCount);
             }
             const double countFactor = std::sqrt(std::min(1.0, static_cast<double>(pointCount) / POINT_COUNT_FOR_FULL_WEIGHT));
-            return std::max(MINIMUM_PAIR_WEIGHT, meanConfidence * countFactor);
+            const double pairConfidence = std::isfinite(pair.confidence) ? std::clamp(static_cast<double>(pair.confidence), 0.0, 1.0) : 1.0;
+            return std::max(MINIMUM_PAIR_WEIGHT, meanConfidence * countFactor * pairConfidence);
         }
 
         double computeMedian(std::vector<double> values) {
@@ -98,7 +101,7 @@ namespace StepsNs {
             for (std::size_t offsetIndex = 0; offsetIndex < offsets.size(); ++offsetIndex) {
                 const DataNs::PairMatches& pair = *sourcePairs[offsetIndex];
                 if (pair.source == DataNs::MatchSource::Automatic && !pair.featureMatches.pointsInA.empty()) {
-                    offsets[offsetIndex].weight = computePointWeight(pair.featureMatches);
+                    offsets[offsetIndex].weight = computePointWeight(pair);
                     pointWeights.push_back(offsets[offsetIndex].weight);
                 }
             }

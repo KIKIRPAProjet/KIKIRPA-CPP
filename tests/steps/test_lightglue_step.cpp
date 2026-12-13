@@ -10,6 +10,7 @@
 #include "steps/matching_step_utils.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/data/tile.h"
+#include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/hal/interface.h>

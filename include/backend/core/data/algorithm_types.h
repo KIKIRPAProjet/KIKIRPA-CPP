@@ -80,12 +80,14 @@ namespace DataNs {
         Matches featureMatches;
         // Manual : points saisis à la main, posé par manual-matches ; absolute-pos fait alors confiance à la paire.
         MatchSource source = MatchSource::Automatic;
+        float confidence = 1.f;                // confiance globale de la paire dans [0, 1]
     };
 
     // Sortie d'un RejectionNs::OutlierRejectorClass.
     struct Alignment {
         cv::Mat transformBToA;           // transformation de B vers A (3x3, CV_64F)
         std::vector<std::uint8_t> inlierMask;   // 1 = inlier ; même taille que les points de Matches
+        double confidence = 1.0;               // confiance estimée par le rejector dans [0, 1]
     };
 
     // Position finale d'une tuile, calculée par le placement global (PositioningNs::computeTilePositions).

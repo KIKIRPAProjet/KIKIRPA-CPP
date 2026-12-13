@@ -12,7 +12,7 @@
 | Sortie | `pairResiduals` | `PairResiduals` | `std::vector<DataNs::PairResidual>` | pas encore de consommateur |
 
 - **Lit** dans `tiles` l'identifiant de chaque tuile (`TileClass::getId()`), et, pour placer les tuiles isolées, sa case (`getGridRow()`, `getGridColumn()`) et la taille de la tuile de référence. Ni le nom du fichier ni l'image ne sont lus.
-- **Lit** dans `matches` `tileIdA`, `tileIdB`, `translationX` et `translationY`, et, pour le poids de la paire, son origine (`source`), le **nombre** de ses points et leurs **scores** (`confidenceScores`) (voir [Poids](#poids-dune-paire)). Les coordonnées des points ne servent pas.
+- **Lit** dans `matches` `tileIdA`, `tileIdB`, `translationX` et `translationY`, et, pour le poids de la paire, son origine (`source`), sa confiance (`confidence`, posée par `vote-2d`), le **nombre** de ses points et leurs **scores** (`confidenceScores`) (voir [Poids](#poids-dune-paire)). Les coordonnées des points ne servent pas.
 - **Écrit** dans `positions` une entrée par tuile, dans l'ordre de `tiles` : `tileId` (l'identifiant de la tuile, `TileClass::getId()`) ; `position`, le coin haut-gauche de la tuile en pixels de pleine résolution, dans le repère de la tuile de référence placée en (0, 0) (les valeurs négatives sont possibles) ; et `rotationRadians`, toujours 0.
 - **Écrit** dans `pairResiduals` une entrée par paire utilisée : l'écart entre la translation mesurée et les positions ajustées (voir [Écart de chaque paire après ajustement](#écart-de-chaque-paire-après-ajustement)).
 
@@ -75,11 +75,11 @@ La matrice normale est stockée dense (nombre de tuiles hors ancres au carré). 
 
 `assignPairWeights` (`absolute_pos_step.cpp`) fixe le poids en deux temps, car deux cas dépendent des autres paires :
 
-- **paire automatique avec points** (`computePointWeight`) : confiance moyenne des points (scores de 0 à 1 du matcher) × √(min(1, nombre de points / 16)), avec un plancher de 0,01. En dessous de 16 points, une paire est moins sûre ; au-delà, son poids ne grandit plus, car les points d'une même paire ne sont pas des mesures indépendantes (un motif répété en fournit beaucoup de faux). Des scores absents ou incohérents comptent comme 1 ;
+- **paire automatique avec points** (`computePointWeight`) : confiance moyenne des points (scores de 0 à 1 du matcher) × √(min(1, nombre de points / 16)) × confiance de la paire (`PairMatches::confidence`), avec un plancher de 0,01. La confiance de la paire vient de `vote-2d` (#325) : part d'inliers × (1 − votes du second pic / votes du premier). Elle baisse quand beaucoup de points sont aberrants ou quand un motif répété donne un second pic, même sous le seuil de rejet. Elle vaut 1 si aucun step ne l'a calculée (corrélation de phase sans `vote-2d`, anciens checkpoints). En dessous de 16 points, une paire est moins sûre ; au-delà, son poids ne grandit plus, car les points d'une même paire ne sont pas des mesures indépendantes (un motif répété en fournit beaucoup de faux). Des scores absents ou incohérents comptent comme 1 ;
 - **paire automatique sans point** (corrélation de phase dont aucun point de contrôle n'a passé la NCC, anciens checkpoints) : poids **médian** des paires automatiques qui ont des points, 1 s'il n'y en a aucune. C'est la mesure la moins vérifiable : elle ne doit pas peser plus qu'une paire ordinaire ;
 - **paire saisie à la main** (`PairMatches::source == Manual`, posé par `manual-matches`) : `MANUAL_PAIR_WEIGHT_FACTOR` (10) × le plus fort poids automatique (1 s'il n'y en a aucun), sans facteur de nombre de points, car l'opérateur en saisit souvent un seul. Elle n'est jamais retirée ni dépondérée par Huber : une paire automatique qui la contredit cède.
 
-C'est le seul endroit où le poids est calculé : la confiance propre à une paire tirée du vote 2D (#325) s'y ajoutera, le solveur n'ayant qu'à recevoir `RelativeTilePosition::weight` et `isRejectable`. Le marqueur `source` est le début de #326 ; le reste de #326 n'est pas fait.
+C'est le seul endroit où le poids est calculé : le solveur n'ayant qu'à recevoir `RelativeTilePosition::weight` et `isRejectable`. Le marqueur `source` est le début de #326 ; le reste de #326 n'est pas fait.
 
 ### Tuiles isolées
 
@@ -157,6 +157,7 @@ Pour #327 :
 - sans aberrant ni score, positions identiques à 1e-6 px près aux moindres carrés à poids égaux de l'ancienne SVD ;
 - poids : une paire de 32 points de confiance 0,9 l'emporte sur une paire contradictoire de 2 points de confiance 0,3, sans qu'aucune soit retirée (rien d'autre ne dit laquelle est fausse) ; au niveau du solveur, poids 9 contre 1 ;
 - une paire sans point prend le poids médian (10,8 px attendus, 11,1 px avec l'ancien poids 1) ;
+- la confiance de paire de `vote-2d` multiplie le poids : à points identiques, confiances 0,8 et 0,2 donnent 10,2 px au lieu de 10,5 px ;
 - une paire manuelle d'un seul point l'emporte sur une paire automatique de 32 points qui la contredit, sans être retirée ; deux saisies manuelles contradictoires sont gardées toutes deux et listées dans `manualPairsInConflict` ; au niveau du solveur, une mesure non rejetable n'est ni dépondérée ni retirée ;
 - solveur : une paire n'est retirée que si son écart la désigne (boucle seule de 4 paires qui ne se ferme pas à 23 px : rien n'est retiré ; grille 3 × 2 : une paire fausse au milieu, vérifiée par deux boucles, est retirée, la même sur le bord d'une tuile de coin ne l'est pas, et la paire juste du milieu, même faible, n'est pas retirée à sa place ; grille 4 × 4 : une paire fausse que plusieurs boucles vérifient est retirée malgré un conflit ambigu sur un coin ; deux mesures contradictoires seules à relier une tuile sont gardées toutes deux) ; composantes résolues chacune dans son repère, aucune tuile déconnectée par un retrait, résidus recalculés après chaque paire retirée (10, 12 et 200 px : seule 200 part, 11 px), groupe isolé placé contre sa voisine de grille ou sur la grille décalée, puis groupe suivant placé contre ce dernier.
 
