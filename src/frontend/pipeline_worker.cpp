@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -173,6 +174,44 @@ namespace {
         return reduced.depth() == CV_8U ? reduced : cv::Mat();
     }
 
+    QImage renderExcludedMaskOverlay(const DataNs::Mosaic& mosaic, const QSize& previewSize) {
+        if (previewSize.isEmpty() || mosaic.canvasSize.width <= 0 || mosaic.canvasSize.height <= 0)
+            return {};
+        if (mosaic.maskPath.empty() || !std::filesystem::exists(mosaic.maskPath))
+            throw std::runtime_error("fusion mask TIFF is missing");
+
+        // La hauteur de l'aperçu est déjà arrondie : elle ne doit pas créer une autre échelle de bandes.
+        const double scale = static_cast<double>(previewSize.width()) / mosaic.canvasSize.width;
+        QImage overlay(previewSize, QImage::Format_ARGB32);
+        overlay.fill(Qt::transparent);
+        const IONs::PyramidalTiffReaderClass reader(mosaic.maskPath);
+        for (int top = 0; top < mosaic.canvasSize.height; top += DataNs::BLOCK_SIZE) {
+            const cv::Rect band(0, top, mosaic.canvasSize.width,
+                                std::min(DataNs::BLOCK_SIZE, mosaic.canvasSize.height - top));
+            const int previewTop = std::min(previewSize.height(), cvRound(top * scale));
+            const int previewBottom = std::min(previewSize.height(), cvRound(band.br().y * scale));
+            if (previewBottom <= previewTop)
+                continue;
+
+            cv::Mat mask;
+            std::string error;
+            if (!reader.readRegion(0, band, mask, error) || mask.type() != CV_8UC1)
+                throw std::runtime_error("cannot read fusion mask TIFF: " + error);
+            cv::Mat reduced;
+            cv::resize(mask, reduced, cv::Size(previewSize.width(), previewBottom - previewTop),
+                       0.0, 0.0, cv::INTER_NEAREST);
+            for (int row = 0; row < reduced.rows; ++row) {
+                const std::uint8_t* source = reduced.ptr<std::uint8_t>(row);
+                auto* destination = reinterpret_cast<QRgb*>(overlay.scanLine(previewTop + row));
+                for (int column = 0; column < reduced.cols; ++column) {
+                    if (source[column] == 0)
+                        destination[column] = qRgba(255, 48, 48, 112);
+                }
+            }
+        }
+        return overlay;
+    }
+
     // Aperçu du fichier produit par fusion : territoires découpés par les coutures, intensités corrigées, donc la même
     // image que le TIFF final. Lu par bandes de DataNs::BLOCK_SIZE lignes : la pleine résolution n'est jamais chargée
     // en entier. Image vide si le fichier manque ou est illisible.
@@ -277,9 +316,6 @@ namespace {
         }
         if (rawError.contains(QLatin1String("no neighboring tile pairs"), Qt::CaseInsensitive)) {
             return QObject::tr("Aucune paire de tuiles voisines n'a été détectée dans la configuration de la grille.");
-        }
-        if (rawError.contains(QLatin1String("disconnected from the reference"), Qt::CaseInsensitive)) {
-            return QObject::tr("Impossible de positionner toutes les tuiles ensemble : au moins une tuile ou un groupe de tuiles n'est relié à la tuile de référence par aucune chaîne d'appariements valides.");
         }
         if (stepTechnicalName == QLatin1String("lightglue") &&
             (rawError.contains(QLatin1String("model"), Qt::CaseInsensitive) ||
@@ -627,7 +663,12 @@ QVector<ImageLayer> PipelineWorkerClass::collectImageLayers(QRectF& bounds)
         if (positions.empty())
             return {};
         // L'annulation est vérifiée entre deux tuiles ; processExecutionResult émet ensuite pipelineCancelled.
-        auto layers = buildImageLayers(tiles, positions, 3, &bounds, [this]() { return cancelRequested.load(); });
+        const DataNs::IntensityCorrection* correction =
+            dataStore.has("intensityCorrection")
+                ? &dataStore.get<DataNs::IntensityCorrection>("intensityCorrection")
+                : nullptr;
+        auto layers = buildImageLayers(tiles, positions, 3, &bounds,
+                                       [this]() { return cancelRequested.load(); }, correction);
         if (cancelRequested.load())
             return {};
         // Une superposition incomplète montrerait une œuvre trouée sans le dire : Image finale affiche alors la
@@ -716,6 +757,9 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
                 FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
                 results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
             }
+            if (dataStore.has("mosaic"))
+                results.excludedMaskOverlay =
+                    renderExcludedMaskOverlay(dataStore.get<DataNs::Mosaic>("mosaic"), previewSize);
         }
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));

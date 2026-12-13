@@ -3,6 +3,7 @@
 #include "algorithms/stitching/robust_normalization.h"
 #include "algorithms/stitching/sift/sift_matcher.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 #include "core/step/data_store.h"
 #include "steps/sift_step.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -326,7 +327,7 @@ TEST(SiftStepTest, RobustNormalizationIgnoresHotPixelAndBlackBorder) {
     image.at<std::uint16_t>(INTERIOR_SHADOW_POS, INTERIOR_SHADOW_POS) = 0;   // ombre interne : reste masquée à 255
     image.at<std::uint16_t>(BORDER_WIDTH + 4, BORDER_WIDTH + 4) = HOT_PIXEL_VALUE;
 
-    const cv::Mat mask = StitchingNs::computeArtworkMask(image);
+    const cv::Mat mask = DataNs::computeArtworkMask(image);
     EXPECT_EQ(mask.at<uchar>(0, 0), 0);
     EXPECT_EQ(mask.at<uchar>(INTERIOR_SHADOW_POS, INTERIOR_SHADOW_POS), MASK_ACTIVE);
 
@@ -357,7 +358,7 @@ TEST(SiftStepTest, RobustNormalizationMasksOpaqueBlackBorderInRgba) {
     random.fill(interior, cv::RNG::UNIFORM, cv::Scalar(ARTWORK_LOW, ARTWORK_LOW, ARTWORK_LOW, OPAQUE_ALPHA_16BIT),
                 cv::Scalar(ARTWORK_HIGH, ARTWORK_HIGH, ARTWORK_HIGH, OPAQUE_ALPHA_16BIT));
 
-    const cv::Mat mask = StitchingNs::computeArtworkMask(rgba);
+    const cv::Mat mask = DataNs::computeArtworkMask(rgba);
     EXPECT_EQ(mask.at<uchar>(0, 0), 0);
 
     const cv::Mat normalized = StitchingNs::robustTo8Bit(rgba, mask);

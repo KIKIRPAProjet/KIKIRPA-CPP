@@ -391,6 +391,36 @@ TEST(OverlapEstimationBandPreparationTest, MasksBlackAreasReachingATileEdgeInsid
     EXPECT_EQ(pair->outsideMaskA.at<uchar>(0, MASK_TEST_INTERIOR_X - MASK_TEST_EDGE_X), MASK_OUTSIDE_VALUE);
 }
 
+TEST(OverlapEstimationBandPreparationTest, MasksOpaqueBlackRgbaAtRealEdgesAndFlagsCutEdges) {
+    constexpr int OPAQUE_ALPHA = 255;
+    const cv::Size tileSize(MASK_TEST_TILE_SIDE, MASK_TEST_TILE_SIDE);
+    const cv::Scalar color(MASK_TEST_BACKGROUND_VALUE, MASK_TEST_BACKGROUND_VALUE,
+                           MASK_TEST_BACKGROUND_VALUE, OPAQUE_ALPHA);
+    const cv::Scalar opaqueBlack(0, 0, 0, OPAQUE_ALPHA);
+    cv::Mat tileA(tileSize, CV_8UC4, color);
+    const cv::Mat tileB(tileSize, CV_8UC4, color);
+    tileA(cv::Rect(MASK_TEST_INTERIOR_X, 0, MASK_TEST_INTERIOR_WIDTH, MASK_TEST_EDGE_HEIGHT)).setTo(opaqueBlack);
+    tileA(cv::Rect(0, MASK_TEST_INTERIOR_Y, MASK_TEST_INTERIOR_X, MASK_TEST_EDGE_HEIGHT)).setTo(opaqueBlack);
+
+    const auto regionalPair = orientCutRegions(tileA, tileB);
+    if (!regionalPair.has_value()) {
+        ADD_FAILURE() << "expected valid regionalPair";
+        return;
+    }
+    EXPECT_FALSE(regionalPair->isOutsideMaskComplete);
+    EXPECT_EQ(regionalPair->outsideMaskA.at<uchar>(0, MASK_TEST_INTERIOR_X - MASK_TEST_EDGE_X), MASK_OUTSIDE_VALUE);
+    EXPECT_EQ(regionalPair->outsideMaskA.at<uchar>(MASK_TEST_INTERIOR_Y, 0), 0);
+
+    const auto fullPair = PhaseCorrelationNs::PreparationClass::orientPair(
+        tileA, tileB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt});
+    if (!fullPair.has_value()) {
+        ADD_FAILURE() << "expected valid fullPair";
+        return;
+    }
+    EXPECT_TRUE(fullPair->isOutsideMaskComplete);
+    EXPECT_EQ(fullPair->outsideMaskA.at<uchar>(MASK_TEST_INTERIOR_Y, MASK_TEST_EDGE_X), MASK_OUTSIDE_VALUE);
+}
+
 TEST(OverlapEstimationBandPreparationTest, IgnoresArtificialReadEdgesWhenMaskingOutsidePixels) {
     const cv::Size tileSize(MASK_TEST_TILE_SIDE, MASK_TEST_TILE_SIDE);
     cv::Mat tileA(tileSize, CV_8UC1, cv::Scalar(MASK_TEST_BACKGROUND_VALUE));

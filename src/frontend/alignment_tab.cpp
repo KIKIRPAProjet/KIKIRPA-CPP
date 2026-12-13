@@ -145,6 +145,39 @@ AlignmentTab::AlignmentTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidge
     mainLayout->setContentsMargins(6, 6, 6, 6);
     mainLayout->setSpacing(6);
     createSummary(mainLayout);
+    auto *controlPoints = new QCheckBox(tr("Points de contrôle"), this);
+    controlPoints->setObjectName(QStringLiteral("controlPointsCheck"));
+    controlPoints->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    mainLayout->addWidget(controlPoints);
+
+    auto *alignmentErrors = new QCheckBox(tr("Erreur d'alignement"), this);
+    alignmentErrors->setObjectName(QStringLiteral("alignmentErrorCheck"));
+    alignmentErrors->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    mainLayout->addWidget(alignmentErrors);
+
+    if (m_mainWindow && m_canvas) {
+        const auto syncVisibility = [this, controlPoints, alignmentErrors]() {
+            const QSignalBlocker pointsBlocker(controlPoints);
+            const QSignalBlocker errorsBlocker(alignmentErrors);
+            controlPoints->setChecked(m_canvas->areControlPointsVisible());
+            alignmentErrors->setChecked(m_canvas->isAlignmentErrorVisible());
+        };
+        syncVisibility();
+        connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, syncVisibility);
+        connect(controlPoints, &QCheckBox::toggled, this, [this](bool visible) {
+            m_canvas->setControlPointsVisible(visible);
+            m_mainWindow->updateStatus(visible ? tr("Points de contrôle affichés.")
+                                               : tr("Points de contrôle masqués."));
+        });
+        connect(alignmentErrors, &QCheckBox::toggled, this, [this](bool visible) {
+            const QString label = visible ? tr("Afficher le calque « Erreur d'alignement »")
+                                          : tr("Masquer le calque « Erreur d'alignement »");
+            m_mainWindow->applyLayerVisibilityChange(label, m_canvas->isSeamVisible(), visible);
+        });
+    } else {
+        controlPoints->setEnabled(false);
+        alignmentErrors->setEnabled(false);
+    }
     createTable(mainLayout);
     createDetails(mainLayout);
     setPairs({}, 0);   // les paires arrivent avec le premier calcul (MainWindow::applyPipelineResults)

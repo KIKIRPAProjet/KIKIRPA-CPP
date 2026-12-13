@@ -9,7 +9,7 @@ dans le namespace `StepsNs`.
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
-| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `absolute-pos`, `intensity-correction` |
+| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `vote-2d`, `manual-matches`, `absolute-pos`, `intensity-correction` |
 
 - **Lit** dans chaque fiche de `tiles` : l'identifiant, les voisines de droite et du dessous, et le chemin de l'image source, relue en entier (8/16 bits non signés, 1, 3 ou 4 canaux).
 - **Lit aussi**, si le pipeline en contient (step `overlap-estimation` placé avant), `overlapEstimates` : la zone commune de chaque paire vient alors de la translation mesurée, au lieu de la première passe interne. Ce n'est pas une entrée déclarée : sans elle, le step fonctionne comme avant ([OverlapEstimationStep.md](OverlapEstimationStep.md#qui-lit-cette-sortie)).
@@ -30,7 +30,8 @@ dans le namespace `StepsNs`.
         {"valueType": "int", "name": "minMatches", "value": 4},
         {"valueType": "float", "name": "overlap", "value": 0.2},
         {"valueType": "float", "name": "verticalOverlap", "value": 0.0},
-        {"valueType": "float", "name": "railMargin", "value": 0.0}
+        {"valueType": "float", "name": "railMargin", "value": 0.0},
+        {"valueType": "float", "name": "minConfidence", "value": 0.9}
       ]}
     ]
   }
@@ -39,29 +40,29 @@ dans le namespace `StepsNs`.
 
 Les valeurs absentes gardent les défauts : `modelPath` vide, `minMatches = 4`, `overlap = 0.2`,
 `verticalOverlap = 0` (paires verticales au même recouvrement que `overlap`), `railMargin = 0` (marge du rail de la
-première passe, en px ; `0` = 5 % de la tuile).
+première passe, en px ; `0` = 5 % de la tuile), `minConfidence = 0.9`.
 `StepClass::importConfig()` vérifie les noms, types et doublons. Le step vérifie les contraintes
 métier : chemin non vide, minimum positif dans la plage `int`, recouvrement fini dans `(0, 1)`, `verticalOverlap`
-nul ou dans `(0, 1)`, `railMargin` fini et non négatif.
+nul ou dans `(0, 1)`, `railMargin` fini et non négatif, `minConfidence` fini dans `[0, 1]`.
 L'ancien format `options` / `type` / `key` n'est plus accepté ; utiliser `parameters` / `valueType` /
-`name`. Les anciennes clés de script `model_path` et `min_matches` sont refusées. Le paramètre
-interne `model_path` du matcher est traduit par le step.
+`name`. Les anciennes clés de script `model_path` et `min_matches` sont refusées. Les paramètres
+internes `model_path` et `min_confidence` du matcher sont traduits par le step.
 
 ## Entrées, bandes et coordonnées
 
 Entrée : `DataNs::TileList` sous `tiles`. Les voisins droits et inférieurs sont traités une seule fois.
 Les images sources sont lues en 8/16 bits non signés (1, 3 ou 4 canaux), sans modifier leurs pixels.
 
-Chaque paire passe par `OverlapEstimatorClass::estimate()`, puis `computeCommonAreas()`.
+Chaque paire passe par `OverlapEstimatorClass::estimate()` puis `computeCommonAreas()` (ou réutilise `overlapEstimates` si présent) ; la tuile A est gardée en cache entre ses paires droite/dessous.
 Le matcher reçoit seulement les rectangles communs, pas les tuiles entières.
-Les points sont validés dans les bandes, puis les origines respectives des rectangles sont ajoutées
+Les points sont affinés en pleine résolution par `StitchingNs::refineMatchesAtFullResolution` dans le matcher, puis validés dans les bandes par le step avant que les origines respectives des rectangles ne soient ajoutées
 à `pointsInA` et `pointsInB`. Leur différence est ajoutée à `translationX` et `translationY`.
 Les coordonnées finales sont en pleine résolution dans le repère de chaque tuile ;
 `pointsInA - pointsInB` estime la translation de B dans A.
 
 La limite de 3200 pixels du matcher s'applique aux bandes transmises. Une bande dont le grand côté
-reste supérieur à cette limite est encore réduite, avec deux facteurs d'échelle pour restaurer les points.
-Le step accepte les scores finis dans `[0, 1]`. Le seuil de sélection reste la responsabilité du matcher.
+reste supérieur à cette limite est encore réduite, avec deux facteurs d'échelle pour restaurer les points avant l'affinage pleine résolution.
+Le step valide `minConfidence` dans `[0, 1]`, le transmet au matcher (`"min_confidence"`), et accepte les scores finis dans `[0, 1]`.
 Aucun RANSAC, positionnement global ni assemblage n'est effectué.
 
 ## Sortie et erreurs
@@ -80,15 +81,14 @@ contient les points, scores, identifiants et translations (`tileIdA`, `tileIdB`,
 Une paire en échec est ignorée et les autres sont traitées. Si aucune paire ne réussit, le step
 renvoie `false` et ajoute `error`. Une erreur globale (configuration, graphe, chargement du modèle)
 arrête le step. La sortie précédente est remplacée par une liste vide au début de chaque exécution.
-Le modèle est réutilisé tant que `modelPath` reste inchangé. Un objet step n'est pas partagé entre
+Le modèle est réutilisé tant que `modelPath` et `minConfidence` restent inchangés. Un objet step n'est pas partagé entre
 plusieurs exécutions simultanées.
 
 ## Code commun avec SIFT
 
-`steps/matching_step_utils.h` et `.cpp` sont identiques aux fichiers de la branche SIFT et appartiennent
-à `StepsNs`. Ils fournissent `collectPairs`, `readImage`, `validateMatches`, `restoreCoordinates` et
-`serializeOutput`. Les steps délèguent ces opérations au même module, sans variante privée.
-La fusion des deux branches doit garder une seule copie de ces fichiers et les deux entrées du registre.
+`steps/matching_step_utils.h` et `.cpp` regroupent `collectPairs`, `readImage`, `validateMatches`, `restoreCoordinates`,
+`serializeOutput`, `findOverlapEstimates`, `findEstimatedTranslation`, `overlapForDirection`, `checkOverlaps`,
+`measuredOverlapFraction` et `calibrateOverlap`. SIFT et LightGlue délèguent ces opérations au même module.
 
 ## Compilation et tests
 

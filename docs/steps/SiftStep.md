@@ -9,9 +9,9 @@ Appariement SIFT des voisines droite et inférieure, enregistré sous `sift` dan
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `tiles` | `Tiles` | `DataNs::TileList` | `import` |
-| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `absolute-pos`, `intensity-correction` |
+| Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `vote-2d`, `manual-matches`, `absolute-pos`, `intensity-correction` |
 
-- **Lit** dans chaque fiche de `tiles` : l'identifiant, les voisines de droite et du dessous, et le chemin de l'image source, relue en entier (8/16 bits non signés, 1, 3 ou 4 canaux).
+- **Lit** dans chaque fiche de `tiles` : l'identifiant, les voisines de droite et du dessous, et les pixels des tuiles (8/16 bits non signés, 1, 3 ou 4 canaux) au niveau pyramidal sélectionné (niveaux 0, 1 ou 2 via `IONs::readTileLevel`) puis par régions pleine résolution (`IONs::TilePixelReaderClass::readRegion`) pour l'affinage.
 - **Lit aussi**, si le pipeline en contient (step `overlap-estimation` placé avant), `overlapEstimates` : la zone commune de chaque paire vient alors de la translation mesurée, au lieu de la première passe interne. Ce n'est pas une entrée déclarée : sans elle, le step fonctionne comme avant ([OverlapEstimationStep.md](OverlapEstimationStep.md#qui-lit-cette-sortie)).
 - **Écrit** dans `matches` une entrée par paire réussie (une tuile A et sa voisine de droite ou du dessous, B) : `tileIdA`, `tileIdB`, `direction`, au moins `minMatches` points SIFT appariés `pointsInA` ↔ `pointsInB`, avec un score entre 0 et 1 par point dans `confidenceScores`, et la translation de B dans A (`translationX`, `translationY`). Les coordonnées sont en pixels de pleine résolution, dans le repère de chaque tuile entière. Une paire en échec n'y figure pas : elle est dans `failures`.
 
@@ -54,13 +54,10 @@ Il n'existe plus de cible `stitching_run` sur ce main ; utiliser `PipelineNs::bu
 
 ## Traitement et coordonnées
 
-Entrée : `DataNs::TileList` sous `tiles`. Le step valide le graphe, lit les images sources en
-8/16 bits non signés (1, 3 ou 4 canaux), puis appelle `OverlapEstimatorClass::estimate()` et
-`computeCommonAreas()`. Seules les bandes communes sont transmises à SIFT.
+Entrée : `DataNs::TileList` sous `tiles`. Le step valide le graphe, estime les zones communes via `OverlapEstimatorClass::estimate()` / `computeCommonAreas()` (ou utilise directement `overlapEstimates` si présent), et met en cache la tuile A entre ses paires de droite et du dessous.
 
-Les points retournés sont ramenés dans les repères des deux tuiles en ajoutant l'origine de chaque
-rectangle. La différence des origines est ajoutée à `translationX` et `translationY`.
-La translation de B dans A est donc `pointsInA - pointsInB`, en pleine résolution.
+Avec `overlapEstimates` (ou une zone commune estimée), `chooseDetectionLevel` choisit le niveau pyramidal le plus réduit (0, 1 ou 2) où les deux dimensions de la bande commune restent $\ge 128$ px, lit via `IONs::readTileLevel`, puis exécute SIFT (`SiftMatcherClass` : normalisation robuste `[0,5 %, 99,5 %]` hors fond noir, grille spatiale $4 \times 4$, ratio de Lowe et cross-check bidirectionnel). Si la détection a eu lieu à un niveau réduit ($> 0$), les points sont ramenés en pleine résolution, une médiane préliminaire est recalculée, et les correspondances sont affinées au sous-pixel sur des régions pleine résolution (`TilePixelReaderClass::readRegion` + `StitchingNs::refineMatchesInRegions`).
+La translation de B dans A est `pointsInA - pointsInB`, en pleine résolution.
 
 Sortie : `vector<DataNs::PairMatches>` sous `matches`. `getOutput()` retourne `SiftOutput`,
 avec `key`, `value`, `type`. Sa conversion JSON explicite conserve les correspondances détaillées
@@ -86,15 +83,13 @@ ils ne sont pas recopiés dans le journal.
 ## Fonctions communes
 
 `steps/matching_step_utils.h` et `.cpp` regroupent `collectPairs`, `readImage`, `validateMatches`,
-`restoreCoordinates` et `serializeOutput`. SIFT délègue ces opérations aux helpers.
-Ils reprennent les helpers de la PR LightGlue en les migrant vers les types du main actuel
-(`DataNs`, `StepsNs`, chemins en minuscules). La PR LightGlue, encore basée sur l'ancienne API,
-doit utiliser ce même module lors de sa migration ; ne pas garder les deux variantes après fusion.
+`restoreCoordinates`, `serializeOutput`, `findOverlapEstimates`, `findEstimatedTranslation`,
+`overlapForDirection`, `checkOverlaps`, `measuredOverlapFraction` et `calibrateOverlap`.
+SIFT et LightGlue délèguent ces opérations aux mêmes helpers.
 
 ## Tests
 
-`tests/steps/CMakeLists.txt` enregistre les tests GoogleTest, sans ajout dans l'ancien
-`cmake/algorithms.cmake`, supprimé par main.
+`tests/steps/CMakeLists.txt` enregistre les tests GoogleTest (compilés automatiquement par `cmake/backend.cmake`).
 
 ```sh
 cmake -S . -B build/sift -DBUILD_TESTING=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON

@@ -366,7 +366,7 @@ void MainWindow::setupProjectGridConnections()
             this, [this]() {
                 if (!switchingProject)
                     markProjectModified();
-                refreshProjectInfo();
+                refreshProjectInfo(true);
             });
     connect(projectGrid, &ProjectGrid::messageRequested,
             this, &MainWindow::showGridMessage);
@@ -1200,6 +1200,10 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         canvasView->setSeamLines(results.seams);
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+    }
     refreshPairViews();
     refreshResultNavigation();
 }
@@ -1212,6 +1216,7 @@ void MainWindow::markPipelineResultsStale()
     hasFinalMosaic = false;
     continuingFromValidatedCheckpoint = false;
     pipelineRunner->invalidateImageLayers();
+    workspaceUI->setImageLayers({}, {});
     mosaicFilePath.clear();
     if (auto *top = workspaceUI->topToolbars())
         top->setExportVisible(false);
@@ -1219,6 +1224,10 @@ void MainWindow::markPipelineResultsStale()
         canvas->setSeamLines(SeamLines());
         canvas->setMosaicPreview(QImage());
         canvas->setMosaicFilePath(QString());
+    }
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab())
+            masks->setExcludedMaskOverlay(QImage());
     }
     refreshResultNavigation();
 }
@@ -1784,10 +1793,18 @@ void MainWindow::refreshRightPanelVisibility()
     splitter->setSizes(sizes);
 }
 
-void MainWindow::refreshProjectInfo()
+void MainWindow::refreshProjectInfo(bool reloadReference)
 {
     refreshWindowTitle();
     workspaceUI->updateFromGridState(projectName, projectGrid->state());
+    if (RightPanel *right = workspaceUI->rightPanel()) {
+        if (MasksTab *masks = right->masksTab()) {
+            if (reloadReference)
+                masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
+            else
+                masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+        }
+    }
 
     const bool hasTiles = !projectGrid->state().tilePaths.isEmpty();
     const QString lockedTip = hasTiles ? QString() : tr("Importez d'abord un dossier de tuiles");
@@ -2648,6 +2665,8 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
         snapshot.resultTiles = canvasView->resultTiles();
         snapshot.cropState = canvasView->mosaicCropState();
         snapshot.originalMosaicPreview = canvasView->originalMosaicPreview();
+        snapshot.excludedMaskOverlay = canvasView->excludedMaskOverlay();
+        snapshot.excludedMaskVisible = canvasView->isExcludedMaskVisible();
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         snapshot.exportVisible = top->isExportVisible();
@@ -2679,6 +2698,12 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
         canvasView->setAlignmentOverview(results.resultTiles, results.pairs);
         canvasView->restoreMosaicPreview(results.originalMosaicPreview, results.cropState);
         canvasView->setMosaicFilePath(mosaicFilePath);
+        if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
+            if (MasksTab *masks = right->masksTab()) {
+                masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
+                canvasView->setExcludedMaskVisible(results.excludedMaskVisible);
+            }
+        }
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         top->setExportVisible(results.exportVisible);
@@ -2788,11 +2813,6 @@ void MainWindow::applyLayerVisibilityChange(const QString &description,
     const auto applyLayers = [this, canvasView](bool seam, bool alignError, const QString &status) {
         canvasView->setSeamVisible(seam);
         canvasView->setAlignmentErrorVisible(alignError);
-        if (RightPanel *right = workspaceUI ? workspaceUI->rightPanel() : nullptr) {
-            if (MasksTab *masks = right->masksTab()) {
-                masks->setLayerVisibility(seam, alignError);
-            }
-        }
         updateStatus(status);
     };
 

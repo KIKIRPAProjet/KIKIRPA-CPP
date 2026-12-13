@@ -10,6 +10,7 @@ struct ImageLayer
     QString id;
     QString name;
     QImage image;
+    QImage correctedImage;
     QRectF worldRect;
     qreal opacity = 1.0;
     bool visible = true;

@@ -1,13 +1,13 @@
 # Étude : indicateur de confiance de la corrélation de phase
 
-**Question.** Sur les fonds sombres et les motifs répétitifs, peut-on savoir si une translation mesurée par `CorrelationPhase` est fiable ou ambiguë ?
+**Question.** Sur les fonds sombres et les motifs répétitifs, peut-on savoir si une translation mesurée par `PhaseCorrelationMatcherClass` est fiable ou ambiguë ?
 
 **Réponse courte.**
 - Le seul critère actuel, le **rapport pic / second pic ≥ 1,5**, laisse passer **20 mesures fausses sur 111** dans ce banc.
 - En ajoutant deux contrôles sur les points locaux déjà calculés (**NCC médiane ≥ 0,3** et **dispersion ≤ 0,5 px**), on n'en laisse plus passer que 11, et toutes les erreurs sur fond sombre sont rattrapées.
 - Avec en plus l'**auto-similarité** de la bande (nouvel indicateur), on descend à 6 : les motifs répétés sont signalés comme ambigus.
 - Ces 6 restants sont un cas **qu'aucun indicateur calculé sur la paire seule ne peut détecter** (§5).
-- **Sur de vraies tuiles, le seuil de dispersion rejette des mesures justes** (§6). `PhaseCorrelationStep` applique donc NCC et auto-similarité, et se contente d'exporter la dispersion : **9 faux acceptés** sur ce banc au lieu de 6.
+- **Sur de vraies tuiles, le seuil de dispersion rejette des mesures justes** (§6). `PhaseCorrelationStepClass` (`phase-correlation`) applique donc NCC et auto-similarité, et se contente d'exporter la dispersion : **9 faux acceptés** sur ce banc au lieu de 6.
 
 ---
 
@@ -43,7 +43,7 @@ Paires de tuiles de 1000 px, B sous A, recouvrement nominal 20 % (marge du rail 
 | `motif_vertical` | Motif répété dans le sens du déplacement, période 20 à 120 px |
 | `motif_grille` | Motif répété dans les deux axes (toile, carrelage), 20 à 75 px |
 | `motif_imparfait` | Grille 30 px + 5 à 30 % de texture non répétée |
-| `motif_hors_marge` | Période 75 px, vraie translation **hors** de la marge (60 et 70 px) |
+| `motif_hors_marge` | Période 75 px, vraie translation **hors** de la marge (60 et 70 px, et 3 tirages normaux hors marge) |
 
 Une mesure est **juste** si son erreur est ≤ 0,5 px. Pour chaque règle, une mesure est classée :
 
@@ -108,7 +108,7 @@ Pour `autosim`, les seuils 0,6 et 0,8 donnent exactement les mêmes résultats :
 
 ## 6. Intégration dans le pipeline
 
-`PhaseCorrelationStep` (voir [sa page](../../../steps/PhaseCorrelationStep.md), § Confiance) a des seuils réglables dans le JSON : `nccMin` (0.3), `dispersionMax` (0 : désactivé) et `autosimMax` (0.6). Une paire refusée va dans `failures` avec sa raison. Chaque paire a ses indicateurs (NCC, dispersion, auto-similarité, points et état) dans `getResult()["confidence"]`. Le format de `PairMatches` ne change pas.
+`PhaseCorrelationStepClass` (voir [sa page](../../../steps/PhaseCorrelationStep.md), § Confiance) a des seuils réglables dans le JSON : `nccMin` (0.3), `dispersionMax` (0 : désactivé) et `autosimMax` (0.6). Une paire refusée va dans `failures` avec sa raison. Chaque paire a ses indicateurs (NCC, dispersion, auto-similarité, points, état et `ambiguityTestSkipped`) dans `getResult()["confidence"]`. Le format de `PairMatches` ne change pas.
 
 **Sur de vraies tuiles.** Essai sur 4 paires de tuiles de 5176×5176 pixels en 16 bits (2×2, trois niveaux d'analyse, soit 12 mesures). Avec `dispersionMax = 0.5`, **11 mesures sur 12 sont rejetées**, dont les 4 en pleine résolution : la dispersion y vaut 0,84 à 2,44 px, alors que la NCC reste entre 0,93 et 0,99 et que LightGlue trouve la même translation à environ 1 px près. Une distorsion ou une légère rotation écarte probablement les points d'une translation pure, ce que le banc synthétique ne simule pas ; la cause n'a pas été vérifiée. Si aucune paire ne passe, le step échoue et la chaîne s'arrête. La dispersion est donc désactivée par défaut, et ces 12 mesures sont maintenant acceptées.
 
@@ -118,12 +118,12 @@ Pour `autosim`, les seuils 0,6 et 0,8 donnent exactement les mêmes résultats :
 |---|---|---|---|---|
 | Avant (rapport ≥ 1,5) | 62 | 20 | 27 | 2 |
 | Avec `dispersionMax = 0.5` | 45 | 6 | 41 | 19 |
-| **PhaseCorrelationStep (défaut)** | 45 | **9** | 38 | 19 |
+| **PhaseCorrelationStepClass (défaut)** | 45 | **9** | 38 | 19 |
 
 Les 3 faux acceptés en plus sont tous dans la famille `fond_presque_noir`. Ce coût est accepté, car un seuil qui bloque de vraies tuiles empêche toute mosaïque. Le contrôle reste disponible avec `dispersionMax > 0`, à régler sur plus de vraies tuiles.
 
 Une précision par rapport à l'étude : sans point local, la paire est rejetée seulement si la zone commune permettait d'en placer. Sinon, elle est gardée avec l'état `non_verifie`. Rejeter toute paire sans point aurait fait échouer les petits recouvrements (bande plus étroite qu'un patch), et le test du pipeline.
 
-**Suites possibles** (à décider avec l'équipe) :
-1. Exporter les indicateurs (`rapport`, `ncc`, `dispersion`, `autosim`) dans `PairMatches`, pour que le placement global pondère les paires au lieu d'un tri accepté / rejeté. Cela change le contrat commun.
-2. Pour la limite 1, contrôler la cohérence sur la grille : **fermeture de boucle** sur 4 tuiles (`t(0→1) + t(1→3) − t(0→2) − t(2→3) ≈ 0`). C'est le rôle du placement global.
+**Suites possibles et intégration existante** :
+1. `PairMatches` expose déjà les scores de confiance et points locaux, tandis que les indicateurs détaillés (`rapport`, `ncc`, `dispersion`, `autosim`, `ambiguityTestSkipped`) restent publiés dans `getResult()["confidence"]` du step.
+2. Pour la limite 1, la cohérence globale sur la grille (fermeture de boucle et rejet de paires aberrantes pondérées) est assurée en aval par le step de placement global (`absolute-pos`).

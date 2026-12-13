@@ -51,10 +51,18 @@ class PhaseCorrelationMatcherClass : public StitchingNs::FeatureMatcherClass {
         bool match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,
                    DataNs::Matches& matches) override;
         const std::string& getFailureReason() const;
+        const std::optional<OutOfMarginPeak>& getOutOfMarginPeak() const;
+        bool isAmbiguityTestSkipped() const;
     private:
+        std::optional<cv::Point2d> measureFirstPass(const cv::Mat& imageA, const cv::Mat& imageB,
+                                                    const DataNs::PairContext& context);
+        std::optional<Measurement> measureSecondPass(const OrientedPair& pair, cv::Point2d translation);
+
         Parameters parameters;   // vérifiés une seule fois, dans le constructeur
         OverlapEstimationNs::OverlapEstimatorClass overlapEstimator;
         std::string failureReason;
+        std::optional<OutOfMarginPeak> outOfMarginPeak;
+        bool ambiguityTestSkipped = false;
 };
 ```
 
@@ -90,7 +98,7 @@ C'est le struct unifié avec SIFT et LightGlue (`pointsInA`, `pointsInB`, `confi
 - `true` : la translation `(translationX, translationY)` est valide. La liste de points peut être vide si la zone commune est trop étroite pour y placer des patchs.
 - `false` : la mesure est impossible ou peu fiable. C'est le cas si les tuiles sont vides, si les bandes n'ont pas de contenu commun (zone noire ou fond uni), si la translation réelle est hors de la marge du rail, si le pic de corrélation est ambigu (dans l'une ou l'autre passe), ou si `context.estimatedTranslation` est fausse de plus de 4 px (deuxième passe). `match` ne lève **aucune exception**.
 - **`getOutOfMarginPeak()`** : après un `false` de la première passe sur un pic **franc mais hors de la marge**, le recouvrement réel que ce pic indique (`OutOfMarginPeak` : `overlapFraction`, `peakRatio`, calculés par `OutputClass::findOutOfMarginPeak`). Vide dans tous les autres cas. Les steps s'en servent pour recaler le recouvrement nominal d'une direction ([PhaseCorrelationStep.md](../../../steps/PhaseCorrelationStep.md#recalage-du-recouvrement-nominal)). `OverlapEstimatorClass` a la même méthode.
-- **`getFailureReason()`** : après un `false`, message qui explique pourquoi, avec les chiffres et la correction à apporter quand elle est connue. Exemple sur Philadelphia 35 → 36 (recouvrement réel 26 %, annoncé 20 %) : *« translation outside the rail margin: the best peak is 520 px from the nominal overlap along the motion and 82 px across, beyond the rail margin (±435 px) (ratio 14.46). Increase the rail margin (railMargin >= 530 px) or give the actual overlap (about 26 % instead of 20 %). »* (messages en anglais, comme ceux des steps). Vide après un `true`.
+- **`getFailureReason()`** : après un `false`, message qui explique pourquoi, avec les chiffres et la correction à apporter quand elle est connue. Exemple sur Philadelphia 35 → 36 (recouvrement réel 26 %, annoncé 20 %) : *« translation outside the rail margin: the best peak is 520 px from the nominal overlap along the motion and 82 px across, beyond the rail margin (±435 px) (ratio 14.46). Increase the rail margin (railMargin >= 530 px) or give the actual overlap (about 26 % instead of 20 %). To check: on a repetitive pattern, this peak may be wrong »* (messages en anglais, comme ceux des steps). Vide après un `true`.
 - **`isAmbiguityTestSkipped()`** : après un `true`, vrai si le test du second pic n'a pas pu être fait, parce que la marge du rail est trop petite pour qu'un second pic s'y distingue du premier : min(10, ⌊marge / 2⌋) < max(1, `smoothingSigma`), soit une marge sous 6 px par défaut, et toujours si `smoothingSigma` > 10 (voir le contrôle de fiabilité, étape 1). La translation est alors rendue sans ce contrôle. Faux après un `false`.
 
 ---
@@ -107,9 +115,9 @@ Toutes les structures sont regroupées dans `phase_correlation/phase_correlation
 
 | Module | Rôle | Public | Interne au `.cpp` |
 |---|---|---|---|
-| **`PreparationClass`** | Des tuiles brutes aux images de travail (gris float32, NaN = vide) | `validateParameters`, `orientPair`, `orientTranslation`, `extractNominalStrips`, `extractCommonArea`, `extractOverlap`, `computeValidMask`, `fillEmptyPixels` | `oppositeDirection`, `prepareStrips`, `stripRectangle`, `computeRailMargin`, `computeOutsideMask`, `convertToGrey` (avec `removeSaturatedPixels`, `erodeAroundEmptyPixels`), `findContentRectangle` (avec `findFilledRows`, `findFilledColumns`) |
-| **`AlgorithmClass`** | Uniquement du calcul sur des images préparées | `measureGlobalTranslation`, `refineGlobalTranslation`, `diagnoseGlobalTranslation`, `measureLocalPoints` | corrélation : `correlatePhase`, `computeCrossSpectrum`, `computeSmoothedSurface`, `computeSpectrum`, `normalizeCrossSpectrum`, `buildGaussianFilter`, `inverseRealPart`, `buildAllowedMask`, `locatePeak`, `refinePeak`, `evaluateUpsampledGrid`, `buildDftKernel`, `signedShift`, `frequencyOf`, `computePeakRatio` — local : `findCandidates`, `measurePoint`, `computeNormalizedCrossCorrelation` |
-| **`OutputClass`** | Mise en forme au format commun `Matches`, ou message d'échec | `buildMatches`, `describePairFailure`, `describeStripsFailure`, `describeGlobalFailure`, `describeCommonAreaFailure`, `describeAmbiguousRefinement`, `describeRefinementFailure` | `formatNumber`, `sortAndLimit`, `toTileCoordinates`, `undoOrientation` |
+| **`PreparationClass`** | Des tuiles brutes aux images de travail (gris float32, NaN = vide) | `validateParameters`, `orientPair`, `orientTranslation`, `extractNominalStrips`, `extractCommonArea`, `extractOverlap`, `computeValidMask`, `fillEmptyPixels` | `oppositeDirection`, `prepareStrips`, `stripRectangle`, `computeRailMargin`, `computeOutsideMask`, `computeClippingCeiling`, `convertToGrey` (avec `removeSaturatedPixels`, `erodeAroundEmptyPixels`), `findContentRectangle` (avec `findFilledRows`, `findFilledColumns`) |
+| **`AlgorithmClass`** | Uniquement du calcul sur des images préparées | `measureGlobalTranslation`, `refineGlobalTranslation`, `diagnoseGlobalTranslation`, `measureLocalPoints` | corrélation : `correlatePhase`, `computeCrossSpectrum`, `largestFastDftSize`, `computeSmoothedSurface`, `computeSpectrum`, `normalizeCrossSpectrum`, `buildGaussianFilter`, `inverseRealPart`, `buildAllowedMask`, `locatePeak`, `refinePeak`, `evaluateUpsampledGrid`, `buildDftKernel`, `parabolaVertex`, `signedShift`, `frequencyOf`, `computePeakRatio` — local : `findCandidates`, `measurePoint`, `computeNormalizedCrossCorrelation` |
+| **`OutputClass`** | Mise en forme au format commun `Matches`, ou message d'échec | `buildMatches`, `describePairFailure`, `describeStripsFailure`, `describeGlobalFailure`, `findOutOfMarginPeak`, `describeCommonAreaFailure`, `describeAmbiguousRefinement`, `describeRefinementFailure` | `formatNumber`, `sortAndLimit`, `toTileCoordinates`, `undoOrientation` |
 
 `AlgorithmClass` utilise deux outils publics de `PreparationClass` (`computeValidMask`, `fillEmptyPixels`) pour traiter les pixels vides de ses patchs.
 
@@ -120,10 +128,11 @@ La première passe est dans une classe à part, **`OverlapEstimationNs::OverlapE
 | Structure | Produite par | Contenu |
 |---|---|---|
 | `Parameters` | l'appelant (vérifiés par `PreparationClass::validateParameters`) | Réglages (§5) |
-| `OrientedPair` | `PreparationClass::orientPair` | A et B ramenées au cas « B en bas / à droite », masques extérieurs, indicateur `isSwapped` |
+| `OrientedPair` | `PreparationClass::orientPair` | A et B ramenées au cas « B en bas / à droite », masques extérieurs, plafonds de saturation (`clippingCeilingA`, `clippingCeilingB`), `direction`, indicateur `isSwapped` |
 | `Strips` | `PreparationClass::extractNominalStrips`, `PreparationClass::extractCommonArea` | Bandes de recouvrement nominal (première passe) ou zone commune réelle (deuxième passe), en gris + position de B si le résidu est nul + marge de recherche du pic (marge du rail, ou ±4 px) + marge du rail, où le second pic est cherché dans les deux passes (`ambiguityMargin`) |
 | `Correlation` | `AlgorithmClass` (interne) | Décalage `(shiftY, shiftX)`, position entière du pic sur la surface (`peakPixel`), surface lissée, zone où le pic est cherché |
 | `Diagnostic` | `AlgorithmClass::diagnoseGlobalTranslation` | Après un refus de `measureGlobalTranslation` : rapport dans la marge, meilleur pic sur toute la surface, son rapport, s'il est hors marge |
+| `OutOfMarginPeak` | `OutputClass::findOutOfMarginPeak` | Recouvrement réel indiqué par un pic franc hors marge (`overlapFraction`, `peakRatio`), exposé par `getOutOfMarginPeak()` |
 | `Measurement` | `AlgorithmClass::measureGlobalTranslation`, `AlgorithmClass::refineGlobalTranslation` | Translation globale `(translationX, translationY)` + rapport des pics (infini si le test n'a pas pu être fait) + `ambiguityTestSkipped` |
 | `Overlap` | `PreparationClass::extractOverlap` | Zone commune réelle vue dans A et dans B, son origine dans A, la translation arrondie, la marge |
 | `Correspondence` | `AlgorithmClass::measureLocalPoints` | Point dans la zone commune + translation locale + confiance |
@@ -135,7 +144,8 @@ match(imageA, imageB, context)
  │
  ├─ 1. Première passe (measureFirstPass), si context.estimatedTranslation est absente : OverlapEstimatorClass::estimate
  │   ├─ PreparationClass::orientPair ── vérifie la paire ; si B est en haut / à gauche, échange A et B
- │   │      └─ computeOutsideMask ×2   pixels noirs reliés au bord de la tuile → « vides »
+ │   │      ├─ computeOutsideMask ×2      pixels noirs reliés au bord de la tuile → « vides »
+ │   │      └─ computeClippingCeiling ×2  plafond capteur déduit de chaque tuile entière
  │   ├─ PreparationClass::extractNominalStrips ── bande du bas/de droite de A, du haut/de gauche de B
  │   │      │                          (recouvrement nominal)
  │   │      ├─ stripRectangle, convertToGrey   découpe, gris float32, extérieur et saturés → NaN, érosion 4 px
@@ -172,7 +182,9 @@ match(imageA, imageB, context)
 
 Il faut savoir quels pixels noirs sont « hors de l'œuvre » (sans valeur) et lesquels sont du vrai noir dans la peinture (ombre bouchée à 0). La règle : **un pixel à 0 n'est vide que s'il est relié au bord de la tuile par d'autres pixels à 0**.
 
-1. `cv::inRange` marque les pixels dont tous les canaux valent 0.
+La règle est écrite une seule fois, dans `DataNs::computeArtworkMask` ([artwork_mask.h](../../../../include/backend/core/data/artwork_mask.h)), partagée avec SIFT, LightGlue, `graphcut` et `fusion` ; `computeOutsideMask` en est l'inverse.
+
+1. `cv::inRange` marque les pixels dont tous les canaux de couleur valent 0 (l'alpha est ignoré).
 2. Depuis chaque pixel à 0 du bord de la tuile, on lance un remplissage par diffusion (`cv::floodFill`, connexité 4). Tous les pixels noirs reliés au bord sont marqués.
 3. Seuls ces pixels deviennent NaN dans `convertToGrey`. Une tache noire isolée au milieu de la peinture reste une donnée normale.
 
@@ -310,13 +322,13 @@ La marge de la deuxième passe (±4 px autour de la position de la première) es
 - **Exactement 0.** Seul un 0 exact est considéré comme vide. Un fond extérieur légèrement bruité (1, 2…) sera traité comme une donnée. L'érosion de 4 px en atténue l'effet au bord du fond, sans le supprimer.
 - **Position fournie par le pipeline.** Si `context.estimatedTranslation` est fausse de plus de 4 px (par exemple une valeur déduite de la médiane d'une rangée, et non mesurée sur la paire), la deuxième passe échoue (`false`, « le pic touche le bord de sa marge »). Pour l'accepter, il faudrait agrandir `SECOND_PASS_MARGIN`.
 - **Marge du rail fixe.** Elle suppose que la translation réelle est à moins de `railMargin` px du recouvrement nominal donné par `context.overlapFraction`. Si le rail ou le recouvrement annoncé est plus faux que cela, la mesure trouve un pic faux dans la marge, ou échoue. Augmenter `railMargin` dans ce cas. Quand elle échoue, `getFailureReason()` le dit explicitement : le meilleur pic est alors cherché sur toute la surface, et s'il est franc et hors marge, le message donne la marge à utiliser (écart mesuré + 10 px) et le recouvrement réel estimé. Ce diagnostic ne coûte rien quand la mesure réussit : une corrélation de plus, seulement en cas d'échec. **Limite** : si un faux pic franc existe dans la marge, la mesure réussit avec une valeur fausse, et rien ne le signale.
-- **Coût et précision.** Mesurés le 06/12/2026 (Release, MSVC, paire synthétique 4000 × 3000 à droite, recouvrement 20 %) : step complet 1534 → 735 ms, `match()` seul 1214 → 483 ms, grâce au float32, au recadrage pour la FFT et au facteur 10 au lieu de 100. Avec des tuiles de 3989 × 2999 px (largeur première, le cas le plus lent sans recadrage) : step 1917 → 708 ms. Précision sur 24 paires synthétiques : facteur 10 avec parabole ≤ 0,0026 px (moyenne 0,0015 px), comme le facteur 100 ; sans la parabole, le facteur 10 donne ≤ 0,050 px et le facteur 100 ≤ 0,0055 px. Dans l'étude de confiance ([EtudeConfiance.md](EtudeConfiance.md)), les décisions du pipeline (gardée ou rejetée) sont les mêmes qu'avant sur les 110 cas ; seule l'erreur de deux paires mal conditionnées change (« uni + bruit 90 % », gardée : 0,46 → 0,50 px, effet du facteur 10 ; « contraste/bruit 4 », rejetée par la NCC : 0,16 → 0,78 px, effet du recadrage).
+- **Coût et précision.** Mesurés le 06/12/2026 (Release, MSVC, paire synthétique 4000 × 3000 à droite, recouvrement 20 %) : step complet 1534 → 735 ms, `match()` seul 1214 → 483 ms, grâce au float32, au recadrage pour la FFT et au facteur 10 au lieu de 100. Avec des tuiles de 3989 × 2999 px (largeur première, le cas le plus lent sans recadrage) : step 1917 → 708 ms. Précision sur 24 paires synthétiques : facteur 10 avec parabole ≤ 0,0026 px (moyenne 0,0015 px), comme le facteur 100 ; sans la parabole, le facteur 10 donne ≤ 0,050 px et le facteur 100 ≤ 0,0055 px. Dans l'étude de confiance ([EtudeConfiance.md](EtudeConfiance.md)), les décisions du pipeline (gardée ou rejetée) sont les mêmes qu'avant sur les 111 cas ; seule l'erreur de deux paires mal conditionnées change (« uni + bruit 90 % », gardée : 0,46 → 0,50 px, effet du facteur 10 ; « contraste/bruit 4 », rejetée par la NCC : 0,16 → 0,78 px, effet du recadrage).
 - **Pas de normalisation par percentiles.** La corrélation de phase ne garde que la phase et la NCC est normalisée : ni l'une ni l'autre ne change si l'on applique une transformation affine à l'intensité (`a·I + b`). L'étape n'apportait donc rien.
 - **Test « zone uniforme » fait sur la bande** et non sur la tuile entière. C'est sans conséquence pratique : une bande uniforme ne peut de toute façon pas être mesurée.
-- **Translation uniquement.** Le modèle global est une translation. Une légère rotation ou une déformation du support apparaît dans les points locaux, que RANSAC traitera ensuite.
+- **Translation uniquement.** Le modèle global est une translation. Une légère rotation ou une déformation du support apparaît dans les points locaux, que le rejet des aberrants (`vote-2d`) filtre pour ne retenir que les correspondances cohérentes avec une translation pure.
 - **Tuiles de tailles différentes acceptées.** Les bandes nominales ont la taille commune aux deux tuiles (la plus petite sur chaque axe) ; leur épaisseur est le recouvrement nominal en part de A (comme le recouvrement que mesurent `overlap-estimation` et le recalage), bornée à la plus petite tuile. Elles sont collées au bord de recouvrement et au bord gauche (bas) ou haut (droite) de chaque tuile. La deuxième passe découpe l'intersection réelle, qui gère déjà deux tailles. La marge automatique du rail est calculée sur la tuile A.
-- **`Direction`** : la syntaxe `{ Top, Bottom, Left, Right }` est encore à confirmer avec l'équipe.
-- **`distorsion optique`** : La distorsion est une aberration géométrique qui se produit lorsque le grossissement d'un objectif varie en s'éloignant de l'axe optique. Comme les bords du capteur photo (plat) sont plus éloignés du centre de la lentille que le milieu du capteur, l'image subit une réduction de grossissement à sa périphérie.--> à coriger avec pré traitement ou autre ?
+- **`Direction`** : définie dans `DataNs::Direction` (`Top`, `Bottom`, `Left`, `Right`).
+- **Distorsion optique** : une distorsion géométrique de l'objectif modifie localement l'échelle en périphérie du capteur, ce qui explique les légers écarts de dispersion des points locaux sur de vraies tuiles (un prétraitement dédié relève d'une étape séparée).
 
 > **Remarque — correction possible, non implémentée**
 >
@@ -340,7 +352,7 @@ La marge de la deuxième passe (±4 px autour de la position de la première) es
 >
 > **Cas particulier.** Une tuile intérieure à la grille n'a aucun côté au bord du tableau. Pour un tableau non rectangulaire (cintré, par exemple), son fond noir éventuel ne serait alors pas détecté comme vide.
 >
-> **Pourquoi ce n'est pas fait.** La modification touche `PairContext`, l'interface commune à toutes les méthodes, dont la syntaxe n'est pas encore fixée. À décider avec l'équipe.
+> **Pourquoi ce n'est pas fait.** La modification étendrait `PairContext`, le contrat commun déjà utilisé par toutes les méthodes d'appariement. À décider avec l'équipe.
 
 ---
 

@@ -310,6 +310,31 @@ TEST_F(UndoRedoTestFixture, TileRemovalAndSwapUndoRedo)
     EXPECT_EQ(grid()->state().gridTiles.at(1).path, path0);
 }
 
+TEST_F(UndoRedoTestFixture, RestoresExcludedMaskWhenUndoingTileSwap)
+{
+    setMode(FrontendUtils::kModeGrid);
+    auto *maskCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("excludedMaskCheck"));
+    ASSERT_NE(maskCheck, nullptr);
+
+    QImage mask(TILE_SIDE, TILE_SIDE, QImage::Format_ARGB32);
+    mask.fill(Qt::red);
+    masksTab()->setExcludedMaskOverlay(mask);
+    ASSERT_TRUE(maskCheck->isEnabledTo(masksTab()));
+    maskCheck->setChecked(true);
+
+    applyGridChange(QStringLiteral("Permuter"), [this]() { grid()->swapGridTiles(0, 1); });
+    EXPECT_FALSE(maskCheck->isEnabledTo(masksTab()));
+
+    triggerUndo();
+    EXPECT_EQ(canvas()->excludedMaskOverlay(), mask);
+    EXPECT_TRUE(maskCheck->isEnabledTo(masksTab()));
+    EXPECT_TRUE(maskCheck->isChecked());
+
+    triggerRedo();
+    EXPECT_FALSE(canvas()->hasExcludedMaskOverlay());
+    EXPECT_FALSE(maskCheck->isEnabledTo(masksTab()));
+}
+
 TEST_F(UndoRedoTestFixture, OverlapAndUncertaintyControlsUndoRedo)
 {
     setMode(1);
@@ -640,10 +665,10 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
 {
-    const auto checks = masksTab()->findChildren<QCheckBox *>();
-    ASSERT_GE(checks.size(), 2);
-    QCheckBox *seamCheck = checks.at(0);
-    QCheckBox *alignCheck = checks.at(1);
+    QCheckBox *seamCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("seamLinesCheck"));
+    QCheckBox *alignCheck = alignmentTab()->findChild<QCheckBox *>(QStringLiteral("alignmentErrorCheck"));
+    ASSERT_NE(seamCheck, nullptr);
+    ASSERT_NE(alignCheck, nullptr);
 
     EXPECT_FALSE(canvas()->isSeamVisible());
     EXPECT_FALSE(seamCheck->isChecked());

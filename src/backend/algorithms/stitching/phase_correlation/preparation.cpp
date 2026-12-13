@@ -4,6 +4,7 @@
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/artwork_mask.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -127,8 +128,8 @@ namespace PhaseCorrelationNs {
         // Masque des pixels à 0 (tous les canaux) reliés à un bord réel de la tuile : la zone hors de l'œuvre.
         OutsideMask computeOutsideMask(const cv::Mat& region, cv::Point origin, cv::Size tileSize) {
             // Un pixel noir à l'intérieur de la peinture (ombre bouchée à 0) qui ne touche pas le bord reste une donnée.
-            cv::Mat emptyMask;
-            cv::inRange(region, cv::Scalar::all(0), cv::Scalar::all(0), emptyMask);   // 255 si tous les canaux valent 0
+            if (region.size() == tileSize) return {DataNs::computeArtworkMask(region) == 0, true};
+            cv::Mat emptyMask = DataNs::computeBlackMask(region);
 
             // Une lecture partielle peut commencer ou finir à l'intérieur de la tuile : ces bords de découpe ne
             // doivent pas transformer en extérieur les pixels noirs de la peinture.

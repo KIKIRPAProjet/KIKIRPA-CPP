@@ -65,6 +65,12 @@ namespace DataNs {
         float translationY = 0.f;              // (pointsInA - pointsInB)
     };
 
+    // Origine des points d'une paire : un step d'appariement, ou une saisie de l'opérateur (manual-matches).
+    enum class MatchSource : std::uint8_t {
+        Automatic,
+        Manual,
+    };
+
     // Appariement d'une paire de tuiles voisines (type "PairMatches", clé "matches"),
     // produit par les steps d'appariement (corrélation de phase, SIFT, LightGlue...).
     struct PairMatches {
@@ -72,6 +78,8 @@ namespace DataNs {
         int tileIdB = 0;
         Direction direction = Direction::Right;   // position de B par rapport à A
         Matches featureMatches;
+        // Manual : points saisis à la main, posé par manual-matches ; absolute-pos fait alors confiance à la paire.
+        MatchSource source = MatchSource::Automatic;
     };
 
     // Sortie d'un RejectionNs::OutlierRejectorClass.
@@ -103,6 +111,9 @@ namespace DataNs {
         int tileIndex = 0;   // indice de la tuile dans la liste des tuiles
         std::vector<std::vector<cv::Point>> polygons;
         std::vector<std::vector<std::vector<cv::Point>>> holes;
+        // Masque d'œuvre dans le repère local réduit de la tuile (255 = valide), indépendant de la couture.
+        // Vide dans les anciens checkpoints : la fusion le recalcule sans changer les territoires.
+        cv::Mat artworkMask;
     };
 
     // Correction d'intensité de chaque tuile (type "IntensityCorrection", clé "intensityCorrection"),

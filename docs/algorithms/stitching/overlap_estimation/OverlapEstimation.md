@@ -26,6 +26,7 @@ class OverlapEstimatorClass {
                                                         const DataNs::PairContext& context);
         std::optional<DataNs::OverlapEstimate> estimateBands(const TileBands& bands, const DataNs::PairContext& context);
         const std::string& getFailureReason() const;
+        const std::optional<PhaseCorrelationNs::OutOfMarginPeak>& getOutOfMarginPeak() const;
         bool requiresFullTiles() const;
         static std::pair<cv::Rect, cv::Rect> computeCommonAreas(cv::Size sizeA, cv::Size sizeB, cv::Point2d translation);
 };
@@ -33,7 +34,7 @@ class OverlapEstimatorClass {
 
 - **Paramètres** : ceux de la corrélation de phase. Seuls `smoothingSigma`, `minimumPeakRatio`, `railMargin` (marge du rail), `automaticRailMarginFraction` (marge automatique quand `railMargin` = 0) et `minimumValidFraction` servent ; `upsamplingFactor` est forcé à 1. Un paramètre invalide lève `std::invalid_argument` à la construction.
 - **`estimate(imageA, imageB, context)`** : `context.direction` et `context.overlapFraction` (recouvrement nominal) comme pour `match()`. Vide si la mesure est impossible ou peu fiable, dans les mêmes cas que `PhaseCorrelationMatcherClass::match` : tuiles vides, pas de contenu commun, pic hors de la marge du rail ou ambigu. Dans ce cas, `getFailureReason()` donne la raison, avec la marge ou le recouvrement à essayer quand ils sont connus.
-- **`estimateBands(bands, context)`** : même mesure, sur les seules régions lues par le step `overlap-estimation` (bande nominale élargie de la marge, rectangles de `PreparationClass::nominalBandRects`) ; le résultat est dans le repère complet des tuiles. Le masque du hors-œuvre ne part que des bords de région qui sont de vrais bords de tuile. Si une zone noire touche un bord de découpe sans être reliée à un vrai bord dans la région, elle peut le rejoindre hors de la lecture : la mesure est refusée, `requiresFullTiles()` est vrai, et le step mesure alors sur les tuiles entières avec `estimate()`. Le step lit aussi les tuiles entières si leurs tailles diffèrent ou si une zone claire dans une bande rend le plafond de saturation incertain.
+- **`estimateBands(bands, context)`** : même mesure, sur les seules régions lues par le step `overlap-estimation` (bande nominale élargie de la marge, rectangles de `PreparationClass::nominalBandRects`) ; le résultat est dans le repère complet des tuiles. La détection du noir utilise la règle commune et ignore le canal alpha. Le masque du hors-œuvre ne part que des bords de région qui sont de vrais bords de tuile. Si une zone noire touche un bord de découpe sans être reliée à un vrai bord dans la région, elle peut le rejoindre hors de la lecture : la mesure est refusée, `requiresFullTiles()` est vrai, et le step mesure alors sur les tuiles entières avec `estimate()`. Le step lit aussi les tuiles entières si leurs tailles diffèrent ou si une zone claire dans une bande rend le plafond de saturation incertain.
 - **`computeCommonAreas(sizeA, sizeB, translation)`** : rectangles de la zone commune dans A et dans B (même taille), B placée à la translation arrondie. Rectangles vides si les tuiles ne se superposent pas.
 
 Sortie (`core/data/algorithm_types.h`) :
@@ -46,7 +47,7 @@ struct OverlapEstimate {
 };
 ```
 
-Le recouvrement réel est `1 − |ty| / hauteur` pour une paire haut/bas, `1 − |tx| / largeur` pour une paire gauche/droite. Le décalage en travers (`tx` pour une paire haut/bas) ne change pas le recouvrement, mais il réduit la zone commune sur l'autre axe : `computeCommonAreas` en tient compte.
+Le recouvrement réel est `(tileLength - startOfB) / tileLength`, où `tileLength` est la hauteur de `imageA` (et `startOfB = translationY`) pour une paire haut/bas, ou la largeur de `imageA` (et `startOfB = translationX`) pour une paire gauche/droite, dans le repère de la paire orientée (`B` en bas ou à droite de `A`). Le décalage en travers (`tx` pour une paire haut/bas) ne change pas le recouvrement, mais il réduit la zone commune sur l'autre axe : `computeCommonAreas` en tient compte.
 
 ## 3. Utilisation dans le pipeline
 
@@ -60,7 +61,7 @@ struct PairContext {
 };
 ```
 
-Enchaînement prévu pour un step de la première passe, placé avant le step `stitching` :
+Enchaînement dans le step `overlap-estimation` avant les steps d'appariement (`phase-correlation`, `sift`, `lightglue`) :
 
 ```cpp
 OverlapEstimationNs::OverlapEstimatorClass overlapEstimator;
@@ -85,7 +86,7 @@ Sans `context.estimatedTranslation`, `PhaseCorrelationMatcherClass::match` fait 
 - **Le résidu doit rester dans la marge du rail** (5 % de la tuile par défaut). Au-delà, `estimate` échoue, et `getFailureReason()` donne une estimation du recouvrement réel à essayer.
 - **Un faux pic franc dans la marge** (motif répétitif) donne une fausse position, sans que rien ne le signale. La deuxième passe de la corrélation de phase la refuse si elle est fausse de plus de 4 px, mais SIFT et LightGlue travailleraient sur une mauvaise zone.
 - **Une seule valeur par paire.** En cas de rotation ou de déformation, le recouvrement varie le long de la couture ; ce sont les points locaux qui le mesurent.
-- **Pas encore de step.** La classe est prête à être appelée par un step ; l'idée d'une médiane des recouvrements réels par rangée, pour corriger les paires qui échouent, n'est pas implémentée.
+- **Intégration dans le pipeline (`overlap-estimation`).** Le step `overlap-estimation` s'appuie sur `OverlapEstimatorClass`, agrège les mesures via `StepsNs::calibrateOverlap` (médiane par direction sur les paires mesurées et sur les pics francs hors marge concordants) et alimente la clé optionnelle `"overlapEstimates"` lue par `phase-correlation`, `sift` et `lightglue`. (Voir [`docs/steps/OverlapEstimationStep.md`](../../../steps/OverlapEstimationStep.md).)
 
 ## 5. Comment vérifier
 

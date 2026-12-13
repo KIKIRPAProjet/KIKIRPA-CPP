@@ -1,11 +1,8 @@
 // src/backend/algorithms/stitching/robust_normalization.cpp
 #include "algorithms/stitching/robust_normalization.h"
 
-#include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
-#include <opencv2/core/types.hpp>
-#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -20,15 +17,11 @@ namespace StitchingNs {
 
         constexpr int CHANNEL_COUNT_RGB = 3;
         constexpr int CHANNEL_COUNT_RGBA = 4;
-        constexpr uchar MASK_FILLED_VALUE = 255;
-        constexpr uchar OUTSIDE_MARKER = 128;
-        constexpr int FLOOD_CONNECTIVITY = 4;
         constexpr std::size_t HISTOGRAM_SIZE_8BIT = 256;
         constexpr std::size_t HISTOGRAM_SIZE_16BIT = 65536;
         constexpr double LOW_PERCENTILE_FRACTION = 0.005;
         constexpr double HIGH_PERCENTILE_FRACTION = 0.995;
         constexpr double MAX_8BIT_VALUE = 255.0;
-        constexpr double MAX_16BIT_VALUE = 65535.0;
 
         void validateInput(const cv::Mat& image, const cv::Mat& mask) {
             if (image.dims != 2 || (image.depth() != CV_8U && image.depth() != CV_16U) ||
@@ -37,13 +30,6 @@ namespace StitchingNs {
             }
             if (!mask.empty() && (mask.type() != CV_8UC1 || mask.size() != image.size())) {
                 throw std::invalid_argument("robustTo8Bit mask must be CV_8UC1 with the same size as image");
-            }
-        }
-
-        void floodFillBorderPixel(cv::Mat& emptyMask, int row, int column) {
-            if (emptyMask.at<uchar>(row, column) == MASK_FILLED_VALUE) {
-                cv::floodFill(emptyMask, cv::Point(column, row), cv::Scalar(OUTSIDE_MARKER), nullptr,
-                              cv::Scalar(), cv::Scalar(), FLOOD_CONNECTIVITY);
             }
         }
 
@@ -98,25 +84,6 @@ namespace StitchingNs {
             return static_cast<int>(histogram.size() - 1);
         }
 
-    }
-
-    cv::Mat computeArtworkMask(const cv::Mat& image) {
-        if (image.empty()) return {};
-        cv::Mat emptyMask;
-        // Borne supérieure maximale sur le 4e canal : un fond noir opaque (0, 0, 0, alpha) reste détecté comme fond.
-        const double maxAlpha = image.depth() == CV_16U ? MAX_16BIT_VALUE : MAX_8BIT_VALUE;
-        cv::inRange(image, cv::Scalar::all(0), cv::Scalar(0, 0, 0, maxAlpha), emptyMask);
-        const int height = emptyMask.rows;
-        const int width = emptyMask.cols;
-        for (int column = 0; column < width; ++column) {
-            floodFillBorderPixel(emptyMask, 0, column);
-            floodFillBorderPixel(emptyMask, height - 1, column);
-        }
-        for (int row = 0; row < height; ++row) {
-            floodFillBorderPixel(emptyMask, row, 0);
-            floodFillBorderPixel(emptyMask, row, width - 1);
-        }
-        return emptyMask != OUTSIDE_MARKER;
     }
 
     cv::Mat robustTo8Bit(const cv::Mat& image, const cv::Mat& mask) {

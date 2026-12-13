@@ -272,6 +272,24 @@ TEST_F(ProjectSetupTestClass, PassesBothOverlapsAndRailMarginToOverlapEstimation
   }
 }
 
+// absolute-pos place les tuiles sans paire valide sur la grille nominale : il reçoit les recouvrements du projet.
+TEST_F(ProjectSetupTestClass, PassesBothOverlapsToAbsolutePos) {
+  FrontendNs::ProjectSetup setup = model.getSetup();
+  setup.overlap = 0.21;
+  setup.verticalOverlap = 0.26;
+  model.setSetup(setup);
+
+  const FrontendNs::Json script = model.createBackendScript();
+  EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
+  const auto &steps = script.at("pipeline").at("steps");
+  const auto absolutePos = std::find_if(steps.begin(), steps.end(), [](const FrontendNs::Json &step) {
+    return step.at("name") == "absolute-pos";
+  });
+  ASSERT_NE(absolutePos, steps.end());
+  EXPECT_DOUBLE_EQ(parameterValue(*absolutePos, "overlap"), 0.21);
+  EXPECT_DOUBLE_EQ(parameterValue(*absolutePos, "verticalOverlap"), 0.26);
+}
+
 TEST_F(ProjectSetupTestClass, ReportsInvalidVerticalOverlap) {
   FrontendNs::ProjectSetup setup = model.getSetup();
   setup.verticalOverlap = 0.0;

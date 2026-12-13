@@ -7,7 +7,7 @@
 L'algorithme :
 
 - lit les dimensions et un ensemble défini de métadonnées TIFF/JPEG/Exif/JFIF/ICC ;
-- compare les propriétés interprétées et certains segments JPEG bruts ;
+- compare les 11 propriétés communes interprétées et les profils ICC ;
 - rapporte les différences, les profils ICC et leurs tailles ;
 - ne décode, ne décompresse et ne compare jamais les pixels ;
 - ne produit aucun verdict de qualité, de conformité ou d'équivalence visuelle ;
@@ -27,8 +27,7 @@ compareImages(input, output)
   │    └─ .jpg/.jpeg  → lecteur de segments JPEG jusqu'à SOS
   ├─ lit les métadonnées de la sortie TIFF avec libtiff
   └─ crée le rapport
-       ├─ union des propriétés JSON (valeurs absentes → null)
-       ├─ segments de métadonnées JPEG comparés par position
+       ├─ comparaison des 11 propriétés communes (`COMPARABLE_METADATA_PROPERTIES`)
        ├─ comparaison binaire des profils ICC
        └─ dimensions, écarts signés et ratios sortie/référence
 ```
@@ -47,9 +46,8 @@ Chaque image est ramenée à une structure `ImageMetadata` :
 | `properties` | Objet JSON des dimensions et propriétés interprétées. |
 | `iccProfile` | Octets du profil ICC, éventuellement réassemblés depuis plusieurs segments JPEG. |
 | `hasIccProfile` | Indique qu'un profil non vide a été lu. |
-| `metadataSegments` | Pour le JPEG, liste ordonnée de couples `(marqueur, octets)` conservés pour une comparaison brute. Toujours vide côté TIFF. |
 
-Le lecteur ne conserve pas les pixels dans cette structure. Les métadonnées JPEG ont aussi une liste JSON `properties["metadataSegments"]` qui décrit, pour chaque segment APP rencontré, son marqueur et la taille de son payload. Cette liste descriptive n'est pas elle-même utilisée comme liste binaire de comparaison.
+Le lecteur ne conserve pas les pixels dans cette structure. Côté JPEG, `properties["metadataSegments"]` recense à titre purement informatif (dans `inputImage.metadata`, sans comparaison) chaque segment APP rencontré avec son marqueur et la taille de son payload.
 
 ## 4. Parcours TIFF
 
@@ -147,7 +145,7 @@ Le parcours se termine dès qu'il rencontre :
 - `0xDA` (SOS, Start Of Scan) : le flux de données compressées commence ; l'image n'est pas lue plus loin ;
 - `0xD9` (EOI, End Of Image).
 
-Les marqueurs `TEM` (`0x01`) et restart (`0xD0` à `0xD7`) sont traités comme marqueurs sans longueur et ignorés. Pour les autres marqueurs rencontrés avant la fin du parcours, le lecteur lit un champ longueur et le payload. Il ne valide pas la structure de tous les types de segment JPEG : seuls les segments utiles à l'algorithme sont interprétés.
+Les marqueurs `TEM` (`0x01`) et restart (`0xD0` à `0xD8`) sont traités comme marqueurs sans longueur et ignorés. Pour les autres marqueurs rencontrés avant la fin du parcours, le lecteur lit un champ longueur et le payload. Il ne valide pas la structure de tous les types de segment JPEG : seuls les segments utiles à l'algorithme sont interprétés.
 
 La fin de flux termine également la boucle : le lecteur ne demande pas explicitement qu'un marqueur EOI ait été rencontré. La finalisation exige toutefois un en-tête de frame pris en charge et valide les segments déjà parcourus. La lecture peut donc extraire dimensions et métadonnées sans consommer les données compressées ; elle ne reconstruit pas un frame à partir d'autres informations.
 
@@ -193,15 +191,13 @@ Offsets du payload APP0 JFIF utilisés :
 | 12 | largeur de vignette | `jfifVersion.thumbnailWidth` |
 | 13 | hauteur de vignette | `jfifVersion.thumbnailHeight` |
 
-Les octets de densité physique ne sont pas interprétés ni comparés. Le segment JFIF complet est exclu de la liste des segments comparés octet par octet ; seules les propriétés ci-dessus sont comparées. La détection par signature évite de traiter tout APP0 comme JFIF.
+Les octets de densité physique ne sont pas interprétés ni comparés. La détection par signature évite de traiter tout APP0 comme JFIF.
 
 #### Exif (APP1)
 
 Un APP1 est interprété comme Exif seulement si son payload commence par les six octets `Exif\0\0`. À ce moment, le rapport reçoit `exifPresent: true`, la taille du payload dans `exifPayloadBytes`, et l'objet `exif`. Les champs Exif reconnus sont aussi remontés au niveau supérieur des propriétés JPEG : `orientation`, `make`, `model`, `software`, `dateTime`, `artist`, `copyright`.
 
-L'APP1 Exif n'est pas retiré de la liste des segments génériques bruts : il est donc comparé à la fois par ses propriétés extraites et par ses octets complets. Un APP1 non Exif reste lui aussi un segment APP générique comparé.
-
-Si aucun APP1 Exif n'est trouvé, les propriétés par défaut de finalisation sont `exifPresent: false`, `exifPayloadBytes: 0`, `exif: null`. En revanche, si plusieurs APP1 Exif sont présents, le lecteur traite chacun ; les dernières propriétés de même nom remplacent les précédentes, tandis que chaque APP demeure dans la séquence de comparaison brute.
+Si aucun APP1 Exif n'est trouvé, les propriétés par défaut de finalisation sont `exifPresent: false`, `exifPayloadBytes: 0`, `exif: null`. En revanche, si plusieurs APP1 Exif sont présents, le lecteur traite chacun ; les dernières propriétés de même nom remplacent les précédentes.
 
 #### ICC (APP2)
 
@@ -221,20 +217,15 @@ Les invariants vérifiés sont :
 - même nombre total annoncé par tous les fragments ;
 - aucun index dupliqué.
 
-Les données après l'octet 13 sont conservées sous l'index. À la fin du parcours, le nombre reçu doit correspondre au nombre attendu et chaque index `1..N` doit exister. Les octets sont concaténés dans l'ordre numérique des index, même si les APP2 apparaissent dans un autre ordre dans le fichier. Un profil incomplet, contradictoire ou dupliqué provoque une erreur, plutôt qu'une comparaison partielle. Les fragments ICC ne sont pas ajoutés aux segments génériques bruts.
+Les données après l'octet 13 sont conservées sous l'index. À la fin du parcours, le nombre reçu doit correspondre au nombre attendu et chaque index `1..N` doit exister. Les octets sont concaténés dans l'ordre numérique des index, même si les APP2 apparaissent dans un autre ordre dans le fichier. Un profil incomplet, contradictoire ou dupliqué provoque une erreur, plutôt qu'une comparaison partielle.
 
 Le profil est considéré présent si le résultat assemblé n'est pas vide. Un marqueur ICC valide mais sans octet de profil ne met donc pas `hasIccProfile` à `true`.
 
-### 5.5 Commentaires et séquence brute comparée
+### 5.5 Commentaires et inventaire des segments APP
 
-Un marqueur COM (`FE`) augmente `commentCount` de 1 et ajoute la taille de son payload à `commentBytes`. Chaque COM est aussi ajouté aux segments bruts.
+Un marqueur COM (`FE`) augmente `commentCount` de 1 et ajoute la taille de son payload à `commentBytes`.
 
-La séquence `ImageMetadata.metadataSegments` utilisée à la comparaison contient, dans l'ordre de rencontre :
-
-1. chaque APP qui n'est pas un JFIF reconnu ni un fragment ICC reconnu ;
-2. chaque segment COM.
-
-Un APP Exif reconnu est inclus dans cette séquence. Les autres catégories de segments (par exemple DQT, DHT ou SOF) ne sont pas dans cette liste ; certaines informations SOF sont en revanche comparées comme propriétés interprétées. L'inventaire JSON des APP contient aussi JFIF et ICC, mais cet inventaire n'est pas comparé comme un tableau global.
+Seules les propriétés extraites (dont les 11 champs de `COMPARABLE_METADATA_PROPERTIES`) et les profils ICC réassemblés sont comparés dans le rapport final. L'inventaire JSON `properties["metadataSegments"]` des marqueurs APP (y compris JFIF, Exif et ICC) reste uniquement informatif dans `inputImage.metadata` et n'est jamais comparé.
 
 ### 5.6 Décomposition de l'Exif embarqué : offsets détaillés
 
@@ -286,7 +277,7 @@ Le parseur valide la présence des 12 octets complets de chaque entrée. Il lit 
 
 | Tag | ID | Type exigé | Traitement |
 |---|---:|---|---|
-| Orientation | `0x0112` | SHORT (3) | Un élément ou moins (count ≤ 2) : lit le SHORT inline. Si count > 2 : lit un offset 32 bits puis un SHORT à cet offset. |
+| Orientation | `0x0112` | SHORT (3) | Un ou deux éléments (`1 ≤ count ≤ 2`) : lit le SHORT inline. Si count > 2 : lit un offset 32 bits puis un SHORT à cet offset. |
 | Make | `0x010F` | ASCII (2) | Texte ASCII. |
 | Model | `0x0110` | ASCII (2) | Texte ASCII. |
 | Software | `0x0131` | ASCII (2) | Texte ASCII. |
