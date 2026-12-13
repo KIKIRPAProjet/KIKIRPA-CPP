@@ -35,9 +35,10 @@ Cette conversion décrit l'orientation attendue, sans vérifier ni transformer l
 
 ## Utilisation dans un pipeline
 
-Le step est facultatif. Ajouter `final-verification` au script après que le TIFF reconstruit a été créé et que les
-deux chemins sont connus. Les chemins sont des paramètres `string`. Comme tout paramètre absent prend sa valeur
-par défaut vide, il faut fournir les deux chemins.
+Le step est facultatif. L'interface l'ajoute après `export` quand l'onglet Chaîne demande le « Contrôle qualité » :
+il audite alors la mosaïque (voir [FinalVerificationStep.md](../../steps/FinalVerificationStep.md)). La comparaison
+décrite ici n'a lieu que si `inputImagePath` est donné ; `outputImagePath` vide désigne le fichier publié par
+`export` (`exportedImage` dans le DataStore). Hors pipeline, les deux chemins peuvent être donnés :
 
 ```json
 {
@@ -64,13 +65,12 @@ par défaut vide, il faut fournir les deux chemins.
 ```
 
 Les `/` dans les chemins de cet exemple sont acceptés par Windows et évitent les séquences d'échappement JSON.
-Remplacer les deux chemins par les chemins réels. Le fichier `outputImagePath` doit déjà être le TIFF final au
-moment où le step s'exécute. Le pipeline du backend n'effectue pas lui-même la reconstruction/export de l'image
-dans cet exemple : l'application appelante doit produire le fichier avant la vérification.
+Remplacer les deux chemins par les chemins réels. Le fichier `outputImagePath` doit exister au moment où le step
+s'exécute.
 
-Le step est enregistré dans `PipelineNs::buildPipeline` sous le nom exact `final-verification`. Il n'a pas d'entrée
-de DataStore; il lit ses deux fichiers à partir des paramètres, puis publie son rapport sous la clé
-`verificationReport`.
+Le step est enregistré dans `PipelineNs::buildPipeline` sous le nom exact `final-verification`. Il publie son
+rapport sous la clé `verificationReport` : la comparaison est dans `details`, l'audit dans `details.quality` et
+`quality`.
 
 ### Lire le résultat
 

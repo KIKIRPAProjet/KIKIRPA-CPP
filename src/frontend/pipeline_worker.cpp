@@ -3,6 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/data/verification_report.h"
 #include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/pipeline/run_state.h"
@@ -725,10 +726,34 @@ QImage PipelineWorkerClass::generatePreviewImage() {
     return QImage();
 }
 
+// Rapport de vérification et taille du canevas : lus à part, ils ne dépendent d'aucun fichier de la mosaïque, qui
+// peut avoir été supprimée par l'export (removeMosaicCache).
+void PipelineWorkerClass::attachVerification(PipelineResults& results, const StepNs::DataStoreClass& dataStore) {
+    if (dataStore.has("mosaic")) {
+        const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+        results.mosaicCanvasSize = QSize(mosaic.canvasSize.width, mosaic.canvasSize.height);
+    }
+    if (dataStore.has("verificationReport")) {
+        results.hasVerification = true;
+        results.verificationQuality = dataStore.get<DataNs::VerificationReport>("verificationReport").quality;
+    }
+}
+
+// Le masque d'exclusion se lit dans mask.tif : son absence n'empêche pas d'afficher le reste des résultats.
+void PipelineWorkerClass::attachExcludedMaskOverlay(PipelineResults& results, const StepNs::DataStoreClass& dataStore,
+                                                    const QSize& previewSize) {
+    try {
+        results.excludedMaskOverlay = renderExcludedMaskOverlay(dataStore.get<DataNs::Mosaic>("mosaic"), previewSize);
+    } catch (const std::exception& exception) {
+        emit logMessageReceived(tr("Avertissement masque d'exclusion : %1").arg(exception.what()), QStringLiteral("warning"));
+    }
+}
+
 PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
     PipelineResults results;
     if (!pipeline) return results;
     const auto& dataStore = pipeline->getDataStore();
+    attachVerification(results, dataStore);
     try {
         if (dataStore.has("tiles")) results.tiles = FrontendNs::buildResultTiles(dataStore.get<DataNs::TileList>("tiles"));
         // Sans "matches" (toutes les paires ont échoué), les raisons d'échec des steps donnent quand même les paires.
@@ -757,9 +782,7 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
                 FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
                 results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
             }
-            if (dataStore.has("mosaic"))
-                results.excludedMaskOverlay =
-                    renderExcludedMaskOverlay(dataStore.get<DataNs::Mosaic>("mosaic"), previewSize);
+            if (dataStore.has("mosaic")) attachExcludedMaskOverlay(results, dataStore, previewSize);
         }
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement lecture des résultats : %1").arg(exception.what()), QStringLiteral("warning"));

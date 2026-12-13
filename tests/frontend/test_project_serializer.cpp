@@ -42,6 +42,7 @@ protected:
 
 TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     state.pipelineChoices.matchingStep = "sift";
+    state.pipelineChoices.verificationStep = "final-verification";
     state.pipelineChoices.manualCorrections = {{0, 1, {{500.5, 40.0}, {510.0, 300.0}}, {{20.5, 42.0}, {30.0, 302.0}}}};
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
         QStringLiteral("Étude_3f9a2c1b"), directory.filePath(QStringLiteral("exports")), 3, state, nullptr, script()));

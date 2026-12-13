@@ -35,7 +35,7 @@ Le travail est découpé en **étapes**, exécutées dans l'ordre :
 | 6 | Intensité | Quelle tuile est plus claire ou plus sombre que ses voisines ? | ✅ `intensity-correction` (calcule les gains et le champ) |
 | 7 | Seamline | Où passe la couture entre deux tuiles ? | ✅ `graphcut` ou `dynamic-programming-dijkstra` (un seul au choix : les deux produisent `territories`) |
 | 8 | Assemblage | Fabriquer l'image finale | ✅ `fusion` (bloc par bloc, avec égalisation d'intensité et profil ICC) |
-| 9 | Vérification | Les métadonnées et dimensions correspondent-elles à l'entrée ? | ✅ `final-verification` |
+| 9 | Vérification | L'image finale a-t-elle des trous, des coutures visibles, des tuiles mal placées ? Ses métadonnées correspondent-elles à la référence ? | ✅ `final-verification` (« Contrôle qualité » dans l'onglet Chaîne) |
 | 10 | Export | Écrire le fichier final | ✅ `export` (TIFF 16/8 bits, JPEG, PSD ou PSB) |
 
 **Sur `main`, le pipeline va des tuiles jusqu'à l'image finale** : `fusion` écrit la mosaïque sur disque bloc par bloc, `export` la publie (§5).
@@ -211,10 +211,10 @@ Non dessinés : `dynamic-programming-dijkstra`, l'autre méthode de couture, se 
 | `absolute-pos` | `referenceTileId`, `overlap`, `verticalOverlap`, `huberIterations`, `huberThreshold`, `rejectionThreshold` | `tiles`, `matches` | `positions` : `Positions`, `pairResiduals` : `PairResiduals` | [AbsolutePosStep.md](steps/AbsolutePosStep.md) |
 | `intensity-correction` | `method`, seuils, itérations | `tiles`, `matches`, `positions` | `intensityCorrection` : `IntensityCorrection` | [IntensityCorrectionStep.md](steps/IntensityCorrectionStep.md) |
 | `graphcut` | `scale` (0,25 par défaut) | `tiles`, `positions` | `territories` : `Territories` | [GraphCutStep.md](steps/GraphCutStep.md) |
-| `final-verification` | `inputImagePath`, `outputImagePath` | — (chemins de fichiers) | `verificationReport` : `VerificationReport` | [FinalVerificationStep.md](steps/FinalVerificationStep.md) |
+| `final-verification` | `inputImagePath`, `outputImagePath` | `mosaic`, `exportedImage`, `tiles`, `positions`, `pairResiduals` s'ils sont présents | `verificationReport` : `VerificationReport` | [FinalVerificationStep.md](steps/FinalVerificationStep.md) |
 | `dynamic-programming-dijkstra` | `method`, `costFunction`, `corridorRadius` | `tiles`, `positions`, `intensityCorrection` | `territories` : `Territories`, `seamlines` : `Seamlines` | [dp-dijkstrat.md](steps/dp-dijkstrat.md) |
 | `fusion` | `cacheDirectory` | `tiles`, `positions`, `territories` (+ `intensityCorrection` si présente) | `mosaic` : `Mosaic` | [FusionStep.md](steps/FusionStep.md) |
-| `export` | `outputDirectory`, `format`, `filename`, `splitLayers`, `removeMosaicCache` | `mosaic` (+ `tiles` pour les calques PSD/PSB) | aucun DataStore ; publie `.tif`, `.jpg`, `.psd` ou `.psb` (numéroté sans écraser ; PSB par défaut au-delà de 4 Gio) | [ExportStep.md](steps/ExportStep.md) |
+| `export` | `outputDirectory`, `format`, `filename`, `splitLayers`, `removeMosaicCache` | `mosaic` (+ `tiles` pour les calques PSD/PSB) | `exportedImage` : `ExportedImage` ; publie `.tif`, `.jpg`, `.psd` ou `.psb` (numéroté sans écraser ; PSB par défaut au-delà de 4 Gio) | [ExportStep.md](steps/ExportStep.md) |
 
 Chaque step a aussi un compte rendu, `getResult()` : compteurs, `failures` (paires ignorées, avec la raison) et `error` en cas d'échec. Il est affiché dans la console, mais il n'est pas une sortie du pipeline.
 `final-verification` publie son rapport complet dans `getResult()` et dans le DataStore; il compare les métadonnées, pas les pixels.

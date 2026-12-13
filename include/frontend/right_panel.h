@@ -11,6 +11,8 @@ class GridTab;
 class AlignmentTab;
 class MasksTab;
 class AssemblyTab;
+class VerificationTab;
+struct PipelineResults;
 
 class RightPanel : public QTabWidget
 {
@@ -32,6 +34,8 @@ public:
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
     void setActiveStep(int stepNumber);
+    VerificationTab *verificationTab() const { return m_verificationTab; }
+    void updateVerificationReport(const PipelineResults &results);
     // Ajuste la largeur minimale au contenu réel des onglets (après application du QSS) pour éviter tout rognage.
     void updateMinimumWidthFromContent();
 
@@ -47,5 +51,6 @@ private:
     AlignmentTab *m_alignmentTab = nullptr;
     MasksTab *m_masksTab = nullptr;
     AssemblyTab *m_assemblyTab = nullptr;
+    VerificationTab *m_verificationTab = nullptr;
     int m_alignmentTabIndex = -1;   // index de l'onglet Paire (sa page est une zone de défilement)
 };

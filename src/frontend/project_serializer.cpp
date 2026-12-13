@@ -120,6 +120,7 @@ QJsonObject pipelineChoicesToJson(const FrontendNs::PipelineChoices &choices)
     json.insert(QStringLiteral("matchingStep"), QString::fromStdString(choices.matchingStep));
     json.insert(QStringLiteral("intensityMethod"), QString::fromStdString(choices.intensityMethod));
     json.insert(QStringLiteral("seamStep"), QString::fromStdString(choices.seamStep));
+    json.insert(QStringLiteral("verificationStep"), QString::fromStdString(choices.verificationStep));
     json.insert(QStringLiteral("manualCorrections"), correctionsToJson(choices.manualCorrections));
     json.insert(QStringLiteral("lightGlueMinConfidence"), choices.lightGlueMinConfidence);
     return json;
@@ -136,6 +137,7 @@ FrontendNs::PipelineChoices pipelineChoicesFromJson(const QJsonObject &json)
     choices.matchingStep = text("matchingStep", choices.matchingStep);
     choices.intensityMethod = text("intensityMethod", choices.intensityMethod);
     choices.seamStep = text("seamStep", choices.seamStep);
+    choices.verificationStep = text("verificationStep", choices.verificationStep);
     choices.manualCorrections = correctionsFromJson(json.value(QStringLiteral("manualCorrections")).toArray());
     choices.lightGlueMinConfidence =
         json.value(QStringLiteral("lightGlueMinConfidence")).toDouble(choices.lightGlueMinConfidence);

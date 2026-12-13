@@ -1210,6 +1210,7 @@ void MainWindow::applyPipelineResults(const PipelineResults &results)
         canvasView->setAlignmentOverview(results.tiles, results.pairs, selectedPairPreserved);
     }
     if (RightPanel *right = workspaceUI->rightPanel()) {
+        right->updateVerificationReport(results);
         if (MasksTab *masks = right->masksTab())
             masks->setExcludedMaskOverlay(results.excludedMaskOverlay);
     }
@@ -1665,15 +1666,16 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
-        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques) : Tuiles -> Grille et Chaîne,
-        // Alignement -> Paire, Image finale -> Calques. Projet et Ligne de couture n'ont pas de panneau de droite.
+        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques, 4 Vérification) : Tuiles -> Grille et Chaîne,
+        // Alignement -> Paire, Image finale -> Calques et Vérification. Projet et Ligne de couture n'ont pas de
+        // panneau de droite.
         const auto isShown = [this](int index) {
             if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
             if (currentMode == kModePair)
                 return index == 2;
             if (currentMode == kModeExport)
-                return index == 3;
+                return index == 3 || index == 4;
             return false;
         };
         for (int index = 0; index < tabs->count(); ++index) {

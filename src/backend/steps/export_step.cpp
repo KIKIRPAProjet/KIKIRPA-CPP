@@ -8,6 +8,7 @@
 
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/io/file_fingerprint.h"
 #include "core/io/file_replacement.h"
@@ -932,6 +933,7 @@ namespace StepsNs {
                                  {"string", "format", initialInput.format},
                                  {"bool", "splitLayers", initialInput.splitLayers}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}, {"Tiles", "tiles"}};
+        stepConfig.outputs = {{"ExportedImage", EXPORTED_IMAGE_KEY}};
         configJson = stepConfig;
     }
 
@@ -968,10 +970,16 @@ namespace StepsNs {
 
         try {
             if (!dataStore) throw std::runtime_error("data store is not available");
+            // Après un échec, un step suivant ne doit pas relire le fichier d'un export précédent.
+            dataStore->replace(EXPORTED_IMAGE_KEY, DataNs::ExportedImage{});
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
             const DataNs::TileList* tiles =
                 dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
-            return exportMosaic({mosaic, tiles, configJson, output, result});
+            if (!exportMosaic({mosaic, tiles, configJson, output, result})) return false;
+            dataStore->replace(EXPORTED_IMAGE_KEY,
+                               DataNs::ExportedImage{IONs::pathFromUtf8(result.at("image").at("path").get<std::string>()),
+                                                     result.at("image").at("format").get<std::string>()});
+            return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();
             return false;

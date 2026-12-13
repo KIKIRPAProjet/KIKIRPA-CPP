@@ -311,6 +311,8 @@ std::vector<std::string> pipelineStepNames(const PipelineChoices &choices) {
   names.push_back(choices.seamStep);
   names.emplace_back("fusion");
   names.emplace_back("export");
+  if (!choices.verificationStep.empty())
+    names.push_back(choices.verificationStep);   // lit la mosaïque de fusion et le fichier publié par l'export
   return names;
 }
 
@@ -326,6 +328,7 @@ PipelineChoices validatedChoices(const PipelineChoices &choices) {
   valid.matchingStep = oneOf(choices.matchingStep, {"phase-correlation", "sift", "lightglue"}, defaults.matchingStep);
   valid.intensityMethod = oneOf(choices.intensityMethod, {"gain-and-field", "gain"}, defaults.intensityMethod);
   valid.seamStep = oneOf(choices.seamStep, {"graphcut", "dynamic-programming-dijkstra"}, defaults.seamStep);
+  valid.verificationStep = oneOf(choices.verificationStep, {"", "final-verification"}, defaults.verificationStep);
   if (!std::isfinite(choices.lightGlueMinConfidence) ||
       choices.lightGlueMinConfidence < 0.0 || choices.lightGlueMinConfidence > 1.0) {
     valid.lightGlueMinConfidence = defaults.lightGlueMinConfidence;

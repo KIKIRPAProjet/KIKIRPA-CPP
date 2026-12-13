@@ -3,6 +3,7 @@
 
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
@@ -361,6 +362,21 @@ namespace CheckpointNs {
             mosaic.canvasSize = {mosaicJson.at("canvasSize").at(0).get<int>(), mosaicJson.at("canvasSize").at(1).get<int>()};
             dataStore.replace(key, std::move(mosaic));
         }
+
+        // Sauvegarde du type "ExportedImage" : { path, format }. Le fichier lui-même reste où l'export l'a écrit ;
+        // l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
+        void saveExportedImage(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
+            const auto& exported = dataStore.get<DataNs::ExportedImage>(key);
+            writeJson(directory, key, {{"path", IONs::pathToUtf8(exported.path)}, {"format", exported.format}});
+        }
+
+        void loadExportedImage(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
+            const Json exportedJson = readJson(directory, key);
+            DataNs::ExportedImage exported;
+            exported.path = IONs::pathFromUtf8(exportedJson.at("path").get<std::string>());
+            exported.format = exportedJson.at("format").get<std::string>();
+            dataStore.replace(key, std::move(exported));
+        }
     }
 
     // Un type de donnée du pipeline -> sa paire (sauvegarde, chargement).
@@ -374,6 +390,7 @@ namespace CheckpointNs {
             {"OverlapEstimates", {saveOverlapEstimates, loadOverlapEstimates}},
             {"IntensityCorrection", {saveIntensityCorrection, loadIntensityCorrection}},
             {"Mosaic", {saveMosaic, loadMosaic}},
+            {"ExportedImage", {saveExportedImage, loadExportedImage}},
         };
     }
 

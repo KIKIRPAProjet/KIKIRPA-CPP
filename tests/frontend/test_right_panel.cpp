@@ -3,8 +3,11 @@
 #include "grid_tab.h"
 #include "mainwindow.h"
 #include "projectgrid.h"
+#include "pipeline_results.h"
 #include "right_panel.h"
+#include "verification_tab.h"
 
+#include "core/data/quality_report.h"
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -205,4 +208,34 @@ int main(int argc, char **argv)
     QApplication application(argc, argv);
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+// Onglet Vérification : un message tant que le contrôle qualité n'a pas tourné, puis les verdicts et une ligne par
+// zone à regarder (trous, coutures, paires non reliées, tuiles isolées).
+TEST_F(RightPanelLayoutTestClass, VerificationTabListsEveryIssue)
+{
+    VerificationTab *tab = rightPanel()->verificationTab();
+    ASSERT_NE(tab, nullptr);
+    PipelineResults results;
+    tab->setResults(results);
+    EXPECT_TRUE(tab->summaryText().contains(QStringLiteral("Contrôle qualité")));
+    EXPECT_EQ(tab->issueCount(), 0);
+
+    results.hasVerification = true;
+    results.mosaicCanvasSize = QSize(1000, 800);
+    DataNs::QualityReport &report = results.verificationQuality;
+    report.status = DataNs::QualityStatus::Completed;
+    report.overallVerdict = DataNs::QualityVerdict::ToCheck;
+    report.holes.push_back({{100.0, 200.0}, {90, 190, 20, 20}, 400});
+    report.problematicSeams.push_back({0, 1, {512.0, 300.0}, 0.09, 0.0});
+    report.rejectedPairs.push_back({2, 3, {-1.0, -1.0}});
+    report.isolatedTiles.push_back({4, {700.0, 600.0}});
+    tab->setResults(results);
+    EXPECT_EQ(tab->summaryText(), QStringLiteral("Verdict global : À vérifier"));
+    EXPECT_EQ(tab->issueCount(), 4);
+
+    report.status = DataNs::QualityStatus::Failed;
+    tab->setResults(results);
+    EXPECT_TRUE(tab->summaryText().contains(QStringLiteral("échec")));
+    EXPECT_EQ(tab->issueCount(), 0);
 }

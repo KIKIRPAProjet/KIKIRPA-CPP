@@ -7,6 +7,7 @@
 #include "masks_tab.h"
 #include "assembly_tab.h"
 #include "alignment_tab.h"
+#include "verification_tab.h"
 
 #include <QFrame>
 #include <QFontMetrics>
@@ -62,6 +63,9 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
     addTab(makeScrollable(m_assemblyTab, this), tr("Chaîne"));
     m_alignmentTabIndex = addTab(makeScrollable(m_alignmentTab, this), tr("Paire"));
     addTab(makeScrollable(m_masksTab, this), tr("Calques"));
+
+    m_verificationTab = new VerificationTab(canvas, this);
+    addTab(makeScrollable(m_verificationTab, this), tr("Vérification"));
 }
 
 void RightPanel::showGridTab()
@@ -102,6 +106,12 @@ void RightPanel::setActiveStep(int stepNumber)
     }
 }
 
+void RightPanel::updateVerificationReport(const PipelineResults &results)
+{
+    if (m_verificationTab)
+        m_verificationTab->setResults(results);
+}
+
 void RightPanel::updateMinimumWidthFromContent()
 {
     const int readableWidth =
@@ -116,7 +126,8 @@ void RightPanel::updateMinimumWidthFromContent()
     for (QWidget *page : {m_gridTab ? m_gridTab->widget() : nullptr,
                           static_cast<QWidget *>(m_assemblyTab),
                           static_cast<QWidget *>(m_alignmentTab),
-                          static_cast<QWidget *>(m_masksTab)}) {
+                          static_cast<QWidget *>(m_masksTab),
+                          static_cast<QWidget *>(m_verificationTab)}) {
         if (page) {
             contentWidth = qMax(contentWidth, page->minimumSizeHint().width() + scrollMargin);
         }
