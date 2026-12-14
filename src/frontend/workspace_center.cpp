@@ -190,7 +190,7 @@ void WorkspaceCenter::createCanvasAndControls()
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
     });
     connect(provenanceBtn, &QPushButton::toggled, this, [this](bool checked) {
-        m_canvas->setTileProvenanceVisible(checked);
+        m_canvas->setSeamModeProvenanceVisible(checked);
         m_mainWindow->updateStatus(checked
             ? tr("Provenance des tuiles affichée (une couleur par tuile).")
             : tr("Provenance des tuiles masquée."));
@@ -204,7 +204,7 @@ void WorkspaceCenter::createCanvasAndControls()
     connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, [provenanceBtn, seamLineBtn, this]() {
         const QSignalBlocker provenanceBlocker(provenanceBtn);
         const QSignalBlocker seamBlocker(seamLineBtn);
-        provenanceBtn->setChecked(m_canvas->isTileProvenanceVisible());
+        provenanceBtn->setChecked(m_canvas->isSeamModeProvenanceVisible());
         seamLineBtn->setChecked(m_canvas->isSeamModeLineVisible());
     });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
