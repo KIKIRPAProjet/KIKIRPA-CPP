@@ -2036,7 +2036,7 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
+            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".kikproj")),
             tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
     }
     if (path.isEmpty())
@@ -2134,6 +2134,11 @@ QString MainWindow::defaultExportDirectory() const
     if (!lastExportDirectory.isEmpty())
         return lastExportDirectory;
     return QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+}
+
+QString MainWindow::projectFileStem() const
+{
+    return QString::fromStdString(IONs::safeFileStem(projectName.toStdString()));
 }
 
 FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
