@@ -682,3 +682,32 @@ TEST(OverlapEstimatesConsumptionTest, EmptyMatchesContinueOnlyWithManualPairs) {
     continuing.setManuallyCorrectedPairs({});   // correction retirée depuis : la reprise s'arrête
     EXPECT_EQ(continuing.checkRestoredResult(), "no pair could be measured");
 }
+
+// allowMissingOverlaps = true : publie les paires mesurées, garde les échecs dans result["failures"], et ne bloque
+// ni execute() ni checkRestoredResult(). Sans cette clé dans un ancien JSON, le défaut reste false.
+TEST(OverlapEstimationStepTest, AllowsMissingOverlapsWhenFlagIsEnabled) {
+    GridWithMissingHorizontalOverlaps grid;
+    StepsNs::OverlapEstimationInput tolerantInput = GridWithMissingHorizontalOverlaps::missingHorizontalInput();
+    tolerantInput.allowMissingOverlaps = true;
+
+    StepsNs::OverlapEstimationStepClass tolerantStep(tolerantInput);
+    tolerantStep.setDataStore(grid.data);
+    ASSERT_TRUE(tolerantStep.execute()) << tolerantStep.getResult().dump();
+
+    const auto& estimates = tolerantStep.getOutput().value;
+    ASSERT_EQ(estimates.size(), 2u);
+    for (const auto& estimate : estimates) EXPECT_EQ(estimate.direction, DataNs::Direction::Bottom);
+    EXPECT_EQ(tolerantStep.getResult().at("failures").size(), 2u);
+    EXPECT_EQ(grid.data.get<DataNs::OverlapEstimates>("overlapEstimates").size(), 2u);
+    EXPECT_TRUE(tolerantStep.checkRestoredResult().empty());
+
+    // Rétrocompatibilité : un script sans le paramètre allowMissingOverlaps garde false (bloquant).
+    StepsNs::OverlapEstimationStepClass legacyStep(GridWithMissingHorizontalOverlaps::missingHorizontalInput());
+    legacyStep.importConfig({{"name", "overlap-estimation"},
+                             {"parameters", {{{"valueType", "float"}, {"name", "overlap"}, {"value", EMPTY_BAND_OVERLAP}},
+                                             {{"valueType", "float"}, {"name", "verticalOverlap"}, {"value", TEST_OVERLAP}}}}});
+    legacyStep.setDataStore(grid.data);
+    EXPECT_FALSE(legacyStep.execute());
+    EXPECT_NE(legacyStep.getResult().at("error").get<std::string>().find("augmentez le recouvrement horizontal"),
+              std::string::npos);
+}

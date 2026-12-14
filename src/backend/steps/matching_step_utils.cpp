@@ -185,15 +185,16 @@ namespace StepsNs {
 
         CommonRegions loadCommonRegions(const NeighborPair& pair, const DataNs::PairContext& pairContext,
                                         const PairMatchingContext& context, MatchingReadCache& cache) {
-            const double margin = context.estimator.searchMargin(levelZeroSize(*pair.tileA), pair.direction);
+            const cv::Size sizeA = levelZeroSize(*pair.tileA);
+            const double margin = context.estimator.searchMargin(sizeA, pair.direction);
             if (const auto translation =
                     findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId())) {
                 return loadFromEstimatedTranslation(pair, {*translation, margin}, cache);
             }
             const auto estimate = estimateMatchingOverlap(pair, pairContext, context.estimator, cache);
-            if (!estimate)
-                return {{}, {}, {}, {}, {}, {}, "overlap estimation failed: " + context.estimator.getFailureReason(), false};
-            const MatchingCrop crop{estimate->translationBInA, margin};
+            const MatchingCrop crop = estimate
+                ? MatchingCrop{estimate->translationBInA, margin}
+                : computeNominalFallbackCrop(pair.direction, sizeA, pairContext.overlapFraction, margin);
             if (cache.first.tileId == pair.tileA->getId() && cache.second.tileId == pair.tileB->getId())
                 return loadFromFullTiles(pair, crop, cache);
             return loadFromEstimatedTranslation(pair, crop, cache);
@@ -275,6 +276,15 @@ namespace StepsNs {
         if (image.empty()) throw std::runtime_error("cannot read " + IONs::pathToUtf8(tile.getSource()));
         validateImageFormat(image);
         return image;
+    }
+
+    MatchingCrop computeNominalFallbackCrop(DataNs::Direction direction, cv::Size sizeA, float overlap, double baseMargin) {
+        const bool isVertical = direction == DataNs::Direction::Top || direction == DataNs::Direction::Bottom;
+        const double axisLength = static_cast<double>(isVertical ? sizeA.height : sizeA.width);
+        const double nominalShift = axisLength * (1.0 - static_cast<double>(overlap));
+        const cv::Point2d nominalTranslation = isVertical ? cv::Point2d(0.0, nominalShift) : cv::Point2d(nominalShift, 0.0);
+        const double fallbackMargin = std::max(baseMargin, NOMINAL_FALLBACK_MARGIN_FRACTION * axisLength);
+        return {nominalTranslation, fallbackMargin};
     }
 
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : tailles de A puis de B, ordre fixé par l'API des paires

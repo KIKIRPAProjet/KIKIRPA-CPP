@@ -144,7 +144,7 @@ namespace StepsNs {
         struct FullResPairData {
             cv::Size sizeA;
             cv::Size sizeB;
-            cv::Point2d translation;
+            MatchingCrop crop;
             MatchingReadCache& cache;
         };
 
@@ -227,8 +227,7 @@ namespace StepsNs {
 
         PairMeasurement matchAtLevel(const NeighborPair& pair, const FullResPairData& fullData,
                                      const PairProcessingContext& context) {
-            const double margin = context.estimator.searchMargin(fullData.sizeA, pair.direction);
-            const auto fullRegions = computeMatchingAreas(fullData.sizeA, fullData.sizeB, {fullData.translation, margin});
+            const auto fullRegions = computeMatchingAreas(fullData.sizeA, fullData.sizeB, fullData.crop);
             if (fullRegions.first.empty() || fullRegions.second.empty()) return {std::nullopt, "tiles have no common region"};
 
             const int level = chooseDetectionLevel(fullRegions.first.size());
@@ -256,17 +255,22 @@ namespace StepsNs {
 
         PairMeasurement measurePairImpl(const NeighborPair& pair, const PairProcessingContext& context,
                                         MatchingReadCache& cache) {
-            auto translation = findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
-            if (!translation) {
-                const float overlap = overlapForDirection(pair.direction, context.input.overlap, context.input.verticalOverlap);
-                const auto estimate = estimateMatchingOverlap(pair, {pair.direction, overlap, std::nullopt}, context.estimator, cache);
-                if (!estimate)
-                    return {std::nullopt, "overlap estimation failed: " + context.estimator.getFailureReason()};
-                translation = estimate->translationBInA;
+            const auto estimated = findEstimatedTranslation(context.overlapEstimates, pair.tileA->getId(), pair.tileB->getId());
+            if (estimated) {
+                const cv::Size sizeA = readMatchingTileSize(*pair.tileA, cache.first);
+                const cv::Size sizeB = readMatchingTileSize(*pair.tileB, cache.second);
+                const double margin = context.estimator.searchMargin(sizeA, pair.direction);
+                return matchAtLevel(pair, {sizeA, sizeB, {*estimated, margin}, cache}, context);
             }
+            const float overlap = overlapForDirection(pair.direction, context.input.overlap, context.input.verticalOverlap);
+            const auto estimate = estimateMatchingOverlap(pair, {pair.direction, overlap, std::nullopt}, context.estimator, cache);
             const cv::Size sizeA = readMatchingTileSize(*pair.tileA, cache.first);
             const cv::Size sizeB = readMatchingTileSize(*pair.tileB, cache.second);
-            return matchAtLevel(pair, {sizeA, sizeB, translation.value(), cache}, context);
+            const double margin = context.estimator.searchMargin(sizeA, pair.direction);
+            const MatchingCrop crop = estimate
+                ? MatchingCrop{estimate->translationBInA, margin}
+                : computeNominalFallbackCrop(pair.direction, sizeA, overlap, margin);
+            return matchAtLevel(pair, {sizeA, sizeB, crop, cache}, context);
         }
 
         PairMeasurement tryMeasurePair(const NeighborPair& pair, const PairProcessingContext& context,

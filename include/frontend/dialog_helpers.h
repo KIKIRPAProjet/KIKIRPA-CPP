@@ -28,7 +28,8 @@ enum class PipelineErrorAction : std::uint8_t
 {
     Close,
     OpenLog,
-    OpenAlignment
+    OpenAlignment,
+    ContinueWithNominalOverlap
 };
 
 struct PipelineErrorInfo
@@ -37,6 +38,8 @@ struct PipelineErrorInfo
     QString stepDisplayName;
     QString explanation;
     bool canOpenAlignment = false;
+    bool canContinueWithNominalOverlap = false;
+    QString continueWarning;
 };
 
 // Affiche une alerte d'échec du pipeline et renvoie l'action demandée par l'utilisateur.

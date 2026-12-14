@@ -524,9 +524,13 @@ void MainWindow::setupPipelineConnections()
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
-            this, &MainWindow::updateActiveUndoStack);
+            this, [this]() {
+                allowMissingOverlapsForNextRun = false;
+                updateActiveUndoStack();
+            });
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
+                allowMissingOverlapsForNextRun = false;
                 pendingResumeScriptJson.clear();
                 continuingFromValidatedCheckpoint = false;
                 updateActiveUndoStack();
@@ -1722,6 +1726,7 @@ void MainWindow::deleteRecentProject(const QString &path)
 
 void MainWindow::closeProject()
 {
+    allowMissingOverlapsForNextRun = false;
     // Plus rien ne doit écrire dans le cache du projet : il va être vidé.
     projectGrid->stopBackgroundPyramidGeneration();
     if (pipelineRunner->isPaused())
@@ -2258,6 +2263,7 @@ FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
     // « Automatique » coché : 0, chaque step applique sa propre règle (5 % de la tuile, 10 % pour overlap-estimation)
     setup.railMargin = gridState.automaticUncertainty ? 0.0 : qMax(0.0, gridState.uncertaintyMargin);
     setup.pipelineChoices = gridState.pipelineChoices;   // méthodes de l'onglet Chaîne
+    setup.allowMissingOverlaps = allowMissingOverlapsForNextRun;
     setup.lightGlueModelPath = FrontendUtils::lightGlueModelPath();   // absolu : le script ne dépend pas du dossier courant
 
     for (int index = 0; index < gridState.gridRows * gridState.gridColumns; ++index) {
@@ -2335,6 +2341,7 @@ void MainWindow::requestRun(int firstStep)
 
 void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
 {
+    allowMissingOverlapsForNextRun = false;
     if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
@@ -2472,11 +2479,32 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
         ? QString()
         : FrontendUtils::stepDisplayName(stepTechnicalName.toStdString());
 
+    const bool isMissingOverlaps =
+        stepTechnicalName == QLatin1String("overlap-estimation") &&
+        explanation.contains(QStringLiteral("le recouvrement n'a pas été trouvé"), Qt::CaseInsensitive);
+    QString continueWarning;
+    if (isMissingOverlaps) {
+        const std::string &matchingStep = !runScript.is_null() && !runPipelineChoices.matchingStep.empty()
+            ? runPipelineChoices.matchingStep
+            : projectGrid->state().pipelineChoices.matchingStep;
+        if (matchingStep == "lightglue") {
+            continueWarning = tr("En continuant, les recouvrements déjà mesurés sont conservés et LightGlue "
+                                 "tentera d'apparier les paires manquantes à partir du recouvrement nominal de la "
+                                 "grille (calcul un peu plus long sur ces paires).");
+        } else {
+            continueWarning = tr("Avertissement : avec cette méthode d'appariement, l'absence d'estimation de "
+                                 "recouvrement sur ces paires risque de faire échouer l'appariement ou de fausser "
+                                 "l'assemblage. Vérifiez attentivement le résultat dans l'onglet Alignement.");
+        }
+    }
+
     const DialogHelpers::PipelineErrorInfo info{
         stepNumber,
         stepLabel,
         explanation,
-        !m_pairs.isEmpty()
+        !m_pairs.isEmpty(),
+        isMissingOverlaps,
+        continueWarning
     };
 
     const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
@@ -2486,7 +2514,46 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
         workspaceUI->logPanel()->setFocus();
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
         setMode(kModePair);
+    } else if (action == DialogHelpers::PipelineErrorAction::ContinueWithNominalOverlap) {
+        continueAfterMissingOverlaps();
     }
+}
+
+void MainWindow::continueAfterMissingOverlaps()
+{
+    if (!pipelineRunner || pipelineRunner->isBusy() || pipelineRunner->isPaused())
+        return;
+
+    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    int overlapStepNumber = 0;
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        if (steps[index].technicalName == "overlap-estimation") {
+            overlapStepNumber = static_cast<int>(index) + 1;
+            break;
+        }
+    }
+    if (overlapStepNumber <= 0)
+        return;
+
+    allowMissingOverlapsForNextRun = true;
+    QString scriptJson;
+    try {
+        scriptJson = generatePipelineScript(overlapStepNumber);
+    } catch (const std::exception &exception) {
+        allowMissingOverlapsForNextRun = false;
+        QMessageBox::critical(this, tr("Erreur de configuration"),
+            tr("Pipeline invalide : %1").arg(exception.what()));
+        return;
+    }
+    allowMissingOverlapsForNextRun = false;
+    if (scriptJson.isEmpty())
+        return;
+
+    pendingResumeScriptJson.clear();
+    setRunScript(scriptJson);
+    pipelineRunner->setStartFromStepName(QStringLiteral("overlap-estimation"));
+    continuingFromValidatedCheckpoint = false;
+    pipelineRunner->startRun(overlapStepNumber, false);
 }
 
 void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
@@ -3037,6 +3104,7 @@ bool MainWindow::finalMosaicMatchesChoices() const
 void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation,
                                  bool invalidatesResults, int mergeId)
 {
+    allowMissingOverlapsForNextRun = false;
     if (m_restoringUndoState) {
         if (operation)
             operation();

@@ -31,6 +31,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -487,6 +488,98 @@ TEST(PipelineErrorDialogTest, MainWindowOpensWorkspaceBeforeShowingLogOnError) {
     EXPECT_FALSE(watchdogTriggered);
     EXPECT_EQ(pages->currentIndex(), 1);
     EXPECT_FALSE(journal->isHidden());
+}
+
+TEST(PipelineErrorDialogTest, ShowsContinueWithNominalOverlapButtonAndWarningWhenAllowed) {
+    const DialogHelpers::PipelineErrorInfo info{
+        2,
+        FrontendUtils::stepDisplayName("overlap-estimation"),
+        QStringLiteral("Le recouvrement n'a pas été trouvé pour certaines paires de tuiles."),
+        false,
+        true,
+        QStringLiteral("Avertissement : vérifiez le résultat dans l'onglet Alignement.")
+    };
+
+    QStringList observedLabels;
+    bool watchdogTriggered = false;
+    const DialogHelpers::PipelineErrorAction action = executeModalWithWatchdog(
+        [&]() { return DialogHelpers::showPipelineErrorDialog(nullptr, info); },
+        [&](QDialog* dialog) {
+            observedLabels = collectLabelTexts(dialog);
+            QPushButton* continueButton =
+                findButtonByText(dialog, QStringLiteral("Continuer quand même (recouvrement nominal)"));
+            ASSERT_NE(continueButton, nullptr);
+            continueButton->click();
+        },
+        watchdogTriggered);
+
+    EXPECT_FALSE(watchdogTriggered);
+    EXPECT_EQ(action, DialogHelpers::PipelineErrorAction::ContinueWithNominalOverlap);
+    EXPECT_TRUE(observedLabels.join(QLatin1Char('\n')).contains(info.continueWarning));
+}
+
+TEST(PipelineErrorDialogTest, MainWindowAdaptsContinueWarningByMatchingMethodAndHidesOnFatalError) {
+    struct ScopedLightGlueModelStub {
+        fs::path path = FrontendUtils::lightGlueModelPath();
+        bool createdFile = false;
+        bool createdDir = false;
+        ScopedLightGlueModelStub() {
+            if (!fs::exists(path)) {
+                createdDir = !fs::exists(path.parent_path()) && fs::create_directories(path.parent_path());
+                std::ofstream out(path);
+                out << "stub";
+                createdFile = out.good();
+            }
+        }
+        ~ScopedLightGlueModelStub() {
+            std::error_code ec;
+            if (createdFile) fs::remove(path, ec);
+            if (createdDir) fs::remove(path.parent_path(), ec);
+        }
+    } modelStub;
+
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* grid = window.findChild<ProjectGrid*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+
+    const auto triggerOverlapError = [&](const std::string& matchingStep, const QString& explanation,
+                                         bool expectContinueButton, const QString& expectedSnippet) {
+        ProjectGrid::State state = grid->state();
+        state.pipelineChoices.matchingStep = matchingStep;
+        grid->setState(state);
+
+        bool hasContinueButton = false;
+        QString labelsText;
+        bool watchdogTriggered = false;
+        executeModalWithWatchdog(
+            [&]() {
+                emit runner->runFailed(2, QStringLiteral("overlap-estimation"), explanation);
+                return 0;
+            },
+            [&](QDialog* dialog) {
+                labelsText = collectLabelTexts(dialog).join(QLatin1Char('\n'));
+                QPushButton* continueButton =
+                    findButtonByText(dialog, QStringLiteral("Continuer quand même (recouvrement nominal)"));
+                hasContinueButton = continueButton != nullptr;
+                QPushButton* closeButton = findButtonByText(dialog, QStringLiteral("Fermer"));
+                ASSERT_NE(closeButton, nullptr);
+                closeButton->click();
+            },
+            watchdogTriggered);
+        EXPECT_FALSE(watchdogTriggered);
+        EXPECT_EQ(hasContinueButton, expectContinueButton);
+        if (!expectedSnippet.isEmpty()) {
+            EXPECT_TRUE(labelsText.contains(expectedSnippet)) << labelsText.toStdString();
+        }
+    };
+
+    const QString missingMsg = QStringLiteral("Le recouvrement n'a pas été trouvé pour certaines paires de tuiles.");
+    triggerOverlapError("lightglue", missingMsg, true, QStringLiteral("LightGlue tentera"));
+    triggerOverlapError("sift", missingMsg, true, QStringLiteral("risque de faire échouer"));
+    triggerOverlapError("phase-correlation", missingMsg, true, QStringLiteral("onglet Alignement"));
+    triggerOverlapError("lightglue", QStringLiteral("Erreur fatale de lecture disque."), false, QString());
 }
 
 int main(int argc, char** argv) {

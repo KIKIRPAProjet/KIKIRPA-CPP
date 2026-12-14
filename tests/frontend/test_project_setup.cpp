@@ -84,11 +84,19 @@ TEST_F(ProjectSetupTestClass, CreatesBackendAcceptedJsonForThreeByTwoGrid) {
   EXPECT_EQ(tiles.at(5).at("column"), 1);
   EXPECT_EQ(overlapStep.at("name"), "overlap-estimation");
   EXPECT_DOUBLE_EQ(parameterValue(overlapStep, "overlap"), 0.2);
+  EXPECT_FALSE(parameterValue(overlapStep, "allowMissingOverlaps").get<bool>());
   EXPECT_EQ(phaseStep.at("name"), "phase-correlation");
   EXPECT_DOUBLE_EQ(parameterValue(phaseStep, "overlap"), 0.2);
   EXPECT_EQ(parameterValue(phaseStep, "level"), 0);
   EXPECT_EQ(script.at("run").at("checkpointDirectory"),
             (fs::absolute(root / "cache") / "checkpoints").string());
+
+  FrontendNs::ProjectSetup tolerantSetup = model.getSetup();
+  tolerantSetup.allowMissingOverlaps = true;
+  model.setSetup(tolerantSetup);
+  const FrontendNs::Json tolerantScript = model.createBackendScript();
+  EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(tolerantScript)));
+  EXPECT_TRUE(parameterValue(tolerantScript.at("pipeline").at("steps").at(1), "allowMissingOverlaps").get<bool>());
 }
 
 // Issue #204 : tout ce que le calcul écrit va dans le cache du projet, jamais dans le dossier des photos. Même le

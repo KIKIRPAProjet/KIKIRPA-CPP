@@ -75,12 +75,20 @@ QWidget *buildPipelineErrorBody(QWidget *parent, const DialogHelpers::PipelineEr
     auto *explanation = new QLabel(info.explanation, body);
     explanation->setWordWrap(true);
 
+    QLabel *warningLabel = nullptr;
+    if (!info.continueWarning.isEmpty()) {
+        warningLabel = new QLabel(info.continueWarning, body);
+        warningLabel->setWordWrap(true);
+    }
+
     auto *journalHint = FrontendUtils::mutedLabel(
         translate("Consultez le panneau Journal pour obtenir les détails techniques complets."), body);
     journalHint->setWordWrap(true);
 
     textColumn->addWidget(heading);
     textColumn->addWidget(explanation);
+    if (warningLabel)
+        textColumn->addWidget(warningLabel);
     textColumn->addWidget(journalHint);
     row->addLayout(textColumn, 1); // Ajouté en deuxième, donc à droite. 1 = stretchfactor (s'étire pour prendre tout l'espace)
     return body;
@@ -560,8 +568,11 @@ DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
     layout->setSpacing(14);
     layout->addWidget(buildPipelineErrorBody(&dialog, info));
 
-    // Création des boutons d'action (Afficher journal, Voir alignement, Fermer)
+    // Création des boutons d'action (Continuer quand même, Afficher journal, Voir alignement, Fermer)
     auto *buttons = new QDialogButtonBox(&dialog);
+    QPushButton *continueButton = info.canContinueWithNominalOverlap
+        ? buttons->addButton(translate("Continuer quand même (recouvrement nominal)"), QDialogButtonBox::ActionRole)
+        : nullptr;
     auto *logButton = buttons->addButton(translate("Afficher le journal"), QDialogButtonBox::ActionRole);
     QPushButton *alignmentButton = info.canOpenAlignment
         ? buttons->addButton(translate("Voir l'alignement"), QDialogButtonBox::ActionRole)
@@ -572,6 +583,12 @@ DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
 
     // Capture du choix et exécution modale
     PipelineErrorAction chosenAction = PipelineErrorAction::Close;
+    if (continueButton) {
+        QObject::connect(continueButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
+            chosenAction = PipelineErrorAction::ContinueWithNominalOverlap;
+            dialog.accept();
+        });
+    }
     QObject::connect(logButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
         chosenAction = PipelineErrorAction::OpenLog;
         dialog.accept();

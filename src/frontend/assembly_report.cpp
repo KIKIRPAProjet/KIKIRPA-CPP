@@ -245,6 +245,7 @@ constexpr std::pair<const char *, const char *> PARAMETER_LABELS[] = {
     {"overlap", "Recouvrement horizontal initial"},
     {"verticalOverlap", "Recouvrement vertical initial"},
     {"overlapCalibration", "Mesure du recouvrement"},
+    {"allowMissingOverlaps", "Poursuivre sans recouvrement estimé"},
     {"smoothingSigma", "Lissage (sigma)"},
     {"minimumPeakRatio", "Rapport minimal entre les pics"},
     {"railMargin", "Marge de recherche"},

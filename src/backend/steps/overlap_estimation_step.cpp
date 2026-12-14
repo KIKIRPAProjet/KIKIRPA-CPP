@@ -350,7 +350,7 @@ namespace StepsNs {
             }
             result.erase("manualPairs");
             if (!coveredPairs.empty()) result["manualPairs"] = coveredPairs;
-            if (blocking.empty()) return {};
+            if (input.allowMissingOverlaps || blocking.empty()) return {};
             return describeMissingOverlaps(blocking, result.value("pairs", std::size_t{0}) + missing.size(), input);
         }
 
@@ -362,6 +362,7 @@ namespace StepsNs {
         stepConfig.parameters = {{"float", "overlap", input.overlap},
                                  {"float", "verticalOverlap", input.verticalOverlap},
                                  {"bool", "overlapCalibration", input.overlapCalibration},
+                                 {"bool", "allowMissingOverlaps", input.allowMissingOverlaps},
                                  {"float", "smoothingSigma", input.parameters.smoothingSigma},
                                  {"float", "minimumPeakRatio", input.parameters.minimumPeakRatio},
                                  {"float", "railMargin", input.parameters.railMargin},
@@ -376,6 +377,11 @@ namespace StepsNs {
         input.overlap = getParameter("overlap").get<float>();
         input.verticalOverlap = getParameter("verticalOverlap").get<float>();
         input.overlapCalibration = getParameter("overlapCalibration").get<bool>();
+        try {
+            input.allowMissingOverlaps = getParameter("allowMissingOverlaps").get<bool>();
+        } catch (const std::out_of_range&) {   // NOLINT(bugprone-empty-catch) : paramètre absent dans un ancien script
+            input.allowMissingOverlaps = false;
+        }
         input.parameters.smoothingSigma = getParameter("smoothingSigma").get<double>();
         input.parameters.minimumPeakRatio = getParameter("minimumPeakRatio").get<double>();
         input.parameters.railMargin = getParameter("railMargin").get<double>();

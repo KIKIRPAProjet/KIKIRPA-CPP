@@ -20,6 +20,7 @@ namespace StepsNs {
         float overlap = DEFAULT_OVERLAP_FRACTION;   // recouvrement nominal (paires horizontales si verticalOverlap > 0)
         float verticalOverlap = 0.f;                // recouvrement nominal des paires verticales ; 0 = comme overlap
         bool overlapCalibration = true;             // recalage du recouvrement nominal par direction (calibrateOverlap)
+        bool allowMissingOverlaps = false;          // true : continue et publie les paires mesurées même si certaines manquent
         PhaseCorrelationNs::Parameters parameters;  // automaticRailMarginFraction est remplacé par
                                                     // OVERLAP_ESTIMATION_MARGIN_FRACTION
     };
@@ -39,7 +40,7 @@ namespace StepsNs {
     //
     // Nom : "overlap-estimation".   Paramètres : overlap, verticalOverlap, smoothingSigma, minimumPeakRatio, railMargin
     // (px ; 0 = OVERLAP_ESTIMATION_MARGIN_FRACTION de la tuile, au moins 48 px), minimumValidFraction (type "float") ;
-    // overlapCalibration (type "bool").
+    // overlapCalibration, allowMissingOverlaps (type "bool").
     // Entrée : "Tiles" (clé "tiles").   Sortie : "OverlapEstimates" (clé "overlapEstimates").
     //
     // Étapes de execute() : lecture des tuiles, contrôle de overlap et verticalOverlap, recherche des paires voisines

@@ -243,8 +243,8 @@ void pairFailures(Fixtures& fixtures) {
     tiles[0]->setNeighbours(nullptr, tiles[1].get(), nullptr, nullptr);
     tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, nullptr);
     const int calls = state->calls;
-    require(!step.execute() && state->calls == calls && step.getResult()["failures"].size() == 1,
-            "failed overlap estimation never invokes matcher");
+    require(step.execute() && state->calls == calls + 1 && step.getOutput().value.size() == 1U,
+            "failed overlap estimation falls back to nominal band and invokes matcher");
 }
 void sharedCoordinateConversion() {
     DataNs::Matches matches;
@@ -968,4 +968,68 @@ TEST(LightGlueStepTest, InvalidRestoredPointsDoNotEvictValidTopMatches) {
         EXPECT_TRUE(std::isfinite(matches.pointsInB[i].y));
         EXPECT_LT(matches.confidenceScores[i], OUT_OF_BOUNDS_SCORE);
     }
+}
+
+namespace {
+
+class RecordingFallbackMatcherClass : public StitchingNs::FeatureMatcherClass {
+public:
+    struct CapturedCall {
+        cv::Size sizeA;
+        cv::Size sizeB;
+    };
+
+    explicit RecordingFallbackMatcherClass(std::shared_ptr<std::vector<CapturedCall>> calls)
+        : captured(std::move(calls)) {}
+
+    bool match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& /*context*/,
+               DataNs::Matches& matches) override {
+        captured->push_back({imageA.size(), imageB.size()});
+        for (int i = 0; i < 4; ++i) {
+            matches.pointsInA.emplace_back(POINT_A + static_cast<float>(i), POINT_A);
+            matches.pointsInB.emplace_back(POINT_B + static_cast<float>(i), POINT_B);
+            matches.confidenceScores.push_back(SUB_CAP_SCORE);
+        }
+        matches.translationX = LOCAL_TRANSLATION;
+        matches.translationY = LOCAL_TRANSLATION;
+        return true;
+    }
+
+private:
+    std::shared_ptr<std::vector<CapturedCall>> captured;
+};
+
+}   // namespace
+
+TEST(LightGlueStepTest, FallsBackToNominalBandWhenOverlapEstimationFailsWithDifferentTileSizes) {
+    constexpr int EXTRA_WIDTH = 1;
+    constexpr int EXTRA_HEIGHT = 3;
+    Fixtures fixtures;
+    const cv::Mat blankA(TILE_HEIGHT, TILE_WIDTH, CV_16U, cv::Scalar(BLANK_PIXEL));
+    const cv::Mat blankB(TILE_HEIGHT + EXTRA_HEIGHT, TILE_WIDTH + EXTRA_WIDTH, CV_16U, cv::Scalar(BLANK_PIXEL));
+    const auto pathA = fixtures.directory / "diff_a.tif";
+    const auto pathB = fixtures.directory / "diff_b.tif";
+    ASSERT_TRUE(cv::imwrite(pathA.string(), blankA));
+    ASSERT_TRUE(cv::imwrite(pathB.string(), blankB));
+
+    auto tileA = std::make_shared<DataNs::TileClass>(0, pathA, std::filesystem::path(), blankA.cols, blankA.rows, blankA.type());
+    auto tileB = std::make_shared<DataNs::TileClass>(1, pathB, std::filesystem::path(), blankB.cols, blankB.rows, blankB.type());
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+
+    auto recordedCalls = std::make_shared<std::vector<RecordingFallbackMatcherClass::CapturedCall>>();
+    StepsNs::LightGlueStepClass step({"fixture.onnx"}, [recordedCalls](const Json&) {
+        return std::make_unique<RecordingFallbackMatcherClass>(recordedCalls);
+    });
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    step.setDataStore(data);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(recordedCalls->size(), 1U);
+    EXPECT_EQ(recordedCalls->at(0).sizeA, recordedCalls->at(0).sizeB);
+    EXPECT_GE(recordedCalls->at(0).sizeA.width,
+              OVERLAP_WIDTH + static_cast<int>(std::floor(StepsNs::NOMINAL_FALLBACK_MARGIN_FRACTION * TILE_WIDTH)));
+    ASSERT_EQ(step.getOutput().value.size(), 1U);
+    EXPECT_EQ(step.getOutput().value[0].featureMatches.pointsInA.size(), 4U);
 }

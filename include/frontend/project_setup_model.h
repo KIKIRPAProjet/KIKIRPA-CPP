@@ -116,6 +116,8 @@ struct ProjectSetup {
   int pyramidLevel = 0;
   std::vector<ProjectTile> tiles;
   PipelineChoices pipelineChoices;
+  // Drapeau temporaire d'un run : autorise overlap-estimation à poursuivre si des paires manquent (non persisté).
+  bool allowMissingOverlaps = false;
   // Chemin du modèle écrit dans le script (paramètre modelPath de lightglue). L'interface y met un chemin absolu, tiré
   // du dossier de l'exécutable, pour que le script ne dépende pas du dossier courant.
   std::filesystem::path lightGlueModelPath = LIGHTGLUE_MODEL_PATH;

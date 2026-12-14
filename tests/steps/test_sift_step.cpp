@@ -620,3 +620,49 @@ TEST(SiftStepTest, PyramidDetectionAndFullResRefinement) {
     EXPECT_NEAR(pairs[0].featureMatches.translationX, static_cast<float>(SHIFT_X), STRICT_TOLERANCE);
     EXPECT_NEAR(pairs[0].featureMatches.translationY, static_cast<float>(SHIFT_Y), STRICT_TOLERANCE);
 }
+
+TEST(SiftStepTest, FallsBackToNominalBandWhenOverlapEstimationFails) {
+    constexpr int EXTRA_WIDTH = 1;
+    constexpr int EXTRA_HEIGHT = 3;
+    constexpr int PATCH_X = 240;
+    constexpr int PATCH_Y = 120;
+    constexpr int PATCH_SIZE = 120;
+    constexpr int BG_PIXEL = 0;
+    constexpr double STRICT_VALID_FRACTION = 0.8;
+
+    Directory dir;
+    cv::Mat fullCanvas(TILE_WIDTH + EXTRA_HEIGHT, TILE_SHIFT + TILE_WIDTH + EXTRA_WIDTH, CV_8UC1, cv::Scalar(BG_PIXEL));
+    cv::Mat patch(PATCH_SIZE, PATCH_SIZE, CV_8UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(patch, cv::RNG::UNIFORM, TEXTURE_MINIMUM, TEXTURE_MAXIMUM);
+    cv::GaussianBlur(patch, patch, cv::Size(3, 3), TEXTURE_SIGMA);
+    patch.copyTo(fullCanvas(cv::Rect(PATCH_X, PATCH_Y, PATCH_SIZE, PATCH_SIZE)));
+
+    const cv::Mat imageA = fullCanvas(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)).clone();
+    const cv::Mat imageB = fullCanvas(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH + EXTRA_WIDTH, TILE_WIDTH + EXTRA_HEIGHT)).clone();
+    const auto pathA = dir.path / "sift_fallback_a.tif";
+    const auto pathB = dir.path / "sift_fallback_b.tif";
+    ASSERT_TRUE(cv::imwrite(pathA.string(), imageA));
+    ASSERT_TRUE(cv::imwrite(pathB.string(), imageB));
+
+    // Vérifie que l'estimateur interne échoue bien (trop de fond noir) et déclenche le fallback nominal.
+    PhaseCorrelationNs::Parameters estimatorParams;
+    estimatorParams.minimumValidFraction = STRICT_VALID_FRACTION;
+    OverlapEstimationNs::OverlapEstimatorClass estimator(estimatorParams);
+    ASSERT_FALSE(estimator.estimate(imageA, imageB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}).has_value());
+
+    auto tileA = std::make_shared<DataNs::TileClass>(
+        TILE_ID_A, pathA, std::filesystem::path{}, imageA.cols, imageA.rows, imageA.type());
+    auto tileB = std::make_shared<DataNs::TileClass>(
+        TILE_ID_B, pathB, std::filesystem::path{}, imageB.cols, imageB.rows, imageB.type());
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    StepsNs::SiftStepClass step(parameters());
+    step.setDataStore(data);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().value.size(), 1U);
+    checkTranslation(step.getOutput().value.front(), EXPECTED_SHIFT, 0.f);
+}
