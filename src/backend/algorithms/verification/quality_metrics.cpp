@@ -7,6 +7,7 @@
 #include "core/data/quality_report.h"
 #include "core/data/tile.h"
 #include "core/io/cached_tiff_reader.h"
+#include "core/io/unicode_path.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
@@ -619,10 +620,10 @@ namespace VerificationNs {
             auto reader = std::make_unique<IONs::CachedTiffReaderClass>(path, READER_CACHE_BYTES);
             std::string errorMessage;
             if (!reader->open(errorMessage))
-                throw std::runtime_error("quality_metrics: cannot open " + path.u8string() + ": " + errorMessage);
+                throw std::runtime_error("quality_metrics: cannot open " + IONs::pathToUtf8(path) + ": " + errorMessage);
             reader->reserveForRows(DataNs::BLOCK_SIZE + 2 * BLOCK_PADDING_PX);
             if (!expectedSize.empty() && reader->getSize() != expectedSize)
-                throw std::runtime_error("quality_metrics: unexpected dimensions for " + path.u8string());
+                throw std::runtime_error("quality_metrics: unexpected dimensions for " + IONs::pathToUtf8(path));
             return reader;
         }
 
@@ -636,7 +637,7 @@ namespace VerificationNs {
         void requireType(const IONs::CachedTiffReaderClass* reader, const std::filesystem::path& path, bool accepted) {
             if (reader && !accepted)
                 throw std::runtime_error("quality_metrics: unexpected pixel type " + std::to_string(reader->getType()) +
-                                         " in " + path.u8string());
+                                         " in " + IONs::pathToUtf8(path));
         }
 
         // La provenance ne sert qu'aux coutures, qui demandent aussi le masque : sans masque, elle n'est pas ouverte.

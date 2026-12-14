@@ -97,8 +97,8 @@ namespace CheckpointNs {
             Json tilesJson = Json::array();
             for (const auto& tile : dataStore.get<DataNs::TileList>(key)) {
                 const DataNs::Level& fullResolutionLevel = tile->getLevel(0);
-                tilesJson.push_back({{"id", tile->getId()}, {"source", tile->getSource().u8string()},
-                                    {"row", tile->getGridRow()}, {"column", tile->getGridColumn()}, {"tiff", tile->getTiff().u8string()},
+                tilesJson.push_back({{"id", tile->getId()}, {"source", IONs::pathToUtf8(tile->getSource())},
+                                    {"row", tile->getGridRow()}, {"column", tile->getGridColumn()}, {"tiff", IONs::pathToUtf8(tile->getTiff())},
                                     {"width", fullResolutionLevel.width}, {"height", fullResolutionLevel.height}, {"type", tile->getType()},
                                     {"left", neighbourId(tile->getLeft())}, {"right", neighbourId(tile->getRight())},
                                     {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())},{"observedMaximum", tile->getObservedMaximum()},
@@ -345,9 +345,9 @@ namespace CheckpointNs {
         // Seuls les chemins sont écrits ; les TIFF restent où l'assemblage les a écrits.
         void saveMosaic(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             const auto& mosaic = dataStore.get<DataNs::Mosaic>(key);
-            writeJson(directory, key, {{"imagePath", mosaic.imagePath.u8string()},
-                                       {"provenancePath", mosaic.provenancePath.u8string()},
-                                       {"maskPath", mosaic.maskPath.u8string()},
+            writeJson(directory, key, {{"imagePath", IONs::pathToUtf8(mosaic.imagePath)},
+                                       {"provenancePath", IONs::pathToUtf8(mosaic.provenancePath)},
+                                       {"maskPath", IONs::pathToUtf8(mosaic.maskPath)},
                                        {"canvasSize", {mosaic.canvasSize.width, mosaic.canvasSize.height}}});
         }
 
