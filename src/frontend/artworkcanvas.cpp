@@ -420,7 +420,9 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         int hitIndex = -1;
         bool hitIsB = false;
         if (event->button() == Qt::RightButton) {
-            if (hitTestManualPoint(scenePos, hitIndex, hitIsB))
+            if (m_pendingPointInA.has_value())
+                undoLastPickedPoint();
+            else if (hitTestManualPoint(scenePos, hitIndex, hitIsB))
                 removePickedPoint(hitIndex);
             else if (const int linkIndex = hitTestManualLink(scenePos); linkIndex >= 0)
                 removePickedPoint(linkIndex);
@@ -1094,6 +1096,14 @@ void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
 
 void ArtworkCanvas::undoLastPickedPoint()
 {
+    if (m_draggingManualPoint) {
+        // Annule le glisser-déposer en cours avant de modifier la liste pour éviter d'altérer un autre point au relâchement.
+        m_manualPointsA = m_dragStateBefore.pointsInA;
+        m_manualPointsB = m_dragStateBefore.pointsInB;
+        m_draggingManualPoint = false;
+        m_draggedPairIndex = -1;
+        unsetCursor();
+    }
     const PointPickingState before = pointPickingState();
     if (m_pendingPointInA.has_value()) {
         m_pendingPointInA.reset();
@@ -1116,6 +1126,13 @@ void ArtworkCanvas::undoLastPickedPoint()
 
 void ArtworkCanvas::removePickedPoint(int index)
 {
+    if (m_draggingManualPoint) {
+        m_manualPointsA = m_dragStateBefore.pointsInA;
+        m_manualPointsB = m_dragStateBefore.pointsInB;
+        m_draggingManualPoint = false;
+        m_draggedPairIndex = -1;
+        unsetCursor();
+    }
     const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
     if (index < 0 || index >= count)
         return;
