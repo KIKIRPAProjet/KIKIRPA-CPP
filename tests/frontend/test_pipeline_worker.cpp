@@ -2868,12 +2868,15 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     sendMouse(*canvas, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
     ASSERT_TRUE(canvas->hasActiveCropSelection());
     canvas->applyCrop();
+    EXPECT_FALSE(canvas->isCropToolActive());
+    EXPECT_FALSE(cropButton->isChecked());
+    EXPECT_FALSE(canvas->canApplyCrop());
     ASSERT_TRUE(canvas->isCropped());
     const QRect croppedDisplay = canvas->mosaicDisplayedRect();
 
     EXPECT_FALSE(croppedDisplay.isEmpty());
-    EXPECT_LT(croppedDisplay.width(), originalMosaic.width());
-    EXPECT_LT(croppedDisplay.height(), originalMosaic.height());
+    EXPECT_LT(croppedDisplay.width(), originalDisplay.width());
+    EXPECT_LT(croppedDisplay.height(), originalDisplay.height());
     EXPECT_LT(canvas->mosaicPreview().width(), originalMosaic.width());
     EXPECT_LT(canvas->mosaicPreview().height(), originalMosaic.height());
     const QRectF normalizedCrop = canvas->cropNormalizedRect();

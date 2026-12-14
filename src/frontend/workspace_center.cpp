@@ -172,6 +172,11 @@ void WorkspaceCenter::createCanvasAndControls()
             ? tr("Vue Paire : superposition (différence) activée.")
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
     });
+    connect(m_canvas, &ArtworkCanvas::cropToolActiveChanged,
+        cropButton, [cropButton](bool active) {
+            const QSignalBlocker blocker(cropButton);
+            cropButton->setChecked(active);
+        });
     connect(cropButton, &QPushButton::toggled,
         this, [this](bool active) {
             m_canvas->setCropToolActive(active);
@@ -190,24 +195,25 @@ void WorkspaceCenter::createCanvasAndControls()
 
     connect(applyCropButton, &QPushButton::clicked,
         this, [this, cropButton]() {
-            if (!m_canvas->hasActiveCropSelection()) {
+            if (!m_canvas->canApplyCrop()) {
                 cropButton->setChecked(true);
 
                 m_mainWindow->updateStatus(
-                    tr("Tracez d'abord une zone sur l'image."));
+                    m_canvas->hasActiveCropSelection()
+                    ? tr("Vérifiez la sélection avant de la valider.")
+                    : tr("Tracez d'abord une zone sur l'image."));
 
                 return;
             }
+
             m_canvas->applyCrop();
-            cropButton->setChecked(false);
 
             m_mainWindow->updateStatus(
                 tr("Recadrage validé et appliqué à l'image."));
         });
     connect(resetCropButton, &QPushButton::clicked,
-        this, [this, cropButton]() {
+        this, [this]() {
             m_canvas->resetCrop();
-            cropButton->setChecked(false);
 
             m_mainWindow->updateStatus(
                 tr("Image complète restaurée."));

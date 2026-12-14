@@ -228,7 +228,7 @@ void MainWindow::showExportDialog()
     }
 
     auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
-    if (canvas && !canvas->isCropped() && canvas->hasActiveCropSelection()) {
+    if (canvas && canvas->canApplyCrop()) {
         canvas->applyCrop();
     }
 
@@ -584,7 +584,26 @@ void MainWindow::showExportDialog()
             try {
                 watcher.setFuture(QtConcurrent::run(
                     [job = std::move(job)]() {
-                        return runExportJob(job);
+                        try {
+                            return runExportJob(job);
+                        }
+                        catch (const std::exception& exception) {
+                            ExportJobResult failure;
+                            failure.error = QString::fromUtf8(exception.what());
+
+                            if (failure.error.isEmpty())
+                                failure.error = QObject::tr(
+                                    "Erreur pendant l'export.");
+
+                            return failure;
+                        }
+                        catch (...) {
+                            ExportJobResult failure;
+                            failure.error = QObject::tr(
+                                "Erreur inattendue pendant l'export.");
+
+                            return failure;
+                        }
                     }));
 
                 if (!watcher.isFinished())

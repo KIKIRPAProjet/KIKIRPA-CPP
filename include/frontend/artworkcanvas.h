@@ -233,11 +233,15 @@ public:
     // Active ou désactive le tracé d'une sélection de recadrage.
     void setCropToolActive(bool active)
     {
+        if (m_cropToolActive == active)
+            return;
+
         m_cropToolActive = active;
 
         if (!active)
             m_isCropping = false;
 
+        emit cropToolActiveChanged(active);
         update();
     }
 
@@ -253,6 +257,15 @@ public:
     // Indique si une zone de sélection de recadrage valide est activement tracée.
     bool hasActiveCropSelection() const {
         return m_cropSelectionRect.isValid() && m_cropSelectionRect.width() >= 15 && m_cropSelectionRect.height() >= 15;
+    }
+
+    // Une sélection ne peut être appliquée que lorsqu'elle est visible
+    // dans le mode Image finale.
+    bool canApplyCrop() const
+    {
+        return modeValue == FrontendUtils::kModeExport &&
+            m_cropToolActive &&
+            hasActiveCropSelection();
     }
 
     // Retourne le rectangle de recadrage normalisé entre 0.0 et 1.0 par rapport à l'image pleine résolution.
@@ -288,6 +301,8 @@ public:
         void pointPickingEdited(const QString &description,
                                 const ArtworkCanvas::PointPickingState &before,
                                 const ArtworkCanvas::PointPickingState &after);
+        // Synchronise le bouton Recadrer avec l'état réel du canvas.
+        void cropToolActiveChanged(bool active);
         void cropStateEdited(const QString &description,
                              const ArtworkCanvas::MosaicCropState &before,
                              const ArtworkCanvas::MosaicCropState &after);

@@ -183,7 +183,14 @@ void ArtworkCanvas::setMode(int mode)
         m_panning = false;
         cancelGridDrag();
         modeValue = mode;
+
+        // Une sélection en attente doit redevenir visible
+        // lorsque l'utilisateur revient dans Image finale.
+        setCropToolActive(
+            modeValue == kModeExport && hasActiveCropSelection());
+
         updateGridNavigation();
+
         if (modeValue != GRID_MODE)
             fitToWindow();
     }
@@ -252,7 +259,8 @@ void ArtworkCanvas::fitToWindow()
 void ArtworkCanvas::centerOnMosaicPoint(const QPointF &fullResPos, const QSize &mosaicFullSize,
                                         qreal targetZoomPercent)
 {
-    const QRect displayed = mosaicDisplayedRect();
+    const QRectF displayed =
+        mosaicSourceDisplayRect(QRectF(mosaicDisplayedRect()));
     const QSize fullSize = !mosaicFullSize.isEmpty() ? mosaicFullSize : m_mosaicFullDimensions;
     if (displayed.isEmpty() || fullSize.isEmpty())
         return;
@@ -1112,6 +1120,11 @@ void ArtworkCanvas::setMosaicCropState(const MosaicCropState& state)
     m_cropNormalizedRect = state.cropNormalizedRect;
     m_cropSelectionRect = state.cropSelectionRect;
 
+    // Une annulation qui restaure une sélection doit également
+    // restaurer son affichage et permettre sa modification.
+    setCropToolActive(
+        modeValue == kModeExport && hasActiveCropSelection());
+
     if (cropChanged && modeValue == kModeExport)
         fitToWindow();
     else
@@ -1126,6 +1139,10 @@ void ArtworkCanvas::restoreMosaicPreview(const QImage &original, const MosaicCro
     m_cropNormalizedRect = cropState.cropNormalizedRect;
     m_cropSelectionRect = cropState.cropSelectionRect;
     m_mosaicRevision = cropState.revision;
+
+    setCropToolActive(
+        modeValue == kModeExport && hasActiveCropSelection());
+
     update();
 }
 
@@ -1215,7 +1232,7 @@ void ArtworkCanvas::drawCropOverlay(QPainter &painter, const QRect &imageRect)
 
 void ArtworkCanvas::applyCrop()
 {
-    if (!m_cropSelectionRect.isValid() || m_cropSelectionRect.width() < 15 || m_cropSelectionRect.height() < 15)
+    if (!canApplyCrop())
         return;
 
     const QRect displayedImageRect = mosaicDisplayedRect();
@@ -1257,6 +1274,7 @@ void ArtworkCanvas::applyCrop()
         pixelX, pixelY, pixelWidth, pixelHeight);
     m_isCropped = true;
     m_cropSelectionRect = QRect();
+    setCropToolActive(false);
 
     const MosaicCropState after = mosaicCropState();
     fitToWindow();
@@ -1285,6 +1303,8 @@ void ArtworkCanvas::resetCrop()
         m_isCropped = false;
         m_cropNormalizedRect = QRectF(0, 0, 1, 1);
         m_cropSelectionRect = QRect();
+        setCropToolActive(false);
+
         const MosaicCropState after = mosaicCropState();
         fitToWindow();
         if (after != before) {

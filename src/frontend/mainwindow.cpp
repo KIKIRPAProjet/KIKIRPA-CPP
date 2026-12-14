@@ -1749,9 +1749,6 @@ void MainWindow::setMode(int mode)
     const bool isExportMode = (currentMode == kModeExport);
     if (auto* cropBtn = workspaceUI->workspace()->findChild<QPushButton*>(
         QStringLiteral("cropButton"))) {
-        if (!isExportMode)
-            cropBtn->setChecked(false);
-
         cropBtn->setVisible(isExportMode);
     }
     if (auto *applyCropBtn = workspaceUI->workspace()->findChild<QPushButton *>(
@@ -2504,10 +2501,13 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             return;
         }
     }
-    // Raccourci clavier (touches Entrée / Return) : valide le recadrage si une sélection existe.
-    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->hasActiveCropSelection()) {
+    // La sélection est exprimée dans le repère du mode Image finale.
+    if (currentMode == kModeExport &&
+        (event->key() == Qt::Key_Return ||
+            event->key() == Qt::Key_Enter)) {
+        if (auto* canvas = dynamic_cast<ArtworkCanvas*>(
+            workspaceUI ? workspaceUI->canvas() : nullptr)) {
+            if (canvas->canApplyCrop()) {
                 canvas->applyCrop();
                 updateStatus(tr("Recadrage validé et appliqué à l'image."));
                 event->accept();
@@ -2515,12 +2515,17 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             }
         }
     }
-    // Raccourci clavier (touche Échap) : annule la boîte de sélection de recadrage en cours.
-    if (event->key() == Qt::Key_Escape) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->hasActiveCropSelection()) {
+    // Échap ne doit effacer qu'une sélection visible.
+    if (currentMode == kModeExport &&
+        event->key() == Qt::Key_Escape) {
+        if (auto* canvas = dynamic_cast<ArtworkCanvas*>(
+            workspaceUI ? workspaceUI->canvas() : nullptr)) {
+            if (canvas->canApplyCrop()) {
                 canvas->cancelCropSelection();
-                updateStatus(tr("Sélection de recadrage annulée."));
+
+                updateStatus(
+                    tr("Sélection de recadrage annulée."));
+
                 event->accept();
                 return;
             }
