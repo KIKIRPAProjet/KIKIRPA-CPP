@@ -449,30 +449,62 @@ QRect ArtworkCanvas::contentRect() const
         return {};
     return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
 }
-
-bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
+// Position de la mosaïque complète dans le repère du recadrage.
+// Le même repère sert à l'aperçu, aux régions haute résolution
+// et aux superpositions.
+QRectF ArtworkCanvas::mosaicSourceDisplayRect(
+    const QRectF& displayedRect) const
 {
-    // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
-    // recadrage ne concerne que l'export.
-    const QRectF imageRect(mosaicDisplayedRect());
-    if (imageRect.isEmpty())
+    if (modeValue != FrontendUtils::kModeExport || !m_isCropped)
+        return displayedRect;
+
+    if (m_cropNormalizedRect.isEmpty())
+        return displayedRect;
+
+    const qreal sourceWidth =
+        displayedRect.width() / m_cropNormalizedRect.width();
+
+    const qreal sourceHeight =
+        displayedRect.height() / m_cropNormalizedRect.height();
+
+    return QRectF(
+        displayedRect.left() - m_cropNormalizedRect.x() * sourceWidth,
+        displayedRect.top() - m_cropNormalizedRect.y() * sourceHeight,
+        sourceWidth,
+        sourceHeight);
+}
+bool ArtworkCanvas::drawMosaicPreview(QPainter& p, bool withSeams)
+{
+    const QRectF displayedRect(mosaicDisplayedRect());
+    if (displayedRect.isEmpty())
         return false;
+
+    const QRectF sourceRect = mosaicSourceDisplayRect(displayedRect);
 
     QImage preview = m_originalMosaicPreview;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
-        if (const QImage *cached = m_imageCache.object(previewKey))
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2")
+            .arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
+
+        if (const QImage* cached = m_imageCache.object(previewKey))
             preview = *cached;
         else if (!m_panning)
             requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey);
     }
-    if (!preview.isNull())
-        p.drawImage(imageRect, preview);
-    if (!m_mosaicFilePath.isEmpty())
-        drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
-    drawMosaicOverlays(p, imageRect, preview.size());
-    if (withSeams) drawSeamLines(p, imageRect);
+    p.save();
+    if (modeValue == FrontendUtils::kModeExport && m_isCropped)
+        p.setClipRect(displayedRect, Qt::IntersectClip);
+
+    if (!preview.isNull())
+        p.drawImage(sourceRect, preview);
+    if (!m_mosaicFilePath.isEmpty())
+        drawVisibleRegion(p, m_mosaicFilePath, sourceRect, preview.width());
+
+    drawMosaicOverlays(p, sourceRect, preview.size());
+    if (withSeams)
+        drawSeamLines(p, sourceRect);
+    p.restore();
     return true;
 }
 

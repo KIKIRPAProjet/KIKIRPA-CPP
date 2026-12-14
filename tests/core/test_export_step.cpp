@@ -110,7 +110,8 @@ namespace {
         IONs::TiledTiffWriterClass writer;
         writer.setIccProfile(iccProfile);
         std::string errorMessage;
-        ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
+        ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage))
+    << errorMessage;
         for (int blockX = 0; blockX < image.cols; blockX += DataNs::BLOCK_SIZE) {
             const cv::Rect blockRect(blockX, 0, std::min(DataNs::BLOCK_SIZE, image.cols - blockX), image.rows);
             ASSERT_TRUE(writer.writeBlock(blockRect.tl(), image(blockRect), errorMessage)) << errorMessage;
@@ -384,8 +385,30 @@ TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     TIFFClose(source);
 
     std::string errorMessage;
-    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(sourcePath, {}, outputPath, false, false, {}, errorMessage))
+    std::vector<int> percentages;
+    std::vector<IONs::TiffExportPhase> phases;
+
+    IONs::TiledTiffOptions options;
+    options.progress = [&](int percentage, IONs::TiffExportPhase phase) {
+        percentages.push_back(percentage);
+        phases.push_back(phase);
+        };
+
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        sourcePath, {}, outputPath, false, false, options, errorMessage))
         << errorMessage;
+
+    ASSERT_FALSE(percentages.empty());
+    EXPECT_EQ(percentages.size(), phases.size());
+    EXPECT_EQ(phases.front(), IONs::TiffExportPhase::BaseImage);
+
+    constexpr int LAST_BLOCK_PERCENTAGE = 99;
+    EXPECT_EQ(percentages.back(), LAST_BLOCK_PERCENTAGE);
+
+    for (std::size_t index = 1; index < percentages.size(); ++index) {
+        EXPECT_GE(percentages[index], percentages[index - 1]);
+        EXPECT_LE(percentages[index], LAST_BLOCK_PERCENTAGE);
+    }
     TIFF* output = IONs::openTiff(outputPath, "r");
     ASSERT_NE(output, nullptr);
     std::uint16_t resolutionUnit = RESUNIT_NONE;

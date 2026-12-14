@@ -37,6 +37,8 @@ WorkspaceStatusBar::WorkspaceStatusBar(MainWindow *mainWindow, QWidget *parent)
     m_progressBar->setFixedWidth(160);
 
     auto *progressPercentLabel = new QLabel(QStringLiteral("0 %"), m_mainWindow->statusBar());
+    progressPercentLabel->setObjectName(
+        QStringLiteral("progressPercentLabel"));
     progressPercentLabel->setMinimumWidth(36);
     progressPercentLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     connect(m_progressBar, &QProgressBar::valueChanged, progressPercentLabel,

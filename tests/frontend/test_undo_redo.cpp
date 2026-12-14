@@ -637,6 +637,16 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     setupSampleResults();
     setMode(FrontendUtils::kModeExport);
     QApplication::processEvents();
+    auto* cropBtn = ui()->centerArea()->findChild<QPushButton*>(
+        QStringLiteral("cropButton"));
+
+    ASSERT_NE(cropBtn, nullptr);
+    EXPECT_TRUE(cropBtn->isCheckable());
+
+    cropBtn->click();
+
+    EXPECT_TRUE(cropBtn->isChecked());
+    EXPECT_TRUE(canvas()->isCropToolActive());
 
     QPushButton *applyCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("applyCropButton"));
     QPushButton *resetCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("resetCropButton"));
@@ -655,19 +665,28 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     const QSize originalPreviewSize = canvas()->mosaicPreview().size();
     applyCropBtn->click();
     QApplication::processEvents();
+    EXPECT_FALSE(cropBtn->isChecked());
+    EXPECT_FALSE(canvas()->isCropToolActive());
     EXPECT_TRUE(canvas()->isCropped());
     const QSize croppedSize = canvas()->mosaicPreview().size();
     EXPECT_LT(croppedSize.width(), originalPreviewSize.width());
+    const QRect croppedDisplay = canvas()->mosaicDisplayedRect();
+
+    EXPECT_EQ(croppedDisplay.size(), cropRect.size());
+    EXPECT_LT(croppedDisplay.width(), displayed.width());
+    EXPECT_LT(croppedDisplay.height(), displayed.height());
 
     resetCropBtn->click();
     QApplication::processEvents();
     EXPECT_FALSE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), originalPreviewSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), displayed);
 
     // Annule la réinitialisation -> image de nouveau recadrée
     triggerUndo();
     EXPECT_TRUE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), croppedSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
 
     // Annule le recadrage -> image complète + cadre de sélection restauré
     triggerUndo();
@@ -683,6 +702,7 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     triggerRedo();
     triggerRedo();
     EXPECT_TRUE(canvas()->isCropped());
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
 }
 
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)

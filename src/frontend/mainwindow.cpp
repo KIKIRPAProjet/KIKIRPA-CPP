@@ -23,7 +23,6 @@
 #include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "homepage.h"
-#include "left_toolbar.h"
 #include "logpanel.h"
 #include "menubar_manager.h"
 #include "project_serializer.h"
@@ -378,7 +377,7 @@ void MainWindow::setupProjectGridConnections()
     connect(projectGrid, &ProjectGrid::pyramidProgressChanged,
         this, [this](const QString& message, int percentage) {
             // Le pipeline garde la priorité sur la barre commune.
-            if (pipelineRunner->isRunning())
+            if (m_exportInProgress || pipelineRunner->isRunning())
                 return;
 
             updateProgress(message, percentage);
@@ -464,14 +463,16 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced, this, [this](int percentage) {
         // Seul un calcul pilote la barre commune. Le chargement des résultats enregistrés ne change pas le libellé :
         // son pourcentage écraserait celui de la préparation des pyramides affichée à côté (ex. « prêts » à 0 %).
-        if (pipelineRunner->isRunning())
+        if (!m_exportInProgress && pipelineRunner->isRunning())
             workspaceUI->progressBar()->setValue(percentage);
     });
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
-            this, [this](int stepNumber, const QString &stepName) {
+        this, [this](int stepNumber, const QString& stepName) {
+            if (!m_exportInProgress)
                 workspaceUI->currentStepLabel()->setText(stepName);
-                workspaceUI->setActiveStep(stepNumber);
-    });
+
+            workspaceUI->setActiveStep(stepNumber);
+        });
     connect(pipelineRunner, &PipelineRunnerClass::statusChanged,
             this, &MainWindow::updateStatus);
     connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
@@ -1731,8 +1732,6 @@ void MainWindow::setMode(int mode)
         workspaceUI->projectInfoPanel()->setVisible(currentMode == 0);
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
-    if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == kModePair || currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
@@ -1748,6 +1747,13 @@ void MainWindow::setMode(int mode)
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
     // Boutons d'export et de recadrage uniquement en mode Image finale (kModeExport)
     const bool isExportMode = (currentMode == kModeExport);
+    if (auto* cropBtn = workspaceUI->workspace()->findChild<QPushButton*>(
+        QStringLiteral("cropButton"))) {
+        if (!isExportMode)
+            cropBtn->setChecked(false);
+
+        cropBtn->setVisible(isExportMode);
+    }
     if (auto *applyCropBtn = workspaceUI->workspace()->findChild<QPushButton *>(
                 QStringLiteral("applyCropButton"))) {
         applyCropBtn->setVisible(isExportMode);
@@ -1759,18 +1765,6 @@ void MainWindow::setMode(int mode)
     if (auto *exportBtn = workspaceUI->workspace()->findChild<QPushButton *>(
                 QStringLiteral("exportImageButton"))) {
         exportBtn->setVisible(isExportMode);
-    }
-    // Outil de recadrage dans la barre latérale uniquement visible en mode Image finale (kModeExport)
-    if (workspaceUI && workspaceUI->leftToolbar()) {
-        workspaceUI->leftToolbar()->setToolVisible(LeftToolbar::kCropToolIndex, isExportMode);
-    }
-    // Si l'on quitte le mode Image finale alors que l'outil de recadrage était actif, on désactive l'outil
-    if (!isExportMode) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->activeTool() == LeftToolbar::kCropToolIndex) {
-                canvas->setActiveTool(-1);
-            }
-        }
     }
     if (currentMode == kModePair) {
         if (workspaceUI->rightPanel())
@@ -2426,10 +2420,36 @@ void MainWindow::updateStatus(const QString &message)
     statusBar()->showMessage(message, 5000);
 }
 
-void MainWindow::updateProgress(const QString &stepName, int percentage)
+void MainWindow::updateProgress(
+    const QString& stepName,
+    int percentage)
 {
     workspaceUI->currentStepLabel()->setText(stepName);
-    workspaceUI->progressBar()->setValue(qBound(0, percentage, 100));
+
+    QProgressBar* bar = workspaceUI->progressBar();
+
+    QLabel* percentLabel = bar->parentWidget()->findChild<QLabel*>(
+        QStringLiteral("progressPercentLabel"));
+
+    // Une valeur négative indique une opération dont la durée
+    // ou le nombre d'éléments restants n'est pas connu.
+    if (percentage < 0 && m_exportInProgress) {
+        bar->setRange(0, 0);
+
+        if (percentLabel)
+            percentLabel->setText(QStringLiteral("…"));
+
+        return;
+    }
+
+    const int boundedPercentage = qBound(0, percentage, 100);
+
+    bar->setRange(0, 100);
+    bar->setValue(boundedPercentage);
+
+    if (percentLabel)
+        percentLabel->setText(
+            QStringLiteral("%1 %").arg(boundedPercentage));
 }
 
 
@@ -2472,9 +2492,14 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         return;
     }
     // Raccourci clavier (touche C) : active l'outil de recadrage uniquement en mode Image finale (kModeExport).
-    if (event->key() == Qt::Key_C && currentMode == kModeExport) {
-        if (workspaceUI && workspaceUI->leftToolbar()) {
-            workspaceUI->leftToolbar()->selectTool(LeftToolbar::kCropToolIndex);
+    if (event->key() == Qt::Key_C &&
+        event->modifiers() == Qt::NoModifier &&
+        currentMode == kModeExport &&
+        workspaceUI) {
+        if (auto* cropBtn =
+            workspaceUI->workspace()->findChild<QPushButton*>(
+                QStringLiteral("cropButton"))) {
+            cropBtn->setChecked(true);
             event->accept();
             return;
         }
