@@ -190,6 +190,24 @@ namespace GraphCutNs {
                 sharpnessAdvantage, maskAreaA, maskAreaB, eligibleMask);
         }
 
+        cv::Mat capturePairEligibility(const std::vector<cv::UMat>& pairImages,
+                                       const std::vector<cv::Point>& pairCorners,
+                                       const std::vector<cv::UMat>& pairMasks) {
+            const cv::Rect tileRectA(pairCorners[0], pairImages[0].size());
+            const cv::Rect tileRectB(pairCorners[1], pairImages[1].size());
+            const cv::Rect overlap = tileRectA & tileRectB;
+            const cv::Rect areaA = overlap - tileRectA.tl();
+            const cv::Rect areaB = overlap - tileRectB.tl();
+            cv::Mat eligibleMask;
+            const cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_READ);
+            const cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_READ);
+            cv::Mat activeA, activeB;
+            cv::compare(maskA(areaA), MASK_EMPTY, activeA, cv::CMP_GT);
+            cv::compare(maskB(areaB), MASK_EMPTY, activeB, cv::CMP_GT);
+            cv::bitwise_and(activeA, activeB, eligibleMask);
+            return eligibleMask;
+        }
+
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
             cv::Ptr<cv::detail::SeamFinder> seamFinder =
                 cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR);
@@ -205,20 +223,7 @@ namespace GraphCutNs {
                     std::vector<cv::UMat> pairImages{loadedImages[firstIndex], loadedImages[secondIndex]};
                     std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
                     std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
-                    const cv::Rect tileRectA(pairCorners[0], pairImages[0].size());
-                    const cv::Rect tileRectB(pairCorners[1], pairImages[1].size());
-                    const cv::Rect overlap = tileRectA & tileRectB;
-                    const cv::Rect areaA = overlap - tileRectA.tl();
-                    const cv::Rect areaB = overlap - tileRectB.tl();
-                    cv::Mat eligibleMask;
-                    {
-                        cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_READ);
-                        cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_READ);
-                        cv::Mat activeA, activeB;
-                        cv::compare(maskA(areaA), MASK_EMPTY, activeA, cv::CMP_GT);
-                        cv::compare(maskB(areaB), MASK_EMPTY, activeB, cv::CMP_GT);
-                        cv::bitwise_and(activeA, activeB, eligibleMask);
-                    }
+                    const cv::Mat eligibleMask = capturePairEligibility(pairImages, pairCorners, pairMasks);
                     seamFinder->find(pairImages, pairCorners, pairMasks);
                     prioritizePairSharpness(pairImages, pairCorners, pairMasks, eligibleMask);
                 }
