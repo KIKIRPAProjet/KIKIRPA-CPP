@@ -36,6 +36,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPointF>
 #include <QPushButton>
 #include <QSpinBox>
@@ -641,6 +642,80 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerRedo();
     EXPECT_FALSE(canvas()->isPickingPoints());
     ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+}
+
+TEST_F(UndoRedoTestFixture, ReferenceDragZoomAndResetUndoRedo)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    QImage mosaic(120, 120, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    QPainter(&mosaic).fillRect(27, 57, 6, 6, Qt::green);
+    QImage reference(mosaic.size(), QImage::Format_ARGB32);
+    reference.fill(Qt::transparent);
+    QPainter(&reference).fillRect(57, 57, 6, 6, Qt::red);
+    canvas()->setMosaicPreview(mosaic);
+    canvas()->setReferenceImage(reference);
+    canvas()->setReferenceVisible(true);
+    canvas()->setZoom(200);
+
+    auto *move = masksTab()->findChild<QCheckBox *>(QStringLiteral("moveReferenceCheck"));
+    auto *reset = masksTab()->findChild<QPushButton *>(QStringLiteral("resetReferenceButton"));
+    ASSERT_NE(move, nullptr);
+    ASSERT_NE(reset, nullptr);
+    const QPoint center(canvas()->width() / 2, canvas()->height() / 2);
+    const auto drag = [&](Qt::MouseButton button, QPoint delta, bool releaseButton = true) {
+        const QPoint end = center + delta;
+        QMouseEvent press(QEvent::MouseButtonPress, center, center, button, button, Qt::NoModifier);
+        QMouseEvent motion(QEvent::MouseMove, end, end, Qt::NoButton, button, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, end, end, button, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas(), &press);
+        QApplication::sendEvent(canvas(), &motion);
+        if (releaseButton)
+            QApplication::sendEvent(canvas(), &release);
+    };
+    const auto checkMarkers = [&](QPoint red, QPoint green) {
+        QImage frame(canvas()->size(), QImage::Format_RGB32);
+        canvas()->render(&frame);
+        EXPECT_GT(frame.pixelColor(center + red).red(), 80);
+        EXPECT_GT(frame.pixelColor(center + green).green(), 200);
+        if (!red.isNull())
+            EXPECT_EQ(frame.pixelColor(center).red(), 0);
+    };
+
+    checkMarkers({}, {-60, 0});
+    move->click();
+    drag(Qt::LeftButton, {20, 0});
+    EXPECT_EQ(grid()->state().referenceOffset, QPointF(10, 0));
+    checkMarkers({20, 0}, {-60, 0});
+    drag(Qt::MiddleButton, {0, 30});
+    drag(Qt::LeftButton, {0, -20});
+    checkMarkers({20, 10}, {-60, 30});
+    canvas()->fitToWindow();
+    canvas()->setZoom(100);
+    checkMarkers({10, -10}, {-30, 0});
+    drag(Qt::LeftButton, {15, 0});
+    checkMarkers({25, -10}, {-30, 0});
+
+    // Un changement de vue interrompt le geste sans valider le déplacement en cours.
+    drag(Qt::LeftButton, {10, 0}, false);
+    checkMarkers({35, -10}, {-30, 0});
+    canvas()->setMode(FrontendUtils::kModeSeam);
+    canvas()->setMode(FrontendUtils::kModeExport);
+    canvas()->setZoom(100);
+    checkMarkers({25, -10}, {-30, 0});
+    reset->click();
+    checkMarkers({}, {-30, 0});
+    EXPECT_TRUE(grid()->state().referenceOffset.isNull());
+    triggerUndo();
+    checkMarkers({25, -10}, {-30, 0});
+    triggerRedo();
+    checkMarkers({}, {-30, 0});
+    move->click();
+    drag(Qt::LeftButton, {0, 20});
+    checkMarkers({0, 20}, {-30, 20});
 }
 
 TEST_F(UndoRedoTestFixture, PreloadedAutoPointsUndoRestoresAutomaticPair)

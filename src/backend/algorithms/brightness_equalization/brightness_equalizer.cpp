@@ -112,13 +112,15 @@ namespace BrightnessEqualizationNs {
             failureReason = "brightness equalization: unable to solve the gain system";
             return std::nullopt;
         }
+        const Solution& solvedA = solutionA.value();
+        const Solution& solvedB = solutionB.value();
         result.gainsA.reserve(tiles.size());
         result.gainsB.reserve(tiles.size());
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
-            result.gainsA.push_back(std::exp(solutionA->logGains[tileIndex]));
-            result.gainsB.push_back(std::exp(solutionB->logGains[tileIndex]));
+            result.gainsA.push_back(std::exp(solvedA.logGains[tileIndex]));
+            result.gainsB.push_back(std::exp(solvedB.logGains[tileIndex]));
         }
-        result.fieldStrength = solutionB->fieldStrength;
+        result.fieldStrength = solvedB.fieldStrength;
         std::vector<bool> isLinked(tileCount, false);
         for (const auto& samples : pairSamples) isLinked[samples.tileIndexA] = isLinked[samples.tileIndexB] = true;
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
@@ -128,11 +130,11 @@ namespace BrightnessEqualizationNs {
         // 3. Bilan avant / A / B (optionnel : évite 6× warpAffine + GaussianBlur 51×51 dans le step pipeline)
         if (computeQualityReports) {
             AlgorithmClass::computeResiduals(pairSamples, {}, result.before);
-            AlgorithmClass::computeResiduals(pairSamples, *solutionA, result.afterA);
-            AlgorithmClass::computeResiduals(pairSamples, *solutionB, result.afterB);
+            AlgorithmClass::computeResiduals(pairSamples, solvedA, result.afterA);
+            AlgorithmClass::computeResiduals(pairSamples, solvedB, result.afterB);
             AlgorithmClass::measureOverlaps(tiles, pairs, {}, result.before);
-            AlgorithmClass::measureOverlaps(tiles, pairs, *solutionA, result.afterA);
-            AlgorithmClass::measureOverlaps(tiles, pairs, *solutionB, result.afterB);
+            AlgorithmClass::measureOverlaps(tiles, pairs, solvedA, result.afterA);
+            AlgorithmClass::measureOverlaps(tiles, pairs, solvedB, result.afterB);
         }
         return result;
     }

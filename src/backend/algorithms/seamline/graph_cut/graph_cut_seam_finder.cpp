@@ -500,9 +500,12 @@ namespace GraphCutNs {
                 // Libère immédiatement chaque tuile ayant terminé sa dernière paire.
                 for (const auto& [a, b] : batch) {
                     for (std::size_t idx : {a, b}) {
-                        if (remainingPairs[idx] > 0 && --remainingPairs[idx] == 0 && !loadedImages[idx].empty()) {
-                            loadedImages[idx].release();
-                            cachedBytes -= tileImageBytes[idx];
+                        if (remainingPairs[idx] > 0) {
+                            --remainingPairs[idx];
+                            if (remainingPairs[idx] == 0 && !loadedImages[idx].empty()) {
+                                loadedImages[idx].release();
+                                cachedBytes -= tileImageBytes[idx];
+                            }
                         }
                     }
                 }

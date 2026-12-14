@@ -112,6 +112,9 @@ public:
     const QRectF &imageLayerBoundsRect() const { return imageLayerBounds; }
     bool hasBrightnessCorrection() const;
     void setReferenceImage(const QImage &image) { m_referenceImage = image; update(); }
+    void setReferenceMoveEnabled(bool enabled) { m_referenceMoveEnabled = enabled; }
+    void setReferenceOffset(const QPointF &offset) { m_referenceOffset = offset; update(); }
+    void resetReferenceOffset();
     bool hasReferenceImage() const { return !m_referenceImage.isNull(); }
     void setReferenceVisible(bool visible);
     bool isReferenceVisible() const { return referenceVisible; }
@@ -306,6 +309,7 @@ public:
     void setImagePaths(const QStringList &paths);
 
     signals:
+        void referenceOffsetEdited(QPointF offset);
         void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
         // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
@@ -453,6 +457,11 @@ private:
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     QImage m_referenceImage;
+    QPointF m_referenceOffset;
+    bool m_referenceMoveEnabled = false;
+    std::optional<QPointF> m_lastReferencePos;
+    QPointF m_referenceDragDelta;
+    void updateReferenceDrag(const QPointF &position);
     QImage m_excludedMaskOverlay;
     QString m_mosaicFilePath;
     QSize m_mosaicFullDimensions;

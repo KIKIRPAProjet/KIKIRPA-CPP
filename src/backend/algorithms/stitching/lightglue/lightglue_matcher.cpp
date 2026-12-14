@@ -27,6 +27,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>     // Pour la gestion dynamique du nombre de cœurs disponibles
 #include <utility>
 #include <vector>

@@ -25,7 +25,6 @@
 #include <QFileInfo>
 #include <QFuture>
 #include <QImage>
-#include <QImageReader>
 #include <QPromise>
 #include <QRegularExpression>
 #include <QSet>
@@ -36,6 +35,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -110,27 +110,54 @@ std::size_t chooseBackgroundPyramidWorkers(const QVector<PyramidTask> &tasks)
 // disponible, avec arrêt coopératif si la tâche est annulée. Chaque résultat est remis au thread UI via QPromise.
 void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<PyramidTask> &tasks)
 {
-    const auto runTask = [&promise](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
-        if (promise.isCanceled())
+    std::atomic<bool> stopRequested{false};
+    const auto isStopped = [&promise, &stopRequested]() {
+        return promise.isCanceled() || stopRequested.load(std::memory_order_relaxed);
+    };
+    const auto runTask = [&isStopped](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
+        if (isStopped())
             return std::nullopt;
         IONs::PyramidCacheEntry entry;
         std::string errorMessage;
         PyramidGenerationResult result;
         result.fileName = QString::fromStdString(IONs::pathToUtf8(task.source.filename()));
-        const IONs::PyramidPreparationRequest request{
-            task.source, task.cacheDirectory, [&promise] { return promise.isCanceled(); }};
+        const IONs::PyramidPreparationRequest request{task.source, task.cacheDirectory, isStopped};
         if (!IONs::preparePyramidCache(request, entry, errorMessage)) {
-            if (promise.isCanceled())
+            if (isStopped())
                 return std::nullopt;
             result.errorMessage = QString::fromStdString(errorMessage);
         }
         return result;
     };
+    const auto executeTaskSafely = [&isStopped, &runTask](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
+        const auto makeFailure = [&task](const QString &message) {
+            PyramidGenerationResult failure;
+            try {
+                failure.fileName = QString::fromStdString(IONs::pathToUtf8(task.source.filename()));
+            } catch (...) {
+                failure.fileName = QStringLiteral("tuile");
+            }
+            failure.errorMessage = message;
+            return failure;
+        };
+        try {
+            return runTask(task);
+        } catch (const std::exception &exception) {
+            if (isStopped())
+                return std::nullopt;
+            const QString msg = QString::fromUtf8(exception.what());
+            return makeFailure(msg.isEmpty() ? ProjectGrid::tr("Erreur interne lors de la préparation.") : msg);
+        } catch (...) {
+            if (isStopped())
+                return std::nullopt;
+            return makeFailure(ProjectGrid::tr("Erreur inconnue lors de la préparation."));
+        }
+    };
 
     const std::size_t workerCount = chooseBackgroundPyramidWorkers(tasks);
     if (workerCount <= 1) {
         for (const PyramidTask &task : tasks) {
-            auto result = runTask(task);
+            auto result = executeTaskSafely(task);
             if (!result)
                 return;
             promise.addResult(std::move(*result));
@@ -138,29 +165,87 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
         return;
     }
 
+    struct WorkerJoinGuard {
+        std::vector<std::thread> &threads;
+        std::atomic<bool> &stop;
+
+        ~WorkerJoinGuard()
+        {
+            stop.store(true, std::memory_order_relaxed);
+            for (std::thread &worker : threads) {
+                if (worker.joinable())
+                    worker.join();
+            }
+        }
+    };
+
     std::atomic<qsizetype> nextIndex{0};
     std::mutex promiseMutex;
+    std::exception_ptr publishException;
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
+    WorkerJoinGuard joinGuard{workers, stopRequested};
+
+    QString launchError;
     for (std::size_t worker = 0; worker < workerCount; ++worker) {
-        workers.emplace_back([&]() {
-            while (!promise.isCanceled()) {
-                const qsizetype index = nextIndex.fetch_add(1, std::memory_order_relaxed);
-                if (index >= tasks.size())
-                    break;
-                auto result = runTask(tasks.at(index));
-                if (!result)
-                    break;
-                std::lock_guard<std::mutex> lock(promiseMutex);
-                if (!promise.isCanceled())
-                    promise.addResult(std::move(*result));
-            }
-        });
+        try {
+            workers.emplace_back([&]() {
+                while (!isStopped()) {
+                    const qsizetype index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= tasks.size())
+                        break;
+                    auto result = executeTaskSafely(tasks.at(index));
+                    if (!result)
+                        break;
+                    std::lock_guard<std::mutex> lock(promiseMutex);
+                    try {
+                        if (!isStopped())
+                            promise.addResult(std::move(*result));
+                    } catch (...) {
+                        stopRequested.store(true, std::memory_order_relaxed);
+                        if (!publishException)
+                            publishException = std::current_exception();
+                        break;
+                    }
+                }
+            });
+        } catch (const std::exception &exception) {
+            launchError = QString::fromUtf8(exception.what());
+            if (launchError.isEmpty())
+                launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
+            break;
+        } catch (...) {
+            launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
+            break;
+        }
     }
+
+    // Si aucun fil n'a pu être démarré, repli séquentiel sur le fil courant ; sinon les fils démarrés vident la file.
+    if (workers.empty() && !launchError.isEmpty()) {
+        if (!isStopped()) {
+            for (const PyramidTask &task : tasks) {
+                auto result = executeTaskSafely(task);
+                if (!result)
+                    return;
+                promise.addResult(std::move(*result));
+            }
+            return;
+        }
+        if (!promise.isCanceled()) {
+            PyramidGenerationResult failure;
+            failure.fileName = QStringLiteral("worker");
+            failure.errorMessage = launchError;
+            promise.addResult(std::move(failure));
+        }
+        return;
+    }
+
     for (std::thread &worker : workers) {
         if (worker.joinable())
             worker.join();
     }
+    if (publishException)
+        std::rethrow_exception(publishException);
 }
 
 // Contrôle strict d'en-tête TIFF par le lecteur backend (8/16 bits, formats pris en charge par ImportStep).
@@ -179,21 +264,32 @@ bool isReadableImageFile(const QString &path)
 {
     if (path.isEmpty() || !QFileInfo::exists(path))
         return false;
+    return !readPreviewImage(path, QSize(32, 32)).isNull();
+}
 
-    if (hasReadableTileHeader(path))
-        return true;
+QSet<QString> activeTileSources(const ProjectGrid::State &state)
+{
+    QSet<QString> sources;
+    const int activeCellLimit = qMin(state.gridRows * state.gridColumns,
+                                     static_cast<int>(state.gridTiles.size()));
+    for (int index = 0; index < activeCellLimit; ++index) {
+        const GridTile &tile = state.gridTiles.at(index);
+        if (!tile.path.isEmpty() && !tile.empty)
+            sources.insert(QFileInfo(tile.path).absoluteFilePath());
+    }
+    return sources;
+}
 
-    // Formats non-TIFF ou variantes gérées par Qt (PNG, JPEG, BMP…) : réservé aux images de référence.
-    QImageReader reader(path);
-    reader.setAllocationLimit(0);
-    if (reader.canRead()) {
-        const QSize imageSize = reader.size();
-        if (imageSize.isValid() && !imageSize.isEmpty())
+bool hasMissingPyramidCache(const ProjectGrid::State &state)
+{
+    const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
+    const QSet<QString> sources = activeTileSources(state);
+    for (const QString &path : sources) {
+        const std::filesystem::path source = IONs::pathFromUtf8(path.toStdString());
+        if (!IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
             return true;
     }
-
-    // Dernier recours : décodage d'aperçu pour les formats exotiques lisibles par OpenCV.
-    return !readPreviewImage(path, QSize(32, 32)).isNull();
+    return false;
 }
 
 }
@@ -221,10 +317,11 @@ const ProjectGrid::State &ProjectGrid::state() const
     return gridState;
 }
 
-void ProjectGrid::setState(const State &state)
+void ProjectGrid::setState(const State &state, bool scheduleMissingPyramids)
 {
-    const bool pathsChanged = (state.tilePaths != gridState.tilePaths);
-    if (pathsChanged)
+    const bool sourcesChanged = (state.tilePaths != gridState.tilePaths)
+        || (activeTileSources(state) != activeTileSources(gridState));
+    if (sourcesChanged)
         cancelBackgroundPyramidGeneration();
     gridState = state;
     gridState.gridRows = qBound(1, gridState.gridRows, 20);
@@ -236,6 +333,8 @@ void ProjectGrid::setState(const State &state)
         gridState.gridTiles.append(GridTile{});
     emit gridUpdated();
     emit gridChanged();
+    if (sourcesChanged && scheduleMissingPyramids && hasMissingPyramidCache(gridState))
+        startBackgroundPyramidGeneration();
 }
 
 void ProjectGrid::createNewProject(const QString &tileDirectory, const QStringList &tilePaths)
@@ -394,6 +493,7 @@ void ProjectGrid::importReferenceImage(const QString &path)
     // La référence sert à la comparaison : son import ne modifie
     // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
+    gridState.referenceOffset = {};
     emit referenceImageLoaded(gridState.referenceImagePath);
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
@@ -1003,10 +1103,27 @@ void ProjectGrid::handlePyramidGenerationFinished()
     emit pyramidGenerationChanged();
     const int processed = pyramidSuccesses + pyramidFailures;
     if (pyramidWatcher.isCanceled()) {
-        if (pyramidCancelRequested)
+        if (pyramidCancelRequested) {
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
                                 .arg(processed).arg(pyramidTotal),
                                 QStringLiteral("warning"));
+            return;
+        }
+        try {
+            pyramidWatcher.future().waitForFinished();
+        } catch (const std::exception &exception) {
+            const QString msg = QString::fromUtf8(exception.what());
+            const QString errorMessage = msg.isEmpty()
+                ? tr("Erreur interne lors de la préparation des vignettes.")
+                : msg;
+            reportPyramidProgress(errorMessage);
+            emit logRequested(tr("Préparation des vignettes interrompue : %1").arg(errorMessage),
+                              QStringLiteral("error"));
+        } catch (...) {
+            const QString errorMessage = tr("Erreur inconnue lors de la préparation des vignettes.");
+            reportPyramidProgress(errorMessage);
+            emit logRequested(errorMessage, QStringLiteral("error"));
+        }
         return;
     }
     const bool hasFailures = pyramidFailures > 0;
