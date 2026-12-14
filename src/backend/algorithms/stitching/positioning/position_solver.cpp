@@ -195,7 +195,11 @@ namespace PositioningNs {
             if (unknowns.variableCount == 0) return positions;
             const NormalEquations equations = buildEquations(graph, weights, unknowns);
             cv::Mat values;
-            if (!cv::solve(equations.normalMatrix, equations.rightHandSide, values, cv::DECOMP_CHOLESKY) || !cv::checkRange(values))
+            const bool solved = (cv::solve(equations.normalMatrix, equations.rightHandSide, values, cv::DECOMP_CHOLESKY) &&
+                                 cv::checkRange(values)) ||
+                                (cv::solve(equations.normalMatrix, equations.rightHandSide, values, cv::DECOMP_SVD) &&
+                                 cv::checkRange(values));
+            if (!solved)
                 throw std::runtime_error("position solver: least-squares solution failed");
             for (std::size_t tileIndex = 0; tileIndex < positions.size(); ++tileIndex) {
                 const int variableIndex = unknowns.variableIndices[tileIndex];

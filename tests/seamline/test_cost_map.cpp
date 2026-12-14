@@ -188,3 +188,20 @@ TEST(CostMap, SigmoidOnlyAppliesToNoiseNormalization) {
     EXPECT_GE(lo, 0.0);
     EXPECT_LE(hi, 1.0);
 }
+
+TEST(CostMap, PercentileReturnsZerosWhenCeilingIsZero) {
+    const cv::Mat zeros = cv::Mat::zeros(8, 8, CV_32F);
+    const cv::Mat normalized = normalizeByPercentile(zeros, 99.0);
+    EXPECT_TRUE(cv::checkRange(normalized));
+    EXPECT_EQ(cv::countNonZero(normalized), 0);
+}
+
+TEST(CostMap, FourChannelRgbaOverlapsProduceFiniteCosts) {
+    cv::Mat a(32, 32, CV_16UC4);
+    cv::Mat b(32, 32, CV_16UC4);
+    cv::randu(a, cv::Scalar(100, 200, 300, 65535), cv::Scalar(5000, 6000, 7000, 65535));
+    cv::randu(b, cv::Scalar(100, 200, 300, 65535), cv::Scalar(5000, 6000, 7000, 65535));
+    const CostMaps maps = computeCostMaps(a, b);
+    EXPECT_EQ(maps.treated.size(), a.size());
+    EXPECT_TRUE(cv::checkRange(maps.treated));
+}

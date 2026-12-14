@@ -3,6 +3,7 @@
 #include "assembly_report.h"
 
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/data/verification_report.h"
 #include "core/pipeline/pipeline.h"
@@ -12,6 +13,7 @@
 #include "core/io/unicode_path.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
+#include "steps/export_step.h"
 #include "frontendutils.h"
 #include "image_layer_loader.h"
 
@@ -167,11 +169,11 @@ namespace {
     }
 
     // Solution de repli si le pipeline s'arrête avant le calcul des positions (affiche la première tuile).
-    // Bande de lignes de la mosaïque fusionnée, réduite à `previewWidth` de large, en RVB 8 bits. Vide si illisible.
-    cv::Mat readFusedBand(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& band, cv::Size reducedSize) {
+    // Bande de lignes de la mosaïque fusionnée, réduite à `reducedSize`, en RVB 8 bits. Vide si illisible.
+    cv::Mat readFusedBand(IONs::PyramidalTiffSessionClass& session, int level, const cv::Rect& band, cv::Size reducedSize) {
         cv::Mat pixels;
         std::string error;
-        if (!reader.readRegion(0, band, pixels, error) || pixels.channels() != 3) return {};
+        if (!session.readRegion(level, band, pixels, error) || pixels.channels() != 3) return {};
         cv::Mat reduced;
         cv::resize(pixels, reduced, reducedSize, 0, 0, cv::INTER_AREA);
         if (reduced.depth() == CV_16U) reduced.convertTo(reduced, CV_8U, 1.0 / 256.0);
@@ -186,9 +188,13 @@ namespace {
 
         // La hauteur de l'aperçu est déjà arrondie : elle ne doit pas créer une autre échelle de bandes.
         const double scale = static_cast<double>(previewSize.width()) / mosaic.canvasSize.width;
-        QImage overlay(previewSize, QImage::Format_ARGB32);
+        QImage overlay(previewSize, QImage::Format_ARGB32_Premultiplied);
         overlay.fill(Qt::transparent);
-        const IONs::PyramidalTiffReaderClass reader(mosaic.maskPath);
+        const QRgb excludedTint = qPremultiply(qRgba(255, 48, 48, 112));
+        IONs::PyramidalTiffSessionClass session(mosaic.maskPath);
+        std::string openError;
+        if (!session.open(openError))
+            throw std::runtime_error("cannot read fusion mask TIFF: " + openError);
         for (int top = 0; top < mosaic.canvasSize.height; top += DataNs::BLOCK_SIZE) {
             const cv::Rect band(0, top, mosaic.canvasSize.width,
                                 std::min(DataNs::BLOCK_SIZE, mosaic.canvasSize.height - top));
@@ -199,7 +205,7 @@ namespace {
 
             cv::Mat mask;
             std::string error;
-            if (!reader.readRegion(0, band, mask, error) || mask.type() != CV_8UC1)
+            if (!session.readRegion(0, band, mask, error) || mask.type() != CV_8UC1)
                 throw std::runtime_error("cannot read fusion mask TIFF: " + error);
             cv::Mat reduced;
             cv::resize(mask, reduced, cv::Size(previewSize.width(), previewBottom - previewTop),
@@ -209,34 +215,71 @@ namespace {
                 auto* destination = reinterpret_cast<QRgb*>(overlay.scanLine(previewTop + row));
                 for (int column = 0; column < reduced.cols; ++column) {
                     if (source[column] == 0)
-                        destination[column] = qRgba(255, 48, 48, 112);
+                        destination[column] = excludedTint;
                 }
             }
         }
         return overlay;
     }
 
-    // Aperçu du fichier produit par fusion : territoires découpés par les coutures, intensités corrigées, donc la même
-    // image que le TIFF final. Lu par bandes de DataNs::BLOCK_SIZE lignes : la pleine résolution n'est jamais chargée
-    // en entier. Image vide si le fichier manque ou est illisible.
-    QImage renderFusedMosaicPreview(const DataNs::Mosaic& mosaic) {
+    // Aperçu de la mosaïque : privilégie un TIFF pyramidal si disponible (lit le niveau réduit adéquat en une seule
+    // ouverture de session) et produit directement un QImage::Format_RGB32 (chemin SIMD de Qt).
+    QImage renderFusedMosaicPreview(const DataNs::Mosaic& mosaic,
+                                    const std::filesystem::path& preferredPyramidalPath = {}) {
         const cv::Size size = mosaic.canvasSize;
-        if (size.width <= 0 || size.height <= 0 || !std::filesystem::exists(mosaic.imagePath)) return {};
+        const std::filesystem::path& sourcePath =
+            (!preferredPyramidalPath.empty() && std::filesystem::is_regular_file(preferredPyramidalPath))
+                ? preferredPyramidalPath
+                : mosaic.imagePath;
+        if (size.width <= 0 || size.height <= 0 || !std::filesystem::exists(sourcePath)) return {};
         const double scale = std::min(1.0, static_cast<double>(PREVIEW_TARGET_WIDTH) / size.width);
         const cv::Size previewSize(std::max(1, cvRound(size.width * scale)), std::max(1, cvRound(size.height * scale)));
-        cv::Mat preview(previewSize, CV_8UC3, cv::Scalar::all(0));
-        const IONs::PyramidalTiffReaderClass reader(mosaic.imagePath);
-        for (int top = 0; top < size.height; top += DataNs::BLOCK_SIZE) {
-            const cv::Rect band(0, top, size.width, std::min(DataNs::BLOCK_SIZE, size.height - top));
-            const int previewTop = std::min(previewSize.height, cvRound(top * scale));
-            const int previewBottom = std::min(previewSize.height, cvRound(band.br().y * scale));
-            if (previewBottom <= previewTop) continue;
-            const cv::Mat reduced = readFusedBand(reader, band, cv::Size(previewSize.width, previewBottom - previewTop));
-            if (reduced.empty()) return {};
-            reduced.copyTo(preview.rowRange(previewTop, previewBottom));
+
+        IONs::PyramidalTiffSessionClass session(sourcePath);
+        std::string error;
+        std::vector<cv::Size> dimensions;
+        if (!session.readPyramidDimensions(dimensions, error) || dimensions.empty()) return {};
+
+        int selectedLevel = 0;
+        cv::Size levelSize = dimensions.front();
+        for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
+            if (dimensions[level].width >= previewSize.width && dimensions[level].height >= previewSize.height) {
+                selectedLevel = static_cast<int>(level);
+                levelSize = dimensions[level];
+                break;
+            }
         }
-        // Le fichier est en RVB (TiledTiffWriterClass), sans conversion à la lecture.
-        return QImage(preview.data, preview.cols, preview.rows, static_cast<int>(preview.step), QImage::Format_RGB888).copy();
+
+        const double levelScaleY = static_cast<double>(previewSize.height) / levelSize.height;
+        QImage image(previewSize.width, previewSize.height, QImage::Format_RGB32);
+        image.fill(Qt::black);
+        for (int top = 0; top < levelSize.height; top += DataNs::BLOCK_SIZE) {
+            const cv::Rect band(0, top, levelSize.width, std::min(DataNs::BLOCK_SIZE, levelSize.height - top));
+            const int previewTop = std::min(previewSize.height, cvRound(top * levelScaleY));
+            const int previewBottom = std::min(previewSize.height, cvRound(band.br().y * levelScaleY));
+            if (previewBottom <= previewTop) continue;
+            const cv::Mat reduced = readFusedBand(session, selectedLevel, band,
+                                                  cv::Size(previewSize.width, previewBottom - previewTop));
+            if (reduced.empty()) return {};
+            for (int row = 0; row < reduced.rows; ++row) {
+                const auto* src = reduced.ptr<std::uint8_t>(row);
+                auto* dst = reinterpret_cast<QRgb*>(image.scanLine(previewTop + row));
+                for (int col = 0; col < reduced.cols; ++col) {
+                    const int base = col * 3;
+                    dst[col] = qRgb(src[base], src[base + 1], src[base + 2]);
+                }
+            }
+        }
+        return image;
+    }
+
+    std::filesystem::path exportedTiffPathIfValid(const StepNs::DataStoreClass& dataStore) {
+        if (!dataStore.has(StepsNs::EXPORTED_IMAGE_KEY)) return {};
+        const auto& exported = dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY);
+        if (exported.format != "tiff" || exported.path.empty()) return {};
+        std::error_code errorCode;
+        return std::filesystem::is_regular_file(exported.path, errorCode) ? exported.path
+                                                                          : std::filesystem::path{};
     }
 
     // Largeur pleine résolution de la mosaïque montrée par l'aperçu : celle de la fusion, sinon la boîte des tuiles
@@ -352,6 +395,17 @@ PipelineWorkerClass::PipelineWorkerClass(QObject* parent)
 
 PipelineWorkerClass::~PipelineWorkerClass() {
     requestCancel();
+}
+
+void PipelineWorkerClass::resetRunCaches() {
+    cachedFusedPreview = QImage();
+    fusedPreviewCacheValid = false;
+    cachedExcludedMaskOverlay = QImage();
+    cachedExcludedMaskSize = QSize();
+    excludedMaskCacheValid = false;
+    cachedSeamLines = SeamLines();
+    cachedSeamPreviewSize = QSize();
+    seamsCacheValid = false;
 }
 
 QString PipelineWorkerClass::classifyLogSeverity(const QString& message) {
@@ -470,18 +524,32 @@ void PipelineWorkerClass::handleLogMessage(const QString& message, int totalStep
     emit progressChanged((stepIndex * 100) / qMax(1, stepCount));
     if (status.compare(QLatin1String("OK"), Qt::CaseInsensitive) == 0) {
         const auto& steps = pipeline->getSteps();
+        QString completedStepName;
         if (stepIndex >= 1 && static_cast<std::size_t>(stepIndex) <= steps.size()) {
-            for (const QString& warning : extractStepWarnings(*steps[static_cast<std::size_t>(stepIndex - 1)])) {
+            const auto& completedStep = *steps[static_cast<std::size_t>(stepIndex - 1)];
+            completedStepName = extractStepTechnicalName(completedStep);
+            for (const QString& warning : extractStepWarnings(completedStep)) {
                 emit logMessageReceived(warning, QStringLiteral("warning"));
             }
         }
-        const auto& dataStore = pipeline->getDataStore();
-        const bool hasPreviewSource = dataStore.has("territories") || dataStore.has("mosaic");
-        const QImage preview = hasPreviewSource ? generatePreviewImage() : QImage();
-        if (!preview.isNull()) {
-            emit intermediatePreviewReady(preview);
+        if (completedStepName == QLatin1String("graphcut") ||
+            completedStepName == QLatin1String("dynamic-programming-dijkstra")) {
+            seamsCacheValid = false;
+        } else if (completedStepName == QLatin1String("fusion")) {
+            fusedPreviewCacheValid = false;
+            excludedMaskCacheValid = false;
         }
-        emit resultsReady(collectResults(preview.size()));
+        // export ne modifie ni les territoires ni mosaic_image/mask : inutile de tout relire/reconstruire.
+        const bool skipIntermediateRebuild = completedStepName == QLatin1String("export");
+        if (!skipIntermediateRebuild) {
+            const auto& dataStore = pipeline->getDataStore();
+            const bool hasPreviewSource = dataStore.has("territories") || dataStore.has("mosaic");
+            const QImage preview = hasPreviewSource ? generatePreviewImage() : QImage();
+            if (!preview.isNull() && completedStepName != QLatin1String("final-verification")) {
+                emit intermediatePreviewReady(preview);
+            }
+            emit resultsReady(collectResults(preview.size()));
+        }
         emit stepCompleted(stepIndex, stepCount, QString());
         if (stepIndex < stepCount) {
             emit stepStarted(stepIndex + 1, stepCount, QString());
@@ -562,6 +630,10 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
                     QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
             }
         }
+        const std::filesystem::path exportedTiff = exportedTiffPathIfValid(dataStore);
+        if (!exportedTiff.empty()) {
+            emit exportedMosaicFileReady(QString::fromStdString(IONs::pathToUtf8(exportedTiff)));
+        }
         emit progressChanged(COMPLETE_PERCENTAGE);
         emit resultsReady(results);
         emit imageLayersReady(layers, layerBounds);
@@ -580,6 +652,7 @@ void PipelineWorkerClass::processExecutionResult(bool success, const std::string
 
 void PipelineWorkerClass::runPipeline(const QString& scriptJsonText, const QString& startFromStep, bool skipCompletedSteps, bool isResume) {
     lastErrorLog.clear();
+    resetRunCaches();
 
     if (!initializePipeline(scriptJsonText, startFromStep, skipCompletedSteps, isResume)) return;
 
@@ -624,6 +697,9 @@ void PipelineWorkerClass::publishRestoredResults() {
         if (std::filesystem::is_regular_file(mosaic.imagePath))
             emit mosaicFileReady(QString::fromStdString(IONs::pathToUtf8(mosaic.imagePath)));
     }
+    const std::filesystem::path exportedTiff = exportedTiffPathIfValid(dataStore);
+    if (!exportedTiff.empty())
+        emit exportedMosaicFileReady(QString::fromStdString(IONs::pathToUtf8(exportedTiff)));
     emit resultsReady(collectResults(preview.size()));
     emit imageLayersReady(layers, layerBounds);
     emit savedPreviewReady(preview);
@@ -642,6 +718,7 @@ std::size_t PipelineWorkerClass::restoreResults() {
 }
 
 void PipelineWorkerClass::loadSavedResults(const QString& scriptJsonText) {
+    resetRunCaches();
     try {
         auto restored = std::make_unique<PipelineNs::PipelineClass>(
             PipelineNs::buildPipeline(nlohmann::json::parse(scriptJsonText.toStdString())));
@@ -697,11 +774,18 @@ QImage PipelineWorkerClass::generatePreviewImage() {
     if (!pipeline) return QImage();
     const auto& dataStore = pipeline->getDataStore();
 
-    // Priorité à l'image fusionnée : c'est elle que l'export publie.
+    // Priorité à l'image fusionnée (en réutilisant le cache du run courant et, si disponible, le TIFF pyramidal).
     if (dataStore.has("mosaic")) {
+        if (fusedPreviewCacheValid && !cachedFusedPreview.isNull())
+            return cachedFusedPreview;
         try {
-            const QImage fused = renderFusedMosaicPreview(dataStore.get<DataNs::Mosaic>("mosaic"));
-            if (!fused.isNull()) return fused;
+            const QImage fused = renderFusedMosaicPreview(
+                dataStore.get<DataNs::Mosaic>("mosaic"), exportedTiffPathIfValid(dataStore));
+            if (!fused.isNull()) {
+                cachedFusedPreview = fused;
+                fusedPreviewCacheValid = true;
+                return fused;
+            }
         } catch (const std::exception& exception) {
             emit logMessageReceived(tr("Avertissement lecture de la mosaïque : %1").arg(exception.what()), QStringLiteral("warning"));
         }
@@ -746,8 +830,15 @@ void PipelineWorkerClass::attachVerification(PipelineResults& results, const Ste
 // Le masque d'exclusion se lit dans mask.tif : son absence n'empêche pas d'afficher le reste des résultats.
 void PipelineWorkerClass::attachExcludedMaskOverlay(PipelineResults& results, const StepNs::DataStoreClass& dataStore,
                                                     const QSize& previewSize) {
+    if (excludedMaskCacheValid && cachedExcludedMaskSize == previewSize) {
+        results.excludedMaskOverlay = cachedExcludedMaskOverlay;
+        return;
+    }
     try {
         results.excludedMaskOverlay = renderExcludedMaskOverlay(dataStore.get<DataNs::Mosaic>("mosaic"), previewSize);
+        cachedExcludedMaskOverlay = results.excludedMaskOverlay;
+        cachedExcludedMaskSize = previewSize;
+        excludedMaskCacheValid = true;
     } catch (const std::exception& exception) {
         emit logMessageReceived(tr("Avertissement masque d'exclusion : %1").arg(exception.what()), QStringLiteral("warning"));
     }
@@ -784,7 +875,14 @@ PipelineResults PipelineWorkerClass::collectResults(const QSize& previewSize) {
             if (dataStore.has("territories")) {
                 const auto& territories = dataStore.get<std::vector<DataNs::TileTerritory>>("territories");
                 FrontendNs::attachTileTerritories(results.tiles, territories, previewScale);
-                results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
+                if (seamsCacheValid && cachedSeamPreviewSize == previewSize) {
+                    results.seams = cachedSeamLines;
+                } else {
+                    results.seams = FrontendNs::buildSeamLines(territories, previewSize, previewScale);
+                    cachedSeamLines = results.seams;
+                    cachedSeamPreviewSize = previewSize;
+                    seamsCacheValid = true;
+                }
             }
             if (dataStore.has("mosaic")) attachExcludedMaskOverlay(results, dataStore, previewSize);
         }

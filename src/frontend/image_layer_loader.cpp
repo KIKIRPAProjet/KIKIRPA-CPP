@@ -13,12 +13,17 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 // Mémoire gardée par les calques (comme le cache d'images du canvas) : la pyramide s'arrête au niveau 3, donc au-delà
@@ -137,26 +142,85 @@ QVector<ImageLayer> buildImageLayers(const DataNs::TileList& tiles,
 
     // Niveau invalide : loadLowResolutionLayer le signale avec le contexte de la tuile.
     const double shrink = (level >= 0 && level < DataNs::LEVEL_COUNT) ? layerShrinkFactor(tiles, level) : 1.0;
-    QVector<ImageLayer> layers;
+    const std::size_t tileCount = tiles.size();
+    std::vector<ImageLayer> loaded(tileCount);
     QRectF worldBounds;
-    for (std::size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex) {
-        const auto& tile = tiles[tileIndex];
-        // Annulation entre deux tuiles : sans attendre la fin du lot.
-        if (stopRequested && stopRequested()) {
-            if (bounds)
-                *bounds = QRectF();
-            return {};
+    if (bounds) {
+        for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
+            const auto& tile = tiles[tileIndex];
+            worldBounds = worldBounds.united(layerWorldRect(*tile, *positionsById.at(tile->getId()), level));
         }
+    }
+
+    const auto loadOne = [&](std::size_t tileIndex) {
+        const auto& tile = tiles[tileIndex];
         const auto& position = *positionsById.at(tile->getId());
         const bool isolated = correction &&
             std::find(correction->isolatedTileIndices.begin(), correction->isolatedTileIndices.end(),
                       static_cast<int>(tileIndex)) != correction->isolatedTileIndices.end();
         const bool applyCorrection = correction && !isolated;
-        ImageLayer layer = loadLowResolutionLayer(
+        loaded[tileIndex] = loadLowResolutionLayer(
             *tile, position, level, shrink, applyCorrection ? correction->tileGains[tileIndex] : 1.0,
             applyCorrection ? correction->fieldStrength : 0.0, applyCorrection);
-        if (bounds)
-            worldBounds = worldBounds.united(layerWorldRect(*tile, position, level));
+    };
+
+    const std::size_t workerCount = std::min<std::size_t>(
+        tileCount, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
+    if (workerCount <= 1) {
+        for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
+            if (stopRequested && stopRequested()) {
+                if (bounds) *bounds = QRectF();
+                return {};
+            }
+            loadOne(tileIndex);
+        }
+    } else {
+        std::size_t nextIndex = 0;
+        std::atomic<bool> stopOrFailed{false};
+        std::atomic<bool> stopped{false};
+        std::mutex claimMutex;
+        std::vector<std::exception_ptr> errors(workerCount);
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (std::size_t worker = 0; worker < workerCount; ++worker) {
+            workers.emplace_back([&, worker]() {
+                while (!stopOrFailed.load(std::memory_order_acquire)) {
+                    std::size_t tileIndex = tileCount;
+                    {
+                        std::lock_guard<std::mutex> lock(claimMutex);
+                        if (stopOrFailed.load(std::memory_order_relaxed) || nextIndex >= tileCount) break;
+                        if (stopRequested && stopRequested()) {
+                            stopped.store(true, std::memory_order_release);
+                            stopOrFailed.store(true, std::memory_order_release);
+                            break;
+                        }
+                        tileIndex = nextIndex++;
+                    }
+                    try {
+                        loadOne(tileIndex);
+                    } catch (...) {
+                        errors[worker] = std::current_exception();
+                        stopOrFailed.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+            });
+        }
+        for (std::thread& worker : workers) {
+            if (worker.joinable()) worker.join();
+        }
+        for (const std::exception_ptr& error : errors) {
+            if (error) std::rethrow_exception(error);
+        }
+        if (stopped.load(std::memory_order_acquire)) {
+            if (bounds) *bounds = QRectF();
+            return {};
+        }
+    }
+
+    QVector<ImageLayer> layers;
+    layers.reserve(static_cast<qsizetype>(tileCount));
+    for (ImageLayer& layer : loaded) {
         if (!layer.image.isNull())
             layers.push_back(std::move(layer));
     }

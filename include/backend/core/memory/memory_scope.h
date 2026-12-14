@@ -4,7 +4,9 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -50,6 +52,8 @@ namespace MemoryNs {
             std::size_t rssBeforeBytes;
             std::atomic<std::size_t> rssPeakBytes;
             std::atomic<bool> isSampling{true};
+            std::mutex wakeMutex;
+            std::condition_variable wakeCondition;
             std::thread samplingThread;   // déclaré en dernier : il démarre quand tout le reste est initialisé
 
     };

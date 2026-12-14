@@ -857,4 +857,140 @@ namespace IONs {
         header = decodedHeader;
         return true;
     }
+
+    struct PyramidalTiffSessionClass::Implementation {
+        std::filesystem::path tiffPath;
+        std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
+        int currentLevel = -1;
+        ImageMetadata currentImage;
+        bool currentTiled = false;
+        TileMetadata currentTile;
+        std::vector<std::uint8_t> tileBuffer;
+
+        void resetLevelCache() {
+            currentLevel = -1;
+            currentImage = {};
+            currentTiled = false;
+            currentTile = {};
+        }
+
+        bool ensureLevelSelected(int level, std::string& errorMessage) {
+            if (currentLevel == level) return true;
+            resetLevelCache();
+            if (!selectLevel(tiffFile.get(), level, errorMessage) ||
+                !getImageMetadata(tiffFile.get(), currentImage, errorMessage)) {
+                return false;
+            }
+            currentTiled = TIFFIsTiled(tiffFile.get()) != 0;
+            if (currentTiled) {
+                if (!getTileMetadata(tiffFile.get(), currentImage.type, currentTile, errorMessage)) {
+                    return false;
+                }
+                tileBuffer.resize(static_cast<size_t>(currentTile.size));
+            }
+            currentLevel = level;
+            return true;
+        }
+    };
+
+    PyramidalTiffSessionClass::PyramidalTiffSessionClass(std::filesystem::path path)
+        : implementation(std::make_unique<Implementation>()) {
+        implementation->tiffPath = std::move(path);
+    }
+
+    PyramidalTiffSessionClass::~PyramidalTiffSessionClass() = default;
+    PyramidalTiffSessionClass::PyramidalTiffSessionClass(PyramidalTiffSessionClass&&) noexcept = default;
+    PyramidalTiffSessionClass& PyramidalTiffSessionClass::operator=(PyramidalTiffSessionClass&&) noexcept = default;
+
+    bool PyramidalTiffSessionClass::open(std::string& errorMessage) {
+        errorMessage.clear();
+        if (implementation->tiffFile) return true;
+        TIFF* handle = openTiffForReading(implementation->tiffPath, errorMessage);
+        if (handle == nullptr) return false;
+        implementation->tiffFile.reset(handle);
+        implementation->resetLevelCache();
+        return true;
+    }
+
+    void PyramidalTiffSessionClass::close() {
+        if (!implementation) return;
+        implementation->tiffFile.reset();
+        implementation->resetLevelCache();
+    }
+
+    bool PyramidalTiffSessionClass::isOpen() const {
+        return implementation && implementation->tiffFile != nullptr;
+    }
+
+    bool PyramidalTiffSessionClass::readRegion(
+        int level,
+        const cv::Rect& region,
+        cv::Mat& output,
+        std::string& errorMessage
+    ) {
+        errorMessage.clear();
+        output.release();
+        if (!validateLevel(level, errorMessage) || !validateRegion(region, errorMessage)) return false;
+        if (!open(errorMessage)) return false;
+        if (!implementation->ensureLevelSelected(level, errorMessage)) return false;
+
+        const ImageMetadata& image = implementation->currentImage;
+        if (region.x > image.width - region.width || region.y > image.height - region.height) {
+            errorMessage = "region is outside the requested pyramid level";
+            return false;
+        }
+
+        output.create(region.height, region.width, image.type);
+        bool success = false;
+        if (implementation->currentTiled) {
+            RegionReadContext context{
+                implementation->tiffFile.get(), region, implementation->currentTile, output,
+                implementation->tileBuffer, errorMessage};
+            success = readTiles(context);
+        } else {
+            const ReadRequest request{level, region};
+            success = readStripRegion(
+                {implementation->tiffPath, implementation->tiffFile.get(), request, output, errorMessage}, image);
+        }
+        if (!success) output.release();
+        return success;
+    }
+
+    bool PyramidalTiffSessionClass::readPyramidDimensions(
+        std::vector<cv::Size>& dimensions,
+        std::string& errorMessage
+    ) {
+        errorMessage.clear();
+        dimensions.clear();
+        if (!open(errorMessage)) return false;
+
+        TIFF* handle = implementation->tiffFile.get();
+        implementation->resetLevelCache();
+        if (!TIFFSetDirectory(handle, 0)) {
+            errorMessage = "cannot select TIFF base directory";
+            return false;
+        }
+
+        ImageMetadata image;
+        if (!getImageMetadata(handle, image, errorMessage)) return false;
+        dimensions.emplace_back(image.width, image.height);
+
+        uint16_t subIfdCount = 0;
+        toff_t* subIfdOffsets = nullptr;
+        const bool hasSubIfds = TIFFGetField(handle, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) != 0;
+        if (hasSubIfds && subIfdCount > 0 && subIfdOffsets == nullptr) {
+            errorMessage = "cannot read TIFF pyramid offsets";
+            dimensions.clear();
+            return false;
+        }
+        for (uint16_t index = 0; hasSubIfds && index < subIfdCount; ++index) {
+            if (!selectLevel(handle, static_cast<int>(index) + 1, errorMessage) ||
+                !getImageMetadata(handle, image, errorMessage)) {
+                dimensions.clear();
+                return false;
+            }
+            dimensions.emplace_back(image.width, image.height);
+        }
+        return true;
+    }
 }

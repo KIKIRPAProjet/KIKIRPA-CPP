@@ -7,6 +7,7 @@
 #include "mainwindow.h"
 
 #include <QtCore/QString>
+#include <QtCore/QThreadPool>
 #include <QtCore/qtimer.h>
 #include <QtGui/QIcon>
 #include <QtGui/QImageReader>
@@ -289,7 +290,9 @@ namespace {
         window.show();
         // Test de démarrage (tests/cli) : la fenêtre s'ouvre puis l'application se ferme aussitôt.
         if (std::getenv("KIKIRPA_FRONTEND_STARTUP_TEST") != nullptr) QTimer::singleShot(0, &application, &QApplication::quit);
-        return QApplication::exec();
+        const int exitCode = QApplication::exec();
+        QThreadPool::globalInstance()->waitForDone();
+        return exitCode;
     }
 
 }

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -40,7 +41,7 @@ namespace BrightnessEqualizationNs {
             double gain = 1.0;
             double fieldStrength = 0.0;
             DepthConversion conversion;
-            std::vector<double> squaredColumns;   // u² de chaque colonne de la région, dans le repère de la tuile
+            std::vector<double> columnExp;   // exp(-c · u²) de chaque colonne de la région
             cv::Mat clippedMask;
         };
 
@@ -79,50 +80,150 @@ namespace BrightnessEqualizationNs {
             return normalizedCoordinate * normalizedCoordinate;
         }
 
-        std::vector<double> computeSquaredColumns(const RegionInTile& placement, int regionWidth) {
-            std::vector<double> squaredColumns(static_cast<std::size_t>(regionWidth));
-            for (int column = 0; column < regionWidth; ++column)
-                squaredColumns[static_cast<std::size_t>(column)] =
+        std::vector<double> computeColumnExp(const RegionInTile& placement, int regionWidth, double fieldStrength) {
+            std::vector<double> columnExp(static_cast<std::size_t>(regionWidth), 1.0);
+            if (fieldStrength == 0.0) return columnExp;
+            for (int column = 0; column < regionWidth; ++column) {
+                const double squaredU =
                     squaredNormalizedCoordinate(placement.origin.x + column, placement.tileSize.width);
-            return squaredColumns;
+                columnExp[static_cast<std::size_t>(column)] = std::exp(-fieldStrength * squaredU);
+            }
+            return columnExp;
         }
 
-        // Facteur de chaque pixel de la ligne : exp(−c · r²) / gain, mis à l'échelle de la sortie.
-        void computeRowFactors(const RegionCorrection& correction, int row, std::vector<double>& factors) {
-            const double squaredRow = squaredNormalizedCoordinate(correction.placement.origin.y + row,
-                                                                  correction.placement.tileSize.height);
-            for (std::size_t column = 0; column < factors.size(); ++column)
-                factors[column] = std::exp(-correction.fieldStrength * (correction.squaredColumns[column] + squaredRow)) /
-                                  correction.gain * correction.conversion.scale;
-        }
-
-        // Ligne convertie en double, multipliée, arrondie et bornée, puis écrite dans le type de sortie : aucune copie
-        // flottante de la région entière.
-        void correctRow(const RegionCorrection& correction, int row, const std::vector<double>& factors) {
+        template <typename InputSample>
+        void applyIntegerLut(const RegionCorrection& correction, const std::vector<std::uint16_t>& lut,
+                             unsigned int clipThreshold, std::uint16_t alphaScale) {
             const int channelCount = correction.region.channels();
-            const int colorChannelCount = channelCount == 4 ? 3 : channelCount;   // canal alpha recopié sans correction
-            const DepthConversion& conversion = correction.conversion;
-            cv::Mat rowValues;
-            correction.region.row(row).convertTo(rowValues, CV_MAKETYPE(CV_64F, channelCount));
-            auto* values = rowValues.ptr<double>();
-            cv::Mat clippedPixels = correction.clippedMask;
-            auto* clipped = clippedPixels.empty() ? nullptr : clippedPixels.ptr<unsigned char>(row);
-            for (int column = 0; column < rowValues.cols; ++column)
-                for (int channelIndex = 0; channelIndex < channelCount; ++channelIndex) {
-                    double& value = values[column * channelCount + channelIndex];
-                    value *= channelIndex < colorChannelCount ? factors[static_cast<std::size_t>(column)] : conversion.scale;
-                    if (clipped && channelIndex < colorChannelCount && value > conversion.maximumValue)
-                        clipped[column] = CLIPPED_PIXEL;
-                    value = std::clamp(conversion.isFloatingPoint ? value : std::round(value), 0.0, conversion.maximumValue);
+            const int colorChannels = channelCount == 4 ? 3 : channelCount;
+            const int width = correction.region.cols;
+            const bool trackClipped = !correction.clippedMask.empty();
+
+            cv::Mat corrected = correction.corrected;
+            cv::Mat clippedMask = correction.clippedMask;
+
+            cv::parallel_for_(cv::Range(0, correction.region.rows), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    const auto* src = correction.region.ptr<InputSample>(row);
+                    auto* dst = corrected.ptr<std::uint16_t>(row);
+                    auto* clipped = trackClipped ? clippedMask.ptr<unsigned char>(row) : nullptr;
+                    if (channelCount == 3) {
+                        for (int col = 0; col < width; ++col) {
+                            const int base = col * 3;
+                            const unsigned int v0 = src[base];
+                            const unsigned int v1 = src[base + 1];
+                            const unsigned int v2 = src[base + 2];
+                            dst[base] = lut[v0];
+                            dst[base + 1] = lut[v1];
+                            dst[base + 2] = lut[v2];
+                            if (clipped && (v0 >= clipThreshold || v1 >= clipThreshold || v2 >= clipThreshold))
+                                clipped[col] = CLIPPED_PIXEL;
+                        }
+                    } else if (channelCount == 1) {
+                        for (int col = 0; col < width; ++col) {
+                            const unsigned int v0 = src[col];
+                            dst[col] = lut[v0];
+                            if (clipped && v0 >= clipThreshold) clipped[col] = CLIPPED_PIXEL;
+                        }
+                    } else {
+                        for (int col = 0; col < width; ++col) {
+                            const int base = col * channelCount;
+                            bool pixelClipped = false;
+                            for (int ch = 0; ch < colorChannels; ++ch) {
+                                const unsigned int value = src[base + ch];
+                                dst[base + ch] = lut[value];
+                                if (value >= clipThreshold) pixelClipped = true;
+                            }
+                            for (int ch = colorChannels; ch < channelCount; ++ch) {
+                                dst[base + ch] = static_cast<std::uint16_t>(
+                                    static_cast<unsigned int>(src[base + ch]) * alphaScale);
+                            }
+                            if (clipped && pixelClipped) clipped[col] = CLIPPED_PIXEL;
+                        }
+                    }
                 }
-            rowValues.convertTo(correction.corrected.row(row), correction.corrected.type());
+            });
         }
 
-        void correctRows(const RegionCorrection& correction, const cv::Range& rowRange) {
-            std::vector<double> factors(static_cast<std::size_t>(correction.region.cols));
+        template <typename InputSample>
+        void applyIntegerSeparable(const RegionCorrection& correction, const cv::Range& rowRange) {
+            const int channelCount = correction.region.channels();
+            const int colorChannels = channelCount == 4 ? 3 : channelCount;
+            const int width = correction.region.cols;
+            const double maximumValue = correction.conversion.maximumValue;
+            const double alphaScale = correction.conversion.scale;
+            const bool trackClipped = !correction.clippedMask.empty();
+            const double* colExp = correction.columnExp.data();
+            cv::Mat corrected = correction.corrected;
+            cv::Mat clippedMask = correction.clippedMask;
+
             for (int row = rowRange.start; row < rowRange.end; ++row) {
-                computeRowFactors(correction, row, factors);
-                correctRow(correction, row, factors);
+                const double squaredRow =
+                    squaredNormalizedCoordinate(correction.placement.origin.y + row,
+                                                correction.placement.tileSize.height);
+                const double rowFactor =
+                    std::exp(-correction.fieldStrength * squaredRow) / correction.gain * alphaScale;
+                const auto* src = correction.region.ptr<InputSample>(row);
+                auto* dst = corrected.ptr<std::uint16_t>(row);
+                auto* clipped = trackClipped ? clippedMask.ptr<unsigned char>(row) : nullptr;
+
+                for (int col = 0; col < width; ++col) {
+                    const double factor = rowFactor * colExp[col];
+                    const int base = col * channelCount;
+                    bool pixelClipped = false;
+                    for (int ch = 0; ch < colorChannels; ++ch) {
+                        const double scaled = static_cast<double>(src[base + ch]) * factor;
+                        if (scaled > maximumValue) pixelClipped = true;
+                        dst[base + ch] = static_cast<std::uint16_t>(
+                            std::clamp(std::round(scaled), 0.0, maximumValue));
+                    }
+                    for (int ch = colorChannels; ch < channelCount; ++ch) {
+                        const double scaled = static_cast<double>(src[base + ch]) * alphaScale;
+                        dst[base + ch] = static_cast<std::uint16_t>(
+                            std::clamp(std::round(scaled), 0.0, maximumValue));
+                    }
+                    if (clipped && pixelClipped) clipped[col] = CLIPPED_PIXEL;
+                }
+            }
+        }
+
+        template <typename FloatSample>
+        void applyFloatSeparable(const RegionCorrection& correction, const cv::Range& rowRange) {
+            const int channelCount = correction.region.channels();
+            const int colorChannels = channelCount == 4 ? 3 : channelCount;
+            const int width = correction.region.cols;
+            const double maximumValue = correction.conversion.maximumValue;
+            const double baseScale = correction.conversion.scale / correction.gain;
+            const bool trackClipped = !correction.clippedMask.empty();
+            const double* colExp = correction.columnExp.data();
+            cv::Mat corrected = correction.corrected;
+            cv::Mat clippedMask = correction.clippedMask;
+
+            for (int row = rowRange.start; row < rowRange.end; ++row) {
+                const double rowFactor = correction.fieldStrength == 0.0
+                    ? baseScale
+                    : std::exp(-correction.fieldStrength *
+                               squaredNormalizedCoordinate(correction.placement.origin.y + row,
+                                                           correction.placement.tileSize.height)) * baseScale;
+                const auto* src = correction.region.ptr<FloatSample>(row);
+                auto* dst = corrected.ptr<FloatSample>(row);
+                auto* clipped = trackClipped ? clippedMask.ptr<unsigned char>(row) : nullptr;
+
+                for (int col = 0; col < width; ++col) {
+                    const double factor = rowFactor * colExp[col];
+                    const int base = col * channelCount;
+                    bool pixelClipped = false;
+                    for (int ch = 0; ch < colorChannels; ++ch) {
+                        const double scaled = static_cast<double>(src[base + ch]) * factor;
+                        if (scaled > maximumValue) pixelClipped = true;
+                        dst[base + ch] = static_cast<FloatSample>(std::clamp(scaled, 0.0, maximumValue));
+                    }
+                    for (int ch = colorChannels; ch < channelCount; ++ch) {
+                        dst[base + ch] = static_cast<FloatSample>(
+                            std::clamp(static_cast<double>(src[base + ch]), 0.0, maximumValue));
+                    }
+                    if (clipped && pixelClipped) clipped[col] = CLIPPED_PIXEL;
+                }
             }
         }
 
@@ -130,12 +231,38 @@ namespace BrightnessEqualizationNs {
                                            double fieldStrength) {
             const auto conversion = makeDepthConversion(region.depth());
             return {region, cv::Mat(region.size(), CV_MAKETYPE(conversion.outputDepth, region.channels())), placement,
-                    gain, fieldStrength, conversion, computeSquaredColumns(placement, region.cols), {}};
+                    gain, fieldStrength, conversion, computeColumnExp(placement, region.cols, fieldStrength), {}};
         }
 
         void applyCorrection(const RegionCorrection& correction) {
-            cv::parallel_for_(cv::Range(0, correction.region.rows),
-                              [&correction](const cv::Range& range) { correctRows(correction, range); });
+            const int depth = correction.region.depth();
+            if (!correction.conversion.isFloatingPoint && correction.fieldStrength == 0.0) {
+                if (depth == CV_16U && correction.gain == 1.0) {
+                    correction.region.copyTo(correction.corrected);
+                    return;
+                }
+                const unsigned int tableSize = depth == CV_8U ? 256U : 65536U;
+                const double factor = correction.conversion.scale / correction.gain;
+                std::vector<std::uint16_t> lut(tableSize);
+                unsigned int clipThreshold = tableSize;
+                for (unsigned int sample = 0; sample < tableSize; ++sample) {
+                    const double scaled = static_cast<double>(sample) * factor;
+                    if (scaled > MAXIMUM_16_BIT_VALUE && clipThreshold == tableSize) clipThreshold = sample;
+                    lut[sample] = static_cast<std::uint16_t>(
+                        std::clamp(std::round(scaled), 0.0, MAXIMUM_16_BIT_VALUE));
+                }
+                const auto alphaScale = static_cast<std::uint16_t>(std::round(correction.conversion.scale));
+                if (depth == CV_8U) applyIntegerLut<std::uint8_t>(correction, lut, clipThreshold, alphaScale);
+                else applyIntegerLut<std::uint16_t>(correction, lut, clipThreshold, alphaScale);
+                return;
+            }
+
+            cv::parallel_for_(cv::Range(0, correction.region.rows), [&correction, depth](const cv::Range& range) {
+                if (depth == CV_8U) applyIntegerSeparable<std::uint8_t>(correction, range);
+                else if (depth == CV_16U) applyIntegerSeparable<std::uint16_t>(correction, range);
+                else if (depth == CV_32F) applyFloatSeparable<float>(correction, range);
+                else applyFloatSeparable<double>(correction, range);
+            });
         }
 
     }

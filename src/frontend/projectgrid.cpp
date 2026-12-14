@@ -16,13 +16,16 @@
 #include "projectgrid.h"
 
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/memory/import_memory.h"
 #include "frontendutils.h"
 
 #include <QDir>
 #include <QFileInfo>
 #include <QFuture>
 #include <QImage>
+#include <QImageReader>
 #include <QPromise>
 #include <QRegularExpression>
 #include <QSet>
@@ -30,10 +33,16 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -66,13 +75,43 @@ std::optional<TileCoordinates> tileCoordinates(const QString &path)
     return columnIsValid && rowIsValid ? std::optional<TileCoordinates>{{column, row}} : std::nullopt;
 }
 
-// Exécutée dans le pool de threads, sans accès à ProjectGrid : une image à la fois, et arrêt entre deux images si la
-// tâche est annulée. Chaque résultat est remis au thread de l'interface par le QFutureWatcher.
+std::size_t chooseBackgroundPyramidWorkers(const QVector<PyramidTask> &tasks)
+{
+    if (tasks.size() <= 1)
+        return 1;
+    std::uint64_t largestTaskBytes = 0;
+    for (const PyramidTask &task : tasks) {
+        IONs::TileHeader header;
+        std::string ignoredError;
+        if (!IONs::PyramidalTiffReaderClass(task.source).readHeader(header, ignoredError))
+            continue;
+        try {
+            const std::uint64_t estimated = MemoryNs::estimatePyramidMemory(header.width, header.height, header.type);
+            largestTaskBytes = std::max(largestTaskBytes, estimated);
+        } catch (...) {
+            // Un en-tête atypique sera signalé par preparePyramidCache.
+        }
+    }
+    if (largestTaskBytes == 0)
+        return 1;
+    MemoryNs::ImportMemoryLimits limits;
+    const unsigned int cores = std::thread::hardware_concurrency();
+    // Garde un cœur libre pour maintenir la fluidité de l'interface Qt pendant l'import.
+    limits.maximumWorkers = cores > 2U ? static_cast<int>(cores - 1U) : 1;
+    return std::max<std::size_t>(
+        1,
+        MemoryNs::chooseImportWorkerCount(
+            largestTaskBytes, static_cast<std::size_t>(tasks.size()), limits, MemoryNs::availableMemoryBytes())
+            .workerCount);
+}
+
+// Exécutée dans le pool de threads, sans accès à ProjectGrid : file de tâches multi-thread bornée par la RAM
+// disponible, avec arrêt coopératif si la tâche est annulée. Chaque résultat est remis au thread UI via QPromise.
 void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<PyramidTask> &tasks)
 {
-    for (const PyramidTask &task : tasks) {
+    const auto runTask = [&promise](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
         if (promise.isCanceled())
-            return;
+            return std::nullopt;
         IONs::PyramidCacheEntry entry;
         std::string errorMessage;
         PyramidGenerationResult result;
@@ -81,11 +120,71 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
             task.source, task.cacheDirectory, [&promise] { return promise.isCanceled(); }};
         if (!IONs::preparePyramidCache(request, entry, errorMessage)) {
             if (promise.isCanceled())
-                return;
+                return std::nullopt;
             result.errorMessage = QString::fromStdString(errorMessage);
         }
-        promise.addResult(result);
+        return result;
+    };
+
+    const std::size_t workerCount = chooseBackgroundPyramidWorkers(tasks);
+    if (workerCount <= 1) {
+        for (const PyramidTask &task : tasks) {
+            auto result = runTask(task);
+            if (!result)
+                return;
+            promise.addResult(std::move(*result));
+        }
+        return;
     }
+
+    std::atomic<qsizetype> nextIndex{0};
+    std::mutex promiseMutex;
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t worker = 0; worker < workerCount; ++worker) {
+        workers.emplace_back([&]() {
+            while (!promise.isCanceled()) {
+                const qsizetype index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                if (index >= tasks.size())
+                    break;
+                auto result = runTask(tasks.at(index));
+                if (!result)
+                    break;
+                std::lock_guard<std::mutex> lock(promiseMutex);
+                if (!promise.isCanceled())
+                    promise.addResult(std::move(*result));
+            }
+        });
+    }
+    for (std::thread &worker : workers) {
+        if (worker.joinable())
+            worker.join();
+    }
+}
+
+bool isReadableImageFile(const QString &path)
+{
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        return false;
+
+    // Contrôle rapide par en-tête TIFF (zéro décodage pixel, gère 8/16 bits et BigTIFF).
+    const std::filesystem::path filePath = IONs::pathFromUtf8(path.toStdString());
+    IONs::TileHeader header;
+    std::string headerError;
+    if (IONs::PyramidalTiffReaderClass(filePath).readHeader(header, headerError))
+        return header.width > 0 && header.height > 0;
+
+    // Formats non-TIFF ou variantes gérées par Qt (PNG, JPEG, BMP…) : lecture d'en-tête seule.
+    QImageReader reader(path);
+    reader.setAllocationLimit(0);
+    if (reader.canRead()) {
+        const QSize imageSize = reader.size();
+        if (imageSize.isValid() && !imageSize.isEmpty())
+            return true;
+    }
+
+    // Dernier recours : décodage d'aperçu pour les formats exotiques lisibles par OpenCV.
+    return !readPreviewImage(path, QSize(32, 32)).isNull();
 }
 
 }
@@ -103,6 +202,9 @@ ProjectGrid::ProjectGrid(QObject *parent)
 ProjectGrid::~ProjectGrid()
 {
     pyramidWatcher.cancel();
+    for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers)) {
+        retired->cancel();
+    }
 }
 
 const ProjectGrid::State &ProjectGrid::state() const
@@ -112,6 +214,9 @@ const ProjectGrid::State &ProjectGrid::state() const
 
 void ProjectGrid::setState(const State &state)
 {
+    const bool pathsChanged = (state.tilePaths != gridState.tilePaths);
+    if (pathsChanged)
+        cancelBackgroundPyramidGeneration();
     gridState = state;
     gridState.gridRows = qBound(1, gridState.gridRows, 20);
     gridState.gridColumns = qBound(1, gridState.gridColumns, 20);
@@ -271,7 +376,7 @@ void ProjectGrid::importReferenceImage(const QString &path)
 {
     if (path.isEmpty())
         return;
-    if (readPreviewImage(path, QSize(600, 500)).isNull()) {
+    if (!isReadableImageFile(path)) {
         emit messageRequested(tr("Image illisible"),
             tr("L'image de référence ne peut pas être ouverte."), true);
         return;
@@ -337,7 +442,7 @@ ProjectGrid::ValidationResult ProjectGrid::checkAndMarkGridValidated()
         assignedPaths.insert(absolutePath);
         if (!QFileInfo::exists(tile.path))
             errors.append(tr("Fichier introuvable : %1").arg(tile.path));
-        else if (readPreviewImage(tile.path, QSize(32, 32)).isNull())
+        else if (!isReadableImageFile(tile.path))
             errors.append(tr("Image illisible : %1").arg(tile.path));
         if (!tile.empty)
             ++activeTiles;
@@ -395,8 +500,11 @@ void ProjectGrid::swapGridTiles(int first, int second)
 
 void ProjectGrid::setSelectedGridCell(int cell)
 {
-    gridState.selectedGridCell = qBound(0, cell, gridState.gridRows * gridState.gridColumns - 1);
-    emit gridUpdated();
+    const int bounded = qBound(0, cell, gridState.gridRows * gridState.gridColumns - 1);
+    if (gridState.selectedGridCell == bounded)
+        return;
+    gridState.selectedGridCell = bounded;
+    emit selectionUpdated();
 }
 
 void ProjectGrid::setGridRows(int rows)
@@ -501,7 +609,7 @@ void ProjectGrid::setCaptureOrder(int order)
 
 void ProjectGrid::setHorizontalOverlap(int overlap)
 {
-    const int bounded = qBound(0, overlap, 90);
+    const int bounded = qBound(1, overlap, 90);
     if (bounded == gridState.horizontalOverlap
         && (!gridState.overlapsLinked || gridState.verticalOverlap == bounded))
         return;
@@ -515,7 +623,7 @@ void ProjectGrid::setHorizontalOverlap(int overlap)
 
 void ProjectGrid::setVerticalOverlap(int overlap)
 {
-    const int bounded = qBound(0, overlap, 90);
+    const int bounded = qBound(1, overlap, 90);
     if (bounded == gridState.verticalOverlap
         && (!gridState.overlapsLinked || gridState.horizontalOverlap == bounded))
         return;

@@ -43,6 +43,11 @@ target_link_libraries(kikirpa_backend PUBLIC
     JPEG::JPEG
 )
 
+if(ZLIB_FOUND)
+    target_link_libraries(kikirpa_backend PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(kikirpa_backend PRIVATE KIKIRPA_HAS_ZLIB=1)
+endif()
+
 if(WIN32)
     target_link_libraries(kikirpa_backend PUBLIC shell32 ole32)
 endif()

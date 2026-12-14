@@ -140,6 +140,8 @@ public:
 signals:
     void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lors d'un simple changement de case sélectionnée (ne marque pas le projet comme modifié).
+    void selectionUpdated();
     // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
     // sans marquer le document comme modifié.
     void pyramidCacheUpdated();

@@ -25,6 +25,7 @@ class PipelineRunnerClass : public QObject {
         bool isBusy() const { return running || loadingSavedResults; }
         bool isWaitingForPyramids() const { return waitingForPyramids; }
         bool isPaused() const { return paused; }
+        bool isResumingFromPause() const { return resumingFromPause; }
         int firstStep() const { return firstStepNumber; }
 
         void setScriptJson(const QString& scriptJsonText) { scriptJson = scriptJsonText; }
@@ -76,6 +77,7 @@ class PipelineRunnerClass : public QObject {
         void intermediatePreviewReady(const QImage& image);
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void mosaicFileReady(const QString& imagePath);
+        void exportedMosaicFileReady(const QString& imagePath);
         void resultsReady(const PipelineResults& results);
         void savedPreviewReady(const QImage& image);
         void savedResultsLoaded(bool success, bool complete, const QString& errorMessage, int restoredSteps);
@@ -103,6 +105,7 @@ class PipelineRunnerClass : public QObject {
         bool waitingForPyramids = false;
         bool loadingSavedResults = false;
         bool paused = false;
+        bool resumingFromPause = false;
         bool comparisonVisible = false;
         bool imageLayersInvalidated = false;
 

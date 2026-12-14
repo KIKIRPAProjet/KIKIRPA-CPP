@@ -3,6 +3,7 @@
 
 #include "core/checkpoint/checkpoint.h"
 #include "core/config/pipeline_config.h"
+#include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/pipeline/run_state.h"
 #include "core/step/step.h"
@@ -12,11 +13,13 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -45,10 +48,27 @@ namespace PipelineNs {
         size_t resolveStart(const std::vector<std::unique_ptr<StepNs::StepClass>>& steps, const RunState& runState,
                             const CheckpointNs::CheckpointClass& checkpoint, const PipelineClass::Logger& log) {
             // On avance tant que le step d'index validStepCount est déjà fait ET a un checkpoint valide ; on s'arrête au premier qui ne l'est pas.
+            // Un DataStore léger fournit les sorties déjà validées (ex. Mosaic) aux steps dont externalInputsFingerprint() les consulte.
+            StepNs::DataStoreClass previewStore;
             size_t validStepCount = 0;
             while (validStepCount < runState.completedSteps.size() && validStepCount < steps.size() &&
-                runState.completedSteps[validStepCount] == stepName(*steps[validStepCount]) && checkpoint.valid(validStepCount, *steps[validStepCount]))
+                runState.completedSteps[validStepCount] == stepName(*steps[validStepCount])) {
+                steps[validStepCount]->setDataStore(previewStore);
+                if (!checkpoint.valid(validStepCount, *steps[validStepCount]))
+                    break;
+                if (checkpoint.enabled() && validStepCount + 1 < runState.completedSteps.size() && validStepCount + 1 < steps.size()) {
+                    try {
+                        const auto config = steps[validStepCount]->getConfigJson().get<ConfigNs::StepConfig>();
+                        for (const auto& outputSlot : config.outputs) {
+                            if (outputSlot.dataType == "Mosaic")
+                                checkpoint.load(validStepCount, *steps[validStepCount], outputSlot.key, outputSlot.dataType, previewStore);
+                        }
+                    } catch (const std::exception&) {
+                        // Une sortie de checkpoint corrompue sera signalée proprement lors de la phase 3.
+                    }
+                }
                 ++validStepCount;
+            }
             if (checkpoint.enabled() && validStepCount < runState.completedSteps.size())
                 report(log, "checkpoint of step " + std::to_string(validStepCount + 1) + " ('" + runState.completedSteps[validStepCount] +
                                 "') is missing or outdated: resuming from there", false);
@@ -115,14 +135,23 @@ namespace PipelineNs {
         try {
             if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
             // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié.
-            fs::path temporaryPath = scriptPath;
-            temporaryPath += ".tmp";
+            const fs::path temporaryPath = IONs::makeTemporaryPath(scriptPath);
             {
                 std::ofstream output(temporaryPath, std::ios::binary);
-                output << exportScript().dump(2) << '\n';
-                if (!output) throw std::runtime_error("write failed");
+                output << std::setw(2) << exportScript() << '\n';
+                if (!output) {
+                    output.close();
+                    std::error_code removeError;
+                    fs::remove(temporaryPath, removeError);
+                    throw std::runtime_error("write failed");
+                }
             }
-            fs::rename(temporaryPath, scriptPath);
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryPath, scriptPath, replaceError)) {
+                std::error_code removeError;
+                fs::remove(temporaryPath, removeError);
+                throw std::runtime_error(replaceError);
+            }
         } catch (const std::exception& exception) {
             report(log, "warning: cannot write " + IONs::pathToUtf8(scriptPath) + ": " + exception.what(), true);
         }

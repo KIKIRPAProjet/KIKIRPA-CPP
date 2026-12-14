@@ -4,6 +4,7 @@
 #include "core/data/tile.h"
 #include "core/io/file_replacement.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tiff_deflate_codec.h"
 #include "core/io/unicode_path.h"
 
 #include <opencv2/core.hpp>
@@ -129,6 +130,10 @@ namespace IONs {
                 errorMessage = "cannot configure TIFF horizontal predictor";
                 return false;
             }
+            if (compression == COMPRESSION_ADOBE_DEFLATE) {
+                const int quality = std::clamp(options.deflateQuality, 1, 9);
+                TIFFSetField(tiffFile, TIFFTAG_ZIPQUALITY, quality);
+            }
             const auto setTextTag = [tiffFile](ttag_t tag, const std::string& value) {
                 return value.empty() || TIFFSetField(tiffFile, tag, value.c_str()) != 0;
             };
@@ -193,21 +198,291 @@ namespace IONs {
 
     namespace {
 
-        bool copyBlocks(const PyramidalTiffReaderClass& reader, TiledTiffWriterClass& writer,
+        bool copyBlocks(PyramidalTiffSessionClass& session, TiledTiffWriterClass& writer,
                         const cv::Rect& region, std::string& errorMessage) {
             for (int top = 0; top < region.height; top += DataNs::BLOCK_SIZE) {
+                std::vector<cv::Point> origins;
+                std::vector<cv::Mat> blocks;
                 for (int left = 0; left < region.width; left += DataNs::BLOCK_SIZE) {
                     const cv::Rect blockInRegion(left, top, std::min(DataNs::BLOCK_SIZE, region.width - left),
-                                                std::min(DataNs::BLOCK_SIZE, region.height - top));
+                                                 std::min(DataNs::BLOCK_SIZE, region.height - top));
                     cv::Mat block;
-                    if (!reader.readRegion(0, blockInRegion + region.tl(), block, errorMessage) ||
-                        !writer.writeBlock(blockInRegion.tl(), block, errorMessage)) return false;
+                    if (!session.readRegion(0, blockInRegion + region.tl(), block, errorMessage)) return false;
+                    origins.push_back(blockInRegion.tl());
+                    blocks.push_back(std::move(block));
                 }
+                if (!writer.writeBlocksBatch(origins, blocks, errorMessage)) return false;
             }
             return writer.close(errorMessage);
         }
 
-    }
+        cv::Mat attachSixteenBitAlpha(const cv::Mat& rgb, const cv::Mat& mask) {
+            cv::Mat rgba(rgb.size(), CV_16UC4);
+            const int width = rgb.cols;
+            for (int row = 0; row < rgb.rows; ++row) {
+                const auto* src = rgb.ptr<std::uint16_t>(row);
+                const auto* alphaMask = mask.ptr<std::uint8_t>(row);
+                auto* dst = rgba.ptr<std::uint16_t>(row);
+                for (int col = 0; col < width; ++col) {
+                    const int srcBase = col * 3;
+                    const int dstBase = col * 4;
+                    dst[dstBase] = src[srcBase];
+                    dst[dstBase + 1] = src[srcBase + 1];
+                    dst[dstBase + 2] = src[srcBase + 2];
+                    dst[dstBase + 3] = static_cast<std::uint16_t>(
+                        static_cast<unsigned int>(alphaMask[col]) * 257U);
+                }
+            }
+            return rgba;
+        }
+
+        cv::Mat downsampleBlock(const cv::Mat& sourceBlock, cv::Size targetSize) {
+            cv::Mat reducedBlock;
+            if (sourceBlock.channels() != 4) {
+                cv::resize(sourceBlock, reducedBlock, targetSize, 0.0, 0.0, cv::INTER_AREA);
+                return reducedBlock;
+            }
+            cv::Mat normalized;
+            sourceBlock.convertTo(normalized, CV_32FC4, 1.0 / MAX_16_BIT_CHANNEL_VALUE);
+            for (int row = 0; row < normalized.rows; ++row) {
+                auto* pixels = normalized.ptr<float>(row);
+                for (int col = 0; col < normalized.cols; ++col) {
+                    const int base = col * 4;
+                    const float alpha = pixels[base + 3];
+                    pixels[base] *= alpha;
+                    pixels[base + 1] *= alpha;
+                    pixels[base + 2] *= alpha;
+                }
+            }
+            cv::Mat reducedFloat;
+            cv::resize(normalized, reducedFloat, targetSize, 0.0, 0.0, cv::INTER_AREA);
+            for (int row = 0; row < reducedFloat.rows; ++row) {
+                auto* pixels = reducedFloat.ptr<float>(row);
+                for (int col = 0; col < reducedFloat.cols; ++col) {
+                    const int base = col * 4;
+                    const float alpha = pixels[base + 3];
+                    if (alpha > 0.0F) {
+                        const float invAlpha = 1.0F / alpha;
+                        pixels[base] *= invAlpha;
+                        pixels[base + 1] *= invAlpha;
+                        pixels[base + 2] *= invAlpha;
+                    } else {
+                        pixels[base] = 0.0F;
+                        pixels[base + 1] = 0.0F;
+                        pixels[base + 2] = 0.0F;
+                    }
+                }
+            }
+            reducedFloat.convertTo(reducedBlock, CV_16UC4, MAX_16_BIT_CHANNEL_VALUE);
+            return reducedBlock;
+        }
+
+        // Vérifie si le niveau 0 de sourcePath peut être recopié en tuiles brutes (zéro décompression/recompression).
+        bool canCopyRawLevelZero(TIFF* sourceTiff, const TiledTiffOptions& options, int expectedWidth,
+                                 int expectedHeight, std::uint16_t& sourceCompression) {
+            if (!sourceTiff || TIFFIsTiled(sourceTiff) == 0 || TIFFIsByteSwapped(sourceTiff) != 0)
+                return false;
+            std::uint32_t width = 0, height = 0, tileW = 0, tileH = 0;
+            std::uint16_t samples = 0, bits = 0, planar = 0, orient = ORIENTATION_TOPLEFT;
+            std::uint16_t compression = COMPRESSION_NONE, predictor = PREDICTOR_NONE;
+            if (!TIFFGetField(sourceTiff, TIFFTAG_IMAGEWIDTH, &width) ||
+                !TIFFGetField(sourceTiff, TIFFTAG_IMAGELENGTH, &height) ||
+                !TIFFGetField(sourceTiff, TIFFTAG_TILEWIDTH, &tileW) ||
+                !TIFFGetField(sourceTiff, TIFFTAG_TILELENGTH, &tileH)) {
+                return false;
+            }
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_SAMPLESPERPIXEL, &samples);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_BITSPERSAMPLE, &bits);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_PLANARCONFIG, &planar);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_ORIENTATION, &orient);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_COMPRESSION, &compression);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_PREDICTOR, &predictor);
+
+            std::uint16_t targetCompression = COMPRESSION_ADOBE_DEFLATE;
+            switch (options.compression) {
+                case TiffCompression::None: targetCompression = COMPRESSION_NONE; break;
+                case TiffCompression::Lzw: targetCompression = COMPRESSION_LZW; break;
+                case TiffCompression::Deflate: targetCompression = COMPRESSION_ADOBE_DEFLATE; break;
+#ifdef COMPRESSION_ZSTD
+                case TiffCompression::Zstd: targetCompression = COMPRESSION_ZSTD; break;
+#else
+                case TiffCompression::Zstd: return false;
+#endif
+            }
+            const std::uint16_t targetPredictor =
+                (targetCompression == COMPRESSION_NONE) ? PREDICTOR_NONE : PREDICTOR_HORIZONTAL;
+            const std::uint32_t expectedTiles = static_cast<std::uint32_t>(blockCountAlong(expectedWidth)) *
+                                                static_cast<std::uint32_t>(blockCountAlong(expectedHeight));
+            if (static_cast<int>(width) != expectedWidth || static_cast<int>(height) != expectedHeight ||
+                tileW != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
+                tileH != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
+                samples != 3 || bits != 16 || planar != PLANARCONFIG_CONTIG || orient != ORIENTATION_TOPLEFT ||
+                compression != targetCompression || predictor != targetPredictor ||
+                TIFFNumberOfTiles(sourceTiff) != expectedTiles) {
+                return false;
+            }
+            sourceCompression = compression;
+            return true;
+        }
+
+        // Lit une rangée complète de tuiles brutes (compressées) depuis `sourceTiff` à la ligne de bloc `blockRow`.
+        bool readRawTileRow(TIFF* sourceTiff, int blockRow, int columnCount, const toff_t* tileByteCounts,
+                            std::vector<std::vector<std::uint8_t>>& rawRow, std::string& errorMessage) {
+            rawRow.resize(static_cast<std::size_t>(columnCount));
+            const int pixelY = blockRow * DataNs::BLOCK_SIZE;
+            for (int col = 0; col < columnCount; ++col) {
+                const int pixelX = col * DataNs::BLOCK_SIZE;
+                const ttile_t tileIndex = TIFFComputeTile(sourceTiff, static_cast<std::uint32_t>(pixelX),
+                                                          static_cast<std::uint32_t>(pixelY), 0, 0);
+                const toff_t rawSize = tileByteCounts ? tileByteCounts[tileIndex] : 0;
+                if (rawSize == 0) {
+                    errorMessage = "source TIFF contains an empty raw tile";
+                    return false;
+                }
+                auto& buffer = rawRow[static_cast<std::size_t>(col)];
+                buffer.resize(static_cast<std::size_t>(rawSize));
+                const tmsize_t readBytes = TIFFReadRawTile(sourceTiff, tileIndex, buffer.data(),
+                                                           static_cast<tmsize_t>(rawSize));
+                if (readBytes != static_cast<tmsize_t>(rawSize)) {
+                    errorMessage = "cannot read raw TIFF tile from source mosaic";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Assemble et réduit en 2x2 un bloc de niveau 1 à partir de 1 à 4 tuiles DEFLATE brutes du niveau 0.
+        bool decodeAndDownsampleLevel1Block(const std::vector<std::vector<std::uint8_t>>& rawRow0,
+                                            const std::vector<std::vector<std::uint8_t>>* rawRow1,
+                                            int col1, const cv::Rect& outputRect, cv::Size fullSize,
+                                            cv::Mat& reducedOut) {
+            const int srcX = outputRect.x * 2;
+            const int srcY = outputRect.y * 2;
+            const int srcW = std::min(outputRect.width * 2, fullSize.width - srcX);
+            const int srcH = std::min(outputRect.height * 2, fullSize.height - srcY);
+            cv::Mat assembled(srcH, srcW, CV_16UC3);
+            const cv::Size tileSize(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE);
+
+            const auto copySubTile = [&](const std::vector<std::uint8_t>& raw, int dstX, int dstY) -> bool {
+                cv::Mat decoded;
+                if (!decodeDeflateTileWithPredictor(raw.data(), raw.size(), tileSize, CV_16UC3, decoded))
+                    return false;
+                const int copyW = std::min(DataNs::BLOCK_SIZE, srcW - dstX);
+                const int copyH = std::min(DataNs::BLOCK_SIZE, srcH - dstY);
+                if (copyW <= 0 || copyH <= 0) return true;
+                decoded(cv::Rect(0, 0, copyW, copyH)).copyTo(assembled(cv::Rect(dstX, dstY, copyW, copyH)));
+                return true;
+            };
+
+            const int col0A = col1 * 2;
+            const int col0B = col0A + 1;
+            if (!copySubTile(rawRow0[static_cast<std::size_t>(col0A)], 0, 0)) return false;
+            if (srcW > DataNs::BLOCK_SIZE && col0B < static_cast<int>(rawRow0.size())) {
+                if (!copySubTile(rawRow0[static_cast<std::size_t>(col0B)], DataNs::BLOCK_SIZE, 0)) return false;
+            }
+            if (rawRow1 != nullptr && srcH > DataNs::BLOCK_SIZE) {
+                if (!copySubTile((*rawRow1)[static_cast<std::size_t>(col0A)], 0, DataNs::BLOCK_SIZE)) return false;
+                if (srcW > DataNs::BLOCK_SIZE && col0B < static_cast<int>(rawRow1->size())) {
+                    if (!copySubTile((*rawRow1)[static_cast<std::size_t>(col0B)], DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE))
+                        return false;
+                }
+            }
+            reducedOut = downsampleBlock(assembled, outputRect.size());
+            return true;
+        }
+
+        // Chemin rapide : copie brute zéro-CPU du niveau 0 + génération parallèle du niveau 1 en une seule lecture.
+        bool writeLevelZeroRawAndStageLevel1(const FsNs::path& sourcePath, const std::vector<cv::Size>& dimensions,
+                                             const TiledTiffOptions& options, const TiledTiffOptions& stageOptions,
+                                             TiledTiffWriterClass& outputWriter, const FsNs::path& level1StagePath,
+                                             bool& stagedLevel1, std::string& errorMessage) {
+            stagedLevel1 = false;
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> rawSrc(openTiff(sourcePath, "r"), &TIFFClose);
+            std::uint16_t srcCompression = COMPRESSION_NONE;
+            if (!canCopyRawLevelZero(rawSrc.get(), options, dimensions[0].width, dimensions[0].height, srcCompression))
+                return false;
+
+            toff_t* tileByteCounts = nullptr;
+            if (!TIFFGetField(rawSrc.get(), TIFFTAG_TILEBYTECOUNTS, &tileByteCounts) || tileByteCounts == nullptr)
+                return false;
+
+            const cv::Size fullSize = dimensions[0];
+            const int baseCols = blockCountAlong(fullSize.width);
+            const int baseRows = blockCountAlong(fullSize.height);
+            const bool buildLevel1InSamePass =
+                dimensions.size() > 1 && srcCompression == COMPRESSION_ADOBE_DEFLATE && hasParallelDeflateCodec();
+
+            TiledTiffWriterClass level1Writer;
+            if (buildLevel1InSamePass) {
+                level1Writer.setOptions(stageOptions);
+                if (!level1Writer.open(level1StagePath, dimensions[1], CV_16UC3, errorMessage))
+                    return false;
+            }
+
+            const int level1Cols = buildLevel1InSamePass ? blockCountAlong(dimensions[1].width) : 0;
+            for (int row0 = 0; row0 < baseRows; row0 += 2) {
+                std::vector<std::vector<std::uint8_t>> rawRowA;
+                if (!readRawTileRow(rawSrc.get(), row0, baseCols, tileByteCounts, rawRowA, errorMessage))
+                    return false;
+                for (int col = 0; col < baseCols; ++col) {
+                    if (!outputWriter.writeRawTile(cv::Point(col * DataNs::BLOCK_SIZE, row0 * DataNs::BLOCK_SIZE),
+                                                   rawRowA[static_cast<std::size_t>(col)].data(),
+                                                   rawRowA[static_cast<std::size_t>(col)].size(), errorMessage))
+                        return false;
+                }
+
+                const bool hasSecondRow = (row0 + 1) < baseRows;
+                std::vector<std::vector<std::uint8_t>> rawRowB;
+                if (hasSecondRow) {
+                    if (!readRawTileRow(rawSrc.get(), row0 + 1, baseCols, tileByteCounts, rawRowB, errorMessage))
+                        return false;
+                    for (int col = 0; col < baseCols; ++col) {
+                        if (!outputWriter.writeRawTile(
+                                cv::Point(col * DataNs::BLOCK_SIZE, (row0 + 1) * DataNs::BLOCK_SIZE),
+                                rawRowB[static_cast<std::size_t>(col)].data(),
+                                rawRowB[static_cast<std::size_t>(col)].size(), errorMessage))
+                            return false;
+                    }
+                }
+
+                if (buildLevel1InSamePass) {
+                    const int top1 = (row0 / 2) * DataNs::BLOCK_SIZE;
+                    const int blockH1 = std::min(DataNs::BLOCK_SIZE, dimensions[1].height - top1);
+                    std::vector<cv::Point> origins1(static_cast<std::size_t>(level1Cols));
+                    std::vector<cv::Mat> blocks1(static_cast<std::size_t>(level1Cols));
+                    std::vector<std::uint8_t> decodeOk(static_cast<std::size_t>(level1Cols), 0);
+                    cv::parallel_for_(cv::Range(0, level1Cols), [&](const cv::Range& range) {
+                        for (int col1 = range.start; col1 < range.end; ++col1) {
+                            const int left1 = col1 * DataNs::BLOCK_SIZE;
+                            const cv::Rect outRect(left1, top1,
+                                                   std::min(DataNs::BLOCK_SIZE, dimensions[1].width - left1), blockH1);
+                            origins1[static_cast<std::size_t>(col1)] = outRect.tl();
+                            if (decodeAndDownsampleLevel1Block(rawRowA, hasSecondRow ? &rawRowB : nullptr, col1,
+                                                               outRect, fullSize,
+                                                               blocks1[static_cast<std::size_t>(col1)])) {
+                                decodeOk[static_cast<std::size_t>(col1)] = 1;
+                            }
+                        }
+                    });
+                    for (int col1 = 0; col1 < level1Cols; ++col1) {
+                        if (decodeOk[static_cast<std::size_t>(col1)] == 0) {
+                            errorMessage = "cannot decode raw DEFLATE tile during pyramid generation";
+                            return false;
+                        }
+                    }
+                    if (!level1Writer.writeBlocksBatch(origins1, blocks1, errorMessage))
+                        return false;
+                }
+            }
+
+            if (buildLevel1InSamePass) {
+                if (!level1Writer.close(errorMessage)) return false;
+                stagedLevel1 = true;
+            }
+            return true;
+        }
+
+    } // namespace
 
     TiffResolution readTiffResolution(const FsNs::path& path) {
         const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(path, "r"), &TIFFClose);
@@ -343,23 +618,28 @@ namespace IONs {
         return true;
     }
 
-    bool TiledTiffWriterClass::validateBlock(cv::Point blockOrigin, const cv::Mat& block,
-                                             std::string& errorMessage) const {
+    bool TiledTiffWriterClass::validateBlockOrigin(cv::Point blockOrigin, std::string& errorMessage) const {
         if (blockOrigin.x < 0 || blockOrigin.y < 0 || blockOrigin.x >= canvasSize.width ||
             blockOrigin.y >= canvasSize.height || blockOrigin.x % DataNs::BLOCK_SIZE != 0 ||
             blockOrigin.y % DataNs::BLOCK_SIZE != 0) {
             errorMessage = "block origin must lie inside the image and be aligned to the block grid";
             return false;
         }
+        if (writtenBlocks[blockIndex(blockOrigin)]) {
+            errorMessage = "block at (" + std::to_string(blockOrigin.x) + ", " + std::to_string(blockOrigin.y) +
+                           ") was already written";
+            return false;
+        }
+        return true;
+    }
+
+    bool TiledTiffWriterClass::validateBlock(cv::Point blockOrigin, const cv::Mat& block,
+                                             std::string& errorMessage) const {
+        if (!validateBlockOrigin(blockOrigin, errorMessage)) return false;
         const cv::Size expectedSize{std::min(DataNs::BLOCK_SIZE, canvasSize.width - blockOrigin.x),
                                     std::min(DataNs::BLOCK_SIZE, canvasSize.height - blockOrigin.y)};
         if (block.dims != 2 || block.type() != pixelType || block.size() != expectedSize) {
             errorMessage = "block has an unexpected type or size";
-            return false;
-        }
-        if (writtenBlocks[blockIndex(blockOrigin)]) {
-            errorMessage = "block at (" + std::to_string(blockOrigin.x) + ", " + std::to_string(blockOrigin.y) +
-                           ") was already written";
             return false;
         }
         return true;
@@ -387,6 +667,96 @@ namespace IONs {
             return false;
         }
         writtenBlocks[blockIndex(blockOrigin)] = true;
+        return true;
+    }
+
+    bool TiledTiffWriterClass::writeRawTile(cv::Point blockOrigin, const std::uint8_t* rawData, std::size_t rawSize,
+                                            std::string& errorMessage) {
+        if (!tiffFile) {
+            errorMessage = "TIFF writer is not open";
+            return false;
+        }
+        if (!validateBlockOrigin(blockOrigin, errorMessage)) return false;
+        if (rawData == nullptr || rawSize == 0) {
+            errorMessage = "raw TIFF tile payload must be non-empty";
+            return false;
+        }
+        const ttile_t tileIndex = TIFFComputeTile(tiffFile.get(), static_cast<std::uint32_t>(blockOrigin.x),
+                                                  static_cast<std::uint32_t>(blockOrigin.y), 0, 0);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast) -- API C libtiff prend void* non const.
+        if (TIFFWriteRawTile(tiffFile.get(), tileIndex, const_cast<std::uint8_t*>(rawData),
+                             static_cast<tmsize_t>(rawSize)) == -1) {
+            errorMessage = "cannot write raw TIFF tile";
+            return false;
+        }
+        writtenBlocks[blockIndex(blockOrigin)] = true;
+        return true;
+    }
+
+    bool TiledTiffWriterClass::writeBlocksBatch(const std::vector<cv::Point>& origins,
+                                                const std::vector<cv::Mat>& blocks,
+                                                std::string& errorMessage) {
+        if (origins.size() != blocks.size()) {
+            errorMessage = "block origins and blocks count mismatch";
+            return false;
+        }
+        if (blocks.empty()) return true;
+        if (!tiffFile) {
+            errorMessage = "TIFF writer is not open";
+            return false;
+        }
+        const bool canParallelDeflate =
+            hasParallelDeflateCodec() && options.compression == TiffCompression::Deflate &&
+            blocks.size() > 1 && TIFFIsByteSwapped(tiffFile.get()) == 0;
+        if (!canParallelDeflate) {
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                if (!writeBlock(origins[i], blocks[i], errorMessage)) return false;
+            }
+            return true;
+        }
+
+        // Validation préalable de tous les blocs (y compris doublons au sein du lot).
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (!validateBlock(origins[i], blocks[i], errorMessage)) return false;
+            const std::size_t idx = blockIndex(origins[i]);
+            for (std::size_t prev = 0; prev < i; ++prev) {
+                if (blockIndex(origins[prev]) == idx) {
+                    errorMessage = "duplicate block origin in batch";
+                    return false;
+                }
+            }
+        }
+
+        std::vector<std::vector<std::uint8_t>> encoded(blocks.size());
+        std::vector<std::uint8_t> ok(blocks.size(), 0);
+        const int quality = options.deflateQuality;
+        const int type = pixelType;
+        cv::parallel_for_(cv::Range(0, static_cast<int>(blocks.size())), [&](const cv::Range& range) {
+            cv::Mat localBuf;
+            for (int i = range.start; i < range.end; ++i) {
+                const cv::Mat& block = blocks[static_cast<std::size_t>(i)];
+                const cv::Mat* source = &block;
+                if (block.cols != DataNs::BLOCK_SIZE || block.rows != DataNs::BLOCK_SIZE || !block.isContinuous()) {
+                    if (localBuf.empty())
+                        localBuf.create(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, type);
+                    if (block.cols != DataNs::BLOCK_SIZE || block.rows != DataNs::BLOCK_SIZE)
+                        localBuf.setTo(cv::Scalar::all(0));
+                    block.copyTo(localBuf(cv::Rect{0, 0, block.cols, block.rows}));
+                    source = &localBuf;
+                }
+                if (encodeDeflateTileWithPredictor(*source, quality, encoded[static_cast<std::size_t>(i)]))
+                    ok[static_cast<std::size_t>(i)] = 1;
+            }
+        });
+
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (ok[i] != 0) {
+                if (!writeRawTile(origins[i], encoded[i].data(), encoded[i].size(), errorMessage))
+                    return false;
+            } else if (!writeBlock(origins[i], blocks[i], errorMessage)) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -453,7 +823,9 @@ namespace IONs {
             outputOptions.resolution = readTiffResolution(sourcePath);
         writer.setOptions(std::move(outputOptions));
         if (!writer.open(destinationPath, region.size(), firstPixel.type(), errorMessage)) return false;
-        return copyBlocks(reader, writer, region, errorMessage);
+        PyramidalTiffSessionClass session(sourcePath);
+        if (!session.open(errorMessage)) return false;
+        return copyBlocks(session, writer, region, errorMessage);
     }
 
     bool createPyramidalTiledTiffFromTiff(const FsNs::path& sourcePath, const FsNs::path& maskPath,  // NOLINT(readability-function-size,bugprone-easily-swappable-parameters)
@@ -524,123 +896,197 @@ namespace IONs {
             }
         } temporaryFiles;
 
-        TiledTiffOptions stageOptions = options;
+        // Fichiers temporaires intermédiaires non compressés : évite toute double compression Deflate.
+        TiledTiffOptions stageOptions;
+        stageOptions.compression = TiffCompression::None;
         stageOptions.pyramidLevelCount = 1;
+        stageOptions.replaceExisting = true;
         const int baseType = includeAlpha ? CV_16UC4 : CV_16UC3;
-        const auto writeBaseLevel = [&](TiledTiffWriterClass& writer) {
-            for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
-                for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
-                    const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
-                                             std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
-                    cv::Mat pixels;
-                    if (!sourceReader.readRegion(0, blockRect + region.tl(), pixels, errorMessage)) return false;
-                    if (includeAlpha) {
-                        cv::Mat mask;
-                        if (!maskReader.readRegion(0, blockRect + region.tl(), mask, errorMessage)) return false;
-                        cv::Mat alpha;
-                        mask.convertTo(alpha, CV_16U, MASK_8_TO_16_BIT_MULTIPLIER);
-                        std::vector<cv::Mat> channels;
-                        cv::split(pixels, channels);
-                        channels.push_back(std::move(alpha));
-                        cv::merge(channels, pixels);
-                    }
-                    if (!writer.writeBlock(blockRect.tl(), pixels, errorMessage)) return false;
-                }
-            }
-            return true;
-        };
 
-        if (dimensions.size() == 1) {
-            TiledTiffWriterClass outputWriter;
-            outputWriter.setOptions(options);
-            if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
-            if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
-            return writeBaseLevel(outputWriter) && outputWriter.close(errorMessage);
-        }
-
-        const FsNs::path basePath = makeTemporaryPath(destinationPath);
-        temporaryFiles.paths.push_back(basePath);
-        TiledTiffWriterClass baseWriter;
-        baseWriter.setOptions(stageOptions);
-        if (!baseWriter.open(basePath, fullSize, baseType, errorMessage) || !writeBaseLevel(baseWriter) ||
-            !baseWriter.close(errorMessage)) return false;
+        PyramidalTiffSessionClass sourceSession(sourcePath);
+        if (!sourceSession.open(errorMessage)) return false;
+        PyramidalTiffSessionClass maskSession(maskPath);
+        if (includeAlpha && !maskSession.open(errorMessage)) return false;
 
         TiledTiffWriterClass outputWriter;
         outputWriter.setOptions(options);
         if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
         if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
-        const PyramidalTiffReaderClass baseReader(basePath);
-        for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
-            for (int left = 0; left < fullSize.width; left += DataNs::BLOCK_SIZE) {
-                const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left),
-                                         std::min(DataNs::BLOCK_SIZE, fullSize.height - top));
-                cv::Mat block;
-                if (!baseReader.readRegion(0, blockRect, block, errorMessage) ||
-                    !outputWriter.writeBlock(blockRect.tl(), block, errorMessage)) return false;
+
+        // Lorsque la pyramide est demandée sur la mosaïque entière sans alpha, on copie les tuiles compressées brutes
+        // du niveau 0 sans décompression/recompression et on construit le niveau 1 en parallèle dans la même passe.
+        const bool reuseSourceDirectly = !includeAlpha && region == fullCanvas;
+        FsNs::path level1StagePath;
+        bool hasPrebuiltLevel1 = false;
+        bool wroteLevelZeroViaRawCopy = false;
+        if (reuseSourceDirectly) {
+            if (dimensions.size() > 1) {
+                level1StagePath = makeTemporaryPath(destinationPath);
+                temporaryFiles.paths.push_back(level1StagePath);
+            }
+            std::string rawError;
+            if (writeLevelZeroRawAndStageLevel1(sourcePath, dimensions, options, stageOptions, outputWriter,
+                                                level1StagePath, hasPrebuiltLevel1, rawError)) {
+                wroteLevelZeroViaRawCopy = true;
+            } else if (!rawError.empty()) {
+                // Un échec d'écriture sur outputWriter après un début de copie brute doit être remonté.
+                errorMessage = rawError;
+                return false;
             }
         }
 
-        FsNs::path previousPath = basePath;
-        for (std::size_t level = 1; level < dimensions.size(); ++level) {
+        const bool stageBase = !wroteLevelZeroViaRawCopy && dimensions.size() > 1 && !reuseSourceDirectly;
+        FsNs::path basePath;
+        TiledTiffWriterClass baseWriter;
+        if (!wroteLevelZeroViaRawCopy) {
+            if (stageBase) {
+                basePath = makeTemporaryPath(destinationPath);
+                temporaryFiles.paths.push_back(basePath);
+                baseWriter.setOptions(stageOptions);
+                if (!baseWriter.open(basePath, fullSize, baseType, errorMessage)) return false;
+            }
+
+            const int baseColumnCount = blockCountAlong(fullSize.width);
+            for (int top = 0; top < fullSize.height; top += DataNs::BLOCK_SIZE) {
+                const int blockHeight = std::min(DataNs::BLOCK_SIZE, fullSize.height - top);
+                std::vector<cv::Point> origins(static_cast<std::size_t>(baseColumnCount));
+                std::vector<cv::Mat> rgbBlocks(static_cast<std::size_t>(baseColumnCount));
+                std::vector<cv::Mat> maskBlocks(static_cast<std::size_t>(includeAlpha ? baseColumnCount : 0));
+                for (int col = 0; col < baseColumnCount; ++col) {
+                    const int left = col * DataNs::BLOCK_SIZE;
+                    const cv::Rect blockRect(left, top, std::min(DataNs::BLOCK_SIZE, fullSize.width - left), blockHeight);
+                    origins[static_cast<std::size_t>(col)] = blockRect.tl();
+                    if (!sourceSession.readRegion(0, blockRect + region.tl(), rgbBlocks[static_cast<std::size_t>(col)],
+                                                  errorMessage))
+                        return false;
+                    if (includeAlpha &&
+                        !maskSession.readRegion(0, blockRect + region.tl(), maskBlocks[static_cast<std::size_t>(col)],
+                                                errorMessage))
+                        return false;
+                }
+                if (includeAlpha) {
+                    std::vector<cv::Mat> rgbaBlocks(static_cast<std::size_t>(baseColumnCount));
+                    cv::parallel_for_(cv::Range(0, baseColumnCount), [&](const cv::Range& range) {
+                        for (int col = range.start; col < range.end; ++col) {
+                            rgbaBlocks[static_cast<std::size_t>(col)] =
+                                attachSixteenBitAlpha(rgbBlocks[static_cast<std::size_t>(col)],
+                                                      maskBlocks[static_cast<std::size_t>(col)]);
+                        }
+                    });
+                    rgbBlocks = std::move(rgbaBlocks);
+                }
+                if (!outputWriter.writeBlocksBatch(origins, rgbBlocks, errorMessage)) return false;
+                if (stageBase && !baseWriter.writeBlocksBatch(origins, rgbBlocks, errorMessage)) return false;
+            }
+            if (stageBase && !baseWriter.close(errorMessage)) return false;
+        }
+        maskSession.close();
+
+        if (dimensions.size() == 1) {
+            sourceSession.close();
+            return outputWriter.close(errorMessage);
+        }
+
+        FsNs::path previousPath = reuseSourceDirectly ? sourcePath : basePath;
+        bool previousIsTemporary = stageBase;
+        std::size_t startLevel = 1;
+        if (hasPrebuiltLevel1) {
+            // Le niveau 1 a déjà été généré en parallèle pendant la copie brute du niveau 0 : il suffit de
+            // l'écrire en DEFLATE multi-thread dans outputWriter (et de le réutiliser comme entrée du niveau 2).
+            sourceSession.close();
+            if (!outputWriter.nextDirectory(dimensions[1], baseType, errorMessage)) return false;
+            PyramidalTiffSessionClass level1Session(level1StagePath);
+            if (!level1Session.open(errorMessage)) return false;
+            const int level1Cols = blockCountAlong(dimensions[1].width);
+            for (int top = 0; top < dimensions[1].height; top += DataNs::BLOCK_SIZE) {
+                const int blockH = std::min(DataNs::BLOCK_SIZE, dimensions[1].height - top);
+                std::vector<cv::Point> origins(static_cast<std::size_t>(level1Cols));
+                std::vector<cv::Mat> blocks(static_cast<std::size_t>(level1Cols));
+                for (int col = 0; col < level1Cols; ++col) {
+                    const int left = col * DataNs::BLOCK_SIZE;
+                    const cv::Rect rect(left, top, std::min(DataNs::BLOCK_SIZE, dimensions[1].width - left), blockH);
+                    origins[static_cast<std::size_t>(col)] = rect.tl();
+                    if (!level1Session.readRegion(0, rect, blocks[static_cast<std::size_t>(col)], errorMessage))
+                        return false;
+                }
+                if (!outputWriter.writeBlocksBatch(origins, blocks, errorMessage)) return false;
+            }
+            level1Session.close();
+            previousPath = level1StagePath;
+            previousIsTemporary = true;
+            startLevel = 2;
+        } else if (!reuseSourceDirectly) {
+            sourceSession.close();
+        }
+
+        for (std::size_t level = startLevel; level < dimensions.size(); ++level) {
             const cv::Size levelSize = dimensions[level];
+            const cv::Size previousSize = dimensions[level - 1];
             if (!outputWriter.nextDirectory(levelSize, baseType, errorMessage)) return false;
-            const FsNs::path levelPath = makeTemporaryPath(destinationPath);
-            temporaryFiles.paths.push_back(levelPath);
+
+            const bool needNextLevel = (level + 1) < dimensions.size();
+            FsNs::path levelPath;
             TiledTiffWriterClass levelWriter;
-            levelWriter.setOptions(stageOptions);
-            if (!levelWriter.open(levelPath, levelSize, baseType, errorMessage)) return false;
-            const PyramidalTiffReaderClass previousReader(previousPath);
+            if (needNextLevel) {
+                levelPath = makeTemporaryPath(destinationPath);
+                temporaryFiles.paths.push_back(levelPath);
+                levelWriter.setOptions(stageOptions);
+                if (!levelWriter.open(levelPath, levelSize, baseType, errorMessage)) return false;
+            }
+
+            PyramidalTiffSessionClass ownedPreviousSession(previousPath);
+            PyramidalTiffSessionClass* activeSession = nullptr;
+            if (level == 1 && reuseSourceDirectly) {
+                activeSession = &sourceSession;
+            } else {
+                if (!ownedPreviousSession.open(errorMessage)) return false;
+                activeSession = &ownedPreviousSession;
+            }
+
+            const int levelColumnCount = blockCountAlong(levelSize.width);
             for (int top = 0; top < levelSize.height; top += DataNs::BLOCK_SIZE) {
-                for (int left = 0; left < levelSize.width; left += DataNs::BLOCK_SIZE) {
+                const int blockHeight = std::min(DataNs::BLOCK_SIZE, levelSize.height - top);
+                std::vector<cv::Rect> outputRects(static_cast<std::size_t>(levelColumnCount));
+                std::vector<cv::Point> origins(static_cast<std::size_t>(levelColumnCount));
+                std::vector<cv::Mat> sourceBlocks(static_cast<std::size_t>(levelColumnCount));
+                for (int col = 0; col < levelColumnCount; ++col) {
+                    const int left = col * DataNs::BLOCK_SIZE;
                     const cv::Rect outputRect(left, top, std::min(DataNs::BLOCK_SIZE, levelSize.width - left),
-                                              std::min(DataNs::BLOCK_SIZE, levelSize.height - top));
+                                              blockHeight);
+                    outputRects[static_cast<std::size_t>(col)] = outputRect;
+                    origins[static_cast<std::size_t>(col)] = outputRect.tl();
                     const int sourceX = left * 2;
                     const int sourceY = top * 2;
                     const cv::Rect sourceRect(sourceX, sourceY,
-                        std::min(outputRect.width * 2, dimensions[level - 1].width - sourceX),
-                        std::min(outputRect.height * 2, dimensions[level - 1].height - sourceY));
-                    cv::Mat sourceBlock;
-                    cv::Mat reducedBlock;
-                    if (!previousReader.readRegion(0, sourceRect, sourceBlock, errorMessage)) return false;
-                    if (sourceBlock.channels() == 4) {
-                        cv::Mat normalized;
-                        sourceBlock.convertTo(normalized, CV_32FC4, 1.0 / MAX_16_BIT_CHANNEL_VALUE);
-                        std::vector<cv::Mat> channels;
-                        cv::split(normalized, channels);
-                        for (int channel = 0; channel < 3; ++channel)
-                            cv::multiply(channels[channel], channels[3], channels[channel]);
-                        cv::merge(channels, normalized);
-                        cv::resize(normalized, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
-                        cv::split(reducedBlock, channels);
-                        for (int row = 0; row < reducedBlock.rows; ++row) {
-                            auto* red = channels[0].ptr<float>(row);
-                            auto* green = channels[1].ptr<float>(row);
-                            auto* blue = channels[2].ptr<float>(row);
-                            const auto* alpha = channels[3].ptr<float>(row);
-                            for (int column = 0; column < reducedBlock.cols; ++column) {
-                                const float divisor = alpha[column];
-                                if (divisor > 0.0F) {
-                                    red[column] /= divisor;
-                                    green[column] /= divisor;
-                                    blue[column] /= divisor;
-                                } else {
-                                    red[column] = green[column] = blue[column] = 0.0F;
-                                }
-                            }
-                        }
-                        cv::merge(channels, reducedBlock);
-                        cv::Mat rgba16;
-                        reducedBlock.convertTo(rgba16, CV_16UC4, MAX_16_BIT_CHANNEL_VALUE);
-                        reducedBlock = std::move(rgba16);
-                    } else {
-                        cv::resize(sourceBlock, reducedBlock, outputRect.size(), 0.0, 0.0, cv::INTER_AREA);
-                    }
-                    if (!outputWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage) ||
-                        !levelWriter.writeBlock(outputRect.tl(), reducedBlock, errorMessage)) return false;
+                                              std::min(outputRect.width * 2, previousSize.width - sourceX),
+                                              std::min(outputRect.height * 2, previousSize.height - sourceY));
+                    if (!activeSession->readRegion(0, sourceRect, sourceBlocks[static_cast<std::size_t>(col)],
+                                                   errorMessage))
+                        return false;
                 }
+                std::vector<cv::Mat> reducedBlocks(static_cast<std::size_t>(levelColumnCount));
+                cv::parallel_for_(cv::Range(0, levelColumnCount), [&](const cv::Range& range) {
+                    for (int col = range.start; col < range.end; ++col) {
+                        reducedBlocks[static_cast<std::size_t>(col)] =
+                            downsampleBlock(sourceBlocks[static_cast<std::size_t>(col)],
+                                            outputRects[static_cast<std::size_t>(col)].size());
+                    }
+                });
+                if (!outputWriter.writeBlocksBatch(origins, reducedBlocks, errorMessage)) return false;
+                if (needNextLevel && !levelWriter.writeBlocksBatch(origins, reducedBlocks, errorMessage)) return false;
             }
-            if (!levelWriter.close(errorMessage)) return false;
-            previousPath = levelPath;
+
+            if (level == 1 && reuseSourceDirectly) sourceSession.close();
+            else ownedPreviousSession.close();
+            if (previousIsTemporary) {
+                std::error_code ignored;
+                FsNs::remove(previousPath, ignored);
+            }
+            if (needNextLevel) {
+                if (!levelWriter.close(errorMessage)) return false;
+                previousPath = levelPath;
+                previousIsTemporary = true;
+            }
         }
         return outputWriter.close(errorMessage);
     }

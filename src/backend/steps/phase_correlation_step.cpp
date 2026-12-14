@@ -22,12 +22,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -266,30 +271,73 @@ namespace StepsNs {
             record.confidence = std::move(confidence);
         }
 
-        // Mesure une tuile avec ses voisines de droite et du dessous. Au plus deux images en mémoire : la tuile (lue une
-        // seule fois) et sa voisine. Une paire qui échoue (mesure impossible ou contrôle) garde sa raison, sans arrêter
-        // le step. Renvoie l'erreur qui arrête le step, vide sinon.
-        std::string measureTile(const DataNs::TileClass& tile, const MeasureContext& context, std::vector<PairRecord>& records) {
-            const std::array<std::pair<DataNs::TileClass*, DataNs::Direction>, 2> neighbours = {
-                std::pair{tile.getRight(), DataNs::Direction::Right}, std::pair{tile.getBottom(), DataNs::Direction::Bottom}};
-            cv::Mat tileImage;
-            for (const auto& [neighbour, direction] : neighbours) {
-                if (neighbour == nullptr) continue;
-                if (tileImage.empty()) tileImage = PhaseCorrelationStepClass::readPixels(tile, context.input.level);
-                if (tileImage.empty()) return "cannot read " + IONs::pathToUtf8(tile.getSource());
-                const cv::Mat neighbourImage = PhaseCorrelationStepClass::readPixels(*neighbour, context.input.level);
-                if (neighbourImage.empty()) return "cannot read " + IONs::pathToUtf8(neighbour->getSource());
+        constexpr std::size_t MAX_PAIR_WORKERS = 4;
 
-                PairRecord record;
-                record.tileA = &tile;
-                record.tileB = neighbour;
-                record.pair = DataNs::PairMatches{tile.getId(), neighbour->getId(), direction, {}};
-                const float overlap = overlapForDirection(direction, context.input.overlap, context.input.verticalOverlap);
-                measurePair(context, tileImage, neighbourImage, overlap, record);
-                records.push_back(std::move(record));
-            }
-            return {};
-        }
+        struct PairJob {
+            const DataNs::TileClass* tileA = nullptr;
+            const DataNs::TileClass* tileB = nullptr;
+            DataNs::Direction direction = DataNs::Direction::Right;
+        };
+
+        // Cache borné des images d'un niveau pour les paires d'un même run : chaque tuile n'est lue du disque qu'une
+        // seule fois puis libérée dès que sa dernière paire est terminée.
+        class TileLevelCacheClass {
+            public:
+                TileLevelCacheClass(const std::vector<PairJob>& jobs, int level) : levelIndex(level) {
+                    for (const PairJob& job : jobs) {
+                        ++entries[job.tileA->getId()].remainingUses;
+                        ++entries[job.tileB->getId()].remainingUses;
+                    }
+                }
+
+                // Renvoie l'image de `tile` (lue une seule fois même si plusieurs threads la demandent simultanément).
+                cv::Mat acquire(const DataNs::TileClass& tile, std::string& errorMessage) {
+                    const int tileId = tile.getId();
+                    std::unique_lock<std::mutex> lock(cacheMutex);
+                    Entry& entry = entries[tileId];
+                    while (entry.loading) loadCondition.wait(lock);
+                    if (entry.loaded) {
+                        if (entry.image.empty()) errorMessage = entry.error;
+                        return entry.image;
+                    }
+                    entry.loading = true;
+                    lock.unlock();
+
+                    cv::Mat loaded = PhaseCorrelationStepClass::readPixels(tile, levelIndex);
+                    std::string readError;
+                    if (loaded.empty()) readError = "cannot read " + IONs::pathToUtf8(tile.getSource());
+
+                    lock.lock();
+                    entry.image = loaded;
+                    entry.error = readError;
+                    entry.loaded = true;
+                    entry.loading = false;
+                    loadCondition.notify_all();
+                    errorMessage = readError;
+                    return loaded;
+                }
+
+                void release(int tileId) {
+                    const std::lock_guard<std::mutex> lock(cacheMutex);
+                    auto it = entries.find(tileId);
+                    if (it == entries.end() || it->second.remainingUses == 0) return;
+                    if (--it->second.remainingUses == 0) it->second.image.release();
+                }
+
+            private:
+                struct Entry {
+                    cv::Mat image;
+                    std::string error;
+                    std::size_t remainingUses = 0;
+                    bool loaded = false;
+                    bool loading = false;
+                };
+
+                int levelIndex = 0;
+                std::mutex cacheMutex;
+                std::condition_variable loadCondition;
+                std::map<int, Entry> entries;
+        };
 
         // Mesure une seconde fois la paire `record` (refusée) au recouvrement recalé `overlap`, et garde ce résultat s'il
         // passe (++recoveredCount). Renvoie l'erreur qui arrête le step, vide sinon.
@@ -299,7 +347,9 @@ namespace StepsNs {
             const cv::Mat imageB = PhaseCorrelationStepClass::readPixels(*record.tileB, context.input.level);
             if (imageB.empty()) return "cannot read " + IONs::pathToUtf8(record.tileB->getSource());
             PairRecord retry = record;
-            measurePair(context, imageA, imageB, overlap, retry);
+            // Lors du recalage du recouvrement, on repart du recouvrement calibré sans réutiliser une estimation préalable ayant échoué.
+            const MeasureContext retryContext{context.input, context.matcher, nullptr};
+            measurePair(retryContext, imageA, imageB, overlap, retry);
             if (retry.confidence.reason.empty()) {
                 record = std::move(retry);
                 ++recoveredCount;
@@ -338,10 +388,82 @@ namespace StepsNs {
         // est demandé (détail dans result["overlapCalibration"]). Renvoie l'erreur qui arrête le step, vide sinon.
         std::string measureAllPairs(const MeasureContext& context, const DataNs::TileList& tiles,
                                     std::vector<PairRecord>& records, Json& result) {
+            std::vector<PairJob> jobs;
             for (const auto& tile : tiles) {
-                std::string error = measureTile(*tile, context, records);
-                if (!error.empty()) return error;
+                if (tile->getRight() != nullptr) jobs.push_back({tile.get(), tile->getRight(), DataNs::Direction::Right});
+                if (tile->getBottom() != nullptr) jobs.push_back({tile.get(), tile->getBottom(), DataNs::Direction::Bottom});
             }
+            records.resize(jobs.size());
+
+            TileLevelCacheClass cache(jobs, context.input.level);
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const std::size_t maxWorkers = hw > 1 ? std::min<std::size_t>(hw, MAX_PAIR_WORKERS) : 1;
+            const std::size_t workerCount = std::min(jobs.size(), maxWorkers);
+
+            const auto runJob = [&](std::size_t jobIndex, PhaseCorrelationNs::PhaseCorrelationMatcherClass& matcher,
+                                    std::string& errorMessage) -> bool {
+                const PairJob& job = jobs[jobIndex];
+                const cv::Mat imageA = cache.acquire(*job.tileA, errorMessage);
+                if (imageA.empty()) {
+                    cache.release(job.tileA->getId());
+                    cache.release(job.tileB->getId());
+                    return false;
+                }
+                const cv::Mat imageB = cache.acquire(*job.tileB, errorMessage);
+                if (imageB.empty()) {
+                    cache.release(job.tileA->getId());
+                    cache.release(job.tileB->getId());
+                    return false;
+                }
+                PairRecord record;
+                record.tileA = job.tileA;
+                record.tileB = job.tileB;
+                record.pair = DataNs::PairMatches{job.tileA->getId(), job.tileB->getId(), job.direction, {}};
+                const float overlap =
+                    overlapForDirection(job.direction, context.input.overlap, context.input.verticalOverlap);
+                const MeasureContext localContext{context.input, matcher, context.overlapEstimates};
+                measurePair(localContext, imageA, imageB, overlap, record);
+                records[jobIndex] = std::move(record);
+                cache.release(job.tileA->getId());
+                cache.release(job.tileB->getId());
+                return true;
+            };
+
+            if (workerCount <= 1) {
+                for (std::size_t i = 0; i < jobs.size(); ++i) {
+                    std::string errorMessage;
+                    if (!runJob(i, context.matcher, errorMessage)) return errorMessage;
+                }
+            } else {
+                std::atomic<std::size_t> nextIndex{0};
+                std::mutex errorMutex;
+                std::string firstError;
+                std::size_t firstErrorIndex = jobs.size();
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                for (std::size_t w = 0; w < workerCount; ++w) {
+                    workers.emplace_back([&]() {
+                        PhaseCorrelationNs::PhaseCorrelationMatcherClass localMatcher(context.input.parameters);
+                        while (true) {
+                            const std::size_t i = nextIndex.fetch_add(1);
+                            if (i >= jobs.size()) break;
+                            std::string localError;
+                            if (!runJob(i, localMatcher, localError)) {
+                                const std::lock_guard<std::mutex> lock(errorMutex);
+                                if (i < firstErrorIndex) {
+                                    firstErrorIndex = i;
+                                    firstError = std::move(localError);
+                                }
+                                nextIndex.store(jobs.size());
+                                break;
+                            }
+                        }
+                    });
+                }
+                for (std::thread& worker : workers) worker.join();
+                if (!firstError.empty()) return firstError;
+            }
+
             if (context.input.overlapCalibration) return retryWithCalibratedOverlaps(context, records, result);
             return {};
         }

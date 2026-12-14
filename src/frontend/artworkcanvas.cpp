@@ -46,10 +46,16 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
     connect(m_previewWatcher, &QFutureWatcher<QImage>::finished, this, [this]() {
         const QImage image = m_previewWatcher->result();
         const QString key = m_pendingPreviewKey;
+        const QString path = m_pendingPreviewPath;
+        const QString revision = m_pendingPreviewRevision;
         m_pendingPreviewKey.clear();
+        m_pendingPreviewPath.clear();
+        m_pendingPreviewRevision.clear();
         if (!image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
+            if (!path.isEmpty() && !revision.isEmpty())
+                m_lastPreviews.insert(path, CachedPreview{image, revision});
             m_failedPreviewKeys.clear();
         } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
             m_failedPreviewKeys.insert(key);
@@ -61,10 +67,18 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
             this, [this]() {
         const FrontendUtils::PyramidalViewport viewport = m_viewportWatcher->result();
         const QString key = m_pendingViewportKey;
+        const QString path = m_pendingViewportPath;
+        const QString revision = m_pendingViewportRevision;
         m_pendingViewportKey.clear();
+        m_pendingViewportPath.clear();
+        m_pendingViewportRevision.clear();
         if (!viewport.image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
+            if (!viewport.fullResolutionRegion.isEmpty())
+                m_viewportRegions.insert(key, viewport.fullResolutionRegion);
+            if (!path.isEmpty() && !revision.isEmpty() && !viewport.fullResolutionRegion.isEmpty())
+                m_lastViewports.insert(path, CachedViewport{viewport.image, viewport.fullResolutionRegion, revision});
             m_failedViewportKeys.clear();
         } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
             m_failedViewportKeys.insert(key);
@@ -72,6 +86,22 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         update();
     });
     initializeGridNavigation();
+}
+
+ArtworkCanvas::~ArtworkCanvas()
+{
+    if (m_previewWatcher) {
+        m_previewWatcher->disconnect(this);
+        m_previewWatcher->cancel();
+        if (m_previewWatcher->isRunning())
+            m_previewWatcher->waitForFinished();
+    }
+    if (m_viewportWatcher) {
+        m_viewportWatcher->disconnect(this);
+        m_viewportWatcher->cancel();
+        if (m_viewportWatcher->isRunning())
+            m_viewportWatcher->waitForFinished();
+    }
 }
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
@@ -85,6 +115,11 @@ void ArtworkCanvas::setImagePaths(const QStringList &paths)
         imagePaths = paths;
         m_projectCacheDirectory = cacheDirectory;
         m_imageCache.clear();
+        m_lastPreviews.clear();
+        m_lastViewports.clear();
+        m_viewportRegions.clear();
+        m_cachedFirstImagePath.clear();
+        m_cachedFirstImageSize = QSize();
         refreshPyramidCache();
     }
     updateGridNavigation();
@@ -95,6 +130,8 @@ void ArtworkCanvas::refreshPyramidCache()
     // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
     ++m_pyramidCacheGeneration;
     m_pyramidLevels.clear();
+    m_lastViewports.clear();
+    m_viewportRegions.clear();
     forgetFileRevisions();
     m_failedPreviewKeys.clear();
     m_failedViewportKeys.clear();
@@ -108,6 +145,16 @@ void ArtworkCanvas::forgetFileRevisions()
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
 {
+    if (m_cropSelectionRect.isValid() && !m_cropSelectionRect.isEmpty() && event->oldSize().isValid()) {
+        const QSize displaySize = mosaicDisplaySize();
+        if (!displaySize.isEmpty()) {
+            const int oldLeft = (event->oldSize().width() - displaySize.width()) / 2;
+            const int oldTop = (event->oldSize().height() - displaySize.height()) / 2;
+            const int newLeft = (event->size().width() - displaySize.width()) / 2;
+            const int newTop = (event->size().height() - displaySize.height()) / 2;
+            m_cropSelectionRect.translate(newLeft - oldLeft, newTop - oldTop);
+        }
+    }
     QWidget::resizeEvent(event);
     updateGridNavigation();
 }
@@ -119,39 +166,42 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
     QWidget::hideEvent(event);
 }
 
-void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
+void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey,
+                                   const QString &revision)
 {
-    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // Vérifie aussi m_pendingPreviewKey : entre la fin du thread worker (isRunning() == false) et la livraison du signal
     // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
-    // l'aperçu tout juste lu.
+    // l'aperçu tout juste lu. Les deux watchers (preview et viewport) tournent désormais indépendamment.
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
-        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
-        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
-        || m_viewportWatcher->isRunning()) {
+        || !m_pendingPreviewKey.isEmpty()
+        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()) {
         return;
     }
 
     m_pendingPreviewKey = cacheKey;
+    m_pendingPreviewPath = path;
+    m_pendingPreviewRevision = revision;
     m_pendingPreviewGeneration = m_pyramidCacheGeneration;
     m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
         return readPreviewImage(path, size);
     }));
 }
 
-void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
-                                   qreal zoom, const QString &cacheKey)
+void ArtworkCanvas::requestViewport(const QString &path, const QString &sourcePath, const QPointF &origin,
+                                    const QSize &size, qreal zoom, const QString &cacheKey, const QString &revision)
 {
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedViewportKeys.contains(cacheKey)
-        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
-        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
-        || m_previewWatcher->isRunning()) {
+        || !m_pendingViewportKey.isEmpty()
+        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()) {
         return;
     }
 
     m_pendingViewportKey = cacheKey;
+    m_pendingViewportPath = path;
+    m_pendingViewportRevision = revision;
     m_pendingViewportGeneration = m_pyramidCacheGeneration;
-    m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() {
-        return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
+    m_viewportWatcher->setFuture(QtConcurrent::run([path, sourcePath, origin, size, zoom]() {
+        return FrontendUtils::readPyramidalViewport(path, origin, size, zoom, sourcePath);
     }));
 }
 
@@ -794,7 +844,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), QColor("#484848"));
-    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, !m_panning);
 
     const qreal scale = zoomPercent / 100.0;
     const QPointF viewCenter(width() / 2.0, height() / 2.0);
@@ -1070,8 +1120,13 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
 
 void ArtworkCanvas::setMosaicFilePath(const QString &path)
 {
+    if (m_mosaicFilePath == path && (path.isEmpty() || !m_mosaicFullDimensions.isEmpty()))
+        return;
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
+        m_lastPreviews.clear();
+        m_lastViewports.clear();
+        m_viewportRegions.clear();
         m_pyramidLevels.clear();
         m_failedPreviewKeys.clear();
         m_failedViewportKeys.clear();
@@ -1117,9 +1172,22 @@ void ArtworkCanvas::restoreMosaicPreview(const QImage &original, const MosaicCro
     update();
 }
 
+QSize ArtworkCanvas::mosaicDisplaySize() const
+{
+    const bool showCropped = (modeValue == kModeExport && m_isCropped);
+    if (showCropped) {
+        if (!m_mosaicFullDimensions.isEmpty()) {
+            return QSize(qMax(1, qRound(m_mosaicFullDimensions.width() * m_cropNormalizedRect.width())),
+                         qMax(1, qRound(m_mosaicFullDimensions.height() * m_cropNormalizedRect.height())));
+        }
+        return m_mosaicPreview.size();
+    }
+    return !m_mosaicFullDimensions.isEmpty() ? m_mosaicFullDimensions : m_originalMosaicPreview.size();
+}
+
 QRect ArtworkCanvas::mosaicDisplayedRect() const
 {
-    const QSize displaySize = !m_mosaicFullDimensions.isEmpty() ? m_mosaicFullDimensions : m_mosaicPreview.size();
+    const QSize displaySize = mosaicDisplaySize();
     if (displaySize.isEmpty()) return QRect();
     return QRect((width() - displaySize.width()) / 2,
                  (height() - displaySize.height()) / 2,

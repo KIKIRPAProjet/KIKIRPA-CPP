@@ -153,7 +153,14 @@ namespace PhaseCorrelationNs {
             // entière, pas sur la bande : une bande sombre d'une tuile 16 bits, avec une plage plate à 4095, n'est pas
             // prise pour du 12 bits. Limite : une tuile 16 bits dont aucun pixel ne dépasse 4095 l'est encore.
             double brightestValue = 0;
-            cv::minMaxLoc(tile.reshape(1), nullptr, &brightestValue);
+            if (tile.channels() == 4) {
+                // Ignore le canal alpha (souvent opaque à 65535 même sur un capteur 12 bits).
+                cv::Mat rgb;
+                cv::cvtColor(tile, rgb, cv::COLOR_RGBA2RGB);
+                cv::minMaxLoc(rgb.reshape(1), nullptr, &brightestValue);
+            } else {
+                cv::minMaxLoc(tile.reshape(1), nullptr, &brightestValue);
+            }
             if (tile.depth() == CV_32F || tile.depth() == CV_64F) return brightestValue <= 1.0 ? 1.0 : 0.0;
             for (const double sensorMaximum : SENSOR_MAXIMA)
                 if (brightestValue <= sensorMaximum) return sensorMaximum;
@@ -200,7 +207,12 @@ namespace PhaseCorrelationNs {
             cv::Mat luminance;
             tile.convertTo(luminance, CV_32F);   // pas de mise à l'échelle : la dynamique 16 bits est conservée (24 bits de
                                                  // mantisse)
-            if (luminance.channels() > 1) {      // tuile couleur : moyenne des canaux
+            if (luminance.channels() == 4) {      // tuile RGBA : moyenne des 3 canaux RGB sans diluer avec l'alpha
+                cv::Mat grey;
+                const cv::Mat weights = (cv::Mat_<float>(1, 4) << 1.0F / 3.0F, 1.0F / 3.0F, 1.0F / 3.0F, 0.0F);
+                cv::transform(luminance, grey, weights);
+                luminance = std::move(grey);
+            } else if (luminance.channels() > 1) {      // tuile couleur : moyenne des canaux
                 cv::Mat grey;
                 cv::transform(luminance, grey, cv::Mat(1, luminance.channels(), CV_32F, cv::Scalar(1.0 / luminance.channels())));
                 luminance = std::move(grey);
@@ -330,10 +342,15 @@ namespace PhaseCorrelationNs {
     void PreparationClass::validateParameters(const Parameters& parameters) {
         // Vérifié une fois à la construction : une valeur hors domaine est une erreur de configuration,
         // pas un échec de mesure, d'où l'exception plutôt qu'un false dans match()
-        if (parameters.maximumPointCount < 0 || parameters.patchSize < MINIMUM_PATCH_SIZE || parameters.smoothingSigma < 0 ||
-            parameters.localSmoothingSigma < 0 || parameters.maximumLocalDeviation < 0 || parameters.minimumPointSpacing < 0 ||
-            parameters.railMargin < 0 || parameters.minimumValidFraction < 0 || parameters.minimumValidFraction > 1 ||
-            parameters.upsamplingFactor < 1 || !(parameters.automaticRailMarginFraction > 0) ||
+        if (parameters.maximumPointCount < 0 || parameters.patchSize < MINIMUM_PATCH_SIZE ||
+            !std::isfinite(parameters.smoothingSigma) || parameters.smoothingSigma < 0 ||
+            !std::isfinite(parameters.localSmoothingSigma) || parameters.localSmoothingSigma < 0 ||
+            !std::isfinite(parameters.maximumLocalDeviation) || parameters.maximumLocalDeviation < 0 ||
+            !std::isfinite(parameters.minimumPointSpacing) || parameters.minimumPointSpacing < 0 ||
+            !std::isfinite(parameters.railMargin) || parameters.railMargin < 0 ||
+            !std::isfinite(parameters.minimumValidFraction) || parameters.minimumValidFraction < 0 ||
+            parameters.minimumValidFraction > 1 || parameters.upsamplingFactor < 1 ||
+            !std::isfinite(parameters.automaticRailMarginFraction) || !(parameters.automaticRailMarginFraction > 0) ||
             parameters.automaticRailMarginFraction > MAXIMUM_AUTOMATIC_MARGIN_FRACTION)
             throw std::invalid_argument("phase-correlation: invalid parameter (nbPoints >= 0, fenetre >= 8, "
                                         "facteurDft >= 1, fractionValideMin in [0, 1], "

@@ -3,6 +3,7 @@
 
 #include "core/checkpoint/checkpoint_types.h"
 #include "core/config/pipeline_config.h"
+#include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 #include "core/step/step.h"
@@ -16,10 +17,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <ios>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace CheckpointNs {
@@ -48,15 +51,24 @@ namespace CheckpointNs {
         }
 
         // Écrit via un fichier temporaire puis renommage : un crash ne laisse jamais un fichier tronqué.
-        void writeAtomic(const fs::path& filePath, const std::string& content) {
-            fs::path temporaryPath = filePath;
-            temporaryPath += ".tmp";
+        void writeAtomicJson(const fs::path& filePath, const Json& content) {
+            const fs::path temporaryPath = IONs::makeTemporaryPath(filePath);
             {
                 std::ofstream output(temporaryPath, std::ios::binary);
-                output << content;
-                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryPath));
+                output << std::setw(2) << content;
+                if (!output) {
+                    output.close();
+                    std::error_code removeError;
+                    fs::remove(temporaryPath, removeError);
+                    throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryPath));
+                }
             }
-            fs::rename(temporaryPath, filePath);
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryPath, filePath, replaceError)) {
+                std::error_code removeError;
+                fs::remove(temporaryPath, removeError);
+                throw std::runtime_error("cannot replace " + IONs::pathToUtf8(filePath) + ": " + replaceError);
+            }
         }
 
         // Manifest du dossier, ou JSON nul s'il est absent ou corrompu (sans exception).
@@ -116,7 +128,7 @@ namespace CheckpointNs {
         const Json manifest = {{"step", stepConfig.name}, {"parameters", step.getConfigJson().value("parameters", Json::array())},
                             {"inputs", step.externalInputsFingerprint()}, {"formatVersion", step.checkpointFormatVersion()},
                             {"outputs", outputs}, {"result", step.getResult()}, {"complete", complete}};
-        writeAtomic(directory / "manifest.json", manifest.dump(2));   // en dernier : sa présence marque le checkpoint complet
+        writeAtomicJson(directory / "manifest.json", manifest);   // en dernier : sa présence marque le checkpoint complet
         return complete;
     }
 

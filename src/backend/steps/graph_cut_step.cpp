@@ -95,8 +95,8 @@ namespace StepsNs {
                                   ") doesn't match the number of tile paths (" + std::to_string(resolvedInput.tilePaths.size()) + ")";
                 return false;
             }
-            if (resolvedInput.scale <= 0.0 || resolvedInput.scale > 1.0) {
-                result["error"] = "Reduction scale must be greater than 0 and at most 1, got " + std::to_string(resolvedInput.scale);
+            if (!std::isfinite(resolvedInput.scale) || resolvedInput.scale <= 0.0 || resolvedInput.scale > 1.0) {
+                result["error"] = "Reduction scale must be finite, greater than 0 and at most 1, got " + std::to_string(resolvedInput.scale);
                 return false;
             }
             return checkIntensityCorrection(resolvedInput, result);

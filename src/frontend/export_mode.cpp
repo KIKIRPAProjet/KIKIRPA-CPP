@@ -24,6 +24,7 @@
 #include "projectgrid.h"
 #include "workspace_ui.h"
 
+#include "core/io/file_replacement.h"
 #include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
@@ -41,12 +42,14 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QIODevice>
+#include <QKeyEvent>
 #include <QMessageBox>
 #include <QDir>
 #include <QLabel>
@@ -58,8 +61,12 @@
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
 
+#include <tiff.h>
+#include <tiffio.h>
+
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -111,6 +118,7 @@ namespace {
     struct ExportJob {
         int formatIndex = Tiff16Index;
         std::filesystem::path sourcePath;
+        std::filesystem::path cachedPyramidalTiffPath;
         std::filesystem::path destinationPath;
         cv::Rect region;   // vide : image entière
         IONs::PhotoshopExportRequest photoshop;
@@ -125,6 +133,57 @@ namespace {
         QString error;
         StepsNs::JpegExportGeometry jpegGeometry;
     };
+
+    bool canReuseCachedPyramidalTiff(const ExportJob &job) {
+        if (!job.region.empty() || job.includeAlpha || !job.includePyramid ||
+            job.tiffOptions.compression != IONs::TiffCompression::Deflate ||
+            job.cachedPyramidalTiffPath.empty()) {
+            return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(job.cachedPyramidalTiffPath, ec) ||
+            !std::filesystem::is_regular_file(job.sourcePath, ec)) {
+            return false;
+        }
+        const auto cachedTime = std::filesystem::last_write_time(job.cachedPyramidalTiffPath, ec);
+        if (ec) return false;
+        const auto sourceTime = std::filesystem::last_write_time(job.sourcePath, ec);
+        if (ec || cachedTime < sourceTime) return false;
+
+        int sourceWidth = 0;
+        int sourceHeight = 0;
+        std::string ignored;
+        if (!IONs::PyramidalTiffReaderClass(job.sourcePath).getLevelDimensions(0, sourceWidth, sourceHeight, ignored))
+            return false;
+
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> cachedTiff(
+            IONs::openTiff(job.cachedPyramidalTiffPath, "r"), &TIFFClose);
+        if (!cachedTiff || !TIFFIsTiled(cachedTiff.get())) return false;
+        std::uint32_t cachedWidth = 0;
+        std::uint32_t cachedHeight = 0;
+        std::uint16_t samplesPerPixel = 0;
+        std::uint16_t bitsPerSample = 0;
+        std::uint16_t compression = 0;
+        if (!TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGEWIDTH, &cachedWidth) ||
+            !TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGELENGTH, &cachedHeight) ||
+            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel) ||
+            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_BITSPERSAMPLE, &bitsPerSample) ||
+            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_COMPRESSION, &compression)) {
+            return false;
+        }
+        if (static_cast<int>(cachedWidth) != sourceWidth || static_cast<int>(cachedHeight) != sourceHeight ||
+            samplesPerPixel != 3 || bitsPerSample != 16 || compression != COMPRESSION_ADOBE_DEFLATE) {
+            return false;
+        }
+        constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
+        if (std::max(sourceWidth, sourceHeight) > MAXIMUM_OVERVIEW_SIDE) {
+            std::uint16_t subIfdCount = 0;
+            toff_t *subIfdOffsets = nullptr;
+            if (!TIFFGetField(cachedTiff.get(), TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) || subIfdCount == 0)
+                return false;
+        }
+        return true;
+    }
 
     ExportJobResult runExportJob(const ExportJob &job) {
         ExportJobResult result;
@@ -142,16 +201,40 @@ namespace {
             case PsbIndex:
                 exported = IONs::writePhotoshopDocument(job.photoshop, error);
                 break;
-            default:
-                exported = IONs::createPyramidalTiledTiffFromTiff(
-                    job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
-                    job.tiffOptions, error, job.region);
-                if (exported && !job.previewPath.empty() && !StepsNs::exportTiffRegionToBaselineJpeg(
-                        job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
-                    std::error_code ignored;
-                    std::filesystem::remove(job.destinationPath, ignored);
-                    exported = false;
+            default: {
+                const bool reusedCache = canReuseCachedPyramidalTiff(job);
+                if (reusedCache) {
+                    exported = IONs::copyFileWithoutReplacing(job.cachedPyramidalTiffPath, job.destinationPath, error);
+                } else {
+                    exported = IONs::createPyramidalTiledTiffFromTiff(
+                        job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
+                        job.tiffOptions, error, job.region);
                 }
+                if (exported && !job.previewPath.empty()) {
+                    bool previewReady = false;
+                    if (reusedCache) {
+                        const std::filesystem::path cachedPreview =
+                            job.cachedPyramidalTiffPath.parent_path() /
+                            IONs::pathFromUtf8(IONs::pathToUtf8(job.cachedPyramidalTiffPath.stem()) + "_preview.jpg");
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(cachedPreview, ec)) {
+                            const auto previewTime = std::filesystem::last_write_time(cachedPreview, ec);
+                            const auto tiffTime = std::filesystem::last_write_time(job.cachedPyramidalTiffPath, ec);
+                            if (!ec && previewTime >= tiffTime) {
+                                std::string copyError;
+                                previewReady = IONs::copyFileWithoutReplacing(cachedPreview, job.previewPath, copyError);
+                            }
+                        }
+                    }
+                    if (!previewReady && !StepsNs::exportTiffRegionToBaselineJpeg(
+                            job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
+                        std::error_code ignored;
+                        std::filesystem::remove(job.destinationPath, ignored);
+                        exported = false;
+                    }
+                }
+                break;
+            }
         }
         if (!exported) result.error = error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
         return result;
@@ -389,6 +472,14 @@ void MainWindow::showExportDialog()
         ExportJob job;
         job.formatIndex = formatIndex;
         job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
+        if (!exportedMosaicFilePath.isEmpty()) {
+            job.cachedPyramidalTiffPath = IONs::pathFromUtf8(exportedMosaicFilePath.toStdString());
+        } else {
+            const std::filesystem::path candidate = job.sourcePath.parent_path().parent_path() / "mosaic.tif";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec))
+                job.cachedPyramidalTiffPath = candidate;
+        }
         job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
         job.region = cropRegion;
         const QString assemblyReportJson =
@@ -446,12 +537,37 @@ void MainWindow::showExportDialog()
         }
 
         // Tous les formats sont écrits hors du fil de l'interface : un PSB ou un JPEG de plusieurs Go prend des
-        // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée (pas de
-        // second export lancé par un double clic) jusqu'à la fin.
+        // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée et
+        // protégée contre une fermeture prématurée (croix / Échap) jusqu'à la fin.
+        struct BlockCloseDuringExportFilter final : QObject
+        {
+            const bool &active;
+            explicit BlockCloseDuringExportFilter(const bool &flag, QObject *parent = nullptr)
+                : QObject(parent), active(flag) {}
+            bool eventFilter(QObject *, QEvent *event) override
+            {
+                if (!active)
+                    return false;
+                if (event->type() == QEvent::Close) {
+                    event->ignore();
+                    return true;
+                }
+                if (event->type() == QEvent::KeyPress) {
+                    if (static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
+                        return true;
+                }
+                return false;
+            }
+        };
         dialog.setEnabled(false);
         const ExportJobResult exportResult = [this, &job, &dialog]() {
             setExportInProgress(true);
-            const auto releaseExport = qScopeGuard([this]() { setExportInProgress(false); });
+            BlockCloseDuringExportFilter closeGuard(m_exportInProgress);
+            dialog.installEventFilter(&closeGuard);
+            const auto releaseExport = qScopeGuard([this, &dialog, &closeGuard]() {
+                dialog.removeEventFilter(&closeGuard);
+                setExportInProgress(false);
+            });
             QFutureWatcher<ExportJobResult> watcher;
             QEventLoop loop(&dialog);
             connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);

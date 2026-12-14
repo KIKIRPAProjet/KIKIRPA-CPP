@@ -9,6 +9,7 @@
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 #include "algorithms/brightness_equalization/preparation.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 
 #include <nlohmann/json.hpp>
@@ -17,12 +18,15 @@
 #include <opencv2/core/types.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <exception>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -65,9 +69,25 @@ namespace StepsNs {
                                     const BrightnessEqualizationNs::Parameters& parameters) {
             const DataNs::Level& fullResolution = tile.getLevel(0);
             const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
-            const BrightnessEqualizationNs::RegionReader readRegion = [&reader](const cv::Rect& region) -> cv::Mat {
+            // Session persistante sur le fichier contenant le niveau 0 : 1 seule ouverture TIFF par tuile.
+            const std::filesystem::path& levelZeroPath =
+                reader.readsLevelZeroFromSource() ? tile.getSource() : tile.getTiff();
+            IONs::PyramidalTiffSessionClass session(levelZeroPath);
+            std::string openError;
+            bool sessionReady = session.open(openError);
+            if (sessionReady && !reader.readsLevelZeroFromSource()) {
+                std::vector<cv::Size> dimensions;
+                if (!session.readPyramidDimensions(dimensions, openError) ||
+                    static_cast<int>(dimensions.size()) != DataNs::LEVEL_COUNT) {
+                    session.close();
+                    sessionReady = false;
+                }
+            }
+            const BrightnessEqualizationNs::RegionReader readRegion =
+                [&reader, &session, sessionReady](const cv::Rect& region) -> cv::Mat {
                 cv::Mat pixels;
                 std::string readError;
+                if (sessionReady && session.readRegion(0, region, pixels, readError)) return pixels;
                 if (!reader.readRegion(0, region, pixels, readError))
                     throw std::runtime_error(readError);
                 return pixels;
@@ -94,18 +114,52 @@ namespace StepsNs {
         std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles,
                                             const BrightnessEqualizationNs::Parameters& parameters,
                                             std::string& errorMessage) {
-            std::vector<ReducedTile> reducedTiles;
-            reducedTiles.reserve(tiles.size());
-            for (const auto& tile : tiles) {
-                try {
-                    reducedTiles.push_back(reduceTile(*tile, parameters));
-                } catch (const std::exception& exception) {
-                    errorMessage =
-                        "cannot prepare " + IONs::pathToUtf8(tile->getSource()) +
-                        ": " + exception.what();
-                    return {};
+            const std::size_t tileCount = tiles.size();
+            std::vector<ReducedTile> reducedTiles(tileCount);
+            const std::size_t workerCount = std::min<std::size_t>(
+                tileCount, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
+
+            if (workerCount <= 1) {
+                for (std::size_t index = 0; index < tileCount; ++index) {
+                    try {
+                        reducedTiles[index] = reduceTile(*tiles[index], parameters);
+                    } catch (const std::exception& exception) {
+                        errorMessage = "cannot prepare " + IONs::pathToUtf8(tiles[index]->getSource()) +
+                                       ": " + exception.what();
+                        return {};
+                    }
                 }
+                return reducedTiles;
             }
+
+            std::atomic<std::size_t> nextIndex{0};
+            std::atomic<bool> failed{false};
+            std::mutex errorMutex;
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (std::size_t worker = 0; worker < workerCount; ++worker) {
+                workers.emplace_back([&]() {
+                    while (!failed.load(std::memory_order_acquire)) {
+                        const std::size_t index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= tileCount) break;
+                        try {
+                            reducedTiles[index] = reduceTile(*tiles[index], parameters);
+                        } catch (const std::exception& exception) {
+                            std::lock_guard<std::mutex> lock(errorMutex);
+                            if (errorMessage.empty()) {
+                                errorMessage = "cannot prepare " + IONs::pathToUtf8(tiles[index]->getSource()) +
+                                               ": " + exception.what();
+                            }
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (std::thread& worker : workers) {
+                if (worker.joinable()) worker.join();
+            }
+            if (!errorMessage.empty()) return {};
             return reducedTiles;
         }
 
@@ -214,7 +268,8 @@ namespace StepsNs {
                                     dataStore.get<std::vector<DataNs::TilePositionData>>("positions"), errorMessage);
             if (!errorMessage.empty()) return std::nullopt;
 
-            const std::optional<EqualizationResult> estimation = equalizer->estimate(reducedTiles, neighbourPairs);
+            const std::optional<EqualizationResult> estimation =
+                equalizer->estimate(reducedTiles, neighbourPairs, /*computeQualityReports=*/false);
             if (!estimation) {
                 errorMessage = equalizer->getFailureReason();
                 return std::nullopt;

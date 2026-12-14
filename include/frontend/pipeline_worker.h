@@ -62,6 +62,7 @@ class PipelineWorkerClass : public QObject {
         void imageLayersReady(const QVector<ImageLayer>& layers, const QRectF& bounds);
         void pipelineCancelled();
         void mosaicFileReady(const QString& imagePath);
+        void exportedMosaicFileReady(const QString& imagePath);
         // Paires et lignes de couture calculées, émis avant pipelineFinished ou pipelinePaused.
         void resultsReady(const PipelineResults& results);
         void savedPreviewReady(const QImage& image);
@@ -94,9 +95,22 @@ class PipelineWorkerClass : public QObject {
         // Capture les paramètres et transformations du calcul terminé.
         QString collectAssemblyReport();
 
+        void resetRunCaches();
+
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;
         std::atomic<bool> pauseRequested{false};
         std::atomic<bool> cancelRequested{false};
         QString lastErrorLog;
+
+        // Caches internes au run courant : évitent de relire 3× mosaic_image.tif / mosaic_mask.tif
+        // et de reconstruire 4× les lignes de couture entre seam -> fusion -> export -> fin.
+        QImage cachedFusedPreview;
+        bool fusedPreviewCacheValid = false;
+        QImage cachedExcludedMaskOverlay;
+        QSize cachedExcludedMaskSize;
+        bool excludedMaskCacheValid = false;
+        SeamLines cachedSeamLines;
+        QSize cachedSeamPreviewSize;
+        bool seamsCacheValid = false;
 };

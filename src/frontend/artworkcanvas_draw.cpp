@@ -3,6 +3,7 @@
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "core/io/pyramidal_tiff_reader.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
 
 #include <QFileInfo>
@@ -237,6 +238,8 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
     const int count = static_cast<int>(qMin(pair.pointsInA.size(), pair.pointsInB.size()));
     const int stride = qMax(1, count / MAX_DRAWN_POINTS);
     const qreal radius = scaledPointRadius(POINT_RADIUS, zoomPercent);
+    const QRectF visible = p.worldTransform().inverted().mapRect(QRectF(p.viewport()))
+                               .adjusted(-radius * 2.0, -radius * 2.0, radius * 2.0, radius * 2.0);
     QPainterPath retainedLinks;
     QPainterPath rejectedLinks;
     QVector<std::pair<QPointF, bool>> dots;
@@ -246,11 +249,15 @@ void drawPairPoints(QPainter &p, const FrontendUtils::PairAlignmentInfo &pair, c
             continue;
         const QPointF pointA = placementA.map(pair.pointsInA.at(index));
         const QPointF pointB = placementB.map(pair.pointsInB.at(index));
+        const bool inViewA = visible.contains(pointA);
+        const bool inViewB = visible.contains(pointB);
+        if (!inViewA && !inViewB && !QRectF(pointA, pointB).normalized().intersects(visible))
+            continue;
         QPainterPath &links = inlier ? retainedLinks : rejectedLinks;
         links.moveTo(pointA);
         links.lineTo(pointB);
-        dots.append({pointA, inlier});
-        dots.append({pointB, inlier});
+        if (inViewA) dots.append({pointA, inlier});
+        if (inViewB) dots.append({pointB, inlier});
     }
     if (!overlay) {
         strokePath(p, retainedLinks, LINK_COLOR, LINE_WIDTH);
@@ -378,7 +385,7 @@ QString ArtworkCanvas::fileRevision(const QString &path) const
         m_fileRevisionClock.start();
     const qint64 now = m_fileRevisionClock.elapsed();
     const auto known = m_fileRevisions.constFind(path);
-    if (known != m_fileRevisions.constEnd() && now - known->readAtMs < kFileRevisionTtlMs)
+    if (known != m_fileRevisions.constEnd() && (m_panning || now - known->readAtMs < kFileRevisionTtlMs))
         return known->value;
     const QString revision = readFileRevision(path);
     m_fileRevisions.insert(path, FileRevision{revision, now});
@@ -443,7 +450,11 @@ QRect ArtworkCanvas::contentRect() const
             size = (grid.total + QSizeF(0.0, grid.rows * LABEL_BAND)).toSize();
         }
     } else if (!imagePaths.isEmpty()) {
-        size = QImageReader(imagePaths.first()).size();
+        if (m_cachedFirstImagePath != imagePaths.first()) {
+            m_cachedFirstImagePath = imagePaths.first();
+            m_cachedFirstImageSize = QImageReader(m_cachedFirstImagePath).size();
+        }
+        size = m_cachedFirstImageSize;
     }
     if (size.isEmpty())
         return {};
@@ -452,27 +463,62 @@ QRect ArtworkCanvas::contentRect() const
 
 bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
 {
-    // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
-    // recadrage ne concerne que l'export.
+    // En mode Ligne de couture, toujours la mosaïque entière (les coutures sont dans son repère).
+    // En mode Image finale, si l'opérateur a validé un recadrage, on affiche la région recadrée.
+    const bool showCropped = (modeValue == FrontendUtils::kModeExport && m_isCropped);
     const QRectF imageRect(mosaicDisplayedRect());
     if (imageRect.isEmpty())
         return false;
 
-    QImage preview = m_originalMosaicPreview;
+    QImage preview = showCropped ? m_mosaicPreview : m_originalMosaicPreview;
+    bool previewNeedsCrop = false;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
-        if (const QImage *cached = m_imageCache.object(previewKey))
+        const QString revision = fileRevision(m_mosaicFilePath);
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, revision);
+        if (const QImage *cached = m_imageCache.object(previewKey)) {
             preview = *cached;
-        else if (!m_panning)
-            requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey);
+            previewNeedsCrop = showCropped;
+        } else if (!m_panning) {
+            requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey, revision);
+        }
     }
-    if (!preview.isNull())
-        p.drawImage(imageRect, preview);
-    if (!m_mosaicFilePath.isEmpty())
-        drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
+    int effectivePreviewWidth = preview.width();
+    if (!preview.isNull()) {
+        if (previewNeedsCrop) {
+            const QRectF srcRect(
+                m_cropNormalizedRect.x() * preview.width(),
+                m_cropNormalizedRect.y() * preview.height(),
+                qMax(1.0, m_cropNormalizedRect.width() * preview.width()),
+                qMax(1.0, m_cropNormalizedRect.height() * preview.height()));
+            p.drawImage(imageRect, preview, srcRect);
+            effectivePreviewWidth = qMax(1, qRound(srcRect.width()));
+        } else {
+            p.drawImage(imageRect, preview);
+        }
+    }
+    if (!m_mosaicFilePath.isEmpty()) {
+        drawVisibleRegion(p, m_mosaicFilePath, imageRect, effectivePreviewWidth,
+                          showCropped ? m_cropNormalizedRect : QRectF(0.0, 0.0, 1.0, 1.0));
+    }
 
-    drawMosaicOverlays(p, imageRect, preview.size());
-    if (withSeams) drawSeamLines(p, imageRect);
+    if (showCropped) {
+        const qreal cropW = qMax(1e-9, m_cropNormalizedRect.width());
+        const qreal cropH = qMax(1e-9, m_cropNormalizedRect.height());
+        const QRectF fullMosaicRect(
+            imageRect.left() - (m_cropNormalizedRect.x() / cropW) * imageRect.width(),
+            imageRect.top() - (m_cropNormalizedRect.y() / cropH) * imageRect.height(),
+            imageRect.width() / cropW,
+            imageRect.height() / cropH);
+        const QSize baseSize = !m_originalMosaicPreview.isNull() ? m_originalMosaicPreview.size() : preview.size();
+        p.save();
+        p.setClipRect(imageRect);
+        drawMosaicOverlays(p, fullMosaicRect, baseSize);
+        if (withSeams) drawSeamLines(p, fullMosaicRect);
+        p.restore();
+    } else {
+        drawMosaicOverlays(p, imageRect, preview.size());
+        if (withSeams) drawSeamLines(p, imageRect);
+    }
     return true;
 }
 
@@ -498,7 +544,8 @@ void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, con
     drawTileOutlines(p, imageRect, toScreen);
 }
 
-void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth)
+void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth,
+                                      const QRectF &normalizedSourceRegion)
 {
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
@@ -511,47 +558,135 @@ void ArtworkCanvas::drawVisibleRegion(QPainter &p, const QString &path, const QR
     if (pyramid == m_pyramidLevels.constEnd()
         || pyramid->revision != sourceRevision + QLatin1Char('|') + fileRevision(pyramid->path)) {
         const QString pyramidPath = FrontendUtils::findPyramidPathForSource(path);
-        PyramidLevels entry{pyramidPath.isEmpty() ? path : pyramidPath, {}, {}};
+        const QString resolvedPath = pyramidPath.isEmpty() ? path : pyramidPath;
+        const QString resolvedSource = (resolvedPath != path) ? path : QString();
+        PyramidLevels entry{resolvedPath, resolvedSource, {}, {}};
         entry.revision = sourceRevision + QLatin1Char('|') + fileRevision(entry.path);
-        std::vector<cv::Size> sizes;
         std::string error;
-        if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
-                .readPyramidDimensions(sizes, error))
-            for (const cv::Size &size : sizes)
-                entry.sizes.append(QSize(size.width, size.height));
+        if (!entry.sourcePath.isEmpty()) {
+            const IONs::TilePixelReaderClass reader(IONs::pathFromUtf8(entry.sourcePath.toStdString()),
+                                                    IONs::pathFromUtf8(entry.path.toStdString()));
+            const int levelCount = reader.getLevelCount();
+            for (int level = 0; level < levelCount; ++level) {
+                int w = 0;
+                int h = 0;
+                if (!reader.getLevelDimensions(level, w, h, error) || w <= 0 || h <= 0) {
+                    entry.sizes.clear();
+                    break;
+                }
+                entry.sizes.append(QSize(w, h));
+            }
+        } else {
+            std::vector<cv::Size> sizes;
+            if (IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(entry.path.toStdString()))
+                    .readPyramidDimensions(sizes, error)) {
+                for (const cv::Size &size : sizes)
+                    entry.sizes.append(QSize(size.width, size.height));
+            }
+        }
         pyramid = m_pyramidLevels.insert(path, entry);
     }
     const QString &pathToRead = pyramid->path;
+    const QString &sourcePath = pyramid->sourcePath;
     const QVector<QSize> &levels = pyramid->sizes;
     if (levels.isEmpty() || levels.front().isEmpty())
         return;
-    const double toLevel0 = levels.front().width() / target.width();   // pixels du niveau 0 par pixel de `target`
+
+    const QRectF clampedNorm = normalizedSourceRegion.intersected(QRectF(0.0, 0.0, 1.0, 1.0));
+    if (clampedNorm.width() <= 0.0 || clampedNorm.height() <= 0.0)
+        return;
+    const bool isSubRegion = clampedNorm != QRectF(0.0, 0.0, 1.0, 1.0);
+    const QRectF fullSourceRect(
+        clampedNorm.x() * levels.front().width(),
+        clampedNorm.y() * levels.front().height(),
+        clampedNorm.width() * levels.front().width(),
+        clampedNorm.height() * levels.front().height());
+    if (fullSourceRect.width() <= 0.0 || fullSourceRect.height() <= 0.0)
+        return;
+
+    const double toLevel0X = fullSourceRect.width() / target.width();   // pixels du niveau 0 par pixel de `target`
+    const double toLevel0Y = fullSourceRect.height() / target.height();
     // Moins d'un demi-pixel écran par pixel du niveau le plus réduit : la zone lue dépasserait de loin l'écran.
     const double coarsestScale = static_cast<double>(levels.back().width()) / levels.front().width();
-    if (screenScale / toLevel0 < coarsestScale / 2.0)
+    if (screenScale / toLevel0X < coarsestScale / 2.0)
         return;
 
     // Zone visible dans le niveau 0, alignée sur des blocs de 256 px : un petit déplacement retrouve le bloc en cache.
     constexpr double kBlock = 256.0;
-    const QRectF visibleInLevel0((visible.topLeft() - target.topLeft()) * toLevel0, visible.size() * toLevel0);
-    const double left = std::floor(visibleInLevel0.left() / kBlock) * kBlock;
-    const double top = std::floor(visibleInLevel0.top() / kBlock) * kBlock;
+    const QRectF visibleInLevel0(
+        fullSourceRect.left() + (visible.left() - target.left()) * toLevel0X,
+        fullSourceRect.top() + (visible.top() - target.top()) * toLevel0Y,
+        visible.width() * toLevel0X,
+        visible.height() * toLevel0Y);
+    const double left = std::max<double>(0.0, std::floor(visibleInLevel0.left() / kBlock) * kBlock);
+    const double top = std::max<double>(0.0, std::floor(visibleInLevel0.top() / kBlock) * kBlock);
     const double right = std::min<double>(levels.front().width(), std::ceil(visibleInLevel0.right() / kBlock) * kBlock);
     const double bottom =
         std::min<double>(levels.front().height(), std::ceil(visibleInLevel0.bottom() / kBlock) * kBlock);
+    if (right <= left || bottom <= top)
+        return;
     const QRectF block(left, top, right - left, bottom - top);
     const QSize screenSize = boundedViewportSize(
-        QSize(qRound(block.width() / toLevel0 * screenScale), qRound(block.height() / toLevel0 * screenScale)));
+        QSize(qRound(block.width() / toLevel0X * screenScale), qRound(block.height() / toLevel0Y * screenScale)));
     // Zoom déduit de la taille demandée, plafond et densité de l'écran compris : la lecture couvre tout le bloc.
     const qreal readZoom = 100.0 * screenSize.width() / block.width();
 
-    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|%6|%7|%8")
-                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(screenSize.width())
+    // Détermine le niveau pyramidal discret choisi par readViewport : la clé de cache suit le niveau au lieu de la
+    // largeur écran exacte, ce qui évite de relire le disque à chaque cran de molette dans un même niveau.
+    const double readScale = readZoom / 100.0;
+    int selectedLevel = 0;
+    double bestDistance = std::numeric_limits<double>::infinity();
+    for (int level = 0; level < levels.size(); ++level) {
+        const QSize &levelSize = levels.at(level);
+        if (levelSize.isEmpty()) continue;
+        const double distX = std::abs(std::log(readScale * levels.front().width() / levelSize.width()));
+        const double distY = std::abs(std::log(readScale * levels.front().height() / levelSize.height()));
+        const double distance = std::max(distX, distY);
+        if (distance < bestDistance) {
+            selectedLevel = level;
+            bestDistance = distance;
+        }
+    }
+
+    const auto mapFullResToTarget = [&](const QRectF &fullRegion) {
+        return QRectF(
+            target.left() + (fullRegion.left() - fullSourceRect.left()) / toLevel0X,
+            target.top() + (fullRegion.top() - fullSourceRect.top()) / toLevel0Y,
+            fullRegion.width() / toLevel0X,
+            fullRegion.height() / toLevel0Y);
+    };
+
+    const QString key = QStringLiteral("vp|%1|%2|%3|%4|%5|L%6|%7|%8")
+                            .arg(pathToRead).arg(left).arg(top).arg(right).arg(bottom).arg(selectedLevel)
                             .arg(pyramid->revision, m_projectCacheDirectory);
-    if (const QImage *cached = m_imageCache.object(key))
-        p.drawImage(QRectF(target.topLeft() + block.topLeft() / toLevel0, block.size() / toLevel0), *cached);
-    else if (!m_panning)
-        requestViewport(pathToRead, block.topLeft(), screenSize, readZoom, key);
+    if (const QImage *cached = m_imageCache.object(key)) {
+        const QRectF fullRegion = m_viewportRegions.value(key, block);
+        if (isSubRegion) {
+            p.save();
+            p.setClipRect(target);
+            p.drawImage(mapFullResToTarget(fullRegion), *cached);
+            p.restore();
+        } else {
+            p.drawImage(mapFullResToTarget(fullRegion), *cached);
+        }
+    } else {
+        // Repli immédiat sur le dernier viewport valide de même révision pendant le chargement du nouveau bloc/niveau.
+        const auto lastIt = m_lastViewports.constFind(pathToRead);
+        if (lastIt != m_lastViewports.constEnd() && lastIt->revision == pyramid->revision
+            && !lastIt->image.isNull() && !lastIt->fullResRegion.isEmpty()) {
+            const QRectF lastTarget = mapFullResToTarget(lastIt->fullResRegion);
+            if (isSubRegion) {
+                p.save();
+                p.setClipRect(target);
+                p.drawImage(lastTarget, lastIt->image);
+                p.restore();
+            } else {
+                p.drawImage(lastTarget, lastIt->image);
+            }
+        }
+        if (!m_panning)
+            requestViewport(pathToRead, sourcePath, block.topLeft(), screenSize, readZoom, key, pyramid->revision);
+    }
 }
 
 void ArtworkCanvas::drawSeamOverlay(QPainter &p, const QRectF &imageRect)
@@ -1040,14 +1175,19 @@ void ArtworkCanvas::drawPhoto(QPainter &p, const QRect &r, const QString &path)
     const QTransform &world = p.worldTransform();
     const qreal screenScale = qMax(qAbs(world.m11()), qAbs(world.m12())) * devicePixelRatioF();
     const int bucket = previewBucket(r, screenScale);
-    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(fileRevision(path), m_projectCacheDirectory);
+    const QString revision = fileRevision(path);
+    const QString key = QStringLiteral("%1|%2|%3|%4").arg(path).arg(bucket).arg(revision, m_projectCacheDirectory);
 
     QImage image;
     if (const QImage *cached = m_imageCache.object(key)) {
         image = *cached;
     } else {
+        // Repli sans flash « Chargement… » sur le dernier aperçu valide de même révision pendant la lecture du nouveau palier.
+        const auto lastIt = m_lastPreviews.constFind(path);
+        if (lastIt != m_lastPreviews.constEnd() && lastIt->revision == revision && !lastIt->image.isNull())
+            image = lastIt->image;
         if (!m_panning)
-            requestPreview(path, QSize(bucket, bucket), key);
+            requestPreview(path, QSize(bucket, bucket), key, revision);
     }
     if (image.isNull()) {
         p.fillRect(r, QColor("#262626"));

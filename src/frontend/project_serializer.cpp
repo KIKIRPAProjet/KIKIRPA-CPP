@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -59,8 +60,13 @@ bool readResumeData(const QJsonObject &project, ProjectData &loaded, QString *er
         if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
         return false;
     }
-    loaded.backendScript = nlohmann::json::parse(
-        QJsonDocument(script.toObject()).toJson().toStdString());
+    try {
+        loaded.backendScript = nlohmann::json::parse(
+            QJsonDocument(script.toObject()).toJson().toStdString());
+    } catch (const std::exception &) {
+        if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est corrompu.");
+        return false;
+    }
     return true;
 }
 
@@ -196,8 +202,13 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     const auto resultsScript = results.value(QStringLiteral("script"));
     const auto resultsChoices = results.value(QStringLiteral("pipeline"));
     if (resultsScript.isObject() && resultsChoices.isObject()) {
-        loadedProject.resultsConfiguration.script = nlohmann::json::parse(
-            QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        try {
+            loadedProject.resultsConfiguration.script = nlohmann::json::parse(
+                QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        } catch (const std::exception &) {
+            if (errorMessage) *errorMessage = QStringLiteral("La configuration des résultats enregistrée est corrompue.");
+            return false;
+        }
         loadedProject.resultsConfiguration.choices = pipelineChoicesFromJson(resultsChoices.toObject());
     }
 
@@ -211,10 +222,10 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     gridState.captureOrder = qBound(
         0, valueFor(QStringLiteral("captureOrder"), QStringLiteral("capture_order")).toInt(0), 5);
     gridState.horizontalOverlap = qBound(
-        0, valueFor(QStringLiteral("horizontalOverlap"),
+        1, valueFor(QStringLiteral("horizontalOverlap"),
                     QStringLiteral("horizontal_overlap")).toInt(20), 90);
     gridState.verticalOverlap = qBound(
-        0, valueFor(QStringLiteral("verticalOverlap"),
+        1, valueFor(QStringLiteral("verticalOverlap"),
                     QStringLiteral("vertical_overlap")).toInt(20), 90);
     gridState.overlapsLinked =
         valueFor(QStringLiteral("overlapsLinked"), QStringLiteral("overlaps_linked")).toBool(true);

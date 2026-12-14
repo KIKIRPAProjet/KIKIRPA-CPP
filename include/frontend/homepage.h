@@ -27,7 +27,7 @@ public slots:
     // Retire un chemin de la liste des projets récents, sans toucher au fichier.
     void forgetRecentProject(const QString &path);
     void setCurrentProjectInfo(bool created, const QString &path,
-                               const QString &name, int tileCount);
+                               const QString &name, int tileCount, bool refresh = true);
 
 signals:
     void projectCreationRequested(const QString &name, const QString &tileDirectory,

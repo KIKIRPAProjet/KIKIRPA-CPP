@@ -108,6 +108,26 @@ namespace StitchingNs {
         const double shift = -static_cast<double>(lowBin) * scale;
         cv::Mat output;
         image.convertTo(output, outputType, scale, shift);
+        if (image.channels() == CHANNEL_COUNT_RGBA) {
+            // Préserve le canal alpha d'origine au lieu de lui appliquer l'étirement de contraste RGB.
+            const int width = image.cols;
+            if (is16Bit) {
+                for (int row = 0; row < image.rows; ++row) {
+                    const auto* src = image.ptr<std::uint16_t>(row);
+                    auto* dst = output.ptr<std::uint8_t>(row);
+                    for (int col = 0; col < width; ++col)
+                        dst[static_cast<std::size_t>(col) * 4 + 3] =
+                            static_cast<std::uint8_t>(src[static_cast<std::size_t>(col) * 4 + 3] >> 8);
+                }
+            } else {
+                for (int row = 0; row < image.rows; ++row) {
+                    const auto* src = image.ptr<std::uint8_t>(row);
+                    auto* dst = output.ptr<std::uint8_t>(row);
+                    for (int col = 0; col < width; ++col)
+                        dst[static_cast<std::size_t>(col) * 4 + 3] = src[static_cast<std::size_t>(col) * 4 + 3];
+                }
+            }
+        }
         return output;
     }
 

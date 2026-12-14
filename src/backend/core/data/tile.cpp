@@ -1,5 +1,6 @@
 // src/backend/core/data/tile.cpp
 #include "core/data/tile.h"
+#include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/hal/interface.h>
 
 #include <algorithm>
@@ -34,14 +35,20 @@ namespace DataNs {
         : id(tileId), source(std::move(sourcePath)), tiff(std::move(tiffPath)), type(tileType) {
         for (int levelIndex = 0; levelIndex < LEVEL_COUNT; ++levelIndex) {
             Level& level = pyramid[levelIndex];
-            // Décaler de levelIndex bits = diviser par 2^levelIndex, arrondi à l'inférieur : chaque niveau a la moitié des
-            // dimensions du précédent. Ce calcul doit rester celui du TIFF écrit par pyramidal_tiff_writer.cpp (cv::resize).
-            level.width = fullWidth >> levelIndex;
-            level.height = fullHeight >> levelIndex;
+            // Même réduction itérative que pyramidal_tiff_writer.cpp (cv::resize avec facteur 0.5) :
+            // évite tout niveau de dimension nulle sur de petites tuiles et colle aux dimensions réelles écrites.
+            if (levelIndex == 0) {
+                level.width = fullWidth;
+                level.height = fullHeight;
+            } else {
+                const Level& previous = pyramid[levelIndex - 1];
+                level.width = fullWidth > 0 ? std::max(1, cvRound(previous.width * 0.5)) : 0;
+                level.height = fullHeight > 0 ? std::max(1, cvRound(previous.height * 0.5)) : 0;
+            }
             // Nombre de blocs nécessaires pour couvrir le niveau : division arrondie au supérieur, le dernier bloc pouvant être partiel.
             level.blocksCountX = (level.width + BLOCK_SIZE - 1) / BLOCK_SIZE;
             level.blocksCountY = (level.height + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            level.greyscale = levelIndex > 0;   // la pleine résolution garde ses canaux : conversion à la volée si besoin
+            level.greyscale = (CV_MAT_CN(tileType) == 1);
         }
     }
 

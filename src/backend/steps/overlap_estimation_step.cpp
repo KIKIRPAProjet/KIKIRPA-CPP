@@ -14,17 +14,21 @@
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -162,14 +166,63 @@ namespace StepsNs {
             std::vector<PairResult>& results;
         };
 
+        constexpr std::size_t MAX_PAIR_WORKERS = 4;
+
+        std::size_t choosePairWorkerCount(std::size_t taskCount) {
+            if (taskCount <= 1) return 1;
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const std::size_t limit = hw > 1 ? std::min<std::size_t>(hw, MAX_PAIR_WORKERS) : 1;
+            return std::min(taskCount, limit);
+        }
+
         int retryPairsForDirection(CalibrationRetryContext& context, DataNs::Direction direction, double calibrated) {
-            int recoveredCount = 0;
+            std::vector<std::size_t> retryIndices;
             for (std::size_t index = 0; index < context.pairs.size(); ++index) {
-                if (context.pairs[index].direction != direction || context.results[index].estimate) continue;
-                PairResult retry =
-                    estimatePair(context.pairs[index], static_cast<float>(calibrated), context.estimator, context.parameters);
-                if (retry.estimate.has_value()) {
-                    context.results[index] = std::move(retry);
+                if (context.pairs[index].direction == direction && !context.results[index].estimate)
+                    retryIndices.push_back(index);
+            }
+            if (retryIndices.empty()) return 0;
+
+            std::vector<PairResult> retryResults(retryIndices.size());
+            const std::size_t workerCount = choosePairWorkerCount(retryIndices.size());
+            if (workerCount <= 1) {
+                for (std::size_t i = 0; i < retryIndices.size(); ++i) {
+                    retryResults[i] = estimatePair(context.pairs[retryIndices[i]], static_cast<float>(calibrated),
+                                                   context.estimator, context.parameters);
+                }
+            } else {
+                std::atomic<std::size_t> nextIndex{0};
+                std::mutex exceptionMutex;
+                std::exception_ptr firstException;
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                for (std::size_t w = 0; w < workerCount; ++w) {
+                    workers.emplace_back([&]() {
+                        OverlapEstimationNs::OverlapEstimatorClass localEstimator(context.parameters);
+                        while (true) {
+                            const std::size_t slot = nextIndex.fetch_add(1);
+                            if (slot >= retryIndices.size()) break;
+                            try {
+                                retryResults[slot] = estimatePair(context.pairs[retryIndices[slot]],
+                                                                  static_cast<float>(calibrated),
+                                                                  localEstimator, context.parameters);
+                            } catch (...) {
+                                const std::lock_guard<std::mutex> lock(exceptionMutex);
+                                if (!firstException) firstException = std::current_exception();
+                                nextIndex.store(retryIndices.size());
+                                break;
+                            }
+                        }
+                    });
+                }
+                for (std::thread& worker : workers) worker.join();
+                if (firstException) std::rethrow_exception(firstException);
+            }
+
+            int recoveredCount = 0;
+            for (std::size_t i = 0; i < retryIndices.size(); ++i) {
+                if (retryResults[i].estimate.has_value()) {
+                    context.results[retryIndices[i]] = std::move(retryResults[i]);
                     ++recoveredCount;
                 }
             }
@@ -268,11 +321,41 @@ namespace StepsNs {
         const auto pairs = findNeighbourPairs(dataStore->get<DataNs::TileList>("tiles"));
         if (pairs.empty()) throw std::runtime_error("overlap-estimation: no neighboring tile pairs");
 
-        std::vector<PairResult> results;
-        results.reserve(pairs.size());
-        for (const NeighbourPair& pair : pairs)
-            results.push_back(estimatePair(pair, overlapForDirection(pair.direction, input.overlap, input.verticalOverlap),
-                                           estimator, parameters));
+        std::vector<PairResult> results(pairs.size());
+        const std::size_t workerCount = choosePairWorkerCount(pairs.size());
+        if (workerCount <= 1) {
+            for (std::size_t i = 0; i < pairs.size(); ++i) {
+                results[i] = estimatePair(pairs[i], overlapForDirection(pairs[i].direction, input.overlap, input.verticalOverlap),
+                                          estimator, parameters);
+            }
+        } else {
+            std::atomic<std::size_t> nextIndex{0};
+            std::mutex exceptionMutex;
+            std::exception_ptr firstException;
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (std::size_t w = 0; w < workerCount; ++w) {
+                workers.emplace_back([&]() {
+                    OverlapEstimationNs::OverlapEstimatorClass localEstimator(parameters);
+                    while (true) {
+                        const std::size_t i = nextIndex.fetch_add(1);
+                        if (i >= pairs.size()) break;
+                        try {
+                            results[i] = estimatePair(
+                                pairs[i], overlapForDirection(pairs[i].direction, input.overlap, input.verticalOverlap),
+                                localEstimator, parameters);
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> lock(exceptionMutex);
+                            if (!firstException) firstException = std::current_exception();
+                            nextIndex.store(pairs.size());
+                            break;
+                        }
+                    }
+                });
+            }
+            for (std::thread& worker : workers) worker.join();
+            if (firstException) std::rethrow_exception(firstException);
+        }
         if (input.overlapCalibration) {
             CalibrationRetryContext retryContext{pairs, estimator, parameters, results};
             retryWithCalibratedOverlaps(retryContext, input, result);

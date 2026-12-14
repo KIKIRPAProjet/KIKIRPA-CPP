@@ -94,6 +94,7 @@ void PipelineRunnerClass::setupProgressConnections() {
 // Branche les signaux de fin ou d'interruption du worker (mise en pause, annulation, succès final avec la mosaïque ou erreur) pour actualiser l'état global et libérer le thread.
 void PipelineRunnerClass::setupStateConnections() {
     connect(worker, &PipelineWorkerClass::mosaicFileReady, this, &PipelineRunnerClass::mosaicFileReady);
+    connect(worker, &PipelineWorkerClass::exportedMosaicFileReady, this, &PipelineRunnerClass::exportedMosaicFileReady);
     connect(worker, &PipelineWorkerClass::intermediatePreviewReady,
             this, &PipelineRunnerClass::intermediatePreviewReady);
     connect(worker, &PipelineWorkerClass::imageLayersReady, this,
@@ -103,26 +104,28 @@ void PipelineRunnerClass::setupStateConnections() {
             }, Qt::QueuedConnection);
     connect(worker, &PipelineWorkerClass::resultsReady, this, &PipelineRunnerClass::resultsReady);
     connect(worker, &PipelineWorkerClass::savedPreviewReady, this, &PipelineRunnerClass::savedPreviewReady);
-    // Prise en compte de la mise en pause : libère le thread et informe les boutons de contrôle.
+    // Prise en compte de la mise en pause : libère le thread AVANT d'émettre les signaux (un slot peut relancer).
     connect(worker, &PipelineWorkerClass::pipelinePaused, this, [this](int atStep, const QString& name, bool restartPending) {
         running = false;
         paused = true;
+        resumingFromPause = false;
         if (!restartPending)
             startFromStepName.clear();
+        cleanUpThread();
         emit pausedStateChanged(true);
         emit statusChanged(tr("Pipeline en pause après l'étape %1 (%2).").arg(atStep).arg(name));
-        cleanUpThread();
     });
 
     // Prise en compte de l'annulation manuelle demandée par l'opérateur.
     connect(worker, &PipelineWorkerClass::pipelineCancelled, this, [this]() {
         running = false;
         paused = false;
+        resumingFromPause = false;
+        cleanUpThread();
         emit pausedStateChanged(false);
         emit stepChanged(0, tr("Annulée"));
         emit statusChanged(tr("Exécution annulée."));
         emit runCancelled();
-        cleanUpThread();
     });
 
     // Mémorise l'échec pour n'émettre runFailed qu'après nettoyage du thread dans handleWorkerFinished.
@@ -138,6 +141,12 @@ void PipelineRunnerClass::setupStateConnections() {
 void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& errorText, const QImage& previewImage) {
     running = false;
     paused = false;
+    resumingFromPause = false;
+    const PendingFailure failure = pendingFailure;
+    pendingFailure = {};
+    // Libérer le thread avant d'émettre les signaux terminaux : si un slot relance un calcul, le nouveau thread
+    // ne sera pas détruit par cleanUpThread().
+    cleanUpThread();
     emit pausedStateChanged(false);
 
     if (success) {
@@ -152,13 +161,9 @@ void PipelineRunnerClass::handleWorkerFinished(bool success, const QString& erro
         emit stepChanged(0, tr("Erreur"));
         emit statusChanged(tr("Erreur lors de l'exécution : %1").arg(errorText));
         emit runFinished();
-    }
-    cleanUpThread();
-
-    if (!success && pendingFailure.hasError) {
-        const PendingFailure failure = pendingFailure;
-        pendingFailure = {};
-        emit runFailed(failure.stepNumber, failure.stepTechnicalName, failure.explanation);
+        if (failure.hasError) {
+            emit runFailed(failure.stepNumber, failure.stepTechnicalName, failure.explanation);
+        }
     }
 }
 
@@ -192,10 +197,12 @@ void PipelineRunnerClass::startRun(int firstStep, bool isResume) {
     setupStateConnections();
 
     // Déclenchement de runPipeline dès que la boucle d'événements du QThread démarre.
+    // Capture le pointeur local (pas this->worker) pour éviter toute lecture inter-thread non synchronisée.
     const QString script = scriptJson;
     const QString startStep = startFromStepName;
-        connect(workerThread, &QThread::started, worker, [this, script, startStep, isResume]() {
-        worker->runPipeline(script, startStep, true, isResume);
+    PipelineWorkerClass* activeWorker = worker;
+    connect(workerThread, &QThread::started, activeWorker, [activeWorker, script, startStep, isResume]() {
+        activeWorker->runPipeline(script, startStep, true, isResume);
     });
 
     emit runScheduled();
@@ -218,6 +225,7 @@ void PipelineRunnerClass::startDeferredRun() {
 void PipelineRunnerClass::dispatchRun() {
     if (!workerThread || workerThread->isRunning()) return;
     emit runDispatched();
+    resumingFromPause = false;
     if (workerThread) workerThread->start();
 }
 
@@ -241,8 +249,9 @@ void PipelineRunnerClass::loadSavedResults(const QString& scriptJsonText) {
         cleanUpThread();
         emit savedResultsLoaded(success, complete, error, restoredSteps);
     });
-    connect(workerThread, &QThread::started, worker, [this, scriptJsonText]() {
-        worker->loadSavedResults(scriptJsonText);
+    PipelineWorkerClass* activeWorker = worker;
+    connect(workerThread, &QThread::started, activeWorker, [activeWorker, scriptJsonText]() {
+        activeWorker->loadSavedResults(scriptJsonText);
     });
     emit statusChanged(tr("Chargement des résultats enregistrés sans recalcul…"));
     workerThread->start();
@@ -259,6 +268,7 @@ void PipelineRunnerClass::pauseRun() {
 void PipelineRunnerClass::resumeRun() {
     if (!paused) return;
     // Une relance en pause avant le nettoyage reprend avec son script et son étape de départ d'origine.
+    resumingFromPause = true;
     startRun(firstStepNumber, startFromStepName.isEmpty());
 }
 

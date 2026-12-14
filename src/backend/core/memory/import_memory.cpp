@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #endif
 
 namespace MemoryNs {
@@ -60,6 +62,19 @@ namespace MemoryNs {
                 return value * BYTES_PER_KIB;
         }
         return std::nullopt;
+#elif defined(__APPLE__)
+        vm_size_t pageSize = 0;
+        vm_statistics64_data_t vmStats{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        const mach_port_t host = mach_host_self();
+        if (host_page_size(host, &pageSize) != KERN_SUCCESS ||
+            host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vmStats), &count) != KERN_SUCCESS)
+            return std::nullopt;
+        const std::uint64_t availablePages =
+            static_cast<std::uint64_t>(vmStats.free_count) +
+            static_cast<std::uint64_t>(vmStats.inactive_count) +
+            static_cast<std::uint64_t>(vmStats.speculative_count);
+        return availablePages * static_cast<std::uint64_t>(pageSize);
 #else
         return std::nullopt;
 #endif

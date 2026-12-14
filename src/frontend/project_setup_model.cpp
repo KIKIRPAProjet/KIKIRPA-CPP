@@ -281,6 +281,8 @@ Json createStepJson(const std::string &stepName, const ProjectSetup &setup) {
     // Copie TIFF seulement : le format choisi par l'utilisateur (PSB au-delà de 4 Go compris) est écrit par la
     // fenêtre d'export. Le format "auto" du step écrirait ici un PSB de plusieurs dizaines de Gio dans le cache.
     replaceParameter(stepJson, "format", "tiff");
+    // Écrase la copie du cache au lieu d'accumuler mosaic (1).tif, mosaic (2).tif... à chaque relance.
+    replaceParameter(stepJson, "replaceExisting", true);
   }
   return stepJson;
 }

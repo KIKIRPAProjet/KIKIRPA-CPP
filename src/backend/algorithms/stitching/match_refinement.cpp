@@ -31,16 +31,23 @@ namespace StitchingNs {
         constexpr double HALF_PIXEL = 0.5;
 
         struct LocalRefinementImages {
-            cv::Mat greyA;
-            cv::Mat greyB;
+            const cv::Mat& imageA;
+            const cv::Mat& imageB;
             cv::Point originA;
             cv::Point originB;
         };
 
-        cv::Mat convertToFloatGrey(const cv::Mat& image) {
+        void validateRefinementImage(const cv::Mat& image) {
             if (image.depth() != CV_8U && image.depth() != CV_16U) {
                 throw std::invalid_argument("match refinement expects 8- or 16-bit integer images");
             }
+            if (image.channels() != 1 && image.channels() != 3 && image.channels() != 4) {
+                throw std::invalid_argument("match refinement expects 1-, 3-, or 4-channel images");
+            }
+        }
+
+        cv::Mat convertToFloatGrey(const cv::Mat& image) {
+            validateRefinementImage(image);
             cv::Mat grey;
             switch (image.channels()) {
                 case 1:
@@ -126,12 +133,15 @@ namespace StitchingNs {
             const int searchSize = REFINEMENT_WINDOW_SIZE + 2 * searchRadius;
             const cv::Rect searchRect(localXB - REFINEMENT_HALF_WINDOW - searchRadius,
                                       localYB - REFINEMENT_HALF_WINDOW - searchRadius, searchSize, searchSize);
-            const cv::Rect boundsA(0, 0, images.greyA.cols, images.greyA.rows);
-            const cv::Rect boundsB(0, 0, images.greyB.cols, images.greyB.rows);
+            const cv::Rect boundsA(0, 0, images.imageA.cols, images.imageA.rows);
+            const cv::Rect boundsB(0, 0, images.imageB.cols, images.imageB.rows);
             if ((templateRect & boundsA) != templateRect || (searchRect & boundsB) != searchRect) return;
 
             cv::Point2d shift;
-            if (!measureLocalShift(images.greyA(templateRect), images.greyB(searchRect), searchRadius, shift)) return;
+            if (!measureLocalShift(convertToFloatGrey(images.imageA(templateRect)),
+                                   convertToFloatGrey(images.imageB(searchRect)), searchRadius, shift)) {
+                return;
+            }
             pointA = {static_cast<float>(localXA + images.originA.x), static_cast<float>(localYA + images.originA.y)};
             pointB = {static_cast<float>(localXB + images.originB.x + shift.x),
                       static_cast<float>(localYB + images.originB.y + shift.y)};
@@ -179,10 +189,20 @@ namespace StitchingNs {
             matches.pointsInA.empty() || matches.pointsInA.size() != matches.pointsInB.size()) {
             return;
         }
-        const LocalRefinementImages images{convertToFloatGrey(regionA.image), convertToFloatGrey(regionB.image),
-                                           regionA.origin, regionB.origin};
-        for (std::size_t index = 0; index < matches.pointsInA.size(); ++index) {
-            refineSinglePoint(images, searchRadius, matches.pointsInA[index], matches.pointsInB[index]);
+        validateRefinementImage(regionA.image);
+        validateRefinementImage(regionB.image);
+        const LocalRefinementImages images{regionA.image, regionB.image, regionA.origin, regionB.origin};
+        const auto pointCount = static_cast<int>(matches.pointsInA.size());
+        if (pointCount <= 1) {
+            refineSinglePoint(images, searchRadius, matches.pointsInA[0], matches.pointsInB[0]);
+        } else {
+            cv::parallel_for_(cv::Range(0, pointCount), [&](const cv::Range& range) {
+                for (int index = range.start; index < range.end; ++index) {
+                    const auto pointIndex = static_cast<std::size_t>(index);
+                    refineSinglePoint(images, searchRadius, matches.pointsInA[pointIndex],
+                                      matches.pointsInB[pointIndex]);
+                }
+            });
         }
         updateMedianTranslation(matches);
     }

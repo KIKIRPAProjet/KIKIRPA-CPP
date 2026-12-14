@@ -19,6 +19,7 @@
 #include <opencv2/core/types.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -26,6 +27,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -275,21 +277,64 @@ namespace StepsNs {
             }
         }
 
+        constexpr std::size_t MAX_SIFT_WORKERS = 4;
+
         void measurePairs(const std::vector<NeighborPair>& pairs, const PairProcessingContext& context,
                           SiftOutput& output, nlohmann::json& result) {
-            MatchingReadCache cache;
+            std::vector<PairMeasurement> measurements(pairs.size());
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const std::size_t maxWorkers = hw > 1 ? std::min<std::size_t>(hw, MAX_SIFT_WORKERS) : 1;
+            const std::size_t workerCount = std::min(pairs.size(), maxWorkers);
+
+            if (workerCount <= 1) {
+                MatchingReadCache cache;
+                for (std::size_t i = 0; i < pairs.size(); ++i) {
+                    if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
+                    cache.second = {};
+                    measurements[i] = tryMeasurePair(pairs[i], context, cache);
+                }
+            } else {
+                const nlohmann::json matcherParams{
+                    {"max_features", context.input.maxFeatures},
+                    {"lowe_ratio", context.input.loweRatio},
+                    {"contrast_threshold", context.input.contrastThreshold},
+                    {"clahe_clip_limit", context.input.claheClipLimit},
+                };
+                PhaseCorrelationNs::Parameters firstPassParameters;
+                firstPassParameters.railMargin = context.input.railMargin;
+
+                std::atomic<std::size_t> nextIndex{0};
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                for (std::size_t w = 0; w < workerCount; ++w) {
+                    workers.emplace_back([&]() {
+                        SiftNs::SiftMatcherClass localMatcher(matcherParams);
+                        OverlapEstimationNs::OverlapEstimatorClass localEstimator(firstPassParameters);
+                        const PairProcessingContext localContext{context.input, localMatcher, localEstimator,
+                                                                 context.overlapEstimates};
+                        MatchingReadCache cache;
+                        while (true) {
+                            const std::size_t i = nextIndex.fetch_add(1);
+                            if (i >= pairs.size()) break;
+                            if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
+                            cache.second = {};
+                            measurements[i] = tryMeasurePair(pairs[i], localContext, cache);
+                        }
+                    });
+                }
+                for (std::thread& worker : workers) worker.join();
+            }
+
             std::size_t removed = 0;
             std::size_t directRegionPairs = 0;
-            for (const auto& pair : pairs) {
-                if (cache.first.tileId != pair.tileA->getId()) cache.first = {};
-                cache.second = {};
-                auto measurement = tryMeasurePair(pair, context, cache);
+            for (std::size_t i = 0; i < pairs.size(); ++i) {
+                auto& measurement = measurements[i];
                 removed += measurement.removedMatches;
                 if (measurement.value) {
                     if (measurement.usedDirectRegionRead) ++directRegionPairs;
                     output.value.push_back(std::move(*measurement.value));
                 } else {
-                    result["failures"].push_back({{"idA", pair.tileA->getId()}, {"idB", pair.tileB->getId()},
+                    result["failures"].push_back({{"idA", pairs[i].tileA->getId()}, {"idB", pairs[i].tileB->getId()},
                                                   {"reason", measurement.error}});
                 }
             }
