@@ -556,6 +556,8 @@ void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, con
                                    referenceSize);
         p.save();
         p.setOpacity(0.45);
+        if (modeValue == FrontendUtils::kModeExport)
+            p.translate(m_referenceOffset + m_referenceDragDelta);
         p.drawImage(referenceRect, m_referenceImage);
         p.restore();
     }

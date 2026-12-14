@@ -13,6 +13,7 @@
 #include <QImageReader>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QPushButton>
 
 #include <algorithm>
 
@@ -47,6 +48,26 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         check->setAttribute(Qt::WA_LayoutUsesWidgetRect);
         layersLayout->addWidget(check);
     }
+
+    auto *moveReference = new QCheckBox(tr("Déplacer la référence"), this);
+    moveReference->setObjectName(QStringLiteral("moveReferenceCheck"));
+    moveReference->setToolTip(tr("Glissez avec le bouton gauche hors recadrage. Le bouton central déplace la vue."));
+    auto *resetReference = FrontendUtils::makeButton(tr("Recentrer la référence"), this);
+    resetReference->setObjectName(QStringLiteral("resetReferenceButton"));
+    const int referenceRow = layersLayout->indexOf(m_referenceCheck);
+    layersLayout->insertWidget(referenceRow + 1, moveReference);
+    layersLayout->insertWidget(referenceRow + 2, resetReference);
+    connect(moveReference, &QCheckBox::toggled, m_canvas, &ArtworkCanvas::setReferenceMoveEnabled);
+    connect(resetReference, &QPushButton::clicked, m_canvas, &ArtworkCanvas::resetReferenceOffset);
+    const auto syncReferenceActions = [this, moveReference, resetReference]() {
+        const bool visible = m_canvas->isReferenceVisible();
+        if (!visible)
+            moveReference->setChecked(false);
+        moveReference->setVisible(visible);
+        resetReference->setVisible(visible);
+    };
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, syncReferenceActions);
+    syncReferenceActions();
 
     connect(m_referenceCheck, &QCheckBox::toggled, this, [this](bool visible) {
         m_canvas->setReferenceVisible(visible);

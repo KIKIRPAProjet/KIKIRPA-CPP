@@ -421,15 +421,20 @@ namespace IONs {
             return std::clamp(bandBytes, minimumBytes, budgetCeiling);
         }
 
-        // NOLINTNEXTLINE(readability-function-size) -- Ouverture, réservation de bande et validation du type de pixels.
-        bool openReader(const fs::path& path, int expectedType, int regionWidth,
-                        std::unique_ptr<CachedTiffReaderClass>& reader, std::string& errorMessage) {
-            const TileLayout layout = probeTileLayout(path, expectedType);
-            reader = std::make_unique<CachedTiffReaderClass>(path, cacheBytesForBand({regionWidth, layout}));
+        struct ReaderSpec {
+            const fs::path& path;
+            int expectedType = 0;
+            int regionWidth = 0;
+        };
+
+        bool openReader(const ReaderSpec& spec, std::unique_ptr<CachedTiffReaderClass>& reader,
+                        std::string& errorMessage) {
+            const TileLayout layout = probeTileLayout(spec.path, spec.expectedType);
+            reader = std::make_unique<CachedTiffReaderClass>(spec.path, cacheBytesForBand({spec.regionWidth, layout}));
             if (!reader->open(errorMessage)) return false;
             if (!layout.tiled) reader->reserveForRows(DataNs::BLOCK_SIZE);
-            if (reader->getType() == expectedType) return true;
-            errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(path);
+            if (reader->getType() == spec.expectedType) return true;
+            errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(spec.path);
             return false;
         }
 
@@ -456,9 +461,9 @@ namespace IONs {
 
         bool openLayerMaps(const LayerScan& scan) {
             const int width = scan.request.region.width;
-            if (!openReader(scan.request.provenanceTiffPath, PIXEL_TYPE_16UC1, width, scan.readers.provenance,
+            if (!openReader({scan.request.provenanceTiffPath, PIXEL_TYPE_16UC1, width}, scan.readers.provenance,
                             scan.errorMessage) ||
-                !openReader(scan.request.maskTiffPath, PIXEL_TYPE_8UC1, width, scan.readers.mask, scan.errorMessage))
+                !openReader({scan.request.maskTiffPath, PIXEL_TYPE_8UC1, width}, scan.readers.mask, scan.errorMessage))
                 return false;
             const cv::Size imageSize = scan.readers.image->getSize();
             if (scan.readers.provenance->getSize() == imageSize && scan.readers.mask->getSize() == imageSize) return true;
@@ -832,7 +837,7 @@ namespace IONs {
         }
 
         bool openSource(const PhotoshopExportRequest& request, SourceReaders& readers, std::string& errorMessage) {
-            if (!openReader(request.sourceTiffPath, PIXEL_TYPE_16UC3, request.region.width, readers.image, errorMessage))
+            if (!openReader({request.sourceTiffPath, PIXEL_TYPE_16UC3, request.region.width}, readers.image, errorMessage))
                 return false;
             const cv::Rect source({0, 0}, readers.image->getSize());
             if ((request.region & source) == request.region) return true;
