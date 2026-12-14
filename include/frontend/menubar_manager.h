@@ -37,6 +37,7 @@ signals:
     void comparisonRequested();
     void aboutRequested();
     void creditsRequested();
+    void userGuideRequested();
 
 private:
     QAction *logAction = nullptr;

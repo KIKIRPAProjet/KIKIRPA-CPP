@@ -114,6 +114,9 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction 
             &QAction::triggered, this, &MenuBarManager::comparisonRequested);
 
     auto *helpMenu = menuBar->addMenu(tr("Aide"));
+    auto *userGuideAction = helpMenu->addAction(tr("Guide utilisateur…"));
+    userGuideAction->setObjectName(QStringLiteral("userGuideAction"));
+    connect(userGuideAction, &QAction::triggered, this, &MenuBarManager::userGuideRequested);
     connect(helpMenu->addAction(tr("À propos")),
             &QAction::triggered, this, &MenuBarManager::aboutRequested);
     connect(helpMenu->addAction(tr("Crédits…")),

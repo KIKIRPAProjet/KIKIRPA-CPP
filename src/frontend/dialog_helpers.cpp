@@ -7,12 +7,14 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFile>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
 #include <QLinearGradient>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPolygonF>
 #include <QPushButton>
@@ -20,6 +22,8 @@
 #include <QStringList>
 #include <QStyle>
 #include <QTimer>
+#include <QTextBrowser>
+#include <QTextDocument>
 #include <QTransform>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -510,6 +514,37 @@ void DialogHelpers::showCreditsDialog(QWidget *parent)
     layout->addLayout(logoRow);
 
     dialog.showMaximized();
+    dialog.exec();
+}
+
+void DialogHelpers::showUserGuideDialog(QWidget *parent)
+{
+    QFile guideFile(QStringLiteral(":/docs/GUIDE_UTILISATEUR.md"));
+    if (!guideFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(parent, translate("Guide indisponible"),
+                             translate("Le guide utilisateur n'est pas disponible dans cette installation."));
+        return;
+    }
+
+    QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("userGuideDialog"));
+    dialog.setWindowTitle(translate("Guide utilisateur"));
+    dialog.setMinimumSize(720, 520);
+    dialog.resize(1000, 760);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *browser = new QTextBrowser(&dialog);
+    browser->setObjectName(QStringLiteral("userGuideBrowser"));
+    browser->setOpenExternalLinks(true);
+    browser->document()->setMarkdown(QString::fromUtf8(guideFile.readAll()),
+                                     QTextDocument::MarkdownDialectGitHub);
+    layout->addWidget(browser, 1);
+
+    auto *buttons = new QDialogButtonBox(&dialog);
+    buttons->addButton(translate("Fermer"), QDialogButtonBox::RejectRole);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
     dialog.exec();
 }
 

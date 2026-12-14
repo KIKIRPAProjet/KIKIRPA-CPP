@@ -14,4 +14,7 @@
         <file alias="chevron_up.png">icons/chevron_up.png</file>
         <file alias="chevron_down.png">icons/chevron_down.png</file>
     </qresource>
+    <qresource prefix="/docs">
+        <file alias="GUIDE_UTILISATEUR.md">../docs/GUIDE_UTILISATEUR.md</file>
+    </qresource>
 </RCC>

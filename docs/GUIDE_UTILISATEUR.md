@@ -1,6 +1,6 @@
 # KIK-IRPA Assemblage — guide utilisateur
 
-Ce guide explique comment préparer des tuiles photographiques, les assembler et enregistrer le résultat. Il s'adresse aux personnes qui utilisent l'application sans connaissances particulières en informatique.
+Ce guide explique comment préparer des tuiles photographiques, les assembler et enregistrer le résultat.
 
 > Les textes des boutons cités ci-dessous sont ceux de l'interface en français. Ils peuvent légèrement varier d'une version à l'autre.
 
@@ -31,11 +31,11 @@ Ce guide explique comment préparer des tuiles photographiques, les assembler et
 
 Gardez les TIFF source dans un dossier stable. Une fois importés, ne les déplacez pas, ne les renommez pas et ne les supprimez pas : le projet doit pouvoir retrouver les fichiers à leur emplacement d'origine. Le calcul ne remplace pas vos images source.
 
-### Ce guide ne sert pas à installer le logiciel
+### Lancer l'application
 
 Si l'application est installée, lancez-la avec son raccourci dans le menu Démarrer ou sur le Bureau. Si l'on vous a remis un dossier d'application prêt à l'emploi, utilisez les instructions de la personne qui vous l'a fourni.
 
-Si vous ne trouvez ni raccourci ni application exécutable, demandez de l'aide à votre administrateur ou à votre support informatique. Le dossier contenant le code source et le guide `DEMARRER.md` sont destinés aux personnes qui développent le logiciel ; ne suivez pas ces instructions pour simplement utiliser l'application.
+Si vous ne trouvez ni raccourci ni application, demandez de l'aide à votre administrateur ou à votre support informatique.
 
 ### Vocabulaire
 
@@ -52,15 +52,17 @@ Au démarrage, l'application affiche l'accueil avec les boutons **+ Nouveau proj
 
 Dans un projet, l'écran est organisé en plusieurs zones :
 
-- **En haut** : les modes de travail, les commandes de calcul et les paramètres.
+- **Tout en haut** : la barre de menus (**Fichier**, **Édition**, **Affichage**, **Assemblage**, **Aide**).
+- **Sous la barre de menus** : les modes de travail, les commandes de calcul et le bouton **Paramètres**.
 - **Au centre** : la grille ou l'image affichée.
 - **À droite** : le panneau latéral. Son contenu change selon le mode sélectionné.
 - **À gauche de l'image**, lorsqu'une barre d'outils est affichée : les outils de déplacement, de zoom, de sélection, de point, de mesure et, dans l'image finale, de recadrage.
+- **Juste sous l'image** : les commandes de zoom et, selon le mode, les commandes **Vue d'ensemble**, **Provenance des tuiles** et **Ligne de couture**.
 - **Le Journal** : les informations, avertissements et erreurs produits pendant le travail.
 
 Les cinq modes disponibles sont **Projet**, **Tuiles**, **Alignement**, **Ligne de couture** et **Image finale**. Certains modes ne deviennent accessibles qu'après le calcul de l'étape nécessaire.
 
-Pour afficher ou masquer le panneau latéral, cliquez sur le bouton **Paramètres**, utilisez le menu **Affichage > Panneaux**, ou appuyez sur **Tab**. Dans les modes Alignement et Ligne de couture, les commandes de visualisation se trouvent dans l'onglet **Affichage** du panneau droit. Le zoom est indiqué près des boutons **−** et **+** ; il n'est pas nécessaire de chercher une deuxième valeur dans l'image.
+Pour afficher ou masquer le panneau latéral, cliquez sur le bouton **Paramètres** sous la barre de menus, choisissez **Affichage > Panneaux > Panneau latéral** dans la barre de menus, ou appuyez sur **Tab**. Le panneau droit contient des onglets comme **Grille**, **Chaîne**, **Paire**, **Calques** et **Vérification** ; il n'a pas d'onglet **Affichage**. Dans les modes concernés, les boutons **Vue d'ensemble**, **Provenance des tuiles** et **Ligne de couture** se trouvent dans la rangée de commandes juste sous l'image. Le zoom est indiqué près des boutons **−** et **+** de cette même rangée.
 
 Raccourcis utiles :
 
@@ -72,7 +74,7 @@ Raccourcis utiles :
 | Tout lancer | `F5` |
 | Afficher ou masquer le panneau latéral | `Tab` |
 
-Les commandes **Annuler** et **Rétablir**, lorsqu'elles sont disponibles, se trouvent dans le menu **Édition**.
+Les commandes **Annuler** et **Rétablir**, lorsqu'elles sont disponibles, se trouvent dans le menu **Édition** de la barre tout en haut. Le guide est accessible depuis **Aide > Guide utilisateur** dans cette même barre.
 
 ## Créer ou ouvrir un projet
 
@@ -142,17 +144,19 @@ Une image de référence assemblée est facultative. Si vous en possédez une, *
 
 ## Régler la chaîne d'assemblage
 
-Le panneau **Paramètres** contient l'onglet **Chaîne**. Ses choix déterminent les méthodes utilisées par le calcul. Pour modifier un choix, ouvrez la liste correspondante et sélectionnez une valeur.
+Cliquez sur **Paramètres**, sous la barre de menus, pour afficher le panneau droit. Ouvrez-y l'onglet **Chaîne** : ses listes déroulantes déterminent les méthodes utilisées par le calcul. Pour modifier un choix, ouvrez la liste correspondante et sélectionnez une valeur.
 
-| Réglage | Choix affichés | Explication |
+| Réglage | Choix affichés | Explication et point de départ conseillé |
 |---|---|---|
-| **Recouvrement** | **Réglage de la grille** ou **Mesuré** | Utilise le recouvrement indiqué dans la grille, ou demande au logiciel de mesurer le recouvrement des images. |
-| **Appariement** | **Corrélation de phase**, **SIFT** ou **LightGlue** | Choisit comment le logiciel repère les correspondances entre les tuiles. LightGlue peut être indisponible si le modèle requis n'est pas installé. |
-| **Égalisation** | **Gains et éclairage** ou **Gains seuls** | Choisit la correction des différences d'intensité entre les tuiles. |
-| **Couture** | **Coupe de graphe** ou **Programmation dynamique** | Choisit la méthode qui détermine les limites entre les images assemblées. |
-| **Vérification** | **Aucune** ou **Contrôle qualité** | Le contrôle qualité examine notamment la couverture, le positionnement, les coutures et la saturation. |
+| **Recouvrement** | **Réglage de la grille** ou **Mesuré** | **Réglage de la grille** reprend les pourcentages saisis dans l'onglet **Grille** : choisissez-le si ces valeurs décrivent bien la prise de vue. **Mesuré** demande au logiciel d'estimer le recouvrement dans les images ; essayez-le si vous ne connaissez pas précisément les valeurs ou si le recouvrement réel diffère des valeurs prévues. |
+| **Appariement** | **Corrélation de phase**, **SIFT** ou **LightGlue** | **Corrélation de phase** est un premier choix lorsque deux tuiles voisines ont une zone commune suffisamment reconnaissable et qu'un simple décalage entre elles est attendu. **SIFT** recherche des détails locaux distinctifs ; essayez-le si la corrélation de phase ne donne pas un alignement convaincant et que les images contiennent des détails repérables. **LightGlue** est une autre méthode de recherche de correspondances, fondée sur un modèle appris ; essayez-la si SIFT ne fournit pas de correspondances satisfaisantes. Elle nécessite que le modèle soit installé et peut être plus exigeante en calcul. |
+| **Égalisation** | **Gains et éclairage** ou **Gains seuls** | Les deux méthodes corrigent les différences de luminosité entre les tuiles. **Gains seuls** applique une correction de luminosité par tuile ; **Gains et éclairage** ajoute une correction progressive de l'éclairage dans l'image. Si des variations d'éclairage sont visibles à l'intérieur des tuiles, essayez cette deuxième option. |
+| **Couture** | **Coupe de graphe** ou **Programmation dynamique** | Choisit comment sont calculées les limites entre les images assemblées. Commencez par la méthode déjà sélectionnée ; si les limites sont visibles ou passent à un endroit gênant, comparez le résultat avec l'autre méthode. |
+| **Vérification** | **Aucune** ou **Contrôle qualité** | Activez **Contrôle qualité** si vous souhaitez que le calcul examine notamment la couverture, le positionnement, les coutures et la saturation. |
 
-Le **Vote 2D** est appliqué automatiquement avec les méthodes d'appariement compatibles ; il n'y a pas de réglage à faire pour celui-ci. Il n'est pas utilisé avec la corrélation de phase.
+Le **Vote 2D** n'est pas un choix supplémentaire dans les menus : il est appliqué automatiquement après **SIFT** ou **LightGlue**. Ces méthodes produisent plusieurs correspondances de points entre deux tuiles ; certaines peuvent être erronées. Le Vote 2D repère le groupe de points qui indique un déplacement cohérent et écarte les correspondances qui s'en éloignent. Il peut aussi signaler des motifs répétitifs ambigus au lieu de choisir silencieusement le mauvais déplacement. La corrélation de phase estime directement un déplacement global et ne passe pas par cette étape de filtrage des correspondances.
+
+Ces conseils sont des points de départ, pas une garantie qu'une méthode conviendra à toutes les images. Comparez les résultats dans les vues **Alignement** et **Ligne de couture**. Les options de la chaîne sont visibles dans le panneau droit, onglet **Chaîne** ; elles ne se trouvent pas dans le menu **Assemblage** en haut de la fenêtre.
 
 Les réglages existants sont un point de départ. Si vous ne savez pas quelle méthode choisir, conservez-les et faites d'abord un calcul. Changer une méthode après le calcul peut rendre les résultats précédents obsolètes : relancez alors le calcul pour obtenir une image correspondant aux nouveaux choix.
 
@@ -179,36 +183,36 @@ Pendant le calcul :
 
 1. Après le calcul, passez au mode **Alignement**.
 2. Dans le panneau droit, ouvrez l'onglet **Paire**.
-3. Consultez la liste des paires et leur état. Le résumé indique le nombre de paires fiables et le nombre de paires à vérifier.
-4. Cochez **À vérifier seulement** pour limiter la liste aux paires qui demandent votre attention.
-5. Cliquez sur **Suivante à vérifier** pour passer à la prochaine paire concernée.
-6. Sélectionnez une paire pour examiner les deux tuiles et les informations associées.
+3. Consultez la liste des paires de tuiles et leur état. Le résumé indique le nombre de paires fiables et le nombre de paires à vérifier.
+4. Cochez **À vérifier seulement** pour limiter la liste aux paires de tuiles qui demandent votre attention.
+5. Cliquez sur **Suivante à vérifier** pour passer à la prochaine paire de tuiles concernée.
+6. Sélectionnez une paire de tuiles pour examiner les deux images et les informations associées.
 
-Si une paire semble correcte, vous pouvez la laisser telle quelle. Si l'interface propose **Valider** pour une paire signalée, utilisez ce bouton seulement après avoir vérifié visuellement son placement.
+Si une paire de tuiles semble correctement alignée, vous pouvez la laisser telle quelle. Si l'interface propose **Valider** pour une paire de tuiles signalée, utilisez ce bouton seulement après avoir vérifié visuellement son placement.
 
 ### Corriger une paire avec des points
 
 Lorsque les deux images de la paire sont disponibles :
 
-1. Sélectionnez la paire, puis cliquez sur **Corriger**.
+1. Sélectionnez la paire de tuiles, puis cliquez sur **Corriger**.
 2. Dans la tuile A, cliquez sur un détail reconnaissable (par exemple un coin, une tache ou une marque).
 3. Dans la tuile B, cliquez sur le même détail.
 4. Continuez à ajouter des couples de points si nécessaire. Chaque point de A doit être suivi du point correspondant dans B.
-5. Cliquez sur **Terminer** pour finir la saisie.
+5. Cliquez sur **Terminer** pour finir la saisie des points correspondants.
 
-**Annuler** abandonne les changements de la session de correction en cours. **Annuler le dernier point** retire le dernier point saisi ; un clic droit sur un point en attente peut également le retirer. Si vous avez corrigé une paire, le bouton **Appliquer et recalculer** ou **Recalculer** relance le traitement pour mettre à jour les positions et l'image finale. Les corrections manuelles ne sont pas appliquées à l'image finale tant que ce recalcul n'a pas été effectué.
+Le bouton **Retirer** retire le dernier point placé ; un clic droit sur un point en attente peut également le retirer. **Annuler** abandonne les modifications faites sur la paire de tuiles pendant cette session de saisie. Si vous avez corrigé une paire de tuiles, le bouton **Appliquer et recalculer** ou **Recalculer** relance le traitement pour mettre à jour les positions et l'image finale. Les corrections manuelles ne sont pas appliquées à l'image finale tant que ce recalcul n'a pas été effectué.
 
 Si les images nécessaires à la correction par points ne sont pas disponibles, l'application peut proposer une fenêtre de réglage manuel du décalage. Suivez les indications affichées dans cette fenêtre.
 
 ## Examiner les lignes de couture
 
 1. Sélectionnez le mode **Ligne de couture** après le calcul.
-2. Ouvrez l'onglet **Affichage** dans le panneau droit.
-3. Utilisez les commandes disponibles pour afficher ou masquer :
+2. Repérez la rangée de boutons située juste sous l'image, au centre de la fenêtre.
+3. Utilisez les boutons **Provenance des tuiles** et **Ligne de couture** pour afficher ou masquer :
    - la **provenance des tuiles**, qui colore les zones selon l'image dont elles proviennent ;
    - les **lignes de couture**, qui montrent les limites retenues entre les tuiles.
 
-Ces commandes changent uniquement ce que vous voyez à l'écran ; elles ne modifient pas les TIFF source. Vous pouvez revenir à l'aperçu général avec **Vue d'ensemble** si ce bouton est disponible.
+Ces commandes changent uniquement ce que vous voyez à l'écran ; elles ne modifient pas les TIFF source. En mode **Alignement**, la rangée sous l'image contient également **Vue d'ensemble** lorsqu'une vue de paire est active.
 
 ## Examiner, recadrer et exporter l'image finale
 
