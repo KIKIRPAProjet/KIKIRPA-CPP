@@ -40,7 +40,6 @@ public:
 
 signals:
     void pairSelectionRequested(int pairIndex);
-    void pairIsolationRequested(int pairIndex);
     void nextDubiousRequested();
     void pairValidated(int pairIndex);
     void manualOffsetApplied(int pairIndex, double dx, double dy);
@@ -60,6 +59,8 @@ private:
     void refreshSummaryLabels();
     void updateDetails(const FrontendUtils::PairAlignmentInfo &pair);
     void selectCurrentRow();
+    bool hasActiveSelection() const;
+    void updateSelectionVisibility();
     void startInteractiveCorrection();
     void cancelPointPickingByUser();
     void revertCurrentPickingSession();
@@ -79,6 +80,7 @@ private:
     QPushButton *m_nextToCheckButton = nullptr;
     QTableWidget *m_table = nullptr;
 
+    QLabel *m_noSelectionLabel = nullptr;
     QWidget *m_details = nullptr;
     QLabel *m_pairTitleLabel = nullptr;
     QLabel *m_stateLabel = nullptr;

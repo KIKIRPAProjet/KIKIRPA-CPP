@@ -192,6 +192,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         connect(canvasView, &ArtworkCanvas::pairClicked, this, &MainWindow::selectPair);
+        connect(canvasView, &ArtworkCanvas::pairViewModeChanged, this, &MainWindow::refreshCurrentPairSelection);
         connect(canvasView, &ArtworkCanvas::importTilesRequested,
                 this, &MainWindow::chooseTilesDirectory);
     }
@@ -773,11 +774,6 @@ void MainWindow::setupPairAlignmentConnections()
         if (AlignmentTab *alignTab = right->alignmentTab()) {
             connect(alignTab, &AlignmentTab::pairSelectionRequested,
                     this, &MainWindow::selectPair);
-            connect(alignTab, &AlignmentTab::pairIsolationRequested, this, [this](int pairIndex) {
-                selectPair(pairIndex);
-                if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
-                    canvasView->setPairIsolated(true);
-            });
             connect(alignTab, &AlignmentTab::nextDubiousRequested,
                     this, &MainWindow::selectNextDubiousPair);
             connect(alignTab, &AlignmentTab::pairValidated,
@@ -804,6 +800,8 @@ void MainWindow::selectPair(int pairIndex)
     if (m_pairs.isEmpty())
         return;
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+        canvasView->setPairIsolated(true);
     refreshCurrentPairSelection();
 
     if (currentMode == kModePair && workspaceUI->rightPanel()) {
@@ -1092,13 +1090,39 @@ void MainWindow::relaunchFromManualCorrections()
         startPipeline(1, true);
 }
 
+void MainWindow::refreshPairStatusAndBanner()
+{
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+    auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas());
+    const bool hasSelectedPair = !m_pairs.isEmpty() && canvasView && canvasView->isSinglePairShown();
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(hasSelectedPair ? m_currentPairIndex + 1 : 0,
+                                  m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    if (auto *overlayBtn = workspaceUI->workspace()->findChild<QWidget *>(QStringLiteral("pairOverlayButton"))) {
+        overlayBtn->setEnabled(hasSelectedPair);
+    }
+
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
+        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
+            if (hasSelectedPair) {
+                const auto &currentPair = m_pairs.at(m_currentPairIndex);
+                label->setText(tr("Vue Paire : %1 et %2 · zoom synchronisé · zone orange = recouvrement")
+                                   .arg(currentPair.tileA, currentPair.tileB));
+            } else {
+                label->setText(tr("Vue d'ensemble : cliquez sur une paire dans le tableau ou sur le canevas pour l'inspecter"));
+            }
+        }
+    }
+}
+
 void MainWindow::refreshCurrentPairSelection()
 {
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
         m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
-
-    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
 
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (AlignmentTab *alignTab = right->alignmentTab()) {
@@ -1110,16 +1134,7 @@ void MainWindow::refreshCurrentPairSelection()
         canvasView->setCurrentPair(currentPair);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
-    if (currentMode == kModePair && !m_pairs.isEmpty()) {
-        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
-            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
-                               .arg(currentPair.tileA, currentPair.tileB));
-        }
-    }
+    refreshPairStatusAndBanner();
 }
 
 void MainWindow::refreshEditedPairViews(int pairIndex)
@@ -1143,10 +1158,7 @@ void MainWindow::refreshEditedPairViews(int pairIndex)
         top->updateDubiousState(dubiousCount + failedCount);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
+    refreshPairStatusAndBanner();
     refreshManualCorrectionState();
 }
 
@@ -1188,17 +1200,7 @@ void MainWindow::refreshPairViews()
         top->updateDubiousState(dubiousCount + failedCount);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
-    if (currentMode == kModePair && !m_pairs.isEmpty()) {
-        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
-            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
-                               .arg(currentPair.tileA, currentPair.tileB));
-        }
-    }
-
+    refreshPairStatusAndBanner();
     refreshManualCorrectionState();
 }
 
@@ -2513,9 +2515,24 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             }
         }
     }
-    // Raccourci clavier (touche Échap) : annule la boîte de sélection de recadrage en cours.
+    // Raccourci clavier (touche Échap) : quitte la saisie ou la paire sélectionnée, ou annule le recadrage.
     if (event->key() == Qt::Key_Escape) {
         if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
+            if (currentMode == kModePair) {
+                if (canvas->isPickingPoints()) {
+                    emit canvas->pointPickingCancelled();
+                    canvas->stopPointPicking();
+                    event->accept();
+                    return;
+                }
+                if (canvas->isSinglePairShown()) {
+                    canvas->setPairOverlayMode(false);
+                    canvas->setPairIsolated(false);
+                    updateStatus(tr("Vue Alignement : toutes les tuiles et leurs paires."));
+                    event->accept();
+                    return;
+                }
+            }
             if (canvas->hasActiveCropSelection()) {
                 canvas->cancelCropSelection();
                 updateStatus(tr("Sélection de recadrage annulée."));
