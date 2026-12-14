@@ -2039,7 +2039,7 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".projetpolyptik")),
+            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".projetpolyptik")),
             tr("Projet Polyptik (*.projetpolyptik)"));
     }
     if (path.isEmpty())
@@ -2137,6 +2137,11 @@ QString MainWindow::defaultExportDirectory() const
     if (!lastExportDirectory.isEmpty())
         return lastExportDirectory;
     return QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+}
+
+QString MainWindow::projectFileStem() const
+{
+    return QString::fromStdString(IONs::safeFileStem(projectName.toStdString()));
 }
 
 FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
@@ -2256,7 +2261,7 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
         }
     }
 
-    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     if (firstStep == 0) {
         QStringList stepNames;
         stepNames.reserve(static_cast<int>(steps.size()));
@@ -2282,9 +2287,26 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
         updateStatus(tr("Étape de relance invalide."));
         return;
     }
-    // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure.
-    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, steps)) {
-        return;
+    // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure. La fenêtre laisse changer
+    // les options des étapes recalculées : elles sont enregistrées dans le projet (annulables) avant le lancement.
+    if (firstStep > 1) {
+        const FrontendNs::PipelineChoices currentChoices = projectGrid->state().pipelineChoices;
+        const std::optional<FrontendNs::PipelineChoices> restartChoices =
+            DialogHelpers::confirmRunRestart(this, firstStep, currentChoices);
+        if (!restartChoices)
+            return;
+        if (!(*restartChoices == currentChoices)) {
+            applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, &restartChoices]() {
+                projectGrid->setPipelineChoices(*restartChoices);
+            }, false);
+            if (!(projectGrid->state().pipelineChoices == *restartChoices))
+                return;
+            steps = FrontendUtils::pipelineSteps(*restartChoices);
+            if (firstStep > static_cast<int>(steps.size())) {
+                updateStatus(tr("Étape de relance invalide."));
+                return;
+            }
+        }
     }
 
     if (pipelineRunner->isBusy()) {

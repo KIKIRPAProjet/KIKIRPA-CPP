@@ -138,6 +138,12 @@ TEST(WorkDirectoryTest, OnlySingleSafeFolderNamesAreValidCacheKeys) {
                                       "CON", "aux.txt"})
         EXPECT_FALSE(IONs::isValidCacheKey(invalid)) << invalid;
     EXPECT_THROW(static_cast<void>(IONs::cacheDirectoryForKey("..")), std::invalid_argument);
+    // Clé tirée avant que COM¹ à COM³ soient écartés : toujours valide, sans quoi le projet perdrait son cache.
+    EXPECT_TRUE(IONs::isValidCacheKey("COM¹.etude_12345678"));
+    EXPECT_TRUE(IONs::isValidCacheKey("lpt³_0a1b2c3d"));
+    EXPECT_NO_THROW(static_cast<void>(IONs::cacheDirectoryForKey("COM¹.etude_12345678")));
+    // Une nouvelle clé, elle, ne produit plus ces noms.
+    EXPECT_EQ(IONs::newProjectCacheKey("COM¹.etude").rfind("_COM¹.etude_", 0), 0U);
 }
 
 TEST(WorkDirectoryTest, ReservedWindowsNamesArePrefixed) {
@@ -146,6 +152,11 @@ TEST(WorkDirectoryTest, ReservedWindowsNamesArePrefixed) {
     EXPECT_EQ(IONs::safeFileStem("LPT1"), "_LPT1");
     EXPECT_EQ(IONs::safeFileStem("COM0"), "COM0");      // seuls COM1 à COM9 sont réservés
     EXPECT_EQ(IONs::safeFileStem("Console"), "Console");
+    // Chiffres en exposant : Windows réserve COM¹ à COM³ et LPT¹ à LPT³, pas au-delà.
+    EXPECT_EQ(IONs::safeFileStem("COM¹-"), "_COM¹");
+    EXPECT_EQ(IONs::safeFileStem("lpt³.txt"), "_lpt³.txt");
+    EXPECT_EQ(IONs::safeFileStem("COM⁴"), "COM⁴");
+    EXPECT_EQ(IONs::safeFileStem("COM¹²"), "COM¹²");
 }
 
 // Garde de « Libérer l'espace » : un sous-dossier direct de <travail>/.cache, rien d'autre.

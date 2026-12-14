@@ -415,10 +415,44 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
 
-    if (modeValue == kModePair && m_pickingPoints && event->button() == Qt::RightButton) {
-        undoLastPickedPoint();
-        event->accept();
-        return;
+    if (modeValue == kModePair && m_pickingPoints) {
+        const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
+        int hitIndex = -1;
+        bool hitIsB = false;
+        if (event->button() == Qt::RightButton) {
+            int targetIndex = -1;
+            if (!m_pendingPointInA.has_value()) {
+                if (hitTestManualPoint(scenePos, hitIndex, hitIsB))
+                    targetIndex = hitIndex;
+                else
+                    targetIndex = hitTestManualLink(scenePos);
+            }
+            if (targetIndex >= 0)
+                removePickedPoint(targetIndex);
+            else
+                undoLastPickedPoint();
+            event->accept();
+            return;
+        }
+        if (event->button() == Qt::LeftButton && !m_pendingPointInA.has_value()) {
+            if (hitTestManualPoint(scenePos, hitIndex, hitIsB)) {
+                setFocus();
+                selectPickedPoint(hitIndex);
+                m_draggingManualPoint = true;
+                m_draggedPairIndex = hitIndex;
+                m_draggedInTileB = hitIsB;
+                m_dragStateBefore = pointPickingState();
+                setCursor(Qt::ClosedHandCursor);
+                event->accept();
+                return;
+            }
+            if (const int linkIndex = hitTestManualLink(scenePos); linkIndex >= 0) {
+                setFocus();
+                selectPickedPoint(linkIndex);
+                event->accept();
+                return;
+            }
+        }
     }
 
     if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
@@ -517,8 +551,30 @@ void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
         return;
     }
     if (modeValue == kModePair && m_pickingPoints) {
-        m_hoverScenePos = viewTransform().inverted().map(QPointF(event->pos()));
-        setCursor(Qt::CrossCursor);
+        const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
+        m_hoverScenePos = scenePos;
+        if (m_draggingManualPoint) {
+            updateDraggedManualPoint(scenePos);
+            event->accept();
+            return;
+        }
+        int hitIndex = -1;
+        bool hitIsB = false;
+        const bool overPoint = !m_pendingPointInA.has_value() && hitTestManualPoint(scenePos, hitIndex, hitIsB);
+        const int linkIndex = (!overPoint && !m_pendingPointInA.has_value()) ? hitTestManualLink(scenePos) : -1;
+        const int nextHovered = overPoint ? hitIndex : linkIndex;
+        if (nextHovered != m_hoveredManualPairIndex) {
+            m_hoveredManualPairIndex = nextHovered;
+            update();
+        }
+        if (overPoint)
+            setCursor(Qt::OpenHandCursor);
+        else if (linkIndex >= 0)
+            setCursor(Qt::PointingHandCursor);
+        else if (isOverPairTile(scenePos))
+            setCursor(Qt::CrossCursor);
+        else
+            unsetCursor();
         if (m_pendingPointInA.has_value())
             update();
         event->accept();
@@ -660,6 +716,22 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
+    if (m_draggingManualPoint && event->button() == Qt::LeftButton) {
+        const bool movedInB = m_draggedInTileB;
+        m_draggingManualPoint = false;
+        m_draggedPairIndex = -1;
+        setCursor(Qt::OpenHandCursor);
+        const PointPickingState after = pointPickingState();
+        if (after != m_dragStateBefore) {
+            emit manualPointsChanged();
+            emit pointPickingEdited(movedInB ? tr("Déplacer un point dans B") : tr("Déplacer un point dans A"),
+                                    m_dragStateBefore, after);
+        }
+        update();
+        event->accept();
+        return;
+    }
+
     if (m_panning && (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton)) {
         m_panning = false;
         unsetCursor();
@@ -669,7 +741,8 @@ void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
         if (isClick && event->button() == Qt::LeftButton) {
             const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
             if (modeValue == kModePair && m_pickingPoints) {
-                handlePointPickingClick(scenePos);
+                if (!handlePointPickingClick(scenePos))
+                    selectPickedPoint(-1);
             } else if (isPairOverviewShown()) {
                 const int pairIndex = pairAt(scenePos);
                 if (pairIndex >= 0) {
@@ -755,6 +828,13 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
             event->accept();
             return;
         }
+    }
+    if (modeValue == kModePair && m_pickingPoints
+        && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
+        && m_selectedManualPairIndex >= 0) {
+        removePickedPoint(m_selectedManualPairIndex);
+        event->accept();
+        return;
     }
     if (modeValue == kModeExport && m_activeTool == kCropTool) {
         if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
@@ -1002,11 +1082,16 @@ void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
 {
     m_pickingPoints = true;
     m_pendingPointInA.reset();
+    m_selectedManualPairIndex = -1;
+    m_hoveredManualPairIndex = -1;
+    m_draggingManualPoint = false;
+    m_draggedPairIndex = -1;
     const int count = static_cast<int>(qMin(initialPointsA.size(), initialPointsB.size()));
     m_manualPointsA = initialPointsA.mid(0, count);
     m_manualPointsB = initialPointsB.mid(0, count);
     setPairOverlayMode(false);
     setPairIsolated(true);
+    emit selectedManualPointChanged(-1);
     emit pointPickingStarted();
     emit manualPointsChanged();
     update();
@@ -1014,12 +1099,25 @@ void ArtworkCanvas::startPointPicking(const QVector<QPointF> &initialPointsA,
 
 void ArtworkCanvas::undoLastPickedPoint()
 {
+    if (m_draggingManualPoint) {
+        // Annule le glisser-déposer en cours avant de modifier la liste pour éviter d'altérer un autre point au relâchement.
+        m_manualPointsA = m_dragStateBefore.pointsInA;
+        m_manualPointsB = m_dragStateBefore.pointsInB;
+        m_draggingManualPoint = false;
+        m_draggedPairIndex = -1;
+        unsetCursor();
+    }
     const PointPickingState before = pointPickingState();
     if (m_pendingPointInA.has_value()) {
         m_pendingPointInA.reset();
     } else if (!m_manualPointsA.isEmpty() && !m_manualPointsB.isEmpty()) {
         m_manualPointsA.removeLast();
         m_manualPointsB.removeLast();
+        const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+        if (m_selectedManualPairIndex >= count) {
+            m_selectedManualPairIndex = -1;
+            emit selectedManualPointChanged(-1);
+        }
     }
     const PointPickingState after = pointPickingState();
     emit manualPointsChanged();
@@ -1027,6 +1125,65 @@ void ArtworkCanvas::undoLastPickedPoint()
     if (after != before) {
         emit pointPickingEdited(tr("Retirer un point"), before, after);
     }
+}
+
+void ArtworkCanvas::removePickedPoint(int index)
+{
+    if (m_draggingManualPoint) {
+        m_manualPointsA = m_dragStateBefore.pointsInA;
+        m_manualPointsB = m_dragStateBefore.pointsInB;
+        m_draggingManualPoint = false;
+        m_draggedPairIndex = -1;
+        unsetCursor();
+    }
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    if (index < 0 || index >= count)
+        return;
+    const PointPickingState before = pointPickingState();
+    m_manualPointsA.removeAt(index);
+    m_manualPointsB.removeAt(index);
+    if (m_selectedManualPairIndex == index)
+        m_selectedManualPairIndex = -1;
+    else if (m_selectedManualPairIndex > index)
+        --m_selectedManualPairIndex;
+    m_hoveredManualPairIndex = -1;
+    const PointPickingState after = pointPickingState();
+    emit selectedManualPointChanged(m_selectedManualPairIndex);
+    emit manualPointsChanged();
+    update();
+    if (after != before)
+        emit pointPickingEdited(tr("Supprimer la paire de points #%1").arg(index + 1), before, after);
+}
+
+void ArtworkCanvas::clearPickedPoints()
+{
+    if (!m_pendingPointInA.has_value() && m_manualPointsA.isEmpty() && m_manualPointsB.isEmpty())
+        return;
+    const PointPickingState before = pointPickingState();
+    m_pendingPointInA.reset();
+    m_manualPointsA.clear();
+    m_manualPointsB.clear();
+    m_selectedManualPairIndex = -1;
+    m_hoveredManualPairIndex = -1;
+    m_draggingManualPoint = false;
+    m_draggedPairIndex = -1;
+    const PointPickingState after = pointPickingState();
+    emit selectedManualPointChanged(-1);
+    emit manualPointsChanged();
+    update();
+    if (after != before)
+        emit pointPickingEdited(tr("Effacer tous les points manuels"), before, after);
+}
+
+void ArtworkCanvas::selectPickedPoint(int index)
+{
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    const int nextIndex = (index >= 0 && index < count) ? index : -1;
+    if (nextIndex == m_selectedManualPairIndex)
+        return;
+    m_selectedManualPairIndex = nextIndex;
+    emit selectedManualPointChanged(m_selectedManualPairIndex);
+    update();
 }
 
 void ArtworkCanvas::stopPointPicking()
@@ -1039,7 +1196,12 @@ void ArtworkCanvas::stopPointPicking()
     m_pendingPointInA.reset();
     m_manualPointsA.clear();
     m_manualPointsB.clear();
+    m_selectedManualPairIndex = -1;
+    m_hoveredManualPairIndex = -1;
+    m_draggingManualPoint = false;
+    m_draggedPairIndex = -1;
     unsetCursor();
+    emit selectedManualPointChanged(-1);
     emit pointPickingStopped();
     update();
 }
@@ -1054,6 +1216,14 @@ void ArtworkCanvas::setPointPickingState(const PointPickingState &state)
     m_manualPointsA = state.pointsInA;
     m_manualPointsB = state.pointsInB;
     m_pendingPointInA = state.pendingPointInA;
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    if (m_selectedManualPairIndex >= count) {
+        m_selectedManualPairIndex = -1;
+        emit selectedManualPointChanged(-1);
+    }
+    m_hoveredManualPairIndex = -1;
+    m_draggingManualPoint = false;
+    m_draggedPairIndex = -1;
     emit manualPointsChanged();
     update();
 }
