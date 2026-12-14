@@ -228,6 +228,9 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
                  QStringLiteral("automatic_uncertainty")).toBool(true);
     gridState.referenceImagePath =
         valueFor(QStringLiteral("referenceImage"), QStringLiteral("reference_image")).toString();
+    const QJsonObject offset = project.value(QStringLiteral("referenceOffset")).toObject();
+    gridState.referenceOffset = QPointF(offset.value(QStringLiteral("x")).toDouble(),
+                                       offset.value(QStringLiteral("y")).toDouble());
     gridState.pipelineChoices = pipelineChoicesFromJson(project.value(QStringLiteral("pipeline")).toObject());
     for (const QJsonValue &tile : project.value(QStringLiteral("tiles")).toArray())
         gridState.tilePaths.append(tile.toString());
@@ -340,6 +343,10 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     project.insert(QStringLiteral("uncertaintyMargin"), gridState.uncertaintyMargin);
     project.insert(QStringLiteral("automaticUncertainty"), gridState.automaticUncertainty);
     project.insert(QStringLiteral("referenceImage"), gridState.referenceImagePath);
+    if (!gridState.referenceOffset.isNull())
+        project.insert(QStringLiteral("referenceOffset"),
+                       QJsonObject{{QStringLiteral("x"), gridState.referenceOffset.x()},
+                                   {QStringLiteral("y"), gridState.referenceOffset.y()}});
     project.insert(QStringLiteral("pipeline"), pipelineChoicesToJson(gridState.pipelineChoices));
     if (backendScript.is_object())
         project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(
