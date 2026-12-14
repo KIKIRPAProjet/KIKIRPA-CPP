@@ -1209,6 +1209,7 @@ TEST_F(UndoRedoTestFixture, AppliedCropRendersCroppedPixelsInExportMode)
     // Sélectionne uniquement la moitié droite (bleue).
     const QRect rightHalf(displayed.center().x() + 5, displayed.top() + 5,
                           displayed.width() / 2 - 10, displayed.height() - 10);
+    canvas()->setCropToolActive(true);
     setCropSelectionRect(rightHalf);
     canvas()->applyCrop();
     QApplication::processEvents();
