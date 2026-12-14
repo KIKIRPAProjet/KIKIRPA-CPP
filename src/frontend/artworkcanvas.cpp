@@ -420,12 +420,15 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         int hitIndex = -1;
         bool hitIsB = false;
         if (event->button() == Qt::RightButton) {
-            if (m_pendingPointInA.has_value())
-                undoLastPickedPoint();
-            else if (hitTestManualPoint(scenePos, hitIndex, hitIsB))
-                removePickedPoint(hitIndex);
-            else if (const int linkIndex = hitTestManualLink(scenePos); linkIndex >= 0)
-                removePickedPoint(linkIndex);
+            int targetIndex = -1;
+            if (!m_pendingPointInA.has_value()) {
+                if (hitTestManualPoint(scenePos, hitIndex, hitIsB))
+                    targetIndex = hitIndex;
+                else
+                    targetIndex = hitTestManualLink(scenePos);
+            }
+            if (targetIndex >= 0)
+                removePickedPoint(targetIndex);
             else
                 undoLastPickedPoint();
             event->accept();
