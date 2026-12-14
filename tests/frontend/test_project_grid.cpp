@@ -417,6 +417,50 @@ TEST_F(ProjectGridTest, RemovingTileWithCompactionPreservesPriorEmptyCells)
     EXPECT_TRUE(grid.state().gridTiles.at(5).path.isEmpty());
 }
 
+TEST_F(ProjectGridTest, ResizingAfterCompactRemovalKeepsCompactedOrderForNamedTiles)
+{
+    ASSERT_TRUE(directory.isValid());
+    const QStringList names = {
+        QStringLiteral("img_C0_R0.tif"),
+        QStringLiteral("img_C1_R0.tif"),
+        QStringLiteral("img_C0_R1.tif")
+    };
+    QStringList paths;
+    for (const QString &name : names) {
+        const QString p = directory.filePath(name);
+        QImage img(4, 4, QImage::Format_RGB888);
+        img.fill(Qt::white);
+        ASSERT_TRUE(img.save(p, "TIFF"));
+        paths.append(QFileInfo(p).absoluteFilePath());
+    }
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 2;
+    state.gridColumns = 2;
+    state.tilePaths = paths;
+    state.gridTiles.resize(4);
+    state.gridTiles[0].path = paths.at(0);
+    state.gridTiles[1].path = paths.at(1);
+    state.gridTiles[2].path = paths.at(2);
+    grid.setState(state);
+
+    // Suppression compacte de A : laisse [B, C] en 1x2
+    grid.setSelectedGridCell(0);
+    grid.removeSelectedTile(true);
+    ASSERT_EQ(grid.state().gridRows, 1);
+    ASSERT_EQ(grid.state().gridTiles.at(0).path, paths.at(1));
+    ASSERT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+
+    // Passer à 2 lignes puis revenir à 1 ligne ne doit pas inverser [B, C] en [C, B]
+    grid.setGridRows(2);
+    grid.setGridRows(1);
+
+    EXPECT_EQ(grid.state().gridRows, 1);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(1));
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+}
+
 // La référence ne sert qu'à la comparaison : l'importer après un calcul ne doit pas effacer la mosaïque (#288).
 TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
 {

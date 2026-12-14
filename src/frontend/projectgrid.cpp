@@ -397,6 +397,7 @@ void ProjectGrid::swapGridTiles(int first, int second)
     std::swap(gridState.gridTiles[first], gridState.gridTiles[second]);
     gridState.selectedGridCell = second;
     gridState.gridValidated = false;
+    gridState.customTileOrder = true;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
     emit gridChanged();
@@ -435,7 +436,7 @@ void ProjectGrid::resizeGrid(int rows, int columns)
 
     QVector<GridTile> resizedTiles(newCellCount);
     QSet<int> coordinateCells;
-    bool canRestoreNamedCoordinates = true;
+    bool canRestoreNamedCoordinates = !gridState.customTileOrder;
     // Si chaque nom désigne une case valide, restaure ces coordonnées plutôt que l'ancien rangement linéaire.
     for (const GridTile &tile : gridState.gridTiles) {
         if (tile.path.isEmpty())
@@ -751,6 +752,7 @@ void ProjectGrid::removeSelectedTile(bool compact)
             }
         }
         gridState.selectedGridCell = qBound(0, gridState.selectedGridCell, qMax(0, gridState.gridRows * cols - 1));
+        gridState.customTileOrder = true;
     }
 
     gridState.gridValidated = false;
