@@ -31,7 +31,7 @@ dans le namespace `StepsNs`.
         {"valueType": "float", "name": "overlap", "value": 0.2},
         {"valueType": "float", "name": "verticalOverlap", "value": 0.0},
         {"valueType": "float", "name": "railMargin", "value": 0.0},
-        {"valueType": "float", "name": "minConfidence", "value": 0.9}
+        {"valueType": "float", "name": "minConfidence", "value": 0.6}
       ]}
     ]
   }
@@ -40,13 +40,13 @@ dans le namespace `StepsNs`.
 
 Les valeurs absentes gardent les défauts : `modelPath` vide, `minMatches = 4`, `overlap = 0.2`,
 `verticalOverlap = 0` (paires verticales au même recouvrement que `overlap`), `railMargin = 0` (marge du rail de la
-première passe, en px ; `0` = 5 % de la tuile), `minConfidence = 0.9`.
+première passe, en px ; `0` = 5 % de la tuile), `minConfidence = 0.6`.
 `StepClass::importConfig()` vérifie les noms, types et doublons. Le step vérifie les contraintes
 métier : chemin non vide, minimum positif dans la plage `int`, recouvrement fini dans `(0, 1)`, `verticalOverlap`
 nul ou dans `(0, 1)`, `railMargin` fini et non négatif, `minConfidence` fini dans `[0, 1]`.
 L'ancien format `options` / `type` / `key` n'est plus accepté ; utiliser `parameters` / `valueType` /
 `name`. Les anciennes clés de script `model_path` et `min_matches` sont refusées. Les paramètres
-internes `model_path` et `min_confidence` du matcher sont traduits par le step.
+internes `model_path`, `min_confidence` et `max_matches` (défaut `150`, `0` = illimité) du matcher sont gérés par `LightGlueMatcherClass` (`model_path` et `min_confidence` sont traduits par le step).
 
 ## Entrées, bandes et coordonnées
 
@@ -63,6 +63,7 @@ Les coordonnées finales sont en pleine résolution dans le repère de chaque tu
 La limite de 3200 pixels du matcher s'applique aux bandes transmises. Une bande dont le grand côté
 reste supérieur à cette limite est encore réduite, avec deux facteurs d'échelle pour restaurer les points avant l'affinage pleine résolution.
 Le step valide `minConfidence` dans `[0, 1]`, le transmet au matcher (`"min_confidence"`), et accepte les scores finis dans `[0, 1]`.
+Après le filtrage par confiance minimale et avant l'affinage pleine résolution, le matcher conserve au plus `max_matches` meilleures correspondances (150 par défaut, `0` = illimité), triées par score décroissant en écartant d'abord les points invalides (`NaN`).
 Aucun RANSAC, positionnement global ni assemblage n'est effectué.
 
 ## Sortie et erreurs
@@ -96,7 +97,7 @@ ONNX Runtime et le modèle de test sont téléchargés par CMake à la configura
 La fabrique de matcher permet de tester le step sans remplacer l'estimation réelle du recouvrement.
 
 Les tests GoogleTest du step vérifient le découpage horizontal/vertical en 8/16 bits, le recalage,
-les scores sous 0.9, la sérialisation, les succès partiels, les erreurs d'images, les relances,
+les scores sous 0.6, le plafonnement Top-150 (et `max_matches`), la sérialisation, les succès partiels, les erreurs d'images, les relances,
 les paramètres, le registre JSON et l'échec de chargement du vrai matcher.
 
 Le test `lightglue_model` (label `integration`) tourne avec un vrai modèle, en local comme en CI :

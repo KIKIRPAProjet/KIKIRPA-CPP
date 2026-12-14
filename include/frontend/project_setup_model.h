@@ -16,7 +16,7 @@ using Json = nlohmann::json;
 inline constexpr int MAX_GRID_DIMENSION = 20;
 inline constexpr int MAX_PYRAMID_LEVEL = 5;
 inline constexpr double DEFAULT_OVERLAP = 0.2;
-inline constexpr double DEFAULT_LIGHTGLUE_MIN_CONFIDENCE = 0.9;
+inline constexpr double DEFAULT_LIGHTGLUE_MIN_CONFIDENCE = 0.6;
 
 struct ProjectTile {
   std::filesystem::path path;

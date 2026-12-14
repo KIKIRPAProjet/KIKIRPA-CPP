@@ -19,9 +19,10 @@ namespace LightGlueNs {
     // Réglages (JSON du constructeur) :
     //   - model_path : chemin du modèle ONNX (absolu, ou relatif au dossier de l'exécutable, au répertoire de
     //     travail, à son parent, à la racine du projet ou à build/). std::invalid_argument s'il manque ou n'existe pas.
-    //   - min_confidence (optionnel, défaut 0.9) : seuil de confiance dans [0, 1].
-    // Sortie : correspondances de score ≥ min_confidence, affinées en pleine résolution par corrélation locale ;
-    //   translation = médiane de pointsInA − pointsInB ; false si aucune.
+    //   - min_confidence (optionnel, défaut 0.6) : seuil de confiance dans [0, 1].
+    //   - max_matches (optionnel, défaut 150) : nombre maximal de correspondances retenues par paire (0 = illimité).
+    // Sortie : jusqu'à max_matches meilleures correspondances de score ≥ min_confidence (triées par score décroissant),
+    //   affinées en pleine résolution par corrélation locale ; translation = médiane de pointsInA − pointsInB ; false si aucune.
     class LightGlueMatcherClass : public StitchingNs::FeatureMatcherClass {
 
         public:

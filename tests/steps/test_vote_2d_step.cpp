@@ -68,6 +68,16 @@ namespace {
     constexpr float STRONG_OUTLIER_SCORE = 0.70f;
     constexpr float WEAK_INLIER_SCORE = 0.30f;
     constexpr float DOMINANT_OUTLIER_SCORE = 0.95f;
+    constexpr int SMALL_TILE_WIDTH = 1000;
+    constexpr int SMALL_TILE_HEIGHT = 800;
+    constexpr int LARGE_TILE_WIDTH = 11600;
+    constexpr int LARGE_TILE_HEIGHT = 8700;
+    constexpr float LARGE_TILE_SPREAD_PX = 5.0f;
+    constexpr float LARGE_TILE_EDGE_INLIER_PX = 6.0f;
+    constexpr float LARGE_TILE_OUTLIER_PX = 12.0f;
+    constexpr float LARGE_TILE_SECOND_PEAK_PX = 25.0f;
+    constexpr float EXPLICIT_SEUIL_PX = 1.5f;
+    constexpr float EXPLICIT_CASE_PX = 1.0f;
 
     struct TestDirectory {
         std::filesystem::path path;
@@ -178,7 +188,7 @@ namespace {
         EXPECT_EQ(store.get<std::vector<DataNs::PairMatches>>("matches").at(0).featureMatches.pointsInA.size(), 4U);
     }
 
-    // Test 4 : Vérifie la validation des entrées (DataStore absent ou vide) et le rejet des paramètres hors bornes (seuil <= 0, case <= 0, minMatches < 2).
+    // Test 4 : Vérifie la validation des entrées (DataStore absent ou vide) et le rejet des paramètres hors bornes (seuil < 0, case < 0, minMatches < 2).
     TEST(Vote2DStep, RejectsInvalidParametersAndMissingInputs) {
         StepsNs::Vote2DStepClass stepWithoutStore;
         EXPECT_FALSE(stepWithoutStore.execute());
@@ -193,7 +203,7 @@ namespace {
         invalidSeuil.setDataStore(store);
         EXPECT_FALSE(invalidSeuil.execute());
 
-        StepsNs::Vote2DStepClass invalidCase(StepsNs::Vote2DInput{1.0f, 0.0f, 3, 3});
+        StepsNs::Vote2DStepClass invalidCase(StepsNs::Vote2DInput{1.0f, INVALID_NEGATIVE, 3, 3});
         invalidCase.setDataStore(store);
         EXPECT_FALSE(invalidCase.execute());
 
@@ -620,6 +630,128 @@ namespace {
         StepsNs::Vote2DStepClass invalidStep(invalid);
         invalidStep.setDataStore(invalidStore);
         EXPECT_FALSE(invalidStep.execute());
+    }
+
+    // Test 21 : Mode auto sur petites tuiles (1000x800) conserve le plancher 1.5 px / 1.0 px.
+    TEST(Vote2DStep, AutoModeKeepsFloorOnSmallTiles) {
+        auto tile0 = std::make_shared<DataNs::TileClass>(
+            0, std::filesystem::path("small_0.tif"), std::filesystem::path(), SMALL_TILE_WIDTH, SMALL_TILE_HEIGHT, CV_8UC1);
+        auto tile1 = std::make_shared<DataNs::TileClass>(
+            1, std::filesystem::path("small_1.tif"), std::filesystem::path(), SMALL_TILE_WIDTH, SMALL_TILE_HEIGHT, CV_8UC1);
+
+        DataNs::PairMatches coarsePair = makePairWithOutliers({0, 1, INLIER_COUNT, 0});
+        const std::array<cv::Point2f, INLIER_COUNT> coarseJitter{
+            cv::Point2f(SPREAD_OFFSET, 0.0f), cv::Point2f(-SPREAD_OFFSET, 0.0f),
+            cv::Point2f(0.0f, SPREAD_OFFSET), cv::Point2f(0.0f, -SPREAD_OFFSET),
+            cv::Point2f(DIAGONAL_NOISE_PX, DIAGONAL_NOISE_PX), cv::Point2f(-DIAGONAL_NOISE_PX, -DIAGONAL_NOISE_PX)};
+        for (int index = 0; index < INLIER_COUNT; ++index) {
+            coarsePair.featureMatches.pointsInA[static_cast<std::size_t>(index)] += coarseJitter[static_cast<std::size_t>(index)];
+        }
+        StepNs::DataStoreClass coarseStore;
+        coarseStore.replace("tiles", DataNs::TileList{tile0, tile1});
+        coarseStore.replace("matches", std::vector<DataNs::PairMatches>{coarsePair});
+        StepsNs::Vote2DStepClass coarseStep;
+        coarseStep.setDataStore(coarseStore);
+        ASSERT_TRUE(coarseStep.execute()) << coarseStep.getResult().dump();
+        EXPECT_TRUE(coarseStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
+
+        DataNs::PairMatches closePeriodic = makePairWithOutliers({0, 1, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            closePeriodic.featureMatches.pointsInB.push_back(pointB);
+            closePeriodic.featureMatches.pointsInA.emplace_back(pointB.x + CLOSE_PERIODIC_SHIFT_X, pointB.y + TRUE_SHIFT_Y);
+            closePeriodic.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+        StepNs::DataStoreClass periodicStore;
+        periodicStore.replace("tiles", DataNs::TileList{tile0, tile1});
+        periodicStore.replace("matches", std::vector<DataNs::PairMatches>{closePeriodic});
+        StepsNs::Vote2DStepClass periodicStep;
+        periodicStep.setDataStore(periodicStore);
+        ASSERT_TRUE(periodicStep.execute()) << periodicStep.getResult().dump();
+        EXPECT_TRUE(periodicStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
+        EXPECT_EQ(periodicStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
+    }
+
+    // Test 22 : Sur grandes tuiles (11600x8700), le mode auto passe à round(0.0008 * 11600) = 9 px (case = 6 px),
+    // acceptant une légère distorsion/micro-rotation, écartant les outliers > 9 px et rejetant un vrai second pic > 18 px ;
+    // un seuil explicite > 0 reste strictement respecté.
+    TEST(Vote2DStep, AutoModeAdaptsThresholdOnLargeTilesAndRespectsExplicitThreshold) {
+        auto smallA = std::make_shared<DataNs::TileClass>(
+            0, std::filesystem::path("small_a.tif"), std::filesystem::path(), SMALL_TILE_WIDTH, SMALL_TILE_HEIGHT, CV_8UC1);
+        auto smallB = std::make_shared<DataNs::TileClass>(
+            1, std::filesystem::path("small_b.tif"), std::filesystem::path(), SMALL_TILE_WIDTH, SMALL_TILE_HEIGHT, CV_8UC1);
+        auto largeA = std::make_shared<DataNs::TileClass>(
+            2, std::filesystem::path("large_a.tif"), std::filesystem::path(), LARGE_TILE_WIDTH, LARGE_TILE_HEIGHT, CV_8UC1);
+        auto largeB = std::make_shared<DataNs::TileClass>(
+            3, std::filesystem::path("large_b.tif"), std::filesystem::path(), LARGE_TILE_WIDTH, LARGE_TILE_HEIGHT, CV_8UC1);
+
+        const auto makeSpreadPair = [](int idA, int idB, bool withOutlier) {
+            DataNs::PairMatches pair = makePairWithOutliers({idA, idB, 6, 0});
+            const std::array<cv::Point2f, 6> spread{
+                cv::Point2f(0.0f, 0.0f),
+                cv::Point2f(LARGE_TILE_SPREAD_PX, 0.0f),
+                cv::Point2f(-LARGE_TILE_SPREAD_PX, 0.0f),
+                cv::Point2f(0.0f, LARGE_TILE_SPREAD_PX),
+                cv::Point2f(0.0f, -LARGE_TILE_SPREAD_PX),
+                cv::Point2f(LARGE_TILE_EDGE_INLIER_PX, 0.0f)};
+            for (std::size_t index = 0; index < spread.size(); ++index) {
+                pair.featureMatches.pointsInA[index] += spread[index];
+            }
+            if (withOutlier) {
+                const cv::Point2f pointB(BASE_COORDINATE_X + LARGE_TILE_SECOND_PEAK_PX, BASE_COORDINATE_Y);
+                pair.featureMatches.pointsInB.push_back(pointB);
+                pair.featureMatches.pointsInA.emplace_back(
+                    pointB.x + TRUE_SHIFT_X + LARGE_TILE_OUTLIER_PX, pointB.y + TRUE_SHIFT_Y);
+                pair.featureMatches.confidenceScores.push_back(OUTLIER_SCORE);
+            }
+            return pair;
+        };
+
+        // Adaptation par paire : la petite paire est rejetée, la grande est gardée sans l'outlier à +12 px.
+        StepNs::DataStoreClass mixedStore;
+        mixedStore.replace("tiles", DataNs::TileList{smallA, smallB, largeA, largeB});
+        mixedStore.replace("matches", std::vector<DataNs::PairMatches>{
+                                          makeSpreadPair(0, 1, false),
+                                          makeSpreadPair(2, 3, true)});
+        StepsNs::Vote2DStepClass autoStep;
+        autoStep.setDataStore(mixedStore);
+        ASSERT_TRUE(autoStep.execute()) << autoStep.getResult().dump();
+        const auto& kept = mixedStore.get<std::vector<DataNs::PairMatches>>("matches");
+        ASSERT_EQ(kept.size(), 1U);
+        EXPECT_EQ(kept[0].tileIdA, 2);
+        EXPECT_EQ(kept[0].tileIdB, 3);
+        EXPECT_EQ(kept[0].featureMatches.pointsInA.size(), 6U);
+
+        // Un vrai second pic à +25 px (> 2 * 9 = 18 px) est bien rejeté comme ambigu.
+        DataNs::PairMatches largePeriodic = makePairWithOutliers({2, 3, PERIODIC_MODE_COUNT, 0});
+        for (int index = 0; index < PERIODIC_MODE_COUNT; ++index) {
+            const float offset = static_cast<float>(index) * COORDINATE_STEP;
+            const cv::Point2f pointB(BASE_COORDINATE_X + offset, BASE_COORDINATE_Y + COORDINATE_STEP + offset);
+            largePeriodic.featureMatches.pointsInB.push_back(pointB);
+            largePeriodic.featureMatches.pointsInA.emplace_back(
+                pointB.x + TRUE_SHIFT_X + LARGE_TILE_SECOND_PEAK_PX, pointB.y + TRUE_SHIFT_Y);
+            largePeriodic.featureMatches.confidenceScores.push_back(INLIER_SCORE);
+        }
+        StepNs::DataStoreClass periodicStore;
+        periodicStore.replace("tiles", DataNs::TileList{largeA, largeB});
+        periodicStore.replace("matches", std::vector<DataNs::PairMatches>{largePeriodic});
+        StepsNs::Vote2DStepClass periodicStep;
+        periodicStep.setDataStore(periodicStore);
+        ASSERT_TRUE(periodicStep.execute()) << periodicStep.getResult().dump();
+        EXPECT_TRUE(periodicStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
+        EXPECT_EQ(periodicStep.getResult().at("failures").at(0).at("reason").get<std::string>(),
+                  "ambiguous second peak (repetitive pattern)");
+
+        // Seuil explicite > 0 conservé tel quel même sur grande tuile.
+        StepNs::DataStoreClass explicitStore;
+        explicitStore.replace("tiles", DataNs::TileList{largeA, largeB});
+        explicitStore.replace("matches", std::vector<DataNs::PairMatches>{makeSpreadPair(2, 3, false)});
+        StepsNs::Vote2DStepClass explicitStep(StepsNs::Vote2DInput{EXPLICIT_SEUIL_PX, EXPLICIT_CASE_PX, 3, 3});
+        explicitStep.setDataStore(explicitStore);
+        ASSERT_TRUE(explicitStep.execute()) << explicitStep.getResult().dump();
+        EXPECT_TRUE(explicitStore.get<std::vector<DataNs::PairMatches>>("matches").empty());
     }
 
 }

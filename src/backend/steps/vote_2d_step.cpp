@@ -4,6 +4,7 @@
 #include "algorithms/rejection/vote_2d/vote_rejector.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/tile.h"
 #include "core/step/data_store.h"
 #include "steps/matching_step_utils.h"
 
@@ -11,12 +12,14 @@
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/types.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,21 +31,72 @@ namespace StepsNs {
 
         constexpr int MINIMUM_POINT_COUNT = 2;
 
-        struct FilterContext {
-            RejectionNs::VoteRejectorClass& rejector;
-            const DataNs::OverlapEstimates* overlapEstimates = nullptr;   // sortie de overlap-estimation, si présente
-            float overlapMargin = 0.f;                                     // 0 : pas de comparaison
+        using TileMaxDimMap = std::unordered_map<int, int>;
+
+        struct EffectiveThresholds {
+            double seuil;
+            double cellSize;
         };
+
+        struct FilterContext {
+            const Vote2DInput& input;
+            const TileMaxDimMap& tileMaxDims;
+            const DataNs::OverlapEstimates* overlapEstimates = nullptr;   // sortie de overlap-estimation, si présente
+        };
+
+        TileMaxDimMap buildTileMaxDimMap(const StepNs::DataStoreClass& dataStore) {
+            TileMaxDimMap maxDims;
+            if (!dataStore.has("tiles")) return maxDims;
+            const auto& tiles = dataStore.get<DataNs::TileList>("tiles");
+            for (const auto& tile : tiles) {
+                if (!tile) continue;
+                const DataNs::Level& fullLevel = tile->getLevel(0);
+                maxDims[tile->getId()] = std::max(fullLevel.width, fullLevel.height);
+            }
+            return maxDims;
+        }
+
+        int pairMaxTileDimension(const DataNs::PairMatches& pair, const TileMaxDimMap& tileMaxDims) {
+            int maxDim = 0;
+            if (const auto itA = tileMaxDims.find(pair.tileIdA); itA != tileMaxDims.end()) {
+                maxDim = std::max(maxDim, itA->second);
+            }
+            if (const auto itB = tileMaxDims.find(pair.tileIdB); itB != tileMaxDims.end()) {
+                maxDim = std::max(maxDim, itB->second);
+            }
+            return maxDim;
+        }
+
+        EffectiveThresholds resolvePairThresholds(const DataNs::PairMatches& pair,
+                                                  const Vote2DInput& input,
+                                                  const TileMaxDimMap& tileMaxDims) {
+            const double floorSeuil = static_cast<double>(Vote2DInput::AUTO_SEUIL_FLOOR);
+            const double floorCase = static_cast<double>(Vote2DInput::AUTO_CASE_FLOOR);
+            double effectiveSeuil = static_cast<double>(input.seuil);
+            if (input.seuil == 0.f) {
+                const int maxDim = pairMaxTileDimension(pair, tileMaxDims);
+                effectiveSeuil = maxDim > 0
+                    ? std::max(floorSeuil, std::round(Vote2DInput::TILE_SEUIL_RATIO * static_cast<double>(maxDim)))
+                    : floorSeuil;
+            }
+            double effectiveCase = static_cast<double>(input.cellSize);
+            if (input.cellSize == 0.f) {
+                effectiveCase = effectiveSeuil <= floorSeuil
+                    ? floorCase
+                    : std::max(floorCase, std::round(effectiveSeuil / Vote2DInput::AUTO_CASE_DIVISOR));
+            }
+            return {effectiveSeuil, effectiveCase};
+        }
 
         // Vrai si la translation retenue reste à moins de overlapMargin px de celle de overlap-estimation (même convention :
         // position de B dans le repère de A, en pleine résolution), ou s'il n'y a rien à comparer.
         bool agreesWithOverlapEstimate(const DataNs::PairMatches& pair, const FilterContext& context) {
-            if (context.overlapMargin <= 0.f) return true;
+            if (context.input.overlapMargin <= 0.f) return true;
             const std::optional<cv::Point2d> estimated = findEstimatedTranslation(context.overlapEstimates, pair.tileIdA, pair.tileIdB);
             if (!estimated) return true;
             const double deltaX = static_cast<double>(pair.featureMatches.translationX) - estimated->x;
             const double deltaY = static_cast<double>(pair.featureMatches.translationY) - estimated->y;
-            return std::hypot(deltaX, deltaY) <= static_cast<double>(context.overlapMargin);
+            return std::hypot(deltaX, deltaY) <= static_cast<double>(context.input.overlapMargin);
         }
 
         //filtre les paires de correspondances par Vote2D
@@ -50,8 +104,13 @@ namespace StepsNs {
                          const FilterContext& context,
                          std::vector<DataNs::PairMatches>& keptPairs,
                          Json& failures) {
-            RejectionNs::VoteRejectorClass& rejector = context.rejector;
             for (const DataNs::PairMatches& pair : pairs) {
+                const EffectiveThresholds thresholds = resolvePairThresholds(pair, context.input, context.tileMaxDims);
+                RejectionNs::VoteRejectorClass rejector(Json{{"seuil", thresholds.seuil},
+                                                             {"case", thresholds.cellSize},
+                                                             {"minMatches", context.input.minMatches},
+                                                             {"minInliers", context.input.minInliers},
+                                                             {"maxSecondPeakRatio", context.input.maxSecondPeakRatio}});
                 DataNs::PairMatches filteredPair = pair;
                 DataNs::Alignment alignment;
                 const auto& scores = filteredPair.featureMatches.confidenceScores;
@@ -104,10 +163,10 @@ namespace StepsNs {
         input.minInliers = readCount("minInliers");
         input.maxSecondPeakRatio = getParameter("maxSecondPeakRatio").get<float>();
         input.overlapMargin = getParameter("overlapMargin").get<float>();
-        if (!std::isfinite(input.seuil) || input.seuil <= 0.f)
-            throw std::invalid_argument("vote-2d: seuil must be finite and positive");
-        if (!std::isfinite(input.cellSize) || input.cellSize <= 0.f)
-            throw std::invalid_argument("vote-2d: case must be finite and positive");
+        if (!std::isfinite(input.seuil) || input.seuil < 0.f)
+            throw std::invalid_argument("vote-2d: seuil must be finite and non-negative");
+        if (!std::isfinite(input.cellSize) || input.cellSize < 0.f)
+            throw std::invalid_argument("vote-2d: case must be finite and non-negative");
         if (!std::isfinite(input.maxSecondPeakRatio) || input.maxSecondPeakRatio <= 0.f || input.maxSecondPeakRatio > 1.f)
             throw std::invalid_argument("vote-2d: maxSecondPeakRatio must be in ]0, 1]");
         if (!std::isfinite(input.overlapMargin) || input.overlapMargin < 0.f)
@@ -122,12 +181,8 @@ namespace StepsNs {
             if (!dataStore) throw std::invalid_argument("vote-2d: DataStore is not attached");
             const Vote2DInput input = readInput();
             const auto& pairs = dataStore->get<std::vector<DataNs::PairMatches>>("matches");
-            RejectionNs::VoteRejectorClass rejector(Json{{"seuil", input.seuil},
-                                                         {"case", input.cellSize},
-                                                         {"minMatches", input.minMatches},
-                                                         {"minInliers", input.minInliers},
-                                                         {"maxSecondPeakRatio", input.maxSecondPeakRatio}});
-            const FilterContext context{rejector, findOverlapEstimates(*dataStore), input.overlapMargin};
+            const TileMaxDimMap tileMaxDims = buildTileMaxDimMap(*dataStore);
+            const FilterContext context{input, tileMaxDims, findOverlapEstimates(*dataStore)};
             filterPairs(pairs, context, output.value, result["failures"]);
             result["pairs"] = output.value.size();
             result["kept"] = output.value.size();

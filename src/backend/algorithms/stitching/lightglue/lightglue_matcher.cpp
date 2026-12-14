@@ -24,9 +24,11 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>     // Pour la gestion dynamique du nombre de cœurs disponibles
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -55,7 +57,10 @@ namespace LightGlueNs {
     namespace {
 
         // Seuil par défaut ; réglable via le paramètre JSON "min_confidence".
-        constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.9f;
+        constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.6f;
+
+        // Plafond par défaut des correspondances retenues par paire ; réglable via "max_matches" (0 = illimité).
+        constexpr std::size_t DEFAULT_MAXIMUM_MATCHES = 150U;
 
         // RACO/ALIKED+LightGlue exige des dimensions multiples de 32, même sans réduction. Cette contrainte reste
         // valide pour SuperPoint/DISK.
@@ -458,6 +463,67 @@ namespace LightGlueNs {
             return value;
         }
 
+        std::size_t parseMaxMatches(const Json& parameters) {
+            if (!parameters.contains("max_matches")) {
+                return DEFAULT_MAXIMUM_MATCHES;
+            }
+            const Json& rawValue = parameters.at("max_matches");
+            if (!rawValue.is_number_integer()) {
+                throw std::invalid_argument("LightGlue: max_matches must be a non-negative integer");
+            }
+            const auto value = rawValue.get<std::int64_t>();
+            if (value < 0) {
+                throw std::invalid_argument("LightGlue: max_matches must be a non-negative integer");
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        bool isValidMatchCandidate(const DataNs::Matches& matches, std::size_t index) {
+            const auto& pointA = matches.pointsInA[index];
+            const auto& pointB = matches.pointsInB[index];
+            const float score = matches.confidenceScores[index];
+            return std::isfinite(pointA.x) && std::isfinite(pointA.y) &&
+                   std::isfinite(pointB.x) && std::isfinite(pointB.y) &&
+                   std::isfinite(score) && score >= 0.f && score <= 1.f;
+        }
+
+        // Ne garde que les `maxMatches` meilleures correspondances (triées par confiance décroissante), en
+        // privilégiant les points valides pour qu'un NaN de restorePoint() n'évince jamais un point valide.
+        void keepTopMatchesByConfidence(DataNs::Matches& matches, std::size_t maxMatches) {
+            const std::size_t count = matches.pointsInA.size();
+            if (maxMatches == 0 || count <= maxMatches ||
+                matches.pointsInB.size() != count || matches.confidenceScores.size() != count) {
+                return;
+            }
+            std::vector<std::size_t> order(count);
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            const auto isBetter = [&matches](std::size_t left, std::size_t right) {
+                const bool leftValid = isValidMatchCandidate(matches, left);
+                const bool rightValid = isValidMatchCandidate(matches, right);
+                if (leftValid != rightValid) return leftValid;
+                if (leftValid && matches.confidenceScores[left] != matches.confidenceScores[right]) {
+                    return matches.confidenceScores[left] > matches.confidenceScores[right];
+                }
+                return left < right;
+            };
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(maxMatches),
+                              order.end(), isBetter);
+
+            DataNs::Matches trimmed;
+            trimmed.pointsInA.reserve(maxMatches);
+            trimmed.pointsInB.reserve(maxMatches);
+            trimmed.confidenceScores.reserve(maxMatches);
+            for (std::size_t i = 0; i < maxMatches; ++i) {
+                const std::size_t sourceIndex = order[i];
+                trimmed.pointsInA.push_back(matches.pointsInA[sourceIndex]);
+                trimmed.pointsInB.push_back(matches.pointsInB[sourceIndex]);
+                trimmed.confidenceScores.push_back(matches.confidenceScores[sourceIndex]);
+            }
+            matches.pointsInA = std::move(trimmed.pointsInA);
+            matches.pointsInB = std::move(trimmed.pointsInB);
+            matches.confidenceScores = std::move(trimmed.confidenceScores);
+        }
+
         double computeReductionScale(const MatchExtractionContext& extraction) {
             return std::max({
                 1.0 / static_cast<double>(extraction.imageA.scaleX),
@@ -478,6 +544,7 @@ namespace LightGlueNs {
     struct LightGlueMatcherClass::SessionState {
         Json parameters;
         float minConfidence = DEFAULT_MINIMUM_CONFIDENCE_SCORE;
+        std::size_t maxMatches = DEFAULT_MAXIMUM_MATCHES;
         // Permet de ne pas recharger le modèle à chaque paire d'images
         std::unique_ptr<Ort::Session> session;
     };
@@ -491,6 +558,7 @@ namespace LightGlueNs {
         : state(std::make_unique<SessionState>()) {
         state->parameters = initialParameters.is_null() ? Json::object() : initialParameters;
         state->minConfidence = parseMinConfidence(state->parameters);
+        state->maxMatches = parseMaxMatches(state->parameters);
 
         // Lire le chemin du modèle passé par la configuration du pipeline
         const auto configuredPath = state->parameters.value("model_path", std::string{});
@@ -524,6 +592,7 @@ namespace LightGlueNs {
         };
         collectMatches(session, extraction, matches);
         if (matches.pointsInA.empty()) return false;
+        keepTopMatchesByConfidence(matches, state->maxMatches);
         StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, computeReductionScale(extraction));
         return true;
     }

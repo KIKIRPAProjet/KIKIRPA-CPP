@@ -185,15 +185,16 @@ using VoteRejector = Vote2DNs::VoteRejector;
 
 | Fichier | Rôle général |
 |---|---|
-| [`include/backend/steps/vote_2d_step.h`](../../../../include/backend/steps/vote_2d_step.h) | Déclare `StepsNs::Vote2DInput` (`seuil = 1.5f`, `cellSize = 1.0f`, `minMatches = 3`, `minInliers = 3`, `maxSecondPeakRatio = 0.5f`, `overlapMargin = 20.0f`), `StepsNs::Vote2DOutput` (clé `"matches"`, type `"PairMatches"`) et `StepsNs::Vote2DStepClass`. |
-| [`src/backend/steps/vote_2d_step.cpp`](../../../../src/backend/steps/vote_2d_step.cpp) | Step `"vote-2d"` : lit `"matches"` (et `"overlapEstimates"` si présent), applique `VoteRejectorClass` à chaque paire, retire celles qui s'écartent de `overlap-estimation` et publie les paires gardées dans `"matches"`, même vides. |
+| [`include/backend/steps/vote_2d_step.h`](../../../../include/backend/steps/vote_2d_step.h) | Déclare `StepsNs::Vote2DInput` (`seuil = 0.f` auto, `cellSize = 0.f` auto, plancher `1.5f` / `1.0f`, ratio `0.0008`, `minMatches = 3`, `minInliers = 3`, `maxSecondPeakRatio = 0.5f`, `overlapMargin = 20.0f`), `StepsNs::Vote2DOutput` (clé `"matches"`, type `"PairMatches"`) et `StepsNs::Vote2DStepClass`. |
+| [`src/backend/steps/vote_2d_step.cpp`](../../../../src/backend/steps/vote_2d_step.cpp) | Step `"vote-2d"` : lit `"matches"` (et `"tiles"` / `"overlapEstimates"` si présents), résout `seuil` et `case` par paire en mode auto (`0`), applique `VoteRejectorClass`, retire les paires qui s'écartent de `overlap-estimation` et publie les paires gardées dans `"matches"`, même vides. |
 | [`src/backend/core/pipeline/pipeline_builder.cpp`](../../../../src/backend/core/pipeline/pipeline_builder.cpp) | Enregistre la clé `"vote-2d"` dans `stepRegistry()`. |
 | [`tests/steps/test_vote_2d_step.cpp`](../../../../tests/steps/test_vote_2d_step.cpp) | Tests GoogleTest du rejector et du step : voir la liste dans [Vote2DStep.md](../../../steps/Vote2DStep.md#tests). |
 
 #### Fonctions de `vote_2d_step.cpp`
 
 - **`Vote2DStepClass::Vote2DStepClass(input)`** : configuration par défaut (nom `"vote-2d"`, 6 paramètres, entrée et sortie `"matches"`).
-- **`Vote2DStepClass::readInput()`** : lit les paramètres et lève `std::invalid_argument` hors bornes (`seuil` et `case` > 0, `minMatches` et `minInliers` ≥ 2, `maxSecondPeakRatio` dans ]0, 1], `overlapMargin` ≥ 0).
+- **`Vote2DStepClass::readInput()`** : lit les paramètres et lève `std::invalid_argument` hors bornes (`seuil` et `case` ≥ 0, `minMatches` et `minInliers` ≥ 2, `maxSecondPeakRatio` dans ]0, 1], `overlapMargin` ≥ 0).
+- **`resolvePairThresholds(pair, input, tileMaxDims)`** : calcule pour chaque paire le seuil effectif (`max(1.5, round(0.0008 * maxDim))` si `seuil == 0`, fallback `1.5` sans `tiles`) et la taille de cellule (`max(1.0, round(effectiveSeuil / 1.5))` si `case == 0`).
 - **`agreesWithOverlapEstimate(pair, context)`** : vrai si la translation reste à moins de `overlapMargin` px de celle de `overlap-estimation`, ou s'il n'y a rien à comparer.
 - **`filterPairs(pairs, context, keptPairs, failures)`** : applique le rejector puis la comparaison à chaque paire ; les paires rejetées vont dans `failures` avec leur raison.
 - **`Vote2DStepClass::execute()`** : lit les entrées, filtre, remplit `result` (`pairs`, `kept`, `removed`, `failures`, `error`) et publie `"matches"`, même si aucune paire n'est gardée (pour que `manual-matches` puisse prendre le relais).

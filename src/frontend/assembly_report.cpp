@@ -281,7 +281,9 @@ constexpr std::pair<const char *, const char *> PARAMETER_LABELS[] = {
     {"outputDirectory", "Dossier de sortie du calcul"},
     {"filename", "Nom de base de la sortie du calcul"},
     {"tiles", "Tuiles"},
-    {"removeMosaicCache", "Suppression du cache de la mosaïque"}};
+    {"removeMosaicCache", "Suppression du cache de la mosaïque"},
+    {"seuil", "Seuil de tolérance (px)"},
+    {"case", "Taille de cellule (px)"}};
 
 QString parameterLabel(const QString &stepName, const QString &name) {
     if (stepName == QStringLiteral("export") && name == QStringLiteral("format"))
@@ -311,11 +313,21 @@ bool disabledControl(const QString &key, const QJsonValue &value) {
            (key == QStringLiteral("autosimMax") && value.toDouble() >= 1.0);
 }
 
+QString vote2DParameterText(const QString &key, const QJsonValue &value) {
+    if ((key == QStringLiteral("seuil") || key == QStringLiteral("case")) && value.isDouble() &&
+        value.toDouble() == 0.0) {
+        return QStringLiteral("Automatique (adapté à la taille des tuiles)");
+    }
+    return parameterValueText(value);
+}
+
 QString parameterText(const QString &name, const QJsonObject &parameter, bool listed) {
     const QString key = parameter.value(QStringLiteral("name")).toString();
     const auto value = parameter.value(QStringLiteral("value"));
     if (name == QStringLiteral("import"))
         return importParameterText(key, value, listed);
+    if (name == QStringLiteral("vote-2d"))
+        return vote2DParameterText(key, value);
     if (name == QStringLiteral("phase-correlation") && disabledControl(key, value))
         return QStringLiteral("Contrôle désactivé (valeur : %1)").arg(parameterValueText(value));
     if (name == QStringLiteral("absolute-pos") && key == QStringLiteral("referenceTileId") && value.isDouble() &&

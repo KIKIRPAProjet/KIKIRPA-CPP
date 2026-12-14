@@ -310,19 +310,23 @@ TEST_F(ProjectSetupTestClass, PhaseCorrelationNeverGetsVote2D) {
   EXPECT_EQ(std::find(names.begin(), names.end(), "vote-2d"), names.end());
 }
 
-// LightGlue : Vote 2D automatique, et le modèle téléchargé dans le dossier de build par CMake.
+// LightGlue : Vote 2D automatique (seuil/case en auto = 0), et le modèle téléchargé dans le dossier de build par CMake.
 TEST_F(ProjectSetupTestClass, LightGlueGetsVote2DAndTheBuildModel) {
   FrontendNs::ProjectSetup setup = model.getSetup();
   setup.pipelineChoices.matchingStep = "lightglue";
   model.setSetup(setup);
 
   const FrontendNs::Json script = model.createBackendScript();
+  EXPECT_NO_THROW(static_cast<void>(PipelineNs::buildPipeline(script)));
   const std::vector<std::string> expected{"import", "overlap-estimation", "lightglue", "vote-2d", "absolute-pos",
                                           "intensity-correction", "graphcut", "fusion", "export"};
   EXPECT_EQ(stepNames(script), expected);
   EXPECT_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "modelPath"), FrontendNs::LIGHTGLUE_MODEL_PATH);
+  EXPECT_DOUBLE_EQ(FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE, 0.6);
   EXPECT_DOUBLE_EQ(parameterValue(script.at("pipeline").at("steps").at(2), "minConfidence"),
                    FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE);
+  EXPECT_DOUBLE_EQ(parameterValue(script.at("pipeline").at("steps").at(3), "seuil"), 0.0);
+  EXPECT_DOUBLE_EQ(parameterValue(script.at("pipeline").at("steps").at(3), "case"), 0.0);
 }
 
 // Corrections manuelles (onglet Paire) : manual-matches est ajouté après l'appariement, avant le positionnement, avec

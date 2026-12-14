@@ -16,7 +16,7 @@ namespace StepsNs {
 
     struct LightGlueInput {
         static constexpr float DEFAULT_OVERLAP = 0.2f;
-        static constexpr float DEFAULT_MIN_CONFIDENCE = 0.9f;
+        static constexpr float DEFAULT_MIN_CONFIDENCE = 0.6f;
         std::string modelPath;
         int minMatches = 4;
         float overlap = DEFAULT_OVERLAP;   // recouvrement nominal (paires horizontales si verticalOverlap > 0)

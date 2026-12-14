@@ -218,7 +218,7 @@ Les algorithmes ont été migrés (noms anglais, un namespace par dossier, types
 - Retours d'erreur : `ImagePretreatmentClass::processImages` renvoie un `int` (1 ou -1) au lieu d'un `bool`. Ni le step `graphcut` ni ses algorithmes n'écrivent sur la console : la cause d'un échec est lue par `getErrorMessage()` puis placée dans `result["error"]`.
 - Noms gardés pour ne pas casser les scripts et les configurations :
   - les anciens noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `marge`…) : depuis l'issue #321, le step utilise les noms des champs C++ (`level`, `smoothingSigma`, `railMargin`…), mais `PhaseCorrelationStepClass::importConfig` lit encore les anciens ;
-  - les clés JSON lues par les algorithmes eux-mêmes, que les steps traduisent : SIFT (`max_features`, `lowe_ratio`, `contrast_threshold`, `clahe_clip_limit`, en `snake_case`), LightGlue (`model_path`, `min_confidence`), vote (`seuil`, `case`, et `ransacReprojThreshold` accepté comme ancien nom de `seuil`) ;
+  - les clés JSON lues par les algorithmes eux-mêmes, que les steps traduisent : SIFT (`max_features`, `lowe_ratio`, `contrast_threshold`, `clahe_clip_limit`, en `snake_case`), LightGlue (`model_path`, `min_confidence`, `max_matches`), vote (`seuil`, `case`, et `ransacReprojThreshold` accepté comme ancien nom de `seuil`) ;
   - les valeurs texte : `"correlation_phase"` dans `PositioningNs::PositioningSettings::matcherName`, les options de `CostMapParameters` (`"noise"`, `"euclidian"`, `"caped"`…) et les noms du notebook (`"color_gradient"`, `"DP"`, `"Dijkstra-8"`).
 
   À renommer quand un step les exposera, avec l'accord de l'équipe.
