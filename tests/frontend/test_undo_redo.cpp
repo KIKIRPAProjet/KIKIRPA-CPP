@@ -718,8 +718,14 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 TEST_F(UndoRedoTestFixture, EnterCannotApplyCropOutsideFinalImage)
 {
     setupSampleResults();
-    setMode(FrontendUtils::kModeExport);
-    QApplication::processEvents();
+
+    ui()->topToolbars()->setModeEnabled(
+        FrontendUtils::kModeSeam, true);
+
+    ASSERT_TRUE(ui()->topToolbars()->isModeEnabled(
+        FrontendUtils::kModeSeam));
+
+    setMode(FrontendUtils::kModeExport);    QApplication::processEvents();
 
     const QRect displayed = mosaicDisplayedRect();
     ASSERT_FALSE(displayed.isEmpty());

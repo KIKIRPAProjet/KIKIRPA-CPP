@@ -111,7 +111,6 @@ namespace {
         writer.setIccProfile(iccProfile);
         std::string errorMessage;
         ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
-    << errorMessage;
         for (int blockX = 0; blockX < image.cols; blockX += DataNs::BLOCK_SIZE) {
             const cv::Rect blockRect(blockX, 0, std::min(DataNs::BLOCK_SIZE, image.cols - blockX), image.rows);
             ASSERT_TRUE(writer.writeBlock(blockRect.tl(), image(blockRect), errorMessage)) << errorMessage;
