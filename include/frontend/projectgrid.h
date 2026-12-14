@@ -5,6 +5,7 @@
 #include <QFutureWatcher>
 #include <QList>
 #include <QObject>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -46,6 +47,7 @@ public:
         QStringList tilePaths;
         QVector<GridTile> gridTiles;
         QString referenceImagePath;
+        QPointF referenceOffset;
         int gridRows = 3;
         int gridColumns = 2;
         int captureOrder = 0;
@@ -64,6 +66,7 @@ public:
                    && tilePaths == other.tilePaths
                    && gridTiles == other.gridTiles
                    && referenceImagePath == other.referenceImagePath
+                   && referenceOffset == other.referenceOffset
                    && gridRows == other.gridRows
                    && gridColumns == other.gridColumns
                    && captureOrder == other.captureOrder
@@ -88,6 +91,7 @@ public:
 
     const State &state() const;
     void setState(const State &state);
+    void setReferenceOffset(const QPointF &offset) { gridState.referenceOffset = offset; }
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
     struct ValidationResult {

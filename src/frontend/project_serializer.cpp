@@ -1,7 +1,7 @@
 // src/frontend/project_serializer.cpp
 /*
- * Charge et enregistre les projets au format binaire natif Polyptik.
- * Les fichiers au format ancien ne sont pas pris en charge.
+- Charge et enregistre les projets au format binaire natif Polyptik.
+- Les fichiers au format ancien ne sont pas pris en charge.
  */
 #include "project_serializer.h"
 
@@ -386,31 +386,4 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
             nlohmann::json::parse(assemblyReportJson.toUtf8().toStdString(), nullptr, false);
         if (report.is_discarded() || !report.is_object()) {
             if (errorMessage)
-                *errorMessage = QStringLiteral("Les données du rapport d'assemblage sont invalides.");
-            return false;
-        }
-    }
-
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
-        if (errorMessage)
-            *errorMessage = file.errorString();
-        return false;
-    }
-
-    QDataStream stream(&file);
-    stream.setVersion(QDataStream::Qt_6_0);
-    if (!writeProjectData(stream, projectName, cacheKey, lastExportDirectory,
-                          mode, gridState, backendScript, resultsConfiguration,
-                          assemblyReportJson)) {
-        if (errorMessage)
-            *errorMessage = QStringLiteral("Le projet Polyptik n'a pas pu être sérialisé.");
-        return false;
-    }
-    if (!file.commit()) {
-        if (errorMessage)
-            *errorMessage = file.errorString();
-        return false;
-    }
-    return true;
-}
+                *errorMessage = QStringLiteral("Les données du rapport

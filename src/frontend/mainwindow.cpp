@@ -48,7 +48,6 @@
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QAction>
-#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
@@ -705,8 +704,9 @@ void MainWindow::setupMenuConnections()
         // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
         runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
-    connect(menuBarManager, &MenuBarManager::quitRequested,
-            qApp, &QApplication::quit);
+    // Quitter passe par closeEvent, comme la croix de la fenêtre : demande d'enregistrement et arrêt propre du
+    // pipeline. QApplication::quit sortirait sans aucune de ces protections.
+    connect(menuBarManager, &MenuBarManager::quitRequested, this, &QWidget::close);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
         setParametersVisible(!sideBarVisible);
     });
@@ -1818,6 +1818,7 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
                 masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
             else
                 masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setReferenceOffset(projectGrid->state().referenceOffset);
         }
     }
 
@@ -2604,6 +2605,13 @@ void MainWindow::closeEvent(QCloseEvent *event)
             return;
         }
 
+        // Le calcul a pu se terminer, échouer ou passer en pause pendant la question : cancelRun() ne ferait alors
+        // rien et n'émettrait aucun signal, et l'attente ci-dessous ne finirait jamais.
+        if (!pipelineRunner->isRunning()) {
+            event->accept();
+            return;
+        }
+
         // Empêche la fermeture immédiate de la fenêtre
         event->ignore();
         isClosing = true;
@@ -2671,6 +2679,21 @@ void MainWindow::setupUndoConnections()
                             updateStatus(tr("Rétabli : %1").arg(description));
                         }));
                 });
+        connect(canvasView, &ArtworkCanvas::referenceOffsetEdited, this, [this, canvasView](QPointF after) {
+            const QPointF before = projectGrid->state().referenceOffset;
+            if (before == after)
+                return;
+            const auto apply = [this, canvasView](QPointF offset) {
+                projectGrid->setReferenceOffset(offset);
+                canvasView->setReferenceOffset(offset);
+                markProjectModified();
+            };
+            apply(after);
+            if (m_projectUndoStack)
+                m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                    tr("Déplacer la référence"), [apply, before]() { apply(before); },
+                    [apply, after]() { apply(after); }));
+        });
         connect(canvasView, &ArtworkCanvas::cropStateEdited, this,
                 [this, canvasView](const QString &description,
                                    const ArtworkCanvas::MosaicCropState &before,
