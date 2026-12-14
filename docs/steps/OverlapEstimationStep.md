@@ -23,14 +23,14 @@ Ce qu'il **écrit** dans `overlapEstimates` : une entrée par paire mesurée, av
 - `estimate.peakRatio` : le rapport pic / second pic de la mesure, c'est-à-dire sa confiance ;
 - `commonAreaInA`, `commonAreaInB` : la zone commune dans le repère local de chaque tuile, de même taille des deux côtés, en pixels de pleine résolution.
 
-Toutes les paires voisines doivent être mesurées : si une seule reste sans recouvrement trouvé (après recalage), le step échoue et rien n'est publié (voir [Erreurs](#erreurs)).
+Sans correction manuelle, toutes les paires voisines doivent être mesurées : si une seule reste sans recouvrement trouvé (après recalage), le step échoue et rien n'est publié (voir [Erreurs](#erreurs)). Une paire dont l'utilisateur a saisi les points d'alignement fait exception : le step réussit sans elle, la garde dans `failures` et ne la publie pas dans `overlapEstimates` (voir [Paires corrigées à la main](#paires-corrigées-à-la-main)). Un run réussi peut donc avoir des `failures` et des paires absentes de la sortie.
 
 `getResult()` :
 
 | Clé | Contenu |
 |---|---|
 | `pairs` | nombre de paires effectivement estimées |
-| `failures` | une entrée `{ idA, idB, reason }` par paire non mesurée (le step a alors échoué) |
+| `failures` | une entrée `{ idA, idB, dir, reason }` par paire non mesurée (`dir` : `Right` ou `Bottom`). Le step a échoué, sauf si toutes ces paires sont corrigées à la main |
 | `manualPairs` | présent si des paires sans recouvrement trouvé ont des points d'alignement saisis à la main : `[{ idA, idB }, ...]` (voir [Paires corrigées à la main](#paires-corrigées-à-la-main)) |
 | `overlapCalibration` | présent si un recouvrement nominal a été recalé (`[{"dir", "nominal", "calibrated", "recoveredPairs"}, ...]`) |
 | `error` | présent seulement quand `execute()` renvoie `false` |
@@ -64,9 +64,13 @@ Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite
 
 ## Paires corrigées à la main
 
-Quand le step s'arrête, l'utilisateur peut saisir les points d'alignement des paires en cause dans l'interface : ils vont dans le paramètre `corrections` de [`manual-matches`](ManualMatchesStep.md), placé plus loin dans le script. `buildPipeline` lit ces corrections et donne au step la liste des paires corrigées (`setManuallyCorrectedPairs`). Une paire de cette liste dont le recouvrement n'est pas trouvé **n'arrête pas** le step : elle reste dans `failures`, est citée dans `manualPairs` et n'est pas publiée dans `overlapEstimates`. L'appariement la mesure alors au recouvrement nominal, puis `manual-matches` remplace sa mesure par les points saisis.
+Quand le step s'arrête, l'utilisateur peut saisir les points d'alignement des paires en cause dans l'interface : ils vont dans le paramètre `corrections` de [`manual-matches`](ManualMatchesStep.md), placé plus loin dans le script. `buildPipeline` lit ces corrections et donne au step la liste des paires corrigées (`ManualPairsAwareClass::setManuallyCorrectedPairs`, [`steps/manual_pairs_aware.h`](../../include/backend/steps/manual_pairs_aware.h)), ainsi qu'aux steps d'appariement. Une paire de cette liste dont le recouvrement n'est pas trouvé **n'arrête pas** le step : elle reste dans `failures`, est citée dans `manualPairs` et n'est pas publiée dans `overlapEstimates`. L'appariement la mesure alors au recouvrement nominal, puis `manual-matches` remplace sa mesure par les points saisis.
 
-Cette liste n'est **pas** un paramètre du step : ajouter ou modifier une correction ne rend pas invalide le checkpoint d'`overlap-estimation`, et le calcul peut toujours reprendre à `manual-matches`.
+Cette liste n'est **pas** un paramètre du step : ajouter ou modifier une correction ne rend pas invalide le checkpoint d'`overlap-estimation`, et le calcul peut toujours reprendre à `manual-matches`. À la reprise, le compte rendu restauré est revérifié avec la liste du moment (`checkRestoredResult`) : si une paire de `failures` n'a plus de correction, le calcul s'arrête sur ce step avec le même message qu'une mesure, sans le refaire ni perdre son checkpoint. Déplacer des points sur les mêmes paires ne change rien : les estimations sauvegardées restent utilisées.
+
+Les steps d'appariement (`phase-correlation`, `sift`, `lightglue`) reçoivent la même liste. S'ils ne mesurent aucune paire, ils continuent avec une liste `matches` vide quand au moins une paire est corrigée à la main (`manual-matches` fournit alors les paires) ; sinon ils échouent comme avant (« no pair could be measured »). À la reprise, une liste vide gardée grâce à des corrections retirées depuis arrête aussi le calcul.
+
+Le format du checkpoint est passé à la version 1 (`dir` dans `failures`, paires manquantes tolérées seulement si corrigées) : un checkpoint plus ancien est refait.
 
 ## Erreurs
 
@@ -115,7 +119,7 @@ En revanche, une tuile est **relue une fois par paire à laquelle elle appartien
 
 ## Tests
 
-[`tests/steps/test_overlap_estimation_step.cpp`](../../tests/steps/test_overlap_estimation_step.cpp), label `unit` : échec sans `DataStore`, `overlap` invalide, paire horizontale, paire verticale, grille 2×2 (quatre paires), arrêt quand un recouvrement n'est pas trouvé (`StopsWhenAnOverlapIsNotFound`), poursuite quand les paires manquantes ont des points saisis (`ContinuesWhenTheMissingPairsHaveManualPoints`, `StillStopsForAMissingPairWithoutManualPoints`), transmission des paires corrigées par `buildPipeline` (`BuildPipelineSharesManualCorrections`), et aller-retour `importConfig` de la configuration par défaut.
+[`tests/steps/test_overlap_estimation_step.cpp`](../../tests/steps/test_overlap_estimation_step.cpp), label `unit` : échec sans `DataStore`, `overlap` invalide, paire horizontale, paire verticale, grille 2×2 (quatre paires), arrêt quand un recouvrement n'est pas trouvé (`StopsWhenAnOverlapIsNotFound`), poursuite quand les paires manquantes ont des points saisis (`ContinuesWhenTheMissingPairsHaveManualPoints`, `StillStopsForAMissingPairWithoutManualPoints`), transmission des paires corrigées par `buildPipeline` (`BuildPipelineSharesManualCorrections`), revérification à la reprise (`RestoredResultIsRecheckedWithTheCurrentCorrections`), appariement vide toléré seulement avec des corrections (`EmptyMatchesContinueOnlyWithManualPairs`), et aller-retour `importConfig` de la configuration par défaut.
 
 L'aller-retour sauvegarde → chargement du type `OverlapEstimates` est couvert par `Reprise.TypesDuPipeline` dans [`tests/core/test_reprise.cpp`](../../tests/core/test_reprise.cpp).
 
@@ -128,7 +132,7 @@ Quand `overlap-estimation` est placé avant l'appariement, les trois steps d'app
 - `phase-correlation` la ramène au niveau `level`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
 - `sift` et `lightglue` prennent la zone commune qu'elle donne, au lieu de refaire leur propre première passe.
 
-Comme le step échoue dès qu'une paire n'est pas mesurée, une paire absente de `overlapEstimates` n'arrive plus que si le step n'est pas dans le script ; elle garde alors l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
+Une paire absente de `overlapEstimates` (step absent du script, ou paire non mesurée mais corrigée à la main) garde l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
 
 `overlapEstimates` n'est pas une entrée déclarée de ces steps : un script sans `overlap-estimation` reste valide. C'est donc l'ordre du script qui compte : `overlap-estimation` doit venir **avant** l'appariement.
 

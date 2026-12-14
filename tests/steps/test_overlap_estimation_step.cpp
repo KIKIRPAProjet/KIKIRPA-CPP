@@ -9,6 +9,7 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include "core/pipeline/pipeline.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/data/tile.h"
 #include "core/step/data_store.h"
@@ -23,6 +24,8 @@
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <nlohmann/json.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -33,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -408,6 +412,31 @@ TEST(OverlapEstimationStepTest, StillStopsForAMissingPairWithoutManualPoints) {
     EXPECT_EQ(error.find(std::to_string(TILE_ID_A) + "-" + std::to_string(TILE_ID_B)), std::string::npos) << error;
 }
 
+// À la reprise, les paires non mesurées sont revérifiées avec les corrections du moment : une correction retirée
+// arrête le calcul avec le même message ; des points modifiés sur les mêmes paires ne changent rien.
+TEST(OverlapEstimationStepTest, RestoredResultIsRecheckedWithTheCurrentCorrections) {
+    GridWithMissingHorizontalOverlaps grid;
+    grid.step.setManuallyCorrectedPairs({{TILE_ID_A, TILE_ID_B}, {TILE_ID_C, TILE_ID_D}});
+    ASSERT_TRUE(grid.step.execute()) << grid.step.getResult().dump();
+    StepsNs::OverlapEstimationStepClass restored(GridWithMissingHorizontalOverlaps::missingHorizontalInput());
+    restored.restoreResult(grid.step.getResult());
+
+    restored.setManuallyCorrectedPairs({{TILE_ID_A, TILE_ID_B}, {TILE_ID_C, TILE_ID_D}});
+    EXPECT_TRUE(restored.checkRestoredResult().empty()) << restored.getResult().dump();
+
+    restored.setManuallyCorrectedPairs({{TILE_ID_A, TILE_ID_B}});
+    const std::string error = restored.checkRestoredResult();
+    const std::string missingPair = "(" + std::to_string(TILE_ID_C) + "-" + std::to_string(TILE_ID_D) + ")";
+    EXPECT_NE(error.find(missingPair), std::string::npos) << error;
+    EXPECT_NE(error.find("augmentez le recouvrement horizontal"), std::string::npos) << error;
+    EXPECT_EQ(restored.getResult().at("error").get<std::string>(), error);
+    EXPECT_EQ(restored.getResult().at("manualPairs").size(), 1U);
+}
+
+constexpr double MANUAL_POINT_X_IN_A = 10.0;    // point saisi à la main, dans la tuile 1
+constexpr double MANUAL_POINT_X_IN_B = 110.0;   // le même point, dans la tuile 0
+constexpr double MANUAL_POINT_Y = 20.0;
+
 // buildPipeline donne à overlap-estimation les paires corrigées de manual-matches, sans toucher à ses paramètres
 // (son checkpoint reste valide quand une correction change).
 TEST(OverlapEstimationStepTest, BuildPipelineSharesManualCorrections) {
@@ -415,8 +444,9 @@ TEST(OverlapEstimationStepTest, BuildPipelineSharesManualCorrections) {
     nlohmann::json manualMatches = stepJson("manual-matches");
     for (auto& parameter : manualMatches.at("parameters"))
         if (parameter.at("name") == "corrections")
-            parameter["value"] = nlohmann::json::array(
-                {{{"tileIdA", 1}, {"tileIdB", 0}, {"pointsInA", {{10.0, 20.0}}}, {"pointsInB", {{110.0, 20.0}}}}});
+            parameter["value"] = nlohmann::json::array({{{"tileIdA", 1}, {"tileIdB", 0},
+                                                         {"pointsInA", {{MANUAL_POINT_X_IN_A, MANUAL_POINT_Y}}},
+                                                         {"pointsInB", {{MANUAL_POINT_X_IN_B, MANUAL_POINT_Y}}}}});
     const nlohmann::json script = {{"pipeline", {{"steps", {stepJson("import"), stepJson("overlap-estimation"),
                                                             stepJson("phase-correlation"), manualMatches}}}}};
     const nlohmann::json defaultOverlapParameters = stepJson("overlap-estimation").at("parameters");
@@ -624,3 +654,31 @@ TEST(OverlapEstimatesConsumptionTest, SiftUsesTheEstimatedCommonArea) {
 }
 
 }   // namespace
+
+// Appariement : aucune paire mesurée n'arrête le step que si manual-matches ne fournit aucune paire.
+TEST(OverlapEstimatesConsumptionTest, EmptyMatchesContinueOnlyWithManualPairs) {
+    Directory dir;
+    const DataNs::TileList tiles = makeHorizontalPair(dir, makeTexture());
+    StepsNs::PhaseCorrelationInput input;
+    input.overlap = EMPTY_BAND_OVERLAP;   // bande nominale vide : la paire n'est pas mesurable
+    input.overlapCalibration = false;
+
+    StepNs::DataStoreClass withoutCorrection;
+    withoutCorrection.replace("tiles", tiles);
+    StepsNs::PhaseCorrelationStepClass failing(input);
+    failing.setDataStore(withoutCorrection);
+    EXPECT_FALSE(failing.execute()) << failing.getResult().dump();
+    EXPECT_EQ(failing.getResult().at("error").get<std::string>(), "no pair could be measured");
+
+    StepNs::DataStoreClass withCorrection;
+    withCorrection.replace("tiles", tiles);
+    StepsNs::PhaseCorrelationStepClass continuing(input);
+    continuing.setManuallyCorrectedPairs({{TILE_ID_A, TILE_ID_B}});
+    continuing.setDataStore(withCorrection);
+    ASSERT_TRUE(continuing.execute()) << continuing.getResult().dump();
+    EXPECT_TRUE(withCorrection.get<std::vector<DataNs::PairMatches>>("matches").empty());
+    EXPECT_TRUE(continuing.checkRestoredResult().empty());
+
+    continuing.setManuallyCorrectedPairs({});   // correction retirée depuis : la reprise s'arrête
+    EXPECT_EQ(continuing.checkRestoredResult(), "no pair could be measured");
+}

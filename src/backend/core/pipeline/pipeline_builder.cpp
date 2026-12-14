@@ -15,6 +15,7 @@
 #include "steps/import_step.h"
 #include "steps/intensity_correction_step.h"
 #include "steps/lightglue_step.h"
+#include "steps/manual_pairs_aware.h"
 #include "steps/manual_matches_step.h"
 #include "steps/phase_correlation_step.h"
 #include "steps/overlap_estimation_step.h"
@@ -120,8 +121,9 @@ namespace PipelineNs {
         }
 
         // Une paire dont l'utilisateur a saisi les points (manual-matches plus loin dans le script) ne doit pas arrêter
-        // overlap-estimation quand son recouvrement n'est pas trouvé : c'est justement pour elle que les points ont été
-        // saisis. Transmis hors paramètres, pour qu'une correction ne rende pas invalide le checkpoint d'overlap-estimation.
+        // overlap-estimation ni l'appariement quand elle n'est pas mesurée : c'est justement pour elle que les points ont
+        // été saisis. Transmis hors paramètres (ManualPairsAwareClass), pour qu'une correction ne rende pas invalides
+        // leurs checkpoints ; à la reprise, ils revérifient leur compte rendu (StepClass::checkRestoredResult).
         void shareManualCorrections(const std::vector<std::unique_ptr<StepNs::StepClass>>& steps) {
             std::set<std::pair<int, int>> correctedPairs;
             for (const auto& step : steps)
@@ -130,8 +132,8 @@ namespace PipelineNs {
                     correctedPairs.insert(pairs.begin(), pairs.end());
                 }
             for (const auto& step : steps)
-                if (auto* overlapStep = dynamic_cast<StepsNs::OverlapEstimationStepClass*>(step.get()))
-                    overlapStep->setManuallyCorrectedPairs(correctedPairs);
+                if (auto* manualPairsAware = dynamic_cast<StepsNs::ManualPairsAwareClass*>(step.get()))
+                    manualPairsAware->setManuallyCorrectedPairs(correctedPairs);
         }
 
     }
