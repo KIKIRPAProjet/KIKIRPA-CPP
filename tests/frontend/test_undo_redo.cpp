@@ -113,6 +113,7 @@ protected:
     AlignmentTab *alignmentTab() const { return ui()->rightPanel()->alignmentTab(); }
     MasksTab *masksTab() const { return ui()->rightPanel()->masksTab(); }
     const QVector<FrontendUtils::PairAlignmentInfo> &pairs() const { return m_window->m_pairs; }
+    QVector<FrontendUtils::PairAlignmentInfo> &mutablePairs() { return m_window->m_pairs; }
     const QString &projectName() const { return m_window->projectName; }
     QUndoStack *activeUndoStack() const { return m_window->m_undoGroup->activeStack(); }
     QUndoStack *projectUndoStack() const { return m_window->m_projectUndoStack; }
@@ -551,7 +552,11 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerRedo();
     EXPECT_EQ(canvas()->pickedPointsInA().size(), 1);
 
-    // Cliquer sur « Retirer » puis Ctrl+Z doit restaurer le point retiré
+    // Sans sélection, « Retirer » est désactivé ; sélectionner la paire puis cliquer sur « Retirer » la supprime, et Ctrl+Z la restaure
+    EXPECT_FALSE(undoPointBtn->isEnabled());
+    canvas()->selectPickedPoint(0);
+    QApplication::processEvents();
+    EXPECT_TRUE(undoPointBtn->isEnabled());
     undoPointBtn->click();
     QApplication::processEvents();
     EXPECT_TRUE(canvas()->pickedPointsInA().isEmpty());
@@ -617,6 +622,8 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
 
     correctBtn->click();
     ASSERT_EQ(canvas()->pickedPointsInA().size(), 1);
+    canvas()->selectPickedPoint(0);
+    QApplication::processEvents();
     undoPointBtn->click();
     ASSERT_TRUE(canvas()->pickedPointsInA().isEmpty());
     ASSERT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
@@ -632,11 +639,82 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 }
 
+TEST_F(UndoRedoTestFixture, PreloadedAutoPointsUndoRestoresAutomaticPair)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModePair);
+
+    // Ajoute des points automatiques inliers sur la paire avant d'ouvrir la correction.
+    ASSERT_FALSE(mutablePairs().isEmpty());
+    mutablePairs()[0].pointsInA = {QPointF(10.0, 20.0), QPointF(30.0, 40.0)};
+    mutablePairs()[0].pointsInB = {QPointF(5.0, 18.0), QPointF(25.0, 38.0)};
+    mutablePairs()[0].isInlier = {true, true};
+    mutablePairs()[0].totalMatches = 2;
+    mutablePairs()[0].inlierCount = 2;
+    mutablePairs()[0].status = FrontendUtils::PairStatus::Dubious;
+    alignmentTab()->setPairs(pairs(), 0);
+    QApplication::processEvents();
+
+    auto findPairButton = [this](const QString &text) -> QPushButton * {
+        for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
+            if (btn->text() == text)
+                return btn;
+        }
+        return nullptr;
+    };
+    QPushButton *correctBtn = findPairButton(QObject::tr("Corriger…"));
+    QPushButton *applyPointsBtn = findPairButton(QObject::tr("Terminer"));
+    ASSERT_NE(correctBtn, nullptr);
+    ASSERT_NE(applyPointsBtn, nullptr);
+
+    correctBtn->click();
+    QApplication::processEvents();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+    ASSERT_EQ(canvas()->pickedPointsInA().size(), 2);
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+
+    // Déplace un point dans B : une correction manuelle est enregistrée et la paire passe en Validated.
+    const ArtworkCanvas::PointPickingState baseline = canvas()->pointPickingState();
+    ArtworkCanvas::PointPickingState edited = baseline;
+    edited.pointsInB[0] = QPointF(7.0, 19.0);
+    canvas()->setPointPickingState(edited);
+    emit canvas()->pointPickingEdited(QStringLiteral("Déplacer un point dans B"), baseline, edited);
+    QApplication::processEvents();
+
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+    EXPECT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Validated);
+
+    // Ctrl+Z revient au pré-chargement automatique : la correction manuelle et le statut Validated doivent disparaître.
+    triggerUndo();
+    QApplication::processEvents();
+    EXPECT_EQ(canvas()->pickedPointsInA(), baseline.pointsInA);
+    EXPECT_EQ(canvas()->pickedPointsInB(), baseline.pointsInB);
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    EXPECT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Dubious);
+
+    // Cliquer « Terminer » ne réintroduit pas de correction manuelle.
+    applyPointsBtn->click();
+    QApplication::processEvents();
+    EXPECT_FALSE(canvas()->isPickingPoints());
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    EXPECT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Dubious);
+}
+
 TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
 {
     setupSampleResults();
     setMode(FrontendUtils::kModeExport);
     QApplication::processEvents();
+    auto* cropBtn = ui()->centerArea()->findChild<QPushButton*>(
+        QStringLiteral("cropButton"));
+
+    ASSERT_NE(cropBtn, nullptr);
+    EXPECT_TRUE(cropBtn->isCheckable());
+
+    cropBtn->click();
+
+    EXPECT_TRUE(cropBtn->isChecked());
+    EXPECT_TRUE(canvas()->isCropToolActive());
 
     QPushButton *applyCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("applyCropButton"));
     QPushButton *resetCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("resetCropButton"));
@@ -655,34 +733,124 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     const QSize originalPreviewSize = canvas()->mosaicPreview().size();
     applyCropBtn->click();
     QApplication::processEvents();
+    EXPECT_FALSE(cropBtn->isChecked());
+    EXPECT_FALSE(canvas()->isCropToolActive());
     EXPECT_TRUE(canvas()->isCropped());
     const QSize croppedSize = canvas()->mosaicPreview().size();
     EXPECT_LT(croppedSize.width(), originalPreviewSize.width());
+    const QRect croppedDisplay = canvas()->mosaicDisplayedRect();
+
+    EXPECT_EQ(croppedDisplay.size(), cropRect.size());
+    EXPECT_LT(croppedDisplay.width(), displayed.width());
+    EXPECT_LT(croppedDisplay.height(), displayed.height());
 
     resetCropBtn->click();
     QApplication::processEvents();
     EXPECT_FALSE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), originalPreviewSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), displayed);
 
     // Annule la réinitialisation -> image de nouveau recadrée
     triggerUndo();
     EXPECT_TRUE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), croppedSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
 
     // Annule le recadrage -> image complète + cadre de sélection restauré
     triggerUndo();
     EXPECT_FALSE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), originalPreviewSize);
     EXPECT_EQ(cropSelectionRect(), cropRect);
+    EXPECT_TRUE(canvas()->hasActiveCropSelection());
+    EXPECT_TRUE(canvas()->isCropToolActive());
+    EXPECT_TRUE(canvas()->canApplyCrop());
+    EXPECT_TRUE(cropBtn->isChecked());
 
     // Annule la sélection
     triggerUndo();
     EXPECT_TRUE(cropSelectionRect().isEmpty());
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+    EXPECT_FALSE(cropBtn->isChecked());
 
     // Rétablit la sélection et le recadrage
     triggerRedo();
     triggerRedo();
     EXPECT_TRUE(canvas()->isCropped());
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+    EXPECT_FALSE(cropBtn->isChecked());
+}
+
+TEST_F(UndoRedoTestFixture, EnterCannotApplyCropOutsideFinalImage)
+{
+    setupSampleResults();
+
+    ui()->topToolbars()->setModeEnabled(
+        FrontendUtils::kModeSeam, true);
+
+    ASSERT_TRUE(ui()->topToolbars()->isModeEnabled(
+        FrontendUtils::kModeSeam));
+
+    setMode(FrontendUtils::kModeExport);    QApplication::processEvents();
+
+    const QRect displayed = mosaicDisplayedRect();
+    ASSERT_FALSE(displayed.isEmpty());
+
+    constexpr int CROP_MARGIN = 20;
+    const QRect selection = displayed.adjusted(
+        CROP_MARGIN, CROP_MARGIN, -CROP_MARGIN, -CROP_MARGIN);
+
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(selection);
+    ASSERT_TRUE(canvas()->canApplyCrop());
+
+    setMode(FrontendUtils::kModeSeam);
+    QApplication::processEvents();
+
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+
+    QKeyEvent enterEvent(
+        QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(m_window.get(), &enterEvent);
+
+    EXPECT_FALSE(canvas()->isCropped());
+    EXPECT_EQ(cropSelectionRect(), selection);
+
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    EXPECT_TRUE(canvas()->isCropToolActive());
+    EXPECT_TRUE(canvas()->canApplyCrop());
+    EXPECT_EQ(cropSelectionRect(), selection);
+}
+
+TEST_F(UndoRedoTestFixture, HiddenSelectionCannotBeApplied)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    constexpr int CROP_MARGIN = 20;
+    const QRect selection = mosaicDisplayedRect().adjusted(
+        CROP_MARGIN, CROP_MARGIN, -CROP_MARGIN, -CROP_MARGIN);
+
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(selection);
+
+    ASSERT_TRUE(canvas()->canApplyCrop());
+
+    canvas()->setCropToolActive(false);
+
+    EXPECT_TRUE(canvas()->hasActiveCropSelection());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+
+    canvas()->applyCrop();
+
+    EXPECT_FALSE(canvas()->isCropped());
+    EXPECT_EQ(cropSelectionRect(), selection);
 }
 
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)

@@ -1,10 +1,14 @@
 #include "dialog_helpers.h"
 
 #include "frontendutils.h"
+#include "pipeline_option_combos.h"
 
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QImage>
@@ -22,6 +26,10 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <random>
+#include <utility>
+#include <vector>
+
 namespace
 {
 QString translate(const char *text)
@@ -32,6 +40,7 @@ QString translate(const char *text)
 constexpr int ERROR_ICON_SIZE_PX = 32;
 constexpr int ERROR_DIALOG_MIN_WIDTH_PX = 460;
 constexpr int INVALIDATION_DIALOG_MIN_WIDTH_PX = 540;
+constexpr int RESTART_DIALOG_MIN_WIDTH_PX = 420;
 constexpr int DIALOG_BUTTON_SPACING_PX = 8;
 
 QString formatPipelineErrorHeading(int stepNumber, const QString &stepDisplayName)
@@ -124,11 +133,16 @@ protected:
 
         // Champ d'étoiles déterministe en arrière-plan.
         painter.setPen(Qt::NoPen);
+        std::mt19937 random(0x5EEDu);
+        std::uniform_int_distribution<int> starXDistribution(0, qMax(0, w - 1));
+        std::uniform_int_distribution<int> starYDistribution(0, qMax(0, h - 1));
+        std::uniform_int_distribution<int> sizeDistribution(0, 6);
+        std::uniform_int_distribution<int> brightnessDistribution(130, 254);
         for (int i = 0; i < 110; ++i) {
-            const int starX = (i * 197 + 43) % qMax(1, w);
-            const int starY = (i * 313 + 71) % qMax(1, h);
-            const int size = (i % 7 == 0) ? 2 : 1;
-            const int brightness = 130 + (i * 37) % 125;
+            const int starX = starXDistribution(random);
+            const int starY = starYDistribution(random);
+            const int size = sizeDistribution(random) == 0 ? 2 : 1;
+            const int brightness = brightnessDistribution(random);
             painter.setBrush(QColor(brightness, brightness, brightness));
             painter.drawRect(starX, starY, size, size);
         }
@@ -300,39 +314,105 @@ void DialogHelpers::showReferenceComparisonDialog(QWidget *parent,
     dialog.exec();
 }
 
-bool DialogHelpers::confirmRunRestart(QWidget *parent, int firstStep,
-                                      const std::vector<FrontendUtils::PipelineStepInfo> &steps)
+std::optional<FrontendNs::PipelineChoices> DialogHelpers::confirmRunRestart(
+    QWidget *parent, int firstStep, const FrontendNs::PipelineChoices &currentChoices)
 {
+    using FrontendNs::PipelineOption;
+    const auto currentSteps = FrontendUtils::pipelineSteps(currentChoices);
+    if (firstStep < 1 || firstStep > static_cast<int>(currentSteps.size()))
+        return std::nullopt;
+
     QDialog confirmation(parent);
-    confirmation.setWindowTitle(
-        translate("Relancer à partir de « %1 »")
-            .arg(steps.at(static_cast<std::size_t>(firstStep - 1)).displayName));
+    confirmation.setMinimumWidth(RESTART_DIALOG_MIN_WIDTH_PX);
     auto *layout = new QVBoxLayout(&confirmation);
     layout->addWidget(new QLabel(
         translate("Les étapes précédentes seront réutilisées sans recalcul."),
         &confirmation));
+    // Les étapes réutilisées ne dépendent que des options figées : leur liste ne change pas.
     auto *reused = new QListWidget(&confirmation);
     for (int step = 1; step < firstStep; ++step)
         reused->addItem(translate("%1 : résultat conservé")
-                            .arg(steps.at(static_cast<std::size_t>(step - 1)).displayName));
+                            .arg(currentSteps.at(static_cast<std::size_t>(step - 1)).displayName));
     layout->addWidget(reused);
+
+    // Options des étapes recalculées, étape de départ comprise ; celles des étapes réutilisées restent figées.
+    auto *optionsTitle = new QLabel(translate("Options des étapes recalculées"), &confirmation);
+    QFont titleFont = optionsTitle->font();
+    titleFont.setBold(true);
+    optionsTitle->setFont(titleFont);
+    layout->addWidget(optionsTitle);
+    auto *optionsForm = FrontendUtils::makePanelFormLayout();
+    layout->addLayout(optionsForm);
+    std::vector<std::pair<PipelineOption, QComboBox *>> optionCombos;
+    QDoubleSpinBox *confidenceSpin = nullptr;
+    for (const PipelineOption option : FrontendNs::ALL_PIPELINE_OPTIONS) {
+        if (!FrontendNs::isPipelineOptionEditable(currentChoices, option, firstStep))
+            continue;
+        QComboBox *combo = PipelineOptionCombos::create(option, &confirmation);
+        PipelineOptionCombos::select(combo, option, currentChoices);
+        optionsForm->addRow(PipelineOptionCombos::title(option), combo);
+        optionCombos.emplace_back(option, combo);
+        if (option == PipelineOption::Matching) {
+            confidenceSpin = PipelineOptionCombos::createLightGlueConfidenceSpin(&confirmation);
+            confidenceSpin->setValue(currentChoices.lightGlueMinConfidence);
+            optionsForm->addRow(translate("Seuil LightGlue"), confidenceSpin);
+        }
+    }
+
     auto *recalculated = new QListWidget(&confirmation);
-    for (int step = firstStep; step <= static_cast<int>(steps.size()); ++step)
-        recalculated->addItem(translate("%1 : résultat recalculé")
-                                  .arg(steps.at(static_cast<std::size_t>(step - 1)).displayName));
     layout->addWidget(recalculated);
     layout->addWidget(FrontendUtils::mutedLabel(
         translate("Les résultats actuels seront conservés dans l'historique."),
         &confirmation));
     auto *buttons = new QDialogButtonBox(
         QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &confirmation);
-    buttons->button(QDialogButtonBox::Ok)->setText(translate("Lancer"));
+    QPushButton *launch = buttons->button(QDialogButtonBox::Ok);
+    launch->setText(translate("Lancer"));
     layout->addWidget(buttons);
+
+    const auto requestedChoices = [&]() {
+        FrontendNs::PipelineChoices requested = currentChoices;
+        for (const auto &[option, combo] : optionCombos)
+            PipelineOptionCombos::apply(combo, option, requested);
+        if (confidenceSpin)
+            requested.lightGlueMinConfidence = confidenceSpin->value();
+        return FrontendNs::restartChoices(currentChoices, requested, firstStep);
+    };
+    // Le titre et les étapes recalculées suivent les options : une méthode changée remplace son step, une étape
+    // ajoutée ou retirée (recouvrement mesuré, vérification) décale les suivantes.
+    const auto refresh = [&]() {
+        const FrontendNs::PipelineChoices choices = requestedChoices();
+        const auto steps = FrontendUtils::pipelineSteps(choices);
+        const bool hasStepToRun = firstStep <= static_cast<int>(steps.size());
+        confirmation.setWindowTitle(
+            translate("Relancer à partir de « %1 »")
+                .arg(hasStepToRun ? steps.at(static_cast<std::size_t>(firstStep - 1)).displayName
+                                  : currentSteps.at(static_cast<std::size_t>(firstStep - 1)).displayName));
+        recalculated->clear();
+        for (int step = firstStep; step <= static_cast<int>(steps.size()); ++step)
+            recalculated->addItem(translate("%1 : résultat recalculé")
+                                      .arg(steps.at(static_cast<std::size_t>(step - 1)).displayName));
+        if (!hasStepToRun)
+            recalculated->addItem(translate("Aucune étape à recalculer avec ces options."));
+        if (confidenceSpin)
+            optionsForm->setRowVisible(confidenceSpin, choices.matchingStep == "lightglue");
+        launch->setEnabled(hasStepToRun);
+    };
+    for (const auto &entry : optionCombos)
+        QObject::connect(entry.second, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+                         &confirmation, refresh);
+    if (confidenceSpin)
+        QObject::connect(confidenceSpin, static_cast<void (QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged),
+                         &confirmation, refresh);
+    refresh();
+
     QObject::connect(buttons, &QDialogButtonBox::accepted,
                      &confirmation, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected,
                      &confirmation, &QDialog::reject);
-    return confirmation.exec() == QDialog::Accepted;
+    if (confirmation.exec() != QDialog::Accepted)
+        return std::nullopt;
+    return requestedChoices();
 }
 
 bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription)

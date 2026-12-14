@@ -384,7 +384,8 @@ TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     TIFFClose(source);
 
     std::string errorMessage;
-    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(sourcePath, {}, outputPath, false, false, {}, errorMessage))
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        sourcePath, {}, outputPath, false, false, {}, errorMessage))
         << errorMessage;
     TIFF* output = IONs::openTiff(outputPath, "r");
     ASSERT_NE(output, nullptr);
@@ -392,6 +393,50 @@ TEST(ExportStepTest, InheritsTiffDefaultResolutionUnitWhenSourceOmitsTag) {
     ASSERT_TRUE(TIFFGetField(output, TIFFTAG_RESOLUTIONUNIT, &resolutionUnit));
     EXPECT_EQ(resolutionUnit, RESUNIT_INCH);
     TIFFClose(output);
+}
+
+TEST(ExportStepTest, ReportsIntermediateProgressAndPyramidPhase) {
+    constexpr int SOURCE_WIDTH = 4096;
+    constexpr int CROP_WIDTH = 3072;
+    constexpr int CROP_OFFSET = 128;
+    constexpr int LAST_BLOCK_PERCENTAGE = 99;
+
+    ExportFixture fixture(
+        CV_16UC3, cv::Size(SOURCE_WIDTH, CANVAS_HEIGHT));
+
+    const auto& mosaic =
+        fixture.dataStore.get<DataNs::Mosaic>("mosaic");
+
+    const FsNs::path outputPath =
+        fixture.temporaryDirectory.path / "progress.tif";
+
+    std::vector<int> percentages;
+    std::vector<IONs::TiffExportPhase> phases;
+    IONs::TiledTiffOptions options;
+
+    options.progress = [&](int percentage, IONs::TiffExportPhase phase) {
+        percentages.push_back(percentage);
+        phases.push_back(phase);
+        };
+
+    std::string errorMessage;
+    const cv::Rect region(CROP_OFFSET, 0, CROP_WIDTH, CANVAS_HEIGHT);
+
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        mosaic.imagePath, {}, outputPath, false, true,
+        options, errorMessage, region)) << errorMessage;
+
+    ASSERT_GT(percentages.size(), 2U);
+    ASSERT_EQ(percentages.size(), phases.size());
+    EXPECT_TRUE(std::is_sorted(percentages.begin(), percentages.end()));
+    EXPECT_EQ(phases.front(), IONs::TiffExportPhase::BaseImage);
+    EXPECT_EQ(phases.back(), IONs::TiffExportPhase::Pyramid);
+    EXPECT_EQ(percentages.back(), LAST_BLOCK_PERCENTAGE);
+    EXPECT_TRUE(std::any_of(
+        percentages.begin(), percentages.end(),
+        [=](int value) {
+            return value > 0 && value < LAST_BLOCK_PERCENTAGE;
+        }));
 }
 
 TEST(ExportStepTest, IncrementsFilenameWhenFileAlreadyExists) {
