@@ -551,7 +551,11 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     triggerRedo();
     EXPECT_EQ(canvas()->pickedPointsInA().size(), 1);
 
-    // Cliquer sur « Retirer » puis Ctrl+Z doit restaurer le point retiré
+    // Sans sélection, « Retirer » est désactivé ; sélectionner la paire puis cliquer sur « Retirer » la supprime, et Ctrl+Z la restaure
+    EXPECT_FALSE(undoPointBtn->isEnabled());
+    canvas()->selectPickedPoint(0);
+    QApplication::processEvents();
+    EXPECT_TRUE(undoPointBtn->isEnabled());
     undoPointBtn->click();
     QApplication::processEvents();
     EXPECT_TRUE(canvas()->pickedPointsInA().isEmpty());
@@ -617,6 +621,8 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
 
     correctBtn->click();
     ASSERT_EQ(canvas()->pickedPointsInA().size(), 1);
+    canvas()->selectPickedPoint(0);
+    QApplication::processEvents();
     undoPointBtn->click();
     ASSERT_TRUE(canvas()->pickedPointsInA().isEmpty());
     ASSERT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());

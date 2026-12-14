@@ -14,6 +14,7 @@ class MainWindow;
 class ArtworkCanvas;
 class QCheckBox;
 class QLabel;
+class QListWidget;
 class QPushButton;
 class QTableWidget;
 class QVBoxLayout;
@@ -64,6 +65,7 @@ private:
     void cancelPointPickingByUser();
     void revertCurrentPickingSession();
     void refreshPickingUi();
+    void rebuildPickedPointsList(const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
     void showManualAdjustmentDialog();
     QString shortPairLabel(const FrontendUtils::PairAlignmentInfo &pair) const;
 
@@ -88,8 +90,10 @@ private:
     QWidget *m_actionsBar = nullptr;
     QWidget *m_pickingBar = nullptr;
     QLabel *m_pickingHintLabel = nullptr;
+    QListWidget *m_pickedPointsList = nullptr;
     QPushButton *m_finishPickingButton = nullptr;
     QPushButton *m_undoPointButton = nullptr;
+    QPushButton *m_clearPointsButton = nullptr;
     QPushButton *m_cancelPickingButton = nullptr;
     QWidget *m_relaunchBar = nullptr;
     QLabel *m_relaunchLabel = nullptr;
