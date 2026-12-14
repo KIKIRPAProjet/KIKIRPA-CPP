@@ -427,4 +427,69 @@ TEST(PipelineChoicesTest, UnknownMethodsFallBackToTheDefaults) {
   EXPECT_EQ(FrontendNs::validatedChoices(known), known);
 }
 
+// Relance à partir d'un step : seules les options des steps recalculés, step de départ compris, sont modifiables.
+TEST(PipelineChoicesTest, RestartUnlocksOnlyTheOptionsOfRecalculatedSteps) {
+  using FrontendNs::PipelineOption;
+  FrontendNs::PipelineChoices choices;
+  choices.estimateOverlap = true;
+  choices.matchingStep = "sift";
+  // import, overlap-estimation, sift, vote-2d, absolute-pos, intensity-correction, graphcut, fusion, export
+  ASSERT_EQ(FrontendNs::pipelineStepNames(choices).size(), 9U);
+
+  // Départ à sift (step 3) : le recouvrement (step 2) est figé, l'appariement et la suite sont modifiables.
+  EXPECT_FALSE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Overlap, 3));
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Matching, 3));
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Seam, 3));
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Verification, 3));
+
+  // Départ à la couture (step 7) : seules la couture et la vérification restent modifiables.
+  EXPECT_FALSE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Matching, 7));
+  EXPECT_FALSE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Intensity, 7));
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Seam, 7));
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, PipelineOption::Verification, 7));
+
+  FrontendNs::PipelineChoices requested = choices;
+  requested.estimateOverlap = false;
+  requested.matchingStep = "lightglue";
+  requested.lightGlueMinConfidence = 0.5;
+  requested.intensityMethod = "gain";
+  requested.seamStep = "dynamic-programming-dijkstra";
+  requested.verificationStep = "final-verification";
+
+  const FrontendNs::PipelineChoices fromSeam = FrontendNs::restartChoices(choices, requested, 7);
+  EXPECT_TRUE(fromSeam.estimateOverlap);
+  EXPECT_EQ(fromSeam.matchingStep, "sift");
+  EXPECT_EQ(fromSeam.intensityMethod, choices.intensityMethod);
+  EXPECT_EQ(fromSeam.seamStep, "dynamic-programming-dijkstra");
+  EXPECT_EQ(fromSeam.verificationStep, "final-verification");
+
+  const FrontendNs::PipelineChoices fromMatching = FrontendNs::restartChoices(choices, requested, 3);
+  EXPECT_TRUE(fromMatching.estimateOverlap);
+  EXPECT_EQ(fromMatching.matchingStep, "lightglue");
+  EXPECT_DOUBLE_EQ(fromMatching.lightGlueMinConfidence, 0.5);
+  EXPECT_EQ(fromMatching.intensityMethod, "gain");
+
+  // Les steps réutilisés restent ceux des choix actuels.
+  const auto before = FrontendNs::pipelineStepNames(choices);
+  for (int firstStep = 1; firstStep <= static_cast<int>(before.size()); ++firstStep) {
+    const auto after = FrontendNs::pipelineStepNames(FrontendNs::restartChoices(choices, requested, firstStep));
+    ASSERT_GE(after.size(), static_cast<std::size_t>(firstStep - 1));
+    EXPECT_TRUE(std::equal(before.begin(), before.begin() + (firstStep - 1), after.begin())) << firstStep;
+  }
+}
+
+// Sans recouvrement mesuré, une relance à partir de l'appariement (step 2) peut l'ajouter : il prend la place du départ.
+TEST(PipelineChoicesTest, RestartFromMatchingCanAddOverlapEstimation) {
+  FrontendNs::PipelineChoices choices;
+  choices.estimateOverlap = false;
+  ASSERT_EQ(FrontendNs::pipelineStepNames(choices).at(1), choices.matchingStep);
+  EXPECT_TRUE(FrontendNs::isPipelineOptionEditable(choices, FrontendNs::PipelineOption::Overlap, 2));
+
+  FrontendNs::PipelineChoices requested = choices;
+  requested.estimateOverlap = true;
+  const auto names = FrontendNs::pipelineStepNames(FrontendNs::restartChoices(choices, requested, 2));
+  EXPECT_EQ(names.at(0), "import");
+  EXPECT_EQ(names.at(1), "overlap-estimation");
+}
+
 } // namespace

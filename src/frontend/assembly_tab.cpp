@@ -2,14 +2,10 @@
 #include "assembly_tab.h"
 #include "frontendutils.h"
 #include "mainwindow.h"
+#include "pipeline_option_combos.h"
 #include "projectgrid.h"
 
-#include "core/io/unicode_path.h"
-
 #include <algorithm>
-#include <filesystem>
-#include <QBrush>
-#include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
@@ -18,61 +14,9 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QSignalBlocker>
-#include <QStandardItemModel>
-#include <QVariant>
 #include <QVBoxLayout>
 
 namespace {
-
-// Nom affiché d'une entrée sans la mention « indisponible », pour pouvoir la remettre ou l'enlever.
-constexpr int BASE_TEXT_ROLE = Qt::UserRole + 1;
-
-// Ajoute une entrée dont la donnée est le nom du step (ou de la méthode) envoyé au backend.
-void addMethod(QComboBox *combo, const QString &text, const QString &data)
-{
-    combo->addItem(text, data);
-    combo->setItemData(combo->count() - 1, text, BASE_TEXT_ROLE);
-}
-
-// Rend une entrée choisissable ou non. Indisponible, elle est grisée, marquée et ne peut pas être sélectionnée ;
-// la raison est dans l'infobulle.
-void setMethodAvailable(QComboBox *combo, int row, bool available, const QString &reason)
-{
-    auto *model = qobject_cast<QStandardItemModel *>(combo->model());
-    if (!model || row < 0 || row >= model->rowCount())
-        return;
-    QStandardItem *item = model->item(row);
-    const QString baseText = item->data(BASE_TEXT_ROLE).toString();
-    item->setEnabled(available);
-    item->setText(available ? baseText : baseText + QObject::tr("  (indisponible)"));
-    if (available) {
-        // Retirer la couleur imposée pour retrouver celle du thème.
-        item->setData(QVariant(), Qt::ForegroundRole);
-    }
-    else {
-        item->setForeground(QBrush(QColor(QStringLiteral("#6f6f6f"))));
-    }
-    item->setToolTip(available ? QString() : reason);
-}
-
-void addUnavailableMethod(QComboBox *combo, const QString &text, const QString &data, const QString &reason)
-{
-    addMethod(combo, text, data);
-    setMethodAvailable(combo, combo->count() - 1, false, reason);
-}
-
-void selectData(QComboBox *combo, const std::string &value)
-{
-    const int index = combo->findData(QString::fromStdString(value));
-    if (index >= 0)
-        combo->setCurrentIndex(index);
-}
-
-std::string selectedData(const QComboBox *combo)
-{
-    return combo->currentData().toString().toStdString();
-}
 
 QLabel *sectionTitle(const QString &text, QWidget *parent)
 {
@@ -98,68 +42,34 @@ AssemblyTab::AssemblyTab(MainWindow *mainWindow, ProjectGrid *projectGrid, QWidg
     updateChoices(m_projectGrid->state().pipelineChoices);
 }
 
-QComboBox *AssemblyTab::addStage(const QString &title)
+QComboBox *AssemblyTab::addStage(FrontendNs::PipelineOption option)
 {
-    auto *combo = new QComboBox(m_methodsForm->parentWidget());
-    // Largeur imposée par le panneau, pas par l'entrée la plus longue du menu.
-    combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    combo->setMinimumContentsLength(6);
-    m_methodsForm->addRow(title, combo);
+    QComboBox *combo = PipelineOptionCombos::create(option, m_methodsForm->parentWidget());
+    m_methodsForm->addRow(PipelineOptionCombos::title(option), combo);
     return combo;
 }
 
-// Une ligne par étape qui peut être remplie par plusieurs steps du registre. Les données des entrées sont les noms du
-// registre (ou du paramètre method d'intensity-correction) : c'est ce que le script envoie au backend.
+// Une ligne par étape qui peut être remplie par plusieurs steps du registre (voir PipelineOptionCombos).
 void AssemblyTab::setupMethodControls(QVBoxLayout *layout)
 {
+    using FrontendNs::PipelineOption;
     layout->addWidget(sectionTitle(tr("Méthodes"), layout->parentWidget()));
     m_methodsForm = FrontendUtils::makePanelFormLayout();
     layout->addLayout(m_methodsForm);
+    m_isLightGlueAvailable = PipelineOptionCombos::isLightGlueAvailable();
 
-    m_overlapCombo = addStage(tr("Recouvrement"));
-    addMethod(m_overlapCombo, tr("Réglage de la grille"), QString());
-    addMethod(m_overlapCombo, tr("Mesuré"), QStringLiteral("overlap-estimation"));
-
-    m_matchingCombo = addStage(tr("Appariement"));
-    addMethod(m_matchingCombo, tr("Corrélation de phase"), QStringLiteral("phase-correlation"));
-    addMethod(m_matchingCombo, QStringLiteral("SIFT"), QStringLiteral("sift"));
-    addMethod(m_matchingCombo, QStringLiteral("LightGlue"), QStringLiteral("lightglue"));
-    // Sans modèle, LightGlue échouerait au moment du calcul : mieux vaut ne pas le proposer.
-    const std::filesystem::path modelPath = FrontendUtils::lightGlueModelPath();
-    m_isLightGlueAvailable = std::filesystem::is_regular_file(modelPath);
-    setMethodAvailable(m_matchingCombo, m_matchingCombo->findData(QStringLiteral("lightglue")), m_isLightGlueAvailable,
-                       tr("Modèle introuvable : %1. Il est téléchargé dans le dossier de build quand les tests sont "
-                          "activés.").arg(QString::fromStdString(IONs::pathToUtf8(modelPath))));
+    m_overlapCombo = addStage(PipelineOption::Overlap);
+    m_matchingCombo = addStage(PipelineOption::Matching);
 
     // Le Vote 2D suit l'appariement (voir usesVote2D) : rien à choisir, seulement une note.
     m_voteNote = FrontendUtils::mutedLabel(tr("+ Vote 2D (automatique)"), m_methodsForm->parentWidget());
     m_voteNote->setToolTip(tr("Écarte les correspondances aberrantes. Pas avec la corrélation de phase."));
     m_methodsForm->addRow(QString(), m_voteNote);
 
-    m_intensityCombo = addStage(tr("Égalisation"));
-    addMethod(m_intensityCombo, tr("Gains et éclairage"), QStringLiteral("gain-and-field"));
-    addMethod(m_intensityCombo, tr("Gains seuls"), QStringLiteral("gain"));
+    m_intensityCombo = addStage(PipelineOption::Intensity);
+    m_seamCombo = addStage(PipelineOption::Seam);
+    m_verificationCombo = addStage(PipelineOption::Verification);
 
-    m_seamCombo = addStage(tr("Couture"));
-    addMethod(m_seamCombo, tr("Coupe de graphe"), QStringLiteral("graphcut"));
-    addMethod(m_seamCombo, tr("Programmation dynamique"), QStringLiteral("dynamic-programming-dijkstra"));
-
-    m_verificationCombo = addStage(tr("Vérification"));
-    addMethod(m_verificationCombo, tr("Aucune"), QString());
-    addMethod(m_verificationCombo, tr("Contrôle qualité"), QStringLiteral("final-verification"));
-    m_verificationCombo->setItemData(m_verificationCombo->count() - 1,
-                                     tr("Couverture, positionnement, coutures et saturation de l'image finale."),
-                                     Qt::ToolTipRole);
-    addUnavailableMethod(m_verificationCombo, tr("Image de référence"), QStringLiteral("final-verification-reference"),
-                         tr("Demande une image de référence, pas encore réglable ici."));
-
-    // Le menu ouvert montre les entrées en entier, même si le menu fermé est étroit.
-    for (QComboBox *combo : {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo, m_verificationCombo}) {
-        int widest = 0;
-        for (int row = 0; row < combo->count(); ++row)
-            widest = std::max(widest, combo->fontMetrics().horizontalAdvance(combo->itemText(row)));
-        combo->view()->parentWidget()->setMinimumWidth(widest + 40);   // conteneur du menu ouvert
-    }
     // Connectés une fois tous les menus remplis : ajouter une entrée change l'index courant.
     for (QComboBox *combo : {m_overlapCombo, m_matchingCombo, m_intensityCombo, m_seamCombo, m_verificationCombo})
         connect(combo, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
@@ -189,14 +99,21 @@ void AssemblyTab::setupStepList(QVBoxLayout *layout)
     });
 }
 
+std::array<std::pair<FrontendNs::PipelineOption, QComboBox *>, 5> AssemblyTab::optionCombos() const
+{
+    using FrontendNs::PipelineOption;
+    return {{{PipelineOption::Overlap, m_overlapCombo},
+             {PipelineOption::Matching, m_matchingCombo},
+             {PipelineOption::Intensity, m_intensityCombo},
+             {PipelineOption::Seam, m_seamCombo},
+             {PipelineOption::Verification, m_verificationCombo}}};
+}
+
 void AssemblyTab::applyChoices()
 {
     FrontendNs::PipelineChoices choices = m_projectGrid->state().pipelineChoices;   // garde les corrections manuelles
-    choices.estimateOverlap = selectedData(m_overlapCombo) == "overlap-estimation";
-    choices.matchingStep = selectedData(m_matchingCombo);
-    choices.intensityMethod = selectedData(m_intensityCombo);
-    choices.seamStep = selectedData(m_seamCombo);
-    choices.verificationStep = selectedData(m_verificationCombo);
+    for (const auto &[option, combo] : optionCombos())
+        PipelineOptionCombos::apply(combo, option, choices);
     if (choices == m_projectGrid->state().pipelineChoices)
         return;
     // Les résultats sont gardés, à recalculer (#404) : pas de confirmation. Avec une image finale, la fenêtre indique
@@ -218,16 +135,8 @@ void AssemblyTab::updateChoices(const FrontendNs::PipelineChoices &requestedChoi
         m_projectGrid->setPipelineChoices(choices);   // peut rappeler updateChoices avec ces choix : sans effet de plus
         m_mainWindow->updateStatus(tr("Modèle LightGlue introuvable : appariement par corrélation de phase."));
     }
-    const QSignalBlocker overlapBlocker(m_overlapCombo);
-    const QSignalBlocker matchingBlocker(m_matchingCombo);
-    const QSignalBlocker intensityBlocker(m_intensityCombo);
-    const QSignalBlocker seamBlocker(m_seamCombo);
-    const QSignalBlocker verificationBlocker(m_verificationCombo);
-    selectData(m_overlapCombo, choices.estimateOverlap ? "overlap-estimation" : "");
-    selectData(m_matchingCombo, choices.matchingStep);
-    selectData(m_intensityCombo, choices.intensityMethod);
-    selectData(m_seamCombo, choices.seamStep);
-    selectData(m_verificationCombo, choices.verificationStep);
+    for (const auto &[option, combo] : optionCombos())
+        PipelineOptionCombos::select(combo, option, choices);
     refreshVoteNote(choices);
     refreshStepList(choices);
     // La note du Vote 2D ou une étape a pu apparaître : la zone de défilement du panneau (RightPanel) recalcule la
