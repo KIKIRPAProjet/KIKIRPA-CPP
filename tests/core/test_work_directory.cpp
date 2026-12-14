@@ -146,6 +146,11 @@ TEST(WorkDirectoryTest, ReservedWindowsNamesArePrefixed) {
     EXPECT_EQ(IONs::safeFileStem("LPT1"), "_LPT1");
     EXPECT_EQ(IONs::safeFileStem("COM0"), "COM0");      // seuls COM1 à COM9 sont réservés
     EXPECT_EQ(IONs::safeFileStem("Console"), "Console");
+    // Chiffres en exposant : Windows réserve COM¹ à COM³ et LPT¹ à LPT³, pas au-delà.
+    EXPECT_EQ(IONs::safeFileStem("COM¹-"), "_COM¹");
+    EXPECT_EQ(IONs::safeFileStem("lpt³.txt"), "_lpt³.txt");
+    EXPECT_EQ(IONs::safeFileStem("COM⁴"), "COM⁴");
+    EXPECT_EQ(IONs::safeFileStem("COM¹²"), "COM¹²");
 }
 
 // Garde de « Libérer l'espace » : un sous-dossier direct de <travail>/.cache, rien d'autre.

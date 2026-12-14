@@ -20,6 +20,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #ifdef _WIN32
@@ -91,10 +92,15 @@ namespace IONs {
             std::transform(baseName.begin(), baseName.end(), baseName.begin(),
                            [](unsigned char character) { return static_cast<char>(std::toupper(character)); });
             if (baseName == "CON" || baseName == "PRN" || baseName == "AUX" || baseName == "NUL") return true;
-            constexpr std::size_t NUMBERED_NAME_LENGTH = 4;   // COM1, LPT9
-            return baseName.size() == NUMBERED_NAME_LENGTH &&
-                   (baseName.compare(0, 3, "COM") == 0 || baseName.compare(0, 3, "LPT") == 0) &&
-                   baseName[3] >= '1' && baseName[3] <= '9';
+            constexpr std::size_t PREFIX_LENGTH = 3;   // COM, LPT
+            if (baseName.size() <= PREFIX_LENGTH ||
+                (baseName.compare(0, PREFIX_LENGTH, "COM") != 0 && baseName.compare(0, PREFIX_LENGTH, "LPT") != 0))
+                return false;
+            const std::string_view number = std::string_view(baseName).substr(PREFIX_LENGTH);
+            if (number.size() == 1) return number.front() >= '1' && number.front() <= '9';   // COM1, LPT9
+            // Windows réserve aussi COM¹ à COM³ et LPT¹ à LPT³ : chiffres en exposant, deux octets en UTF-8.
+            constexpr std::array<std::string_view, 3> SUPERSCRIPT_DIGITS{"\xC2\xB9", "\xC2\xB2", "\xC2\xB3"};
+            return std::find(SUPERSCRIPT_DIGITS.begin(), SUPERSCRIPT_DIGITS.end(), number) != SUPERSCRIPT_DIGITS.end();
         }
 
         bool isForbiddenInFileName(unsigned char character) {

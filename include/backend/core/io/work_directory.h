@@ -47,7 +47,7 @@ namespace IONs {
 
     // Nom utilisable comme nom de dossier ou de fichier sur tous les systèmes : les caractères interdits par Windows
     // (\ / : * ? " < > | et les caractères de contrôle) deviennent des tirets, les espaces et points de début et de
-    // fin sont retirés, et un nom réservé par Windows (CON, PRN, AUX, NUL, COM1 à COM9, LPT1 à LPT9, même suivi
+    // fin sont retirés, et un nom réservé par Windows (CON, PRN, AUX, NUL, COM1 à COM9, LPT1 à LPT9, COM¹ à COM³, LPT¹ à LPT³, même suivi
     // d'une extension) reçoit un « _ » devant. Les lettres accentuées sont gardées. Vide : "projet".
     std::string safeFileStem(const std::string& name);
 
