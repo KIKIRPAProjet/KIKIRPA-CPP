@@ -143,8 +143,8 @@ En cas d'échec : `Step 3/7 failed: <raison>`, et le run s'arrête. La sortie d'
 ### Ce que l'on trouve sur le disque
 
 ```
-<Documents>/KIK-IRPA Assemblage/.cache/script_<id>/pyramids/   un TIFF pyramidal par image, écrit par import
-<Documents>/KIK-IRPA Assemblage/.cache/script_<id>/mosaic/     la mosaïque assemblée par fusion (image, provenance, masque)
+<Documents>/Polyptik/.cache/script_<id>/pyramids/   un TIFF pyramidal par image, écrit par import
+<Documents>/Polyptik/.cache/script_<id>/mosaic/     la mosaïque assemblée par fusion (image, provenance, masque)
 D:/oeuvre/resultat/mosaic.tif          l'image publiée par export
 D:/oeuvre/checkpoints/
 ├── run.json                           le script complet + l'état du run, réécrit après chaque step
@@ -234,7 +234,7 @@ Une fiche par tuile, **sans pixels**. Les pixels restent dans les fichiers. C'es
 
 ```json
 [ { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
-    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "observedMaximum": 65535.0, "effectiveBitDepth": 16,
     "left": -1, "right": 1, "top": -1, "bottom": 2 } ]
 ```
@@ -333,9 +333,9 @@ C++ : `DataNs::Seamlines` = `std::vector<DataNs::Seamline>` (`core/data/algorith
 #### `Mosaic` (clé `mosaic`) : la mosaïque assemblée, sur disque
 
 ```json
-{ "imagePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
-  "provenancePath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
-  "maskPath": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
+{ "imagePath": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_image.tif",
+  "provenancePath": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_provenance.tif",
+  "maskPath": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/mosaic/mosaic_mask.tif",
   "canvasSize": [17400, 6810] }
 ```
 
@@ -474,7 +474,7 @@ Les tests sont lancés avec `-L "unit|integration"` : les 15 cibles exécutables
 ### Ce qu'il y a sur main
 
 L'interface est compilée dans `kikirpa_frontend` (`30` fichiers `.cpp` dans `src/frontend/`), et ouverte par `stitching` lancé sans argument. On y trouve :
-- la page d'accueil (`HomePage`, projets récents avec suppression, ouverture/reprise `.kikproj`) et le modèle de projet (`ProjectSetupModelClass`, qui produit le script du pipeline avec `createBackendScript`) ;
+- la page d'accueil (`HomePage`, projets récents avec suppression, ouverture/reprise `.polyptik`) et le modèle de projet (`ProjectSetupModelClass`, qui produit le script du pipeline avec `createBackendScript`) ;
 - la grille du projet, les 4 onglets du panneau droit (**Grille, Chaîne, Paire, Calques**), le panneau de journal, le canevas interactif (zoom, contours des tuiles, superposition de calques, seamlines) et le mode export (TIFF 16/8 bits et JPEG).
 
 Fichier par fichier : [CARTE_ARCHITECTURE.md §4](CARTE_ARCHITECTURE.md#frontend--interface-graphique).

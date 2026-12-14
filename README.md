@@ -8,7 +8,7 @@ Le travail est découpé en étapes (*steps*) enchaînées par un pipeline décr
 import → appariement → positionnement → intensité → seamline → assemblage → export
 ```
 
-**État (12/12/2026)** : toutes les étapes, de l'import à l'export, s'enchaînent en ligne de commande et depuis l'interface Qt (exécution dans un `QThread` avec pause, reprise et annulation, ouverture et reprise de projets `.kikproj`, corrections manuelles des appariements, export TIFF 16/8 bits et JPEG).
+**État (12/12/2026)** : toutes les étapes, de l'import à l'export, s'enchaînent en ligne de commande et depuis l'interface Qt (exécution dans un `QThread` avec pause, reprise et annulation, ouverture et reprise de projets `.polyptik`, corrections manuelles des appariements, export TIFF 16/8 bits et JPEG).
 
 Un pipeline JSON se lance avec `build/<preset>/stitching --pipeline <script.json>` (ajouter `.exe` sous Windows), et se reprend après un échec avec `--resume`. Options, codes de sortie et reprise : [docs/core/Pipeline.md](docs/core/Pipeline.md#lancer-un-pipeline). Les chemins peuvent contenir des caractères non ASCII (« œuvre_été », « 作品 »). Sans argument, `stitching` ouvre l'interface graphique.
 

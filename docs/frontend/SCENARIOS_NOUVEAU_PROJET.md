@@ -19,8 +19,8 @@ libres : leur position est définie dans la grille de l'interface.
 2. Dans l'onglet **Grille**, importer le dossier des tuiles. Vérifier les valeurs par défaut : grille 3 × 2 et recouvrements horizontal et vertical de 20 %.
 3. Réorganiser les tuiles par glisser-déposer si nécessaire.
 4. Vérifier que les six noms sont affichés à la bonne ligne et à la bonne colonne.
-5. Lancer l'assemblage ou sauvegarder le projet (`.kikproj`).
-6. Vérifier que le script généré apparaît dans `setup.cacheDirectory` (`<Documents>/KIK-IRPA Assemblage/.cache/<clé>`).
+5. Lancer l'assemblage ou sauvegarder le projet (`.polyptik`).
+6. Vérifier que le script généré apparaît dans `setup.cacheDirectory` (`<Documents>/Polyptik/.cache/<clé>`).
 7. Vérifier dans le JSON généré : `project.inputDirectory`, `project.cacheDirectory`, `project.grid.rows = 3`, `project.grid.columns = 2`, le recouvrement `0.2`, les steps `overlap-estimation`, `phase-correlation`, `absolute-pos`, `intensity-correction`, `graphcut`, `fusion`, `export` et `run.checkpointDirectory`. Dans le step `import`, le paramètre `tiles` liste les six tuiles : pour chacune, son fichier et sa case (`row`, `column`), telles qu'elles sont placées dans la grille. Il n'y a pas d'`id` : `import` le calcule (0 à 5, ligne par ligne).
 
 Résultat attendu : le backend est exécuté dans un `QThread` dédié (`PipelineRunnerClass` / `PipelineWorkerClass`), les étapes s'affichent au fil du calcul et l'utilisateur peut exporter la mosaïque (dossier de sortie choisi au moment de l'export).

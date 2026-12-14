@@ -185,7 +185,7 @@ le répertoire de checkpoints conserve leurs sorties réutilisables.
 
 Le backend et l'interface prennent en charge la reprise (`startFromStep`,
 `skipCompletedSteps` et checkpoints) : il est possible de rouvrir un projet
-`.kikproj`, d'inspecter les checkpoints valides et de relancer le pipeline à
+`.polyptik`, d'inspecter les checkpoints valides et de relancer le pipeline à
 partir d'une étape choisie (« Relancer à partir d'ici »). La fenêtre de
 confirmation de la relance permet de changer les options des étapes recalculées,
 étape de départ comprise (méthode d'appariement et seuil LightGlue, égalisation,
