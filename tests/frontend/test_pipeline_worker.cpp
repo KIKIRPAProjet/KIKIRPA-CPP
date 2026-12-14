@@ -2772,9 +2772,12 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     const QRectF layerBounds = layers[0].worldRect.united(layers[1].worldRect);
     masks->setImageLayers(layersWithCorrection, layerBounds);
     ASSERT_TRUE(brightnessCorrection->isEnabled());
-    fused->setChecked(true);
+    EXPECT_TRUE(brightnessCorrection->isChecked());   // activées par défaut quand le résultat en contient
+    EXPECT_TRUE(fused->isChecked());
+    brightnessCorrection->setChecked(false);
     brightnessCorrection->setChecked(true);
-    EXPECT_FALSE(fused->isChecked());
+    EXPECT_TRUE(fused->isChecked());   // la mosaïque fusionnée reste affichée
+    fused->setChecked(false);
     const QImage correctedTiles = canvas->grab().toImage();
     EXPECT_NE(correctedTiles.pixelColor(firstPixel), opaque.pixelColor(firstPixel));
     masks->setExcludedMaskOverlay(maskOverlay);

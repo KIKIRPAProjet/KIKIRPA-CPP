@@ -68,9 +68,9 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
                                            : tr("Provenance des tuiles masquée."));
     });
     connect(m_brightnessCorrectionCheck, &QCheckBox::toggled, this, [this](bool visible) {
+        // Indépendant de « Afficher la mosaïque fusionnée » : la correction s'applique aux calques superposés, et se
+        // voit donc quand la mosaïque fusionnée est masquée.
         m_canvas->setBrightnessCorrectionVisible(visible);
-        if (visible && fusedMosaicCheck->isChecked())
-            fusedMosaicCheck->setChecked(false);
         m_mainWindow->updateStatus(visible ? tr("Corrections de luminosité affichées.")
                                            : tr("Corrections de luminosité masquées."));
     });
@@ -139,6 +139,8 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
 void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds)
 {
     m_canvas->setImageLayers(layers, bounds);
+    // Corrections de luminosité affichées par défaut à chaque nouveau résultat, dès qu'il en contient.
+    m_canvas->setBrightnessCorrectionVisible(m_canvas->hasBrightnessCorrection());
 
     const QSignalBlocker blockSelection(layerSelector);
     const QSignalBlocker blockGlobalOpacity(globalOpacitySlider);
