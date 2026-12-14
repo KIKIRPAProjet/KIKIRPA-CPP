@@ -222,7 +222,7 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
             return false;
         }
         loaded.backendScript = nlohmann::json::parse(script.toStdString(), nullptr, false);
-        if (loaded.backendScript.is_discarded()) {
+        if (loaded.backendScript.is_discarded() || !loaded.backendScript.is_object()) {
             if (errorMessage)
                 *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
             return false;

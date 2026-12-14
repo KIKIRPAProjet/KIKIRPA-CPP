@@ -152,8 +152,32 @@ TEST_F(ProjectSerializerTestClass, LoadsVersionOneProjectsWithDefaultNewChoices)
     EXPECT_TRUE(loaded.gridState.pipelineChoices.verificationStep.empty());
     EXPECT_EQ(loaded.gridState.pipelineChoices.lightGlueMinConfidence,
               FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE);
+    EXPECT_TRUE(loaded.backendScript.is_null());
     EXPECT_TRUE(loaded.resultsConfiguration.script.is_null());
     EXPECT_TRUE(loaded.assemblyReportJson.isEmpty());
+}
+
+TEST_F(ProjectSerializerTestClass, RejectsNonObjectEmbeddedScript) {
+    QFile file(projectPath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << QByteArray("POLYPTIK_PROJECT") << quint32(1);
+    stream << QStringLiteral("Test") << QStringLiteral("Test_0000") << QString() << 0;
+    stream << QString() << QStringList();
+    stream << 3 << 2 << 0;
+    stream << 20 << 20 << true << 0.0;
+    stream << true << QString();
+    stream << quint32(0);
+    stream << true << QStringLiteral("phase-correlation")
+           << QStringLiteral("gain-and-field") << QStringLiteral("graphcut");
+    stream << quint32(0) << true << QByteArray("[]");
+    file.close();
+
+    ProjectData loaded;
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+    EXPECT_EQ(error, QStringLiteral("Le script backend enregistré est invalide."));
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsTilePathCountExceedingRemainingFileData) {
