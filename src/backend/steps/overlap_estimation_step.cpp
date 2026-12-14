@@ -196,6 +196,17 @@ namespace StepsNs {
                 std::exception_ptr firstException;
                 std::vector<std::thread> workers;
                 workers.reserve(workerCount);
+                struct WorkerJoinGuard {
+                    std::atomic<std::size_t>& next;
+                    std::size_t stopValue;
+                    std::vector<std::thread>& threads;
+                    ~WorkerJoinGuard() {
+                        next.store(stopValue);
+                        for (std::thread& thread : threads) {
+                            if (thread.joinable()) thread.join();
+                        }
+                    }
+                } joinGuard{nextIndex, retryIndices.size(), workers};
                 for (std::size_t w = 0; w < workerCount; ++w) {
                     workers.emplace_back([&]() {
                         OverlapEstimationNs::OverlapEstimatorClass localEstimator(context.parameters);
@@ -335,6 +346,17 @@ namespace StepsNs {
             std::exception_ptr firstException;
             std::vector<std::thread> workers;
             workers.reserve(workerCount);
+            struct WorkerJoinGuard {
+                std::atomic<std::size_t>& next;
+                std::size_t stopValue;
+                std::vector<std::thread>& threads;
+                ~WorkerJoinGuard() {
+                    next.store(stopValue);
+                    for (std::thread& thread : threads) {
+                        if (thread.joinable()) thread.join();
+                    }
+                }
+            } joinGuard{nextIndex, pairs.size(), workers};
             for (std::size_t w = 0; w < workerCount; ++w) {
                 workers.emplace_back([&]() {
                     OverlapEstimationNs::OverlapEstimatorClass localEstimator(parameters);

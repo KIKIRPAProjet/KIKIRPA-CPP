@@ -139,6 +139,16 @@ namespace StepsNs {
             std::mutex errorMutex;
             std::vector<std::thread> workers;
             workers.reserve(workerCount);
+            struct WorkerJoinGuard {
+                std::atomic<bool>& stop;
+                std::vector<std::thread>& threads;
+                ~WorkerJoinGuard() {
+                    stop.store(true, std::memory_order_release);
+                    for (std::thread& thread : threads) {
+                        if (thread.joinable()) thread.join();
+                    }
+                }
+            } joinGuard{failed, workers};
             for (std::size_t worker = 0; worker < workerCount; ++worker) {
                 workers.emplace_back([&]() {
                     while (!failed.load(std::memory_order_acquire)) {

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,8 +71,11 @@ namespace BrightnessEqualizationNs {
 
         DepthConversion makeDepthConversion(int depth) {
             if (depth == CV_32F || depth == CV_64F) return {depth, 1.0, 1.0, true};
-            return {CV_16U, MAXIMUM_16_BIT_VALUE / PreparationClass::maximumValueOfDepth(depth), MAXIMUM_16_BIT_VALUE,
-                    false};
+            if (depth == CV_8U || depth == CV_16U) {
+                return {CV_16U, MAXIMUM_16_BIT_VALUE / PreparationClass::maximumValueOfDepth(depth),
+                        MAXIMUM_16_BIT_VALUE, false};
+            }
+            throw std::invalid_argument("brightness correction supports only CV_8U, CV_16U, CV_32F, and CV_64F");
         }
 
         // Carré de la coordonnée normalisée sur [−1, 1] du centre du pixel `pixelIndex`, sur `length` pixels.

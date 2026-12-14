@@ -291,6 +291,7 @@ namespace StepsNs {
                 }
 
                 // Renvoie l'image de `tile` (lue une seule fois même si plusieurs threads la demandent simultanément).
+                // NOLINTNEXTLINE(readability-function-size) -- Synchronisation de chargement concurrent et propagation d'exception.
                 cv::Mat acquire(const DataNs::TileClass& tile, std::string& errorMessage) {
                     const int tileId = tile.getId();
                     std::unique_lock<std::mutex> lock(cacheMutex);
@@ -303,9 +304,19 @@ namespace StepsNs {
                     entry.loading = true;
                     lock.unlock();
 
-                    cv::Mat loaded = PhaseCorrelationStepClass::readPixels(tile, levelIndex);
+                    cv::Mat loaded;
                     std::string readError;
-                    if (loaded.empty()) readError = "cannot read " + IONs::pathToUtf8(tile.getSource());
+                    std::exception_ptr loadException;
+                    try {
+                        loaded = PhaseCorrelationStepClass::readPixels(tile, levelIndex);
+                        if (loaded.empty()) readError = "cannot read " + IONs::pathToUtf8(tile.getSource());
+                    } catch (const std::exception& exception) {
+                        readError = exception.what();
+                        loadException = std::current_exception();
+                    } catch (...) {
+                        readError = "cannot read " + IONs::pathToUtf8(tile.getSource());
+                        loadException = std::current_exception();
+                    }
 
                     lock.lock();
                     entry.image = loaded;
@@ -314,6 +325,10 @@ namespace StepsNs {
                     entry.loading = false;
                     loadCondition.notify_all();
                     errorMessage = readError;
+                    if (loadException) {
+                        lock.unlock();
+                        std::rethrow_exception(loadException);
+                    }
                     return loaded;
                 }
 
@@ -439,29 +454,50 @@ namespace StepsNs {
                 std::atomic<std::size_t> nextIndex{0};
                 std::mutex errorMutex;
                 std::string firstError;
+                std::exception_ptr firstException;
                 std::size_t firstErrorIndex = jobs.size();
                 std::vector<std::thread> workers;
                 workers.reserve(workerCount);
+                struct WorkerJoinGuard {
+                    std::atomic<std::size_t>& next;
+                    std::size_t stopValue;
+                    std::vector<std::thread>& threads;
+                    ~WorkerJoinGuard() {
+                        next.store(stopValue);
+                        for (std::thread& thread : threads) {
+                            if (thread.joinable()) thread.join();
+                        }
+                    }
+                } joinGuard{nextIndex, jobs.size(), workers};
                 for (std::size_t w = 0; w < workerCount; ++w) {
                     workers.emplace_back([&]() {
-                        PhaseCorrelationNs::PhaseCorrelationMatcherClass localMatcher(context.input.parameters);
-                        while (true) {
-                            const std::size_t i = nextIndex.fetch_add(1);
-                            if (i >= jobs.size()) break;
-                            std::string localError;
-                            if (!runJob(i, localMatcher, localError)) {
-                                const std::lock_guard<std::mutex> lock(errorMutex);
-                                if (i < firstErrorIndex) {
-                                    firstErrorIndex = i;
-                                    firstError = std::move(localError);
+                        try {
+                            PhaseCorrelationNs::PhaseCorrelationMatcherClass localMatcher(context.input.parameters);
+                            while (true) {
+                                const std::size_t i = nextIndex.fetch_add(1);
+                                if (i >= jobs.size()) break;
+                                std::string localError;
+                                if (!runJob(i, localMatcher, localError)) {
+                                    const std::lock_guard<std::mutex> lock(errorMutex);
+                                    if (i < firstErrorIndex) {
+                                        firstErrorIndex = i;
+                                        firstError = std::move(localError);
+                                    }
+                                    nextIndex.store(jobs.size());
+                                    break;
                                 }
-                                nextIndex.store(jobs.size());
-                                break;
                             }
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> lock(errorMutex);
+                            if (!firstException) firstException = std::current_exception();
+                            nextIndex.store(jobs.size());
                         }
                     });
                 }
-                for (std::thread& worker : workers) worker.join();
+                for (std::thread& worker : workers) {
+                    if (worker.joinable()) worker.join();
+                }
+                if (firstException) std::rethrow_exception(firstException);
                 if (!firstError.empty()) return firstError;
             }
 

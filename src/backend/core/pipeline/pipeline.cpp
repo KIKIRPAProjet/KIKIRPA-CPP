@@ -67,7 +67,7 @@ namespace PipelineNs {
                         }
                     } catch (const std::exception&) {
                         // Une sortie de checkpoint corrompue sera signalée proprement lors de la phase 3.
-                        previewStore.clear();
+                        previewStore = StepNs::DataStoreClass{};
                     }
                 }
                 ++validStepCount;
@@ -143,8 +143,8 @@ namespace PipelineNs {
             {
                 std::ofstream output(temporaryPath, std::ios::binary);
                 output << std::setw(2) << exportScript() << '\n';
+                output.close();
                 if (!output) {
-                    output.close();
                     std::error_code removeError;
                     fs::remove(temporaryPath, removeError);
                     throw std::runtime_error("write failed");

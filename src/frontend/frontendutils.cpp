@@ -327,14 +327,17 @@ QImage matToQImage(const cv::Mat &mat)
         QImage image(width, height, QImage::Format_Grayscale8);
         if (image.isNull())
             return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
         if (!is16Bit) {
             for (int y = 0; y < height; ++y)
-                std::memcpy(image.scanLine(y), mat.ptr<uchar>(y), static_cast<std::size_t>(width));
+                std::memcpy(dstBits + static_cast<qsizetype>(y) * stride, mat.ptr<uchar>(y),
+                            static_cast<std::size_t>(width));
         } else {
             cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const auto *src = mat.ptr<std::uint16_t>(y);
-                    auto *dst = image.scanLine(y);
+                    auto *dst = dstBits + static_cast<qsizetype>(y) * stride;
                     for (int x = 0; x < width; ++x)
                         dst[x] = static_cast<uchar>(src[x] >> 8);
                 }
@@ -350,11 +353,13 @@ QImage matToQImage(const cv::Mat &mat)
         QImage image(width, height, QImage::Format_RGB32);
         if (image.isNull())
             return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
         if (!is16Bit) {
             cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const auto *src = mat.ptr<uchar>(y);
-                    auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
                     for (int x = 0; x < width; ++x) {
                         const int base = x * 3;
                         dst[x] = qRgb(src[base], src[base + 1], src[base + 2]);
@@ -365,7 +370,7 @@ QImage matToQImage(const cv::Mat &mat)
             cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const auto *src = mat.ptr<std::uint16_t>(y);
-                    auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
                     for (int x = 0; x < width; ++x) {
                         const int base = x * 3;
                         dst[x] = qRgb(src[base] >> 8, src[base + 1] >> 8, src[base + 2] >> 8);
@@ -380,11 +385,13 @@ QImage matToQImage(const cv::Mat &mat)
         QImage image(width, height, QImage::Format_ARGB32);
         if (image.isNull())
             return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
         if (!is16Bit) {
             cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const auto *src = mat.ptr<uchar>(y);
-                    auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
                     for (int x = 0; x < width; ++x) {
                         const int base = x * 4;
                         dst[x] = qRgba(src[base], src[base + 1], src[base + 2], src[base + 3]);
@@ -395,7 +402,7 @@ QImage matToQImage(const cv::Mat &mat)
             cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
                 for (int y = range.start; y < range.end; ++y) {
                     const auto *src = mat.ptr<std::uint16_t>(y);
-                    auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
                     for (int x = 0; x < width; ++x) {
                         const int base = x * 4;
                         dst[x] = qRgba(src[base] >> 8, src[base + 1] >> 8, src[base + 2] >> 8, src[base + 3] >> 8);

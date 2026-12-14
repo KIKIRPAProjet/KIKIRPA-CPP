@@ -6,6 +6,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <cmath>
 #include <stdexcept>
@@ -205,13 +206,19 @@ TEST(CostMap, FourChannelRgbaOverlapsProduceFiniteCosts) {
     constexpr double MAX_G = 6000.0;
     constexpr double MAX_B = 7000.0;
     constexpr double OPAQUE_16BIT = 65535.0;
-    cv::Mat a(TEST_SIDE, TEST_SIDE, CV_16UC4);
-    cv::Mat b(TEST_SIDE, TEST_SIDE, CV_16UC4);
-    const cv::Scalar low(MIN_R, MIN_G, MIN_B, OPAQUE_16BIT);
-    const cv::Scalar high(MAX_R, MAX_G, MAX_B, OPAQUE_16BIT);
-    cv::randu(a, low, high);
-    cv::randu(b, low, high);
-    const CostMaps maps = computeCostMaps(a, b);
-    EXPECT_EQ(maps.treated.size(), a.size());
-    EXPECT_TRUE(cv::checkRange(maps.treated));
+    constexpr double HALF_ALPHA_16BIT = 12345.0;
+    cv::Mat rgbaA(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    cv::Mat rgbaB(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    cv::randu(rgbaA, cv::Scalar(MIN_R, MIN_G, MIN_B, OPAQUE_16BIT), cv::Scalar(MAX_R, MAX_G, MAX_B, OPAQUE_16BIT));
+    cv::randu(rgbaB, cv::Scalar(MIN_R, MIN_G, MIN_B, HALF_ALPHA_16BIT),
+              cv::Scalar(MAX_R, MAX_G, MAX_B, HALF_ALPHA_16BIT));
+    cv::Mat rgbA;
+    cv::Mat rgbB;
+    cv::cvtColor(rgbaA, rgbA, cv::COLOR_RGBA2RGB);
+    cv::cvtColor(rgbaB, rgbB, cv::COLOR_RGBA2RGB);
+    const CostMaps rgbaMaps = computeCostMaps(rgbaA, rgbaB);
+    const CostMaps rgbMaps = computeCostMaps(rgbA, rgbB);
+    EXPECT_EQ(rgbaMaps.treated.size(), rgbaA.size());
+    EXPECT_TRUE(cv::checkRange(rgbaMaps.treated));
+    EXPECT_EQ(cv::countNonZero(rgbaMaps.treated != rgbMaps.treated), 0);
 }

@@ -45,8 +45,8 @@ namespace CheckpointNs {
             {
                 std::ofstream output(temporaryPath, std::ios::binary);
                 output << value;
+                output.close();
                 if (!output) {
-                    output.close();
                     std::error_code removeError;
                     fs::remove(temporaryPath, removeError);
                     throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath));

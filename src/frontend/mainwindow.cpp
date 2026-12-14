@@ -3065,8 +3065,9 @@ void MainWindow::recordCompletedPointPicking(int pairIndex, const FrontendUtils:
         projectGrid->setPipelineChoices(choices);
         refreshEditedPairViews(pairIndex);
     };
-    auto beforeCorrPtr = std::make_shared<nlohmann::json>(beforeCorrections);
-    auto afterCorrPtr = std::make_shared<nlohmann::json>(afterCorrections);
+    using ManualCorrectionList = std::decay_t<decltype(beforeCorrections)>;
+    auto beforeCorrPtr = std::make_shared<ManualCorrectionList>(beforeCorrections);
+    auto afterCorrPtr = std::make_shared<ManualCorrectionList>(afterCorrections);
     m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
         tr("Corriger manuellement la paire %1").arg(afterPair.pairLabel()),
         [apply, beforePair, beforeCorrPtr]() { apply(beforePair, *beforeCorrPtr); },
@@ -3083,8 +3084,9 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
     // L'appelant a déjà annulé la saisie : ces valeurs représentent l'état d'origine,
     // même si tous les points de la version éditée avaient été retirés.
     const auto originalPair = m_pairs.at(pairIndex);
+    const auto originalCorrections = projectGrid->state().pipelineChoices.manualCorrections;
     auto originalCorrPtr =
-        std::make_shared<nlohmann::json>(projectGrid->state().pipelineChoices.manualCorrections);
+        std::make_shared<std::decay_t<decltype(originalCorrections)>>(originalCorrections);
     const QString label = tr("Annuler le placement de points");
     m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
         label,

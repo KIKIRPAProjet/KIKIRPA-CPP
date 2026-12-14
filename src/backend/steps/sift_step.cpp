@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -305,25 +306,47 @@ namespace StepsNs {
                 firstPassParameters.railMargin = context.input.railMargin;
 
                 std::atomic<std::size_t> nextIndex{0};
+                std::mutex exceptionMutex;
+                std::exception_ptr firstException;
                 std::vector<std::thread> workers;
                 workers.reserve(workerCount);
+                struct WorkerJoinGuard {
+                    std::atomic<std::size_t>& next;
+                    std::size_t stopValue;
+                    std::vector<std::thread>& threads;
+                    ~WorkerJoinGuard() {
+                        next.store(stopValue);
+                        for (std::thread& thread : threads) {
+                            if (thread.joinable()) thread.join();
+                        }
+                    }
+                } joinGuard{nextIndex, pairs.size(), workers};
                 for (std::size_t w = 0; w < workerCount; ++w) {
                     workers.emplace_back([&]() {
-                        SiftNs::SiftMatcherClass localMatcher(matcherParams);
-                        OverlapEstimationNs::OverlapEstimatorClass localEstimator(firstPassParameters);
-                        const PairProcessingContext localContext{context.input, localMatcher, localEstimator,
-                                                                 context.overlapEstimates};
-                        MatchingReadCache cache;
-                        while (true) {
-                            const std::size_t i = nextIndex.fetch_add(1);
-                            if (i >= pairs.size()) break;
-                            if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
-                            cache.second = {};
-                            measurements[i] = tryMeasurePair(pairs[i], localContext, cache);
+                        try {
+                            SiftNs::SiftMatcherClass localMatcher(matcherParams);
+                            OverlapEstimationNs::OverlapEstimatorClass localEstimator(firstPassParameters);
+                            const PairProcessingContext localContext{context.input, localMatcher, localEstimator,
+                                                                     context.overlapEstimates};
+                            MatchingReadCache cache;
+                            while (true) {
+                                const std::size_t i = nextIndex.fetch_add(1);
+                                if (i >= pairs.size()) break;
+                                if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
+                                cache.second = {};
+                                measurements[i] = tryMeasurePair(pairs[i], localContext, cache);
+                            }
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> lock(exceptionMutex);
+                            if (!firstException) firstException = std::current_exception();
+                            nextIndex.store(pairs.size());
                         }
                     });
                 }
-                for (std::thread& worker : workers) worker.join();
+                for (std::thread& worker : workers) {
+                    if (worker.joinable()) worker.join();
+                }
+                if (firstException) std::rethrow_exception(firstException);
             }
 
             std::size_t removed = 0;

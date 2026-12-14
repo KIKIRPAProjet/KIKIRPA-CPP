@@ -98,8 +98,9 @@ namespace StepsNs {
             DP::JunctionSet junctions;
             std::map<std::pair<int, int>, cv::Rect> junctionOverlaps;
             std::map<std::string, std::string> junctionErrors;
-            // Cache des cartes de coût par arête : calculée une seule fois entre les jonctions et resolveAllPairs.
+            // Cache borné (512 Mio) des cartes de coût par arête entre les jonctions et resolveAllPairs.
             std::unordered_map<std::string, cv::Mat> cachedPairCosts;
+            std::size_t cachedPairCostBytes = 0;
         };
 
         struct SeamlineOutput {
@@ -433,8 +434,10 @@ namespace StepsNs {
             return cv::Mat(solverSize, CV_32F, cv::Scalar(0));
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Charge ou calcule les 4 cartes de coût d'une jonction avec cache borné.
         bool populateJunctionCosts(const DynamicProgrammingDijkstraData& inputs, SeamlineWork& work,
                                    const std::array<std::string, 4>& keys, DP::SeamGrid& junctionGrid) {
+            constexpr std::size_t MAX_PAIR_COST_CACHE_BYTES = 512ULL * 1024ULL * 1024ULL;
             for (const std::string& key : keys) {
                 PairWork* pair = findPairByEdgeKey(work, key);
                 if (pair == nullptr) return false;
@@ -444,7 +447,14 @@ namespace StepsNs {
                     cost = cached->second;
                 } else {
                     if (pair->error.empty()) computePairCost(inputs, work, *pair, cost);
-                    if (!cost.empty()) work.cachedPairCosts[key] = cost;
+                    if (!cost.empty()) {
+                        const std::size_t costBytes = cost.total() * cost.elemSize();
+                        if (costBytes <= MAX_PAIR_COST_CACHE_BYTES &&
+                            work.cachedPairCostBytes + costBytes <= MAX_PAIR_COST_CACHE_BYTES) {
+                            work.cachedPairCosts[key] = cost;
+                            work.cachedPairCostBytes += costBytes;
+                        }
+                    }
                 }
                 if (cost.empty()) cost = fallbackCost(*pair);
                 const DP::EdgeCost& metadata = work.grid.edges.at(key);
@@ -517,6 +527,9 @@ namespace StepsNs {
                 const auto cached = seamlineWork.cachedPairCosts.find(pairWork.edgeKey);
                 if (cached != seamlineWork.cachedPairCosts.end()) {
                     cost = std::move(cached->second);
+                    const std::size_t costBytes = cost.total() * cost.elemSize();
+                    seamlineWork.cachedPairCostBytes =
+                        seamlineWork.cachedPairCostBytes > costBytes ? seamlineWork.cachedPairCostBytes - costBytes : 0;
                     seamlineWork.cachedPairCosts.erase(cached);
                 } else {
                     computePairCost(inputs, seamlineWork, pairWork, cost);

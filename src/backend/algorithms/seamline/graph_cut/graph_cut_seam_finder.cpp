@@ -159,7 +159,7 @@ namespace GraphCutNs {
 
             const std::optional<std::uint64_t> available = MemoryNs::availableMemoryBytes();
             const std::uint64_t totalBudget = available
-                ? std::clamp(*available / 4ULL, MIN_TOTAL_BUDGET, MAX_TOTAL_BUDGET)
+                ? std::clamp<std::uint64_t>(*available / std::uint64_t{4}, MIN_TOTAL_BUDGET, MAX_TOTAL_BUDGET)
                 : DEFAULT_TOTAL_BUDGET;
 
             const std::uint64_t workerGraphBytes =
@@ -276,27 +276,30 @@ namespace GraphCutNs {
             cv::dilate(ovUpB, dilB, bandKernel);
             cv::bitwise_and(dilA, dilB, seamRibbon);
 
+            const cv::Mat bothOrigOv = (subMaskA(ovInA) > 0) & (subMaskB(ovInB) > 0);
+            const cv::Mat coarseDecided = bothOrigOv & ((ovUpA > 0) | (ovUpB > 0));
+
             if (cv::countNonZero(seamRibbon) == 0) {
-                // La couture grossière n'a aucune frontière interne dans le recouvrement : résultat déjà exact.
-                cv::bitwise_and(subMaskA, upMaskA, subMaskA);
-                cv::bitwise_and(subMaskB, upMaskB, subMaskB);
+                // La couture grossière n'a aucune frontière interne : n'applique le vainqueur grossier que là où
+                // les deux masques d'origine se recouvrent, en préservant intacts les pixels exclusifs à une tuile.
+                cv::Mat ovA = subMaskA(ovInA);
+                cv::Mat ovB = subMaskB(ovInB);
+                ovUpA.copyTo(ovA, coarseDecided);
+                ovUpB.copyTo(ovB, coarseDecided);
                 subMaskA.copyTo(maskA(localA));
                 subMaskB.copyTo(maskB(localB));
                 return;
             }
 
-            // Hors du ruban de couture, on verrouille les pixels sur le vainqueur grossier ; dans le ruban, on
-            // laisse les deux masques d'origine ouverts pour que le GraphCut trouve la coupe optimale à pleine échelle.
+            // Hors du ruban de couture, verrouille uniquement les pixels couverts par les deux masques d'origine sur
+            // le vainqueur grossier ; dans le ruban et hors recouvrement mutuel, garde les masques d'origine.
             cv::Mat bandMaskA = subMaskA.clone();
             cv::Mat bandMaskB = subMaskB.clone();
             cv::Mat ovBandA = bandMaskA(ovInA);
             cv::Mat ovBandB = bandMaskB(ovInB);
-            const cv::Mat outsideRibbon = (seamRibbon == 0);
-            cv::Mat lockedA, lockedB;
-            cv::bitwise_and(subMaskA(ovInA), ovUpA, lockedA);
-            cv::bitwise_and(subMaskB(ovInB), ovUpB, lockedB);
-            lockedA.copyTo(ovBandA, outsideRibbon);
-            lockedB.copyTo(ovBandB, outsideRibbon);
+            const cv::Mat lockRegion = (seamRibbon == 0) & coarseDecided;
+            ovUpA.copyTo(ovBandA, lockRegion);
+            ovUpB.copyTo(ovBandB, lockRegion);
 
             runDirectCut(subImgA, cropRectA.tl(), bandMaskA, subImgB, cropRectB.tl(), bandMaskB);
             bandMaskA.copyTo(maskA(localA));
@@ -381,15 +384,20 @@ namespace GraphCutNs {
             while (remainingCount > 0) {
                 while (firstUnscheduled < pairs.size() && scheduled[firstUnscheduled]) ++firstUnscheduled;
 
-                // Sélection gloutonne dans l'ordre ligne-major des paires : préserve la localité spatiale (front
-                // d'onde sur 1 à 2 rangées de la grille) tout en formant un lot de paires mutuellement disjointes.
+                // Sélection gloutonne dans l'ordre ligne-major des paires : préserve la localité spatiale et garantit
+                // l'ordre lexicographique strict pour toute paire partageant une tuile (déterminisme multi-cœurs).
                 std::vector<bool> inBatch(tileCount, false);
+                std::vector<bool> deferred(tileCount, false);
                 std::vector<std::pair<std::size_t, std::size_t>> batch;
                 batch.reserve(plan.maxConcurrentPairs);
                 for (std::size_t p = firstUnscheduled; p < pairs.size() && batch.size() < plan.maxConcurrentPairs; ++p) {
                     if (scheduled[p]) continue;
                     const auto [a, b] = pairs[p];
-                    if (inBatch[a] || inBatch[b]) continue;
+                    if (inBatch[a] || inBatch[b] || deferred[a] || deferred[b]) {
+                        deferred[a] = true;
+                        deferred[b] = true;
+                        continue;
+                    }
                     inBatch[a] = true;
                     inBatch[b] = true;
                     scheduled[p] = true;

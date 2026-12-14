@@ -464,6 +464,16 @@ namespace StepsNs {
 
             std::vector<std::thread> workers;
             workers.reserve(activeWorkers);
+            struct WorkerJoinGuard {
+                std::atomic<bool>& stop;
+                std::vector<std::thread>& threads;
+                ~WorkerJoinGuard() {
+                    stop.store(true, std::memory_order_release);
+                    for (std::thread& thread : threads) {
+                        if (thread.joinable()) thread.join();
+                    }
+                }
+            } joinGuard{stopRequested, workers};
             for (std::size_t worker = 0; worker < activeWorkers; ++worker) {
                 workers.emplace_back([&]() {
                     while (!stopRequested.load(std::memory_order_acquire)) {
