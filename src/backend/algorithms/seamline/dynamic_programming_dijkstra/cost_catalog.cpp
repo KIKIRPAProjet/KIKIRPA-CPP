@@ -112,12 +112,15 @@ namespace DynamicProgrammingDijkstraNs {
     CostMaps computeGrainRobustCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
                                     double blurSigma) {
         // Flou en unités brutes : le grain du capteur ne guide plus le chemin. blurSigma règle la force du flou.
-        cv::Mat floatOverlapA, floatOverlapB;
-        overlapA.convertTo(floatOverlapA, CV_MAKETYPE(CV_32F, overlapA.channels()));
-        overlapB.convertTo(floatOverlapB, CV_MAKETYPE(CV_32F, overlapB.channels()));
-        cv::GaussianBlur(floatOverlapA, floatOverlapA, cv::Size(0, 0), blurSigma);
-        cv::GaussianBlur(floatOverlapB, floatOverlapB, cv::Size(0, 0), blurSigma);
-        return computeCostMaps(floatOverlapA, floatOverlapB, parameters);
+        // Keep enough precision for high-bit-depth source values while filtering.
+        // Rounding 16-bit intensities to float before blur can shift a constant
+        // inter-image difference and break the scale used by noise normalization.
+        cv::Mat doubleOverlapA, doubleOverlapB;
+        overlapA.convertTo(doubleOverlapA, CV_MAKETYPE(CV_64F, overlapA.channels()));
+        overlapB.convertTo(doubleOverlapB, CV_MAKETYPE(CV_64F, overlapB.channels()));
+        cv::GaussianBlur(doubleOverlapA, doubleOverlapA, cv::Size(0, 0), blurSigma);
+        cv::GaussianBlur(doubleOverlapB, doubleOverlapB, cv::Size(0, 0), blurSigma);
+        return computeCostMaps(doubleOverlapA, doubleOverlapB, parameters);
     }
 
     CostMaps computeLocalNormalizationCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
