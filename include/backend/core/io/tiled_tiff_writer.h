@@ -135,6 +135,8 @@ namespace IONs {
             std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
             cv::Mat tileBuffer;               // un bloc complet : libtiff n'écrit que des blocs entiers
             std::vector<bool> writtenBlocks;  // un indicateur par bloc de la grille, ligne par ligne
+            TiffCompression activeDirectoryCompression = TiffCompression::Deflate;
+            int activeDirectoryDeflateQuality = 1;
             TiledTiffOptions options;
 
     };

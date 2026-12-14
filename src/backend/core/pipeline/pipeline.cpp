@@ -136,26 +136,31 @@ namespace PipelineNs {
     // NOLINTNEXTLINE(readability-function-size) -- Écriture atomique via fichier temporaire et gestion d'erreurs.
     void PipelineClass::saveScript(const Logger& log) const {
         if (scriptPath.empty()) return;
-        try {
-            if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
-            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié.
-            const fs::path temporaryPath = IONs::makeTemporaryPath(scriptPath);
-            {
-                std::ofstream output(temporaryPath, std::ios::binary);
-                output << std::setw(2) << exportScript() << '\n';
-                output.close();
-                if (!output) {
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
                     std::error_code removeError;
-                    fs::remove(temporaryPath, removeError);
-                    throw std::runtime_error("write failed");
+                    fs::remove(path, removeError);
                 }
             }
-            std::string replaceError;
-            if (!IONs::replaceFile(temporaryPath, scriptPath, replaceError)) {
-                std::error_code removeError;
-                fs::remove(temporaryPath, removeError);
-                throw std::runtime_error(replaceError);
+        };
+        try {
+            if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
+            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié ni laissé orphelin si le JSON lève.
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(scriptPath)};
+            {
+                std::ofstream output(temporaryFile.path, std::ios::binary);
+                output << std::setw(2) << exportScript() << '\n';
+                output.close();
+                if (!output) throw std::runtime_error("write failed");
             }
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryFile.path, scriptPath, replaceError))
+                throw std::runtime_error(replaceError);
+            temporaryFile.committed = true;
         } catch (const std::exception& exception) {
             report(log, "warning: cannot write " + IONs::pathToUtf8(scriptPath) + ": " + exception.what(), true);
         }

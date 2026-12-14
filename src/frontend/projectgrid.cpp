@@ -163,19 +163,27 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
     }
 }
 
+// Contrôle strict d'en-tête TIFF par le lecteur backend (8/16 bits, formats pris en charge par ImportStep).
+bool hasReadableTileHeader(const QString &path)
+{
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        return false;
+    const std::filesystem::path filePath = IONs::pathFromUtf8(path.toStdString());
+    IONs::TileHeader header;
+    std::string headerError;
+    return IONs::PyramidalTiffReaderClass(filePath).readHeader(header, headerError)
+        && header.width > 0 && header.height > 0;
+}
+
 bool isReadableImageFile(const QString &path)
 {
     if (path.isEmpty() || !QFileInfo::exists(path))
         return false;
 
-    // Contrôle rapide par en-tête TIFF (zéro décodage pixel, gère 8/16 bits et BigTIFF).
-    const std::filesystem::path filePath = IONs::pathFromUtf8(path.toStdString());
-    IONs::TileHeader header;
-    std::string headerError;
-    if (IONs::PyramidalTiffReaderClass(filePath).readHeader(header, headerError))
-        return header.width > 0 && header.height > 0;
+    if (hasReadableTileHeader(path))
+        return true;
 
-    // Formats non-TIFF ou variantes gérées par Qt (PNG, JPEG, BMP…) : lecture d'en-tête seule.
+    // Formats non-TIFF ou variantes gérées par Qt (PNG, JPEG, BMP…) : réservé aux images de référence.
     QImageReader reader(path);
     reader.setAllocationLimit(0);
     if (reader.canRead()) {
@@ -443,7 +451,7 @@ ProjectGrid::ValidationResult ProjectGrid::checkAndMarkGridValidated()
         assignedPaths.insert(absolutePath);
         if (!QFileInfo::exists(tile.path))
             errors.append(tr("Fichier introuvable : %1").arg(tile.path));
-        else if (!isReadableImageFile(tile.path))
+        else if (!hasReadableTileHeader(tile.path))
             errors.append(tr("Image illisible : %1").arg(tile.path));
         if (!tile.empty)
             ++activeTiles;

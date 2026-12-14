@@ -111,6 +111,37 @@ namespace IONs {
                    (channelCount == 1 || channelCount == 3 || channelCount == 4);
         }
 
+        // Choisit des fichiers temporaires non compressés lorsque l'espace disque disponible offre une marge
+        // suffisante, et conserve la compression demandée lorsque l'espace libre est contraint.
+        TiledTiffOptions chooseStageOptions(const FsNs::path& destinationPath,
+                                            const std::vector<cv::Size>& dimensions,
+                                            int baseType,
+                                            const TiledTiffOptions& outputOptions) {
+            TiledTiffOptions stageOptions;
+            stageOptions.compression = outputOptions.compression;
+            stageOptions.deflateQuality = outputOptions.deflateQuality;
+            stageOptions.pyramidLevelCount = 1;
+            stageOptions.replaceExisting = true;
+            if (dimensions.size() <= 1 || outputOptions.compression == TiffCompression::None) return stageOptions;
+
+            const std::uint64_t elemBytes = CV_ELEM_SIZE(baseType);
+            const std::uint64_t level0Bytes =
+                static_cast<std::uint64_t>(dimensions[0].width) * static_cast<std::uint64_t>(dimensions[0].height) *
+                elemBytes;
+            const std::uint64_t level1Bytes =
+                static_cast<std::uint64_t>(dimensions[1].width) * static_cast<std::uint64_t>(dimensions[1].height) *
+                elemBytes;
+            const std::uint64_t uncompressedScratchBytes = (level0Bytes + level1Bytes) * 2ULL;
+
+            const FsNs::path probeDirectory =
+                destinationPath.has_parent_path() ? destinationPath.parent_path() : FsNs::current_path();
+            std::error_code spaceError;
+            const FsNs::space_info spaceInfo = FsNs::space(probeDirectory, spaceError);
+            if (!spaceError && spaceInfo.available >= uncompressedScratchBytes)
+                stageOptions.compression = TiffCompression::None;
+            return stageOptions;
+        }
+
         // Nombre de blocs nécessaires pour couvrir `length` pixels (le dernier peut être incomplet).
         int blockCountAlong(int length) { return 1 + (length - 1) / DataNs::BLOCK_SIZE; }
 
@@ -634,6 +665,8 @@ namespace IONs {
         baseImageSize = imageSize;
         canvasSize = imageSize;
         pixelType = imageType;
+        activeDirectoryCompression = options.compression;
+        activeDirectoryDeflateQuality = options.deflateQuality;
         columnCount = blockCountAlong(canvasSize.width);
         tileBuffer = cv::Mat::zeros(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, pixelType);
         writtenBlocks.assign(static_cast<std::size_t>(columnCount) * blockCountAlong(canvasSize.height), false);
@@ -671,6 +704,8 @@ namespace IONs {
         }
         canvasSize = imageSize;
         pixelType = imageType;
+        activeDirectoryCompression = options.compression;
+        activeDirectoryDeflateQuality = options.deflateQuality;
         columnCount = blockCountAlong(canvasSize.width);
         tileBuffer = cv::Mat::zeros(DataNs::BLOCK_SIZE, DataNs::BLOCK_SIZE, pixelType);
         writtenBlocks.assign(static_cast<std::size_t>(columnCount) * blockCountAlong(canvasSize.height), false);
@@ -788,7 +823,7 @@ namespace IONs {
             return false;
         }
         const bool canParallelDeflate =
-            hasParallelDeflateCodec() && options.compression == TiffCompression::Deflate &&
+            hasParallelDeflateCodec() && activeDirectoryCompression == TiffCompression::Deflate &&
             blocks.size() > 1 && TIFFIsByteSwapped(tiffFile.get()) == 0;
         if (!canParallelDeflate) {
             for (std::size_t i = 0; i < blocks.size(); ++i) {
@@ -811,7 +846,7 @@ namespace IONs {
 
         std::vector<std::vector<std::uint8_t>> encoded(blocks.size());
         std::vector<std::uint8_t> ok(blocks.size(), 0);
-        const int quality = options.deflateQuality;
+        const int quality = activeDirectoryDeflateQuality;
         const int type = pixelType;
         cv::parallel_for_(cv::Range(0, static_cast<int>(blocks.size())), [&](const cv::Range& range) {
             cv::Mat localBuf;
@@ -981,11 +1016,6 @@ namespace IONs {
             }
         } temporaryFiles;
 
-        // Fichiers temporaires intermédiaires non compressés : évite toute double compression Deflate.
-        TiledTiffOptions stageOptions;
-        stageOptions.compression = TiffCompression::None;
-        stageOptions.pyramidLevelCount = 1;
-        stageOptions.replaceExisting = true;
         const int baseType = includeAlpha ? CV_16UC4 : CV_16UC3;
 
         PyramidalTiffSessionClass sourceSession(sourcePath);
@@ -997,6 +1027,7 @@ namespace IONs {
         outputWriter.setOptions(options);
         if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
         if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
+        const TiledTiffOptions stageOptions = chooseStageOptions(destinationPath, dimensions, baseType, options);
         // Lorsque la pyramide est demandée sur la mosaïque entière sans alpha, on copie les tuiles compressées brutes
         // du niveau 0 sans décompression/recompression et on construit le niveau 1 en parallèle dans la même passe.
         const bool reuseSourceDirectly = !includeAlpha && region == fullCanvas;

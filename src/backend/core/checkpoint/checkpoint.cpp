@@ -50,25 +50,32 @@ namespace CheckpointNs {
             return registry;
         }
 
-        // Écrit via un fichier temporaire puis renommage : un crash ne laisse jamais un fichier tronqué.
-        void writeAtomicJson(const fs::path& filePath, const Json& content) {
-            const fs::path temporaryPath = IONs::makeTemporaryPath(filePath);
-            {
-                std::ofstream output(temporaryPath, std::ios::binary);
-                output << std::setw(2) << content;
-                output.close();
-                if (!output) {
+        // Supprime le fichier temporaire en sortie de portée (y compris sur exception) tant que le renommage n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
                     std::error_code removeError;
-                    fs::remove(temporaryPath, removeError);
-                    throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryPath));
+                    fs::remove(path, removeError);
                 }
             }
-            std::string replaceError;
-            if (!IONs::replaceFile(temporaryPath, filePath, replaceError)) {
-                std::error_code removeError;
-                fs::remove(temporaryPath, removeError);
-                throw std::runtime_error("cannot replace " + IONs::pathToUtf8(filePath) + ": " + replaceError);
+        };
+
+        // Écrit via un fichier temporaire puis renommage : un crash ne laisse jamais un fichier tronqué.
+        void writeAtomicJson(const fs::path& filePath, const Json& content) {
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(filePath)};
+            {
+                std::ofstream output(temporaryFile.path, std::ios::binary);
+                output << std::setw(2) << content;
+                output.close();
+                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryFile.path));
             }
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryFile.path, filePath, replaceError))
+                throw std::runtime_error("cannot replace " + IONs::pathToUtf8(filePath) + ": " + replaceError);
+            temporaryFile.committed = true;
         }
 
         // Manifest du dossier, ou JSON nul s'il est absent ou corrompu (sans exception).

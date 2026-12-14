@@ -175,9 +175,12 @@ private:
     QUndoStack *redoStack() const;
     void clearUndoHistory();
     void setupUndoConnections();
+    void refreshProjectModifiedState();
 
     bool m_restoringUndoState = false;
     bool m_insideUndoableCommand = false;
+    bool m_insidePickingSessionEdit = false;
+    bool m_activePickingModified = false;
     bool m_nonUndoableModified = false;
     // Permet aux tests unitaires de simuler la réponse sans ouvrir de boîte modale.
     std::function<bool(const QString &)> m_invalidationConfirmer;

@@ -161,13 +161,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_projectUndoStack->setUndoLimit(100);
     m_pickingUndoStack = new QUndoStack(m_undoGroup);
     m_pickingUndoStack->setUndoLimit(100);
-    connect(m_projectUndoStack, &QUndoStack::cleanChanged, this, [this](bool clean) {
+    connect(m_projectUndoStack, &QUndoStack::cleanChanged, this, [this](bool) {
         if (switchingProject)
             return;
-        projectModified = !clean || m_nonUndoableModified;
-        if (projectModified)
-            unsavedChangesDiscarded = false;
-        refreshWindowTitle();
+        refreshProjectModifiedState();
     });
     m_undoAction = m_undoGroup->createUndoAction(this, tr("Annuler"));
     m_undoAction->setShortcut(QKeySequence::Undo);
@@ -990,7 +987,14 @@ void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
                                  QString::number(dy, 'f', 1).replace('.', ','));
     const FrontendNs::ManualCorrection correction = FrontendNs::manualCorrectionFor(pair, dx, dy);
     const QString pairLabel = pair.pairLabel();
-    submitManualCorrection(pairLabel, correction);
+    {
+        const bool trackViaUndo = !m_restoringUndoState && m_projectUndoStack != nullptr;
+        const bool previousInside = m_insideUndoableCommand;
+        if (trackViaUndo)
+            m_insideUndoableCommand = true;
+        const auto guard = qScopeGuard([this, previousInside]() { m_insideUndoableCommand = previousInside; });
+        submitManualCorrection(pairLabel, correction);
+    }
     refreshEditedPairViews(pairIndex);
 
     if (!m_restoringUndoState && m_projectUndoStack) {
@@ -1045,7 +1049,12 @@ void MainWindow::updateManualPairPoints(int pairIndex, const QVector<QPointF> &p
     pair.statusReason = tr("corrigée à la main");
     pair.intervention = tr("manuelle (%1 point(s))").arg(count);
     const QString pairLabel = pair.pairLabel();
-    submitManualCorrection(pairLabel, correction);
+    {
+        const bool previousPicking = m_insidePickingSessionEdit;
+        m_insidePickingSessionEdit = true;
+        const auto guard = qScopeGuard([this, previousPicking]() { m_insidePickingSessionEdit = previousPicking; });
+        submitManualCorrection(pairLabel, correction);
+    }
     refreshEditedPairViews(pairIndex);
 }
 
@@ -1073,7 +1082,12 @@ void MainWindow::clearManualPairPoints(int pairIndex, const FrontendUtils::PairA
         pair.statusReason = tr("points manuels retirés");
         pair.intervention = tr("aucune");
     }
-    removeManualCorrection(pairLabel, tileIdA, tileIdB);
+    {
+        const bool previousPicking = m_insidePickingSessionEdit;
+        m_insidePickingSessionEdit = true;
+        const auto guard = qScopeGuard([this, previousPicking]() { m_insidePickingSessionEdit = previousPicking; });
+        removeManualCorrection(pairLabel, tileIdA, tileIdB);
+    }
     refreshEditedPairViews(pairIndex);
 }
 
@@ -1085,7 +1099,14 @@ void MainWindow::revertManualPairEdit(int pairIndex, const FrontendUtils::PairAl
     m_pairs[pairIndex] = backupPair;
     auto choices = projectGrid->state().pipelineChoices;
     choices.manualCorrections = restorePairCorrection(std::move(choices.manualCorrections), correctionsBefore, backupPair);
-    projectGrid->setPipelineChoices(choices);
+    {
+        const bool previousInside = m_insideUndoableCommand;
+        m_insideUndoableCommand = true;
+        const auto guard = qScopeGuard([this, previousInside]() { m_insideUndoableCommand = previousInside; });
+        projectGrid->setPipelineChoices(choices);
+    }
+    m_activePickingModified = false;
+    refreshProjectModifiedState();
     refreshEditedPairViews(pairIndex);
     updateStatus(tr("Modifications sur %1 annulées.").arg(backupPair.pairLabel()));
 }
@@ -1136,6 +1157,8 @@ void MainWindow::relaunchFromManualCorrections()
 
 void MainWindow::refreshPairStatusAndBanner()
 {
+    if (!workspaceUI)
+        return;
     const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
     auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas());
     const bool hasSelectedPair = !m_pairs.isEmpty() && canvasView && canvasView->isSinglePairShown();
@@ -1223,6 +1246,8 @@ void MainWindow::refreshManualCorrectionState()
 //comptage du nombre de paire douteuse et en échec, mise à jour des tables 
 void MainWindow::refreshPairViews()
 {
+    if (!workspaceUI)
+        return;
     // Sans paire (aucun calcul fait), les vues sont vidées : le canevas invite à lancer l'assemblage.
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
@@ -1405,6 +1430,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     updateStatus(tr("Projet créé. Importez les tuiles dans le mode Tuiles."));
     switchingProject = false;
     m_nonUndoableModified = false;
+    m_activePickingModified = false;
     projectModified = false;
     clearUndoHistory();
     refreshWindowTitle();
@@ -1586,6 +1612,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     }
     switchingProject = false;
     m_nonUndoableModified = newCacheKey;
+    m_activePickingModified = false;
     projectModified = newCacheKey;   // la clé tirée à l'ouverture doit être enregistrée
     clearUndoHistory();
     refreshWindowTitle();
@@ -1730,6 +1757,7 @@ void MainWindow::closeProject()
     workspaceUI->homePage()->setCurrentProjectInfo(false, QString(), QString(), 0);
     switchingProject = false;
     m_nonUndoableModified = false;
+    m_activePickingModified = false;
     projectModified = false;
     unsavedChangesDiscarded = false;
     clearUndoHistory();
@@ -1870,6 +1898,8 @@ void MainWindow::refreshRightPanelVisibility()
 void MainWindow::refreshProjectInfo(bool reloadReference)
 {
     refreshWindowTitle();
+    if (!workspaceUI)
+        return;
     workspaceUI->updateFromGridState(projectName, projectGrid->state());
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (MasksTab *masks = right->masksTab()) {
@@ -2117,6 +2147,7 @@ bool MainWindow::saveProjectToFile()
     workspaceUI->homePage()->rememberRecentProject(path);
     updateStatus(tr("Projet enregistré : %1").arg(QFileInfo(path).fileName()));
     m_nonUndoableModified = false;
+    m_activePickingModified = false;
     if (m_projectUndoStack)
         m_projectUndoStack->setClean();
     projectModified = false;
@@ -2151,14 +2182,26 @@ bool MainWindow::confirmDiscardUnsavedChanges()
     return false;
 }
 
+void MainWindow::refreshProjectModifiedState()
+{
+    const bool undoDirty = m_projectUndoStack && !m_projectUndoStack->isClean();
+    projectModified = undoDirty || m_nonUndoableModified || m_activePickingModified;
+    if (projectModified)
+        unsavedChangesDiscarded = false;
+    refreshWindowTitle();
+}
+
 void MainWindow::markProjectModified()
 {
     if (switchingProject || m_insideUndoableCommand)
         return;
+    if (m_insidePickingSessionEdit) {
+        m_activePickingModified = true;
+        refreshProjectModifiedState();
+        return;
+    }
     m_nonUndoableModified = true;
-    projectModified = true;
-    unsavedChangesDiscarded = false;
-    refreshWindowTitle();
+    refreshProjectModifiedState();
 }
 
 void MainWindow::refreshWindowTitle()
@@ -2736,9 +2779,12 @@ void MainWindow::setupUndoConnections()
         });
         connect(canvasView, &ArtworkCanvas::pointPickingStopped, this, [this]() {
             m_redoPickingCancellation = false;
+            m_activePickingModified = false;
             if (m_pickingUndoStack)
                 m_pickingUndoStack->clear();
             updateActiveUndoStack();
+            if (!switchingProject)
+                refreshProjectModifiedState();
         });
         connect(canvasView, &ArtworkCanvas::pointPickingEdited, this,
                 [this, canvasView](const QString &description,
@@ -3101,9 +3147,12 @@ void MainWindow::recordCompletedPointPicking(int pairIndex, const FrontendUtils:
 {
     if (m_restoringUndoState || !m_projectUndoStack || pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
+    m_activePickingModified = false;
     const auto afterCorrections = projectGrid->state().pipelineChoices.manualCorrections;
-    if (beforeCorrections == afterCorrections)
+    if (beforeCorrections == afterCorrections) {
+        refreshProjectModifiedState();
         return;
+    }
 
     const auto afterPair = m_pairs.at(pairIndex);
     const auto apply = [this, pairIndex](const FrontendUtils::PairAlignmentInfo &pair,

@@ -511,6 +511,15 @@ namespace StepsNs {
             }
             for (const auto& [row, column] : candidates)
                 chooseJunctionAt(inputs, work, row, column);
+            // Libère les cartes de coût en cache des paires en échec avant le passage sur le chemin de repli.
+            for (const auto& [edgeKey, ignoredError] : work.junctionErrors) {
+                const auto cached = work.cachedPairCosts.find(edgeKey);
+                if (cached == work.cachedPairCosts.end()) continue;
+                const std::size_t costBytes = cached->second.total() * cached->second.elemSize();
+                work.cachedPairCostBytes =
+                    work.cachedPairCostBytes > costBytes ? work.cachedPairCostBytes - costBytes : 0;
+                work.cachedPairCosts.erase(cached);
+            }
         }
 
         // NOLINTNEXTLINE(readability-function-size) -- Résolution de couture avec réutilisation du cache de coût de jonction.

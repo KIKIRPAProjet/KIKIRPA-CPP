@@ -173,7 +173,9 @@ namespace DynamicProgrammingDijkstraNs {
             const double* currCost = cost.ptr<double>(row);
             for (int column = 0; column < width; ++column) {
                 const double currC = currCost[column];
-                double bestDistance = prevDist[column] + EDGE_AVERAGE_WEIGHT * (prevCost[column] + currC);
+                double bestDistance = INFINITE_DISTANCE;
+                const double verticalDist = prevDist[column] + EDGE_AVERAGE_WEIGHT * (prevCost[column] + currC);
+                if (verticalDist < bestDistance) bestDistance = verticalDist;
                 if (column > 0) {
                     const double leftDist = prevDist[column - 1] + halfDiag * (prevCost[column - 1] + currC);
                     if (leftDist < bestDistance) bestDistance = leftDist;
