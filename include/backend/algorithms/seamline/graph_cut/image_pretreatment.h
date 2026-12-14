@@ -43,11 +43,6 @@ namespace GraphCutNs {
                               double scale,
                               PreprocessedTiles& tiles);
 
-            // Extrait (ligne, colonne) d'un nom de fichier "..._C<colonne>_R<ligne>.tif(f)" et fabrique l'identifiant
-            // "rLL_cCC" (2 chiffres minimum). Utilisé seulement par le positionnement autonome (computeTilePositions), qui
-            // part de chemins de fichiers ; les steps du pipeline identifient les tuiles par TileClass::getId().
-            static bool parseTileName(const std::string& path, int& row, int& column, std::string& tileId);
-
             // Lit le niveau de pyramide adapté à `request.scale` via IONs::readTileLevel, applique gain et champ
             // d'éclairage, réduit le reste en INTER_AREA et renvoie trois canaux flottants sur [0, 255].
             static cv::Mat readSmallTile(const SmallTileRequest& request);

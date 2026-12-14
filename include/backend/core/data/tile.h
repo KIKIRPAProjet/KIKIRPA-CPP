@@ -21,17 +21,6 @@ namespace DataNs {
         bool greyscale = false;   // niveaux réduits stockés en niveaux de gris
     };
 
-    // Identifiant d'un bloc : tuile, niveau et position dans la grille de blocs. Sert de clé de cache.
-    struct BlockId {
-        int tileId = 0;
-        int level = 0;
-        int blockX = 0;
-        int blockY = 0;
-        bool operator==(const BlockId& other) const {
-            return tileId == other.tileId && level == other.level && blockX == other.blockX && blockY == other.blockY;
-        }
-    };
-
     // Fiche d'une tuile, gardée en mémoire. Elle ne contient aucun pixel : les algorithmes lisent la zone
     // voulue dans le TIFF pyramidal. Les voisines sont des pointeurs non propriétaires (voir TileList).
     class TileClass {
@@ -82,9 +71,6 @@ namespace DataNs {
 
             // Dimensions du niveau `level` (0 = pleine résolution). Lève std::out_of_range si le niveau n'existe pas.
             const Level& getLevel(int level) const { return pyramid.at(level); }
-
-            // Bloc contenant le pixel (pixelX, pixelY), exprimé dans les coordonnées du niveau `level`.
-            BlockId getBlockAt(int level, int pixelX, int pixelY) const { return {id, level, pixelX / BLOCK_SIZE, pixelY / BLOCK_SIZE}; }
 
         private:
             int id = 0;                     // identifiant unique de la tuile, utilisé par tous les steps et les checkpoints

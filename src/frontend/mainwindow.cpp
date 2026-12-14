@@ -1731,8 +1731,9 @@ void MainWindow::setMode(int mode)
         workspaceUI->projectInfoPanel()->setVisible(currentMode == 0);
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
+    // La barre latérale ne sert qu'au recadrage (outils Main et Recadrer) : visible en mode Image finale seulement.
     if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == kModePair || currentMode == kModeExport);
+        workspaceUI->leftToolbar()->setVisible(currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);

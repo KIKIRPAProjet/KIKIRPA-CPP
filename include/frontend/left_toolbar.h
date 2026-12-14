@@ -10,8 +10,10 @@ class LeftToolbar : public QWidget
 {
     Q_OBJECT
 public:
-    // Index standard de l'outil de recadrage dans la barre d'outils.
-    static constexpr int kCropToolIndex = 5;
+    // Deux outils, utilisés en mode Image finale : Main (0, déplacement de la vue, outil par défaut) et Recadrer.
+    // Choisir Main quitte le recadrage : un clic gauche sur la mosaïque déplace alors la vue au lieu de tracer un cadre.
+    static constexpr int kPanToolIndex = 0;
+    static constexpr int kCropToolIndex = 1;
 
     explicit LeftToolbar(QWidget *parent = nullptr);
 
