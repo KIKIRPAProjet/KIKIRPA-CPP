@@ -13,8 +13,8 @@ namespace LightGlueNs {
 
     using Json = nlohmann::json;
 
-    // Appariement par un modèle LightGlue exporté en ONNX (SuperPoint/DISK à deux entrées, ou RACO/ALIKED en batch),
-    // sur des bandes de recouvrement déjà découpées. Le SDK ONNX reste privé à ce module.
+    // Appariement par un modèle LightGlue exporté en ONNX (modèles batchés v2.0 SuperPoint/DISK ou v3.0 RACO/ALIKED,
+    // ou modèles à deux entrées v0.x), sur des bandes de recouvrement déjà découpées. Le SDK ONNX reste privé à ce module.
     //
     // Réglages (JSON du constructeur) :
     //   - model_path : chemin du modèle ONNX (absolu, ou relatif au dossier de l'exécutable, au répertoire de

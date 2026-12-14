@@ -68,11 +68,11 @@ namespace LightGlueNs {
         constexpr double MAXIMUM_VALUE_8_BITS = 255.0;
         constexpr std::size_t COORDINATES_PER_POINT = 2;
 
-        // Modèles RACO/ALIKED : une entrée batch, trois sorties.
+        // Modèles batchés (v2.0 SuperPoint/DISK, v3.0 RACO/ALIKED) : une entrée batch, trois sorties.
         constexpr std::size_t BATCH_OUTPUT_COUNT = 3;
         constexpr std::size_t VALUES_PER_BATCH_MATCH = 3;
 
-        // Modèles SuperPoint/DISK : deux entrées, six sorties, dans cet ordre.
+        // Modèles à deux entrées (v0.x SuperPoint/DISK) : deux entrées, six sorties, dans cet ordre.
         //  - matches0 : à l'index i, l'index du point de l'image B apparié au point i de l'image A, ou -1 ;
         //  - mscores0 : le score de chaque élément de matches0 ;
         //  - kpts0, kpts1 : les coordonnées de tous les points détectés, à plat (x0, y0, x1, y1...).
@@ -301,14 +301,26 @@ namespace LightGlueNs {
             return outputs;
         }
 
+        cv::Point2f readKeypoint(const Ort::Value& keypoints, std::size_t pointIndex, const PreparedImage& image) {
+            const std::size_t offset = pointIndex * COORDINATES_PER_POINT;
+            if (keypoints.GetTensorTypeAndShapeInfo().GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                const auto* values = keypoints.GetTensorData<float>();
+                return restorePoint(values[offset], values[offset + 1], image);
+            }
+            const auto* values = keypoints.GetTensorData<int64_t>();
+            return restorePoint(static_cast<float>(values[offset]), static_cast<float>(values[offset + 1]), image);
+        }
+
         void checkBatchOutputs(const std::vector<Ort::Value>& outputs) {
             const auto keypointsInfo = outputs[0].GetTensorTypeAndShapeInfo();
             const auto matchesInfo = outputs[1].GetTensorTypeAndShapeInfo();
             const auto scoresInfo = outputs[2].GetTensorTypeAndShapeInfo();
-            if (keypointsInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            const auto keypointsType = keypointsInfo.GetElementType();
+            if ((keypointsType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+                 keypointsType != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) ||
                 matchesInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
                 scoresInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                throw std::runtime_error("LightGlue: unexpected RACO/ALIKED output types.");
+                throw std::runtime_error("LightGlue: unexpected batch output types.");
             }
 
             const auto keypointsShape = keypointsInfo.GetShape();
@@ -317,7 +329,7 @@ namespace LightGlueNs {
             if (keypointsShape.size() != 3 || keypointsShape[0] != 2 || keypointsShape[2] != 2 ||
                 matchesShape.size() != 2 || matchesShape[1] != 3 || scoresShape.size() != 1 ||
                 matchesShape[0] != scoresShape[0]) {
-                throw std::runtime_error("LightGlue: unexpected RACO/ALIKED output shapes.");
+                throw std::runtime_error("LightGlue: unexpected batch output shapes.");
             }
         }
 
@@ -326,26 +338,25 @@ namespace LightGlueNs {
                                 DataNs::Matches& matches) {
             const auto keypointCount = static_cast<std::size_t>(outputs[0].GetTensorTypeAndShapeInfo().GetShape()[1]);
             const auto matchCount = static_cast<std::size_t>(outputs[1].GetTensorTypeAndShapeInfo().GetShape()[0]);
-            const auto* keypoints = outputs[0].GetTensorData<float>();
             const auto* matchTriples = outputs[1].GetTensorData<int64_t>();
             const auto* scores = outputs[2].GetTensorData<float>();
 
             for (std::size_t matchIndex = 0; matchIndex < matchCount; ++matchIndex) {
                 const int64_t* triple = matchTriples + matchIndex * VALUES_PER_BATCH_MATCH;
                 if (triple[0] != 0) {
-                    throw std::runtime_error("LightGlue: unexpected RACO/ALIKED batch index.");
+                    throw std::runtime_error("LightGlue: unexpected batch index.");
                 }
                 if (triple[1] < 0 || triple[2] < 0 || static_cast<std::size_t>(triple[1]) >= keypointCount ||
                     static_cast<std::size_t>(triple[2]) >= keypointCount) {
-                    throw std::runtime_error("LightGlue: RACO/ALIKED keypoint index out of range.");
+                    throw std::runtime_error("LightGlue: batch keypoint index out of range.");
                 }
                 if (isBelowConfidenceThreshold(scores[matchIndex], context.minConfidence)) {
                     continue;
                 }
-                const float* pointA = keypoints + static_cast<std::size_t>(triple[1]) * COORDINATES_PER_POINT;
-                const float* pointB = keypoints + (keypointCount + static_cast<std::size_t>(triple[2])) * COORDINATES_PER_POINT;
-                matches.pointsInA.push_back(restorePoint(pointA[0], pointA[1], context.imageA));
-                matches.pointsInB.push_back(restorePoint(pointB[0], pointB[1], context.imageB));
+                const auto indexA = static_cast<std::size_t>(triple[1]);
+                const auto indexB = keypointCount + static_cast<std::size_t>(triple[2]);
+                matches.pointsInA.push_back(readKeypoint(outputs[0], indexA, context.imageA));
+                matches.pointsInB.push_back(readKeypoint(outputs[0], indexB, context.imageB));
                 matches.confidenceScores.push_back(scores[matchIndex]);
             }
         }
@@ -397,16 +408,6 @@ namespace LightGlueNs {
                 elementCount(KPTS0) / COORDINATES_PER_POINT < elementCount(MATCHES0)) {
                 throw std::runtime_error("LightGlue: kpts0/kpts1 tensor sizes are incompatible with matches0.");
             }
-        }
-
-        cv::Point2f readKeypoint(const Ort::Value& keypoints, std::size_t pointIndex, const PreparedImage& image) {
-            const std::size_t offset = pointIndex * COORDINATES_PER_POINT;
-            if (keypoints.GetTensorTypeAndShapeInfo().GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                const auto* values = keypoints.GetTensorData<float>();
-                return restorePoint(values[offset], values[offset + 1], image);
-            }
-            const auto* values = keypoints.GetTensorData<int64_t>();
-            return restorePoint(static_cast<float>(values[offset]), static_cast<float>(values[offset + 1]), image);
         }
 
         void appendPairMatches(const std::vector<Ort::Value>& outputs, const MatchExtractionContext& context,

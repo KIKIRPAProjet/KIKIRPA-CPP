@@ -116,7 +116,7 @@ Il utilise une translation connue et vérifie les correspondances 8/16 bits.
 | ONNX Runtime | 1.20.1, CPU, Windows x64 |
 
 Le modèle n'est pas versionné dans le dépôt. CMake le télécharge pour les tests ; pour exécuter le step, donner son chemin dans `modelPath`.
-`superpoint_lightglue_pipeline.onnx` (v2.0) est refusé avec le message `unexpected RACO/ALIKED output types`.
+Les modèles batchés LightGlue-ONNX v2.0 (ex. `superpoint_lightglue_pipeline.onnx`, `disk_lightglue_pipeline.onnx`, dont le tenseur `keypoints` est en `INT64`) sont également supportés, en plus des modèles batchés v3.0 (`keypoints` en `FLOAT`) et des modèles à deux entrées (v0.x).
 
 Sur 4 tuiles réelles de 5176×5176 pixels (16 bits), comparaison avec la corrélation de phase :
 

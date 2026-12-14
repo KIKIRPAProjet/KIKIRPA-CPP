@@ -237,6 +237,8 @@ public:
     void selectPickedPoint(int index);
     void stopPointPicking();
     bool isPickingPoints() const { return m_pickingPoints; }
+    void setAutoRefineManualPoints(bool enabled) { m_autoRefineManualPoints = enabled; }
+    bool autoRefineManualPoints() const { return m_autoRefineManualPoints; }
     PointPickingState pointPickingState() const;
     void setPointPickingState(const PointPickingState &state);
     const QVector<QPointF> &pickedPointsInA() const { return m_manualPointsA; }
@@ -288,6 +290,7 @@ public:
         void pointPickingStarted();
         void pointPickingStopped();
         void pointPickingCancelled();
+        void manualPointRefined(bool refined, double shiftX, double shiftY, double nccScore);
         void layerVisibilityChanged();
         void pointPickingEdited(const QString &description,
                                 const ArtworkCanvas::PointPickingState &before,
@@ -445,6 +448,7 @@ private:
     bool pairOverlayMode = false;
     bool m_pairIsolated = false;
     bool m_pickingPoints = false;
+    bool m_autoRefineManualPoints = true;
     std::optional<QPointF> m_pendingPointInA;
     QPointF m_hoverScenePos;
     QVector<QPointF> m_manualPointsA;

@@ -94,6 +94,7 @@ private:
     QWidget *m_actionsBar = nullptr;
     QWidget *m_pickingBar = nullptr;
     QLabel *m_pickingHintLabel = nullptr;
+    QCheckBox *m_autoRefineCheckBox = nullptr;
     QListWidget *m_pickedPointsList = nullptr;
     QPushButton *m_finishPickingButton = nullptr;
     QPushButton *m_undoPointButton = nullptr;

@@ -1,6 +1,7 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/lightglue/lightglue_matcher.h"
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/match_refinement.h"
 #include "core/data/algorithm_types.h"
@@ -22,8 +23,11 @@
 #include <opencv2/imgproc.hpp>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -546,4 +550,226 @@ TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
     StitchingNs::refineMatchesAtFullResolution(stripA, stripB, matches, SIMULATED_SCALE);
     EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), SUBPIXEL_TOLERANCE);
     EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), SUBPIXEL_TOLERANCE);
+}
+
+namespace {
+
+constexpr std::uint8_t PROTO_WIRE_VARINT = 0U;
+constexpr std::uint8_t PROTO_WIRE_BYTES = 2U;
+constexpr std::uint8_t PROTO_VARINT_MASK = 0x7FU;
+constexpr std::uint8_t PROTO_VARINT_MORE = 0x80U;
+constexpr unsigned int PROTO_VARINT_SHIFT = 7U;
+constexpr std::uint64_t ONNX_IR_VERSION = 7U;
+constexpr std::uint64_t ONNX_OPSET_VERSION = 14U;
+constexpr std::uint64_t ONNX_TYPE_FLOAT = 1U;
+constexpr std::uint64_t ONNX_TYPE_INT32 = 6U;
+constexpr std::uint64_t ONNX_TYPE_INT64 = 7U;
+constexpr std::uint32_t FIELD_MODEL_IR = 1U;
+constexpr std::uint32_t FIELD_MODEL_GRAPH = 7U;
+constexpr std::uint32_t FIELD_MODEL_OPSET = 8U;
+constexpr std::uint32_t FIELD_OPSET_VERSION = 2U;
+constexpr std::uint32_t FIELD_GRAPH_NODE = 1U;
+constexpr std::uint32_t FIELD_GRAPH_NAME = 2U;
+constexpr std::uint32_t FIELD_GRAPH_INITIALIZER = 5U;
+constexpr std::uint32_t FIELD_GRAPH_INPUT = 11U;
+constexpr std::uint32_t FIELD_GRAPH_OUTPUT = 12U;
+constexpr std::uint32_t FIELD_NODE_OP_TYPE = 4U;
+constexpr std::uint32_t FIELD_TENSOR_NAME = 8U;
+constexpr std::uint32_t FIELD_TENSOR_RAW_DATA = 9U;
+
+using ByteBuffer = std::vector<std::uint8_t>;
+
+void appendVarint(ByteBuffer& out, std::uint64_t value) {
+    while (value >= PROTO_VARINT_MORE) {
+        out.push_back(static_cast<std::uint8_t>((value & PROTO_VARINT_MASK) | PROTO_VARINT_MORE));
+        value >>= PROTO_VARINT_SHIFT;
+    }
+    out.push_back(static_cast<std::uint8_t>(value));
+}
+
+void appendTag(ByteBuffer& out, std::uint32_t fieldNumber, std::uint8_t wireType) {
+    appendVarint(out, (static_cast<std::uint64_t>(fieldNumber) << 3U) | wireType);
+}
+
+void appendVarintField(ByteBuffer& out, std::uint32_t fieldNumber, std::uint64_t value) {
+    appendTag(out, fieldNumber, PROTO_WIRE_VARINT);
+    appendVarint(out, value);
+}
+
+void appendBytesField(ByteBuffer& out, std::uint32_t fieldNumber, const void* data, std::size_t size) {
+    appendTag(out, fieldNumber, PROTO_WIRE_BYTES);
+    appendVarint(out, size);
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    out.insert(out.end(), bytes, bytes + size);
+}
+
+void appendStringField(ByteBuffer& out, std::uint32_t fieldNumber, const std::string& text) {
+    appendBytesField(out, fieldNumber, text.data(), text.size());
+}
+
+void appendMessageField(ByteBuffer& out, std::uint32_t fieldNumber, const ByteBuffer& message) {
+    appendBytesField(out, fieldNumber, message.data(), message.size());
+}
+
+ByteBuffer encodeValueInfo(const std::string& name, std::uint64_t elemType, const std::vector<int64_t>& dims) {
+    ByteBuffer shape;
+    for (int64_t dimValue : dims) {
+        ByteBuffer dim;
+        if (dimValue >= 0) {
+            appendVarintField(dim, 1U, static_cast<std::uint64_t>(dimValue));
+        } else {
+            appendStringField(dim, 2U, "dyn");
+        }
+        appendMessageField(shape, 1U, dim);
+    }
+    ByteBuffer tensorType;
+    appendVarintField(tensorType, 1U, elemType);
+    appendMessageField(tensorType, 2U, shape);
+    ByteBuffer typeProto;
+    appendMessageField(typeProto, 1U, tensorType);
+    ByteBuffer info;
+    appendStringField(info, 1U, name);
+    appendMessageField(info, 2U, typeProto);
+    return info;
+}
+
+template <typename Element>
+ByteBuffer encodeTensor(const std::string& name, std::uint64_t elemType, const std::vector<int64_t>& dims,
+                        const std::vector<Element>& values) {
+    ByteBuffer tensor;
+    for (int64_t dim : dims) {
+        appendVarintField(tensor, 1U, static_cast<std::uint64_t>(dim));
+    }
+    appendVarintField(tensor, 2U, elemType);
+    appendStringField(tensor, FIELD_TENSOR_NAME, name);
+    appendBytesField(tensor, FIELD_TENSOR_RAW_DATA, values.data(), values.size() * sizeof(Element));
+    return tensor;
+}
+
+ByteBuffer encodeIdentityNode(const std::string& inputName, const std::string& outputName) {
+    ByteBuffer node;
+    appendStringField(node, 1U, inputName);
+    appendStringField(node, 2U, outputName);
+    appendStringField(node, FIELD_NODE_OP_TYPE, "Identity");
+    return node;
+}
+
+void appendKeypointsInitializer(ByteBuffer& graph, std::uint64_t keypointsType,
+                                const std::vector<int64_t>& keypointsInt64) {
+    const std::vector<int64_t> dims = {2, 4, 2};
+    if (keypointsType == ONNX_TYPE_FLOAT) {
+        std::vector<float> values;
+        values.reserve(keypointsInt64.size());
+        for (int64_t coord : keypointsInt64) values.push_back(static_cast<float>(coord));
+        appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, values));
+        return;
+    }
+    if (keypointsType == ONNX_TYPE_INT32) {
+        std::vector<std::int32_t> values;
+        values.reserve(keypointsInt64.size());
+        for (int64_t coord : keypointsInt64) values.push_back(static_cast<std::int32_t>(coord));
+        appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, values));
+        return;
+    }
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, keypointsInt64));
+}
+
+std::filesystem::path writeSyntheticBatchModel(const std::filesystem::path& path, int64_t channels,
+                                               std::uint64_t keypointsType) {
+    constexpr int64_t KP_A0_X = 20;
+    constexpr int64_t KP_A0_Y = 20;
+    constexpr int64_t KP_A1_X = 36;
+    constexpr int64_t KP_A1_Y = 36;
+    constexpr int64_t KP_B0_X = 16;
+    constexpr int64_t KP_B0_Y = 18;
+    constexpr int64_t KP_B1_X = 32;
+    constexpr int64_t KP_B1_Y = 34;
+    constexpr float SCORE_HIGH_0 = 0.95f;
+    constexpr float SCORE_HIGH_1 = 0.96f;
+    constexpr float SCORE_HIGH_2 = 0.97f;
+    constexpr float SCORE_LOW = 0.50f;
+
+    // Ordre volontairement permuté pour l'image B afin de vérifier l'offset keypointCount + triple[2].
+    const std::vector<int64_t> keypoints = {
+        KP_A0_X, KP_A0_Y, KP_A1_X, KP_A0_Y, KP_A0_X, KP_A1_Y, KP_A1_X, KP_A1_Y,
+        KP_B1_X, KP_B1_Y, KP_B0_X, KP_B1_Y, KP_B1_X, KP_B0_Y, KP_B0_X, KP_B0_Y,
+    };
+    const std::vector<int64_t> matches = {0, 0, 3, 0, 1, 2, 0, 2, 1, 0, 3, 0};
+    const std::vector<float> scores = {SCORE_HIGH_0, SCORE_HIGH_1, SCORE_HIGH_2, SCORE_LOW};
+
+    ByteBuffer graph;
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("kpts_init", "keypoints"));
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("matches_init", "matches"));
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("scores_init", "mscores"));
+    appendStringField(graph, FIELD_GRAPH_NAME, "batch_test");
+    appendKeypointsInitializer(graph, keypointsType, keypoints);
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("matches_init", ONNX_TYPE_INT64, {4, 3}, matches));
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("scores_init", ONNX_TYPE_FLOAT, {4}, scores));
+    appendMessageField(graph, FIELD_GRAPH_INPUT, encodeValueInfo("images", ONNX_TYPE_FLOAT, {2, channels, -1, -1}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("keypoints", keypointsType, {2, 4, 2}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("matches", ONNX_TYPE_INT64, {4, 3}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("mscores", ONNX_TYPE_FLOAT, {4}));
+
+    ByteBuffer opset;
+    appendVarintField(opset, FIELD_OPSET_VERSION, ONNX_OPSET_VERSION);
+    ByteBuffer model;
+    appendVarintField(model, FIELD_MODEL_IR, ONNX_IR_VERSION);
+    appendMessageField(model, FIELD_MODEL_GRAPH, graph);
+    appendMessageField(model, FIELD_MODEL_OPSET, opset);
+
+    std::ofstream stream(path, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(model.data()), static_cast<std::streamsize>(model.size()));
+    require(stream.good(), "write synthetic ONNX model");
+    return path;
+}
+
+std::pair<cv::Mat, cv::Mat> makeShiftedRgbStrips(const Fixtures& fixtures) {
+    constexpr int STRIP_SIZE = 64;
+    constexpr int SHIFT_X = 4;
+    constexpr int SHIFT_Y = 2;
+    cv::Mat source8Bit;
+    fixtures.source.convertTo(source8Bit, CV_8U, 1.0 / DEPTH_SCALE);
+    cv::Mat rgb;
+    cv::cvtColor(source8Bit, rgb, cv::COLOR_GRAY2RGB);
+    return {rgb(cv::Rect(0, 0, STRIP_SIZE, STRIP_SIZE)).clone(),
+            rgb(cv::Rect(SHIFT_X, SHIFT_Y, STRIP_SIZE, STRIP_SIZE)).clone()};
+}
+
+void verifySyntheticBatchModel(const std::filesystem::path& modelPath, const cv::Mat& stripA, const cv::Mat& stripB) {
+    constexpr float EXPECTED_DX = 4.f;
+    constexpr float EXPECTED_DY = 2.f;
+    constexpr float TOLERANCE = 0.5f;
+    LightGlueNs::LightGlueMatcherClass matcher(Json{{"model_path", modelPath.string()}});
+    DataNs::Matches matches;
+    ASSERT_TRUE(matcher.match(stripA, stripB, {}, matches));
+    ASSERT_EQ(matches.pointsInA.size(), 3U);
+    ASSERT_EQ(matches.pointsInB.size(), 3U);
+    ASSERT_EQ(matches.confidenceScores.size(), 3U);
+    EXPECT_LT(std::abs(matches.translationX - EXPECTED_DX), TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY - EXPECTED_DY), TOLERANCE);
+}
+
+}   // namespace
+
+TEST(LightGlueStepTest, BatchModelSupportsInt64AndFloatKeypoints) {
+    Fixtures fixtures;
+    const auto [stripA, stripB] = makeShiftedRgbStrips(fixtures);
+
+    const auto superpointV2 = writeSyntheticBatchModel(
+        fixtures.directory / "superpoint_v2_int64.onnx", 1, ONNX_TYPE_INT64);
+    verifySyntheticBatchModel(superpointV2, stripA, stripB);
+
+    const auto diskV2 = writeSyntheticBatchModel(
+        fixtures.directory / "disk_v2_int64.onnx", 3, ONNX_TYPE_INT64);
+    verifySyntheticBatchModel(diskV2, stripA, stripB);
+
+    const auto alikedV3 = writeSyntheticBatchModel(
+        fixtures.directory / "aliked_v3_float.onnx", 3, ONNX_TYPE_FLOAT);
+    verifySyntheticBatchModel(alikedV3, stripA, stripB);
+
+    const auto invalidModel = writeSyntheticBatchModel(
+        fixtures.directory / "invalid_int32.onnx", 3, ONNX_TYPE_INT32);
+    LightGlueNs::LightGlueMatcherClass invalidMatcher(Json{{"model_path", invalidModel.string()}});
+    DataNs::Matches ignored;
+    EXPECT_THROW(invalidMatcher.match(stripA, stripB, {}, ignored), std::runtime_error);
 }

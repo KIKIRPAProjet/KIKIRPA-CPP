@@ -1,6 +1,7 @@
 // src/backend/steps/manual_matches_step.cpp
 #include "steps/manual_matches_step.h"
 
+#include "algorithms/stitching/match_refinement.h"
 #include "core/config/pipeline_config.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
@@ -152,9 +153,29 @@ namespace StepsNs {
             return pairs.emplace_back(std::move(newPair));
         }
 
+        // Affine les points manuels de `correction` sur les tuiles A et B lorsque `refinePoints` est actif.
+        std::size_t refineCorrectionPoints(PairCorrection& correction, const DataNs::TileList& tiles,
+                                           int searchRadiusPx) {
+            const DataNs::TileClass* tileA = findTile(tiles, correction.tileIdA);
+            const DataNs::TileClass* tileB = findTile(tiles, correction.tileIdB);
+            if (tileA == nullptr || tileB == nullptr) return 0;
+            std::size_t refinedCount = 0;
+            for (std::size_t i = 0; i < correction.pointsInA.size(); ++i) {
+                const auto refined = StitchingNs::refineManualPointFromTiles(
+                    tileA->getSource(), tileA->getTiff(), tileB->getSource(), tileB->getTiff(),
+                    correction.pointsInA[i], correction.pointsInB[i], searchRadiusPx);
+                if (refined.refined) {
+                    correction.pointsInB[i] = refined.pointB;
+                    ++refinedCount;
+                }
+            }
+            return refinedCount;
+        }
+
         // Applique toutes les corrections à `pairs` et renvoie les {idA, idB, added} corrigés. Lève std::invalid_argument
         // pour une correction mal formée, une tuile inconnue, deux tuiles non voisines ou une paire corrigée deux fois.
-        Json applyCorrections(std::vector<DataNs::PairMatches>& pairs, const DataNs::TileList& tiles, const Json& corrections) {
+        Json applyCorrections(std::vector<DataNs::PairMatches>& pairs, const DataNs::TileList& tiles,
+                              const Json& corrections, bool refinePoints, int refineSearchRadius) {
             if (!corrections.is_array()) throw std::invalid_argument("manual-matches: 'corrections' must be an array");
             Json correctedPairs = Json::array();
             std::set<std::pair<int, int>> correctedIds;   // pour refuser deux corrections de la même paire, dans un sens ou l'autre
@@ -165,9 +186,15 @@ namespace StepsNs {
                 const DataNs::Direction direction = orientCorrection(correction, tiles, path);
                 if (!correctedIds.insert({correction.tileIdA, correction.tileIdB}).second)
                     throw std::invalid_argument(path + ": pair " + describePair(correction.tileIdA, correction.tileIdB) + " is corrected twice");
+                std::size_t refinedCount = 0;
+                if (refinePoints) {
+                    refinedCount = refineCorrectionPoints(correction, tiles, refineSearchRadius);
+                }
                 bool added = false;
                 DataNs::PairMatches& pair = findOrAddPair(pairs, correction, direction, added);
-                correctedPairs.push_back({{"idA", correction.tileIdA}, {"idB", correction.tileIdB}, {"added", added}});
+                Json entry{{"idA", correction.tileIdA}, {"idB", correction.tileIdB}, {"added", added}};
+                if (refinePoints) entry["refinedPoints"] = refinedCount;
+                correctedPairs.push_back(std::move(entry));
                 applyCorrection(pair, std::move(correction));
             }
             return correctedPairs;
@@ -178,7 +205,9 @@ namespace StepsNs {
     ManualMatchesStepClass::ManualMatchesStepClass(const ManualMatchesInput& input) {
         ConfigNs::StepConfig stepConfig;
         stepConfig.name = "manual-matches";
-        stepConfig.parameters = {{"json", "corrections", input.corrections}};
+        stepConfig.parameters = {{"json", "corrections", input.corrections},
+                                 {"bool", "refinePoints", input.refinePoints},
+                                 {"int", "refineSearchRadius", input.refineSearchRadius}};
         stepConfig.inputs = {{"Tiles", "tiles"}, {"PairMatches", "matches"}};
         stepConfig.outputs = {{"PairMatches", "matches"}};
         configJson = stepConfig;
@@ -189,10 +218,16 @@ namespace StepsNs {
         result = {{"pairs", 0}, {"correctedPairs", Json::array()}, {"error", ""}};
         try {
             if (dataStore == nullptr) throw std::invalid_argument("manual-matches: DataStore is not attached");
+            const bool refinePoints = getParameter("refinePoints").get<bool>();
+            const int refineSearchRadius = getParameter("refineSearchRadius").get<int>();
+            if (refinePoints && refineSearchRadius <= 0) {
+                throw std::invalid_argument("manual-matches: 'refineSearchRadius' must be positive");
+            }
             // Travail sur une copie : en cas d'erreur, matches reste tel que l'appariement l'a produit.
             std::vector<DataNs::PairMatches> pairs = dataStore->get<std::vector<DataNs::PairMatches>>("matches");
             const auto& tiles = dataStore->get<DataNs::TileList>("tiles");
-            result["correctedPairs"] = applyCorrections(pairs, tiles, getParameter("corrections"));
+            result["correctedPairs"] = applyCorrections(pairs, tiles, getParameter("corrections"),
+                                                        refinePoints, refineSearchRadius);
             output.value = std::move(pairs);
             dataStore->replace(output.key, output.value);
             result["pairs"] = output.value.size();

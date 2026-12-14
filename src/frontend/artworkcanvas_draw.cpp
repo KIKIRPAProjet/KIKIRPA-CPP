@@ -2,6 +2,7 @@
 
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "algorithms/stitching/match_refinement.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
@@ -965,8 +966,25 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         return true;
     }
     if (m_pendingPointInA.has_value() && placementB.rect.contains(scenePos)) {
-        m_manualPointsA.append(*m_pendingPointInA);
-        m_manualPointsB.append(clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB));
+        const QPointF pointA = *m_pendingPointInA;
+        QPointF pointB = clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB);
+        if (m_autoRefineManualPoints && !currentPair.imagePathA.isEmpty() && !currentPair.imagePathB.isEmpty()) {
+            const QString pyramidA = FrontendUtils::findPyramidPathForSource(currentPair.imagePathA);
+            const QString pyramidB = FrontendUtils::findPyramidPathForSource(currentPair.imagePathB);
+            const auto refinement = StitchingNs::refineManualPointFromTiles(
+                IONs::pathFromUtf8(currentPair.imagePathA.toStdString()),
+                pyramidA.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramidA.toStdString()),
+                IONs::pathFromUtf8(currentPair.imagePathB.toStdString()),
+                pyramidB.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramidB.toStdString()),
+                cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
+                cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y())));
+            if (refinement.refined) {
+                pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
+            }
+            emit manualPointRefined(refinement.refined, refinement.shiftX, refinement.shiftY, refinement.nccScore);
+        }
+        m_manualPointsA.append(pointA);
+        m_manualPointsB.append(pointB);
         m_pendingPointInA.reset();
         const PointPickingState after = pointPickingState();
         emit manualPointsChanged();
