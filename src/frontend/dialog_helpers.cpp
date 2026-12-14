@@ -26,6 +26,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -132,11 +133,16 @@ protected:
 
         // Champ d'étoiles déterministe en arrière-plan.
         painter.setPen(Qt::NoPen);
+        std::mt19937 random(0x5EEDu);
+        std::uniform_int_distribution<int> starXDistribution(0, qMax(0, w - 1));
+        std::uniform_int_distribution<int> starYDistribution(0, qMax(0, h - 1));
+        std::uniform_int_distribution<int> sizeDistribution(0, 6);
+        std::uniform_int_distribution<int> brightnessDistribution(130, 254);
         for (int i = 0; i < 110; ++i) {
-            const int starX = (i * 197 + 43) % qMax(1, w);
-            const int starY = (i * 313 + 71) % qMax(1, h);
-            const int size = (i % 7 == 0) ? 2 : 1;
-            const int brightness = 130 + (i * 37) % 125;
+            const int starX = starXDistribution(random);
+            const int starY = starYDistribution(random);
+            const int size = sizeDistribution(random) == 0 ? 2 : 1;
+            const int brightness = brightnessDistribution(random);
             painter.setBrush(QColor(brightness, brightness, brightness));
             painter.drawRect(starX, starY, size, size);
         }
