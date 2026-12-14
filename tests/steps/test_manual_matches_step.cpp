@@ -16,8 +16,10 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -31,6 +33,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -338,44 +341,80 @@ TEST(ManualMatchesStep, CheckpointWrittenBeforePairSourcesIsInvalid) {
 
 namespace {
 
-    cv::Mat makeTexturedCanvas(int width, int height, int matType) {
-        cv::Mat base(height, width, CV_32FC1);
-        cv::RNG rng(424242);
-        rng.fill(base, cv::RNG::UNIFORM, 0.0f, 1.0f);
+    constexpr int CANVAS_SEED = 424242;
+    constexpr double COARSE_BLUR_SIGMA = 10.0;
+    constexpr double FINE_BLUR_SIGMA = 2.2;
+    constexpr double COARSE_WEIGHT = 0.65;
+    constexpr double FINE_WEIGHT = 0.35;
+    constexpr double NORM_MIN = 30.0;
+    constexpr double NORM_MAX = 225.0;
+    constexpr int CIRCLE_OFFSET_X = 40;
+    constexpr int CIRCLE_OFFSET_Y = 25;
+    constexpr int CIRCLE_RADIUS = 14;
+    constexpr double CIRCLE_VALUE = 240.0;
+    constexpr int RECT_OFFSET_X = 18;
+    constexpr int RECT_OFFSET_Y = 10;
+    constexpr int RECT_WIDTH = 26;
+    constexpr int RECT_HEIGHT = 18;
+    constexpr double RECT_VALUE = 20.0;
+    constexpr double DEPTH_16_SCALE = 257.0;
+    constexpr double GREEN_SCALE = 0.92;
+    constexpr double GREEN_OFFSET = 1200.0;
+    constexpr double BLUE_SCALE = 0.85;
+    constexpr double BLUE_OFFSET = 2400.0;
+    constexpr int CANVAS_SIZE_LARGE = 1200;
+    constexpr int CROP_SIZE_LARGE = 760;
+    constexpr int CANVAS_SIZE_MEDIUM = 1100;
+    constexpr int CROP_SIZE_MEDIUM = 700;
+    constexpr int STRIPES_SIZE = 600;
+    constexpr double STRIPE_MIDPOINT = 127.5;
+    constexpr double STRIPE_AMPLITUDE = 100.0;
+    constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
+    constexpr double STRIPE_PERIOD = 16.0;
 
-        cv::Mat coarse;
-        cv::Mat fine;
-        cv::GaussianBlur(base, coarse, cv::Size(0, 0), 10.0);
-        cv::GaussianBlur(base, fine, cv::Size(0, 0), 2.2);
-        cv::Mat combined = 0.65 * coarse + 0.35 * fine;
-        cv::normalize(combined, combined, 30.0, 225.0, cv::NORM_MINMAX);
-
-        // Ajoute quelques repères asymétriques à fort contraste pour un pic d'unicité net à grande et petite échelle.
-        cv::circle(combined, cv::Point(width / 2 - 40, height / 2 - 25), 14, cv::Scalar(240.0), -1);
-        cv::rectangle(combined, cv::Rect(width / 2 + 18, height / 2 + 10, 26, 18), cv::Scalar(20.0), -1);
-
+    cv::Mat convertCanvasToType(const cv::Mat& combined, int matType) {
         if (matType == CV_8UC1) {
             cv::Mat out;
             combined.convertTo(out, CV_8UC1);
             return out;
         }
         cv::Mat gray16;
-        combined.convertTo(gray16, CV_16UC1, 257.0);
+        combined.convertTo(gray16, CV_16UC1, DEPTH_16_SCALE);
         cv::Mat rgb16;
         std::vector<cv::Mat> channels{
             gray16,
-            gray16 * 0.92 + 1200.0,
-            gray16 * 0.85 + 2400.0,
+            gray16 * GREEN_SCALE + GREEN_OFFSET,
+            gray16 * BLUE_SCALE + BLUE_OFFSET,
         };
         cv::merge(channels, rgb16);
         return rgb16;
     }
 
-    std::pair<cv::Mat, cv::Mat> extractShiftedPair(const cv::Mat& canvas, int cropSize,
-                                                   double shiftX, double shiftY) {
+    cv::Mat makeTexturedCanvas(cv::Size size, int matType) {
+        cv::Mat base(size, CV_32FC1);
+        cv::RNG rng(CANVAS_SEED);
+        rng.fill(base, cv::RNG::UNIFORM, 0.0f, 1.0f);
+
+        cv::Mat coarse;
+        cv::Mat fine;
+        cv::GaussianBlur(base, coarse, cv::Size(0, 0), COARSE_BLUR_SIGMA);
+        cv::GaussianBlur(base, fine, cv::Size(0, 0), FINE_BLUR_SIGMA);
+        cv::Mat combined = COARSE_WEIGHT * coarse + FINE_WEIGHT * fine;
+        cv::normalize(combined, combined, NORM_MIN, NORM_MAX, cv::NORM_MINMAX);
+
+        // Ajoute quelques repères asymétriques à fort contraste pour un pic d'unicité net à grande et petite échelle.
+        cv::circle(combined, cv::Point(size.width / 2 - CIRCLE_OFFSET_X, size.height / 2 - CIRCLE_OFFSET_Y),
+                   CIRCLE_RADIUS, cv::Scalar(CIRCLE_VALUE), -1);
+        cv::rectangle(combined,
+                      cv::Rect(size.width / 2 + RECT_OFFSET_X, size.height / 2 + RECT_OFFSET_Y, RECT_WIDTH, RECT_HEIGHT),
+                      cv::Scalar(RECT_VALUE), -1);
+        return convertCanvasToType(combined, matType);
+    }
+
+    std::pair<cv::Mat, cv::Mat> extractShiftedPair(const cv::Mat& canvas, int cropSize, cv::Point2d shift) {
         constexpr double ORIGIN = 180.0;
         const cv::Matx23d mapA(1.0, 0.0, ORIGIN, 0.0, 1.0, ORIGIN);
-        const cv::Matx23d mapB(1.0, 0.0, ORIGIN + shiftX, 0.0, 1.0, ORIGIN + shiftY);
+        const cv::Matx23d mapB(1.0, 0.0, ORIGIN + shift.x, 0.0, 1.0, ORIGIN + shift.y);
         cv::Mat imageA;
         cv::Mat imageB;
         cv::warpAffine(canvas, imageA, mapA, cv::Size(cropSize, cropSize), cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);
@@ -388,8 +427,8 @@ namespace {
 TEST(ManualPointRefinement, RecoversLargeShiftWithSubpixelAccuracy) {
     constexpr double TRUE_DX = 42.35;
     constexpr double TRUE_DY = -27.25;
-    const cv::Mat canvas = makeTexturedCanvas(1200, 1200, CV_8UC1);
-    const auto [imageA, imageB] = extractShiftedPair(canvas, 760, TRUE_DX, TRUE_DY);
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
 
     const cv::Point2f pointA(380.0F, 380.0F);
     const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
@@ -408,8 +447,8 @@ TEST(ManualPointRefinement, RecoversLargeShiftWithSubpixelAccuracy) {
 TEST(ManualPointRefinement, WorksOn16BitRgbImages) {
     constexpr double TRUE_DX = -18.4;
     constexpr double TRUE_DY = 24.6;
-    const cv::Mat canvas = makeTexturedCanvas(1100, 1100, CV_16UC3);
-    const auto [imageA, imageB] = extractShiftedPair(canvas, 700, TRUE_DX, TRUE_DY);
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_MEDIUM, CANVAS_SIZE_MEDIUM), CV_16UC3);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_MEDIUM, cv::Point2d(TRUE_DX, TRUE_DY));
 
     const cv::Point2f pointA(350.0F, 350.0F);
     const cv::Point2f impreciseClickB(static_cast<float>(pointA.x - TRUE_DX + 14.0),
@@ -434,11 +473,12 @@ TEST(ManualPointRefinement, LeavesFlatRegionUntouched) {
 }
 
 TEST(ManualPointRefinement, RejectsPeriodicStripes) {
-    cv::Mat stripes(600, 600, CV_8UC1);
+    cv::Mat stripes(STRIPES_SIZE, STRIPES_SIZE, CV_8UC1);
     for (int y = 0; y < stripes.rows; ++y) {
         auto* row = stripes.ptr<std::uint8_t>(y);
         for (int x = 0; x < stripes.cols; ++x) {
-            row[x] = static_cast<std::uint8_t>(127.5 + 100.0 * std::sin(2.0 * 3.14159265358979323846 * x / 16.0));
+            row[x] = static_cast<std::uint8_t>(
+                STRIPE_MIDPOINT + STRIPE_AMPLITUDE * std::sin(TWO_PI * x / STRIPE_PERIOD));
         }
     }
     const cv::Point2f pointA(300.0F, 300.0F);
@@ -454,8 +494,8 @@ TEST(ManualMatchesStep, RefinesImpreciseClickOnRealTilesOnlyWhenEnabled) {
     TestDirectory directory;
     constexpr double TRUE_DX = 35.0;
     constexpr double TRUE_DY = -22.0;
-    const cv::Mat canvas = makeTexturedCanvas(1200, 1200, CV_8UC1);
-    const auto [imageA, imageB] = extractShiftedPair(canvas, 760, TRUE_DX, TRUE_DY);
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
 
     const std::filesystem::path pathA = directory.path / "tile_0.tif";
     const std::filesystem::path pathB = directory.path / "tile_1.tif";

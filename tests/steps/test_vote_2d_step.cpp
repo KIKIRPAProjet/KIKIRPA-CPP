@@ -74,6 +74,7 @@ namespace {
     constexpr int LARGE_TILE_HEIGHT = 8700;
     constexpr float LARGE_TILE_SPREAD_PX = 5.0f;
     constexpr float LARGE_TILE_EDGE_INLIER_PX = 6.0f;
+    constexpr int LARGE_TILE_SPREAD_INLIER_COUNT = 6;
     constexpr float LARGE_TILE_OUTLIER_PX = 12.0f;
     constexpr float LARGE_TILE_SECOND_PEAK_PX = 25.0f;
     constexpr float EXPLICIT_SEUIL_PX = 1.5f;
@@ -688,8 +689,8 @@ namespace {
             3, std::filesystem::path("large_b.tif"), std::filesystem::path(), LARGE_TILE_WIDTH, LARGE_TILE_HEIGHT, CV_8UC1);
 
         const auto makeSpreadPair = [](int idA, int idB, bool withOutlier) {
-            DataNs::PairMatches pair = makePairWithOutliers({idA, idB, 6, 0});
-            const std::array<cv::Point2f, 6> spread{
+            DataNs::PairMatches pair = makePairWithOutliers({idA, idB, LARGE_TILE_SPREAD_INLIER_COUNT, 0});
+            const std::array<cv::Point2f, LARGE_TILE_SPREAD_INLIER_COUNT> spread{
                 cv::Point2f(0.0f, 0.0f),
                 cv::Point2f(LARGE_TILE_SPREAD_PX, 0.0f),
                 cv::Point2f(-LARGE_TILE_SPREAD_PX, 0.0f),

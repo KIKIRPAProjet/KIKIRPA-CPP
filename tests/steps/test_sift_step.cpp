@@ -1,5 +1,6 @@
 #include "algorithms/stitching/match_refinement.h"
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "algorithms/stitching/robust_normalization.h"
 #include "algorithms/stitching/sift/sift_matcher.h"
 #include "core/data/algorithm_types.h"
