@@ -49,7 +49,6 @@
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QAction>
-#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
@@ -704,8 +703,9 @@ void MainWindow::setupMenuConnections()
         // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
         runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
-    connect(menuBarManager, &MenuBarManager::quitRequested,
-            qApp, &QApplication::quit);
+    // Quitter passe par closeEvent, comme la croix de la fenêtre : demande d'enregistrement et arrêt propre du
+    // pipeline. QApplication::quit sortirait sans aucune de ces protections.
+    connect(menuBarManager, &MenuBarManager::quitRequested, this, &QWidget::close);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
         setParametersVisible(!sideBarVisible);
     });
@@ -2549,6 +2549,13 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
         if (reply != QMessageBox::Yes) {
             event->ignore();
+            return;
+        }
+
+        // Le calcul a pu se terminer, échouer ou passer en pause pendant la question : cancelRun() ne ferait alors
+        // rien et n'émettrait aucun signal, et l'attente ci-dessous ne finirait jamais.
+        if (!pipelineRunner->isRunning()) {
+            event->accept();
             return;
         }
 
