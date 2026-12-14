@@ -21,6 +21,7 @@ WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
 {
     auto *centerLayout = new QVBoxLayout(this);
     centerLayout->setContentsMargins(0,0,0,0);
+    centerLayout->setSpacing(0);
 
     createProjectMode();
     centerLayout->addWidget(m_projectInfoPanel,1);
