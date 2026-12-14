@@ -19,15 +19,6 @@ namespace DataNs {
         Right,
     };
 
-    // Image d'une tuile chargée en mémoire ; gridColumn/gridRow = position dans la grille, lue dans le nom du fichier.
-    struct TileImage {
-        std::filesystem::path filePath;
-        int gridColumn = 0;
-        int gridRow = 0;
-        cv::Mat pixels;
-    };
-    using TileImages = std::vector<TileImage>;
-
     // Contexte d'une paire de tuiles voisines, transmis aux algorithmes d'appariement.
     struct PairContext {
         Direction direction = Direction::Right;
@@ -90,7 +81,7 @@ namespace DataNs {
         double confidence = 1.0;               // confiance estimée par le rejector dans [0, 1]
     };
 
-    // Position finale d'une tuile, calculée par le placement global (PositioningNs::computeTilePositions).
+    // Position finale d'une tuile, calculée par le placement global (step absolute-pos).
     struct TilePositionData {
         int tileId = 0;         // TileClass::getId() de la tuile, comme PairMatches
         cv::Point2d position;   // coin haut-gauche dans le repère absolu de la mosaïque

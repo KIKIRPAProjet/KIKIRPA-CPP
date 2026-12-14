@@ -32,10 +32,4 @@ namespace IONs {
     bool copyFileWithoutReplacing(const std::filesystem::path& sourcePath, const std::filesystem::path& destinationPath,
                                   std::string& errorMessage);
 
-    // Copie `sourcePath` vers `destinationPath` (temporaire puis renommage) ; ne fait rien si les deux chemins
-    // désignent déjà le même fichier. Renvoie false avec la cause dans errorMessage : la destination n'est alors
-    // pas modifiée et le temporaire est supprimé.
-    bool copyFileReplacing(const std::filesystem::path& sourcePath, const std::filesystem::path& destinationPath,
-                           std::string& errorMessage);
-
 }

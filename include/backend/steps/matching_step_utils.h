@@ -66,12 +66,6 @@ namespace StepsNs {
     // une image 2D non signée 8/16 bits à 1, 3 ou 4 canaux.
     cv::Mat readImage(const DataNs::TileClass& tile);
 
-    // Lit uniquement la région `region` de la pleine résolution (niveau 0), **en RGB**, par lecture ciblée quand le
-    // cache pyramidal ou la source TIFF le permet. Repli sur readImage() + découpe sinon (ex. tuiles de test sans
-    // cache ou source non lisible par région). Contrôle le même format que readImage(). Si `usedDirectRead` est non
-    // nul, reçoit true lorsque la lecture ciblée a abouti sans décoder toute la tuile.
-    cv::Mat readTileRegion(const DataNs::TileClass& tile, const cv::Rect& region, bool* usedDirectRead = nullptr);
-
     // Retire les correspondances dont un point est non fini ou hors de [0, size[ ou dont le score est non fini ou
     // hors de [0, 1], et renvoie le nombre de correspondances retirées. Recalcule translationX/translationY (médiane)
     // si au moins une correspondance a été retirée et qu'il en reste. Lève std::runtime_error si les vecteurs ont des

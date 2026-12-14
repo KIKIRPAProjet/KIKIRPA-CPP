@@ -16,6 +16,7 @@
 #include "projectgrid.h"
 
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "frontendutils.h"
 
@@ -64,6 +65,14 @@ std::optional<TileCoordinates> tileCoordinates(const QString &path)
     const int column = match.captured(1).toInt(&columnIsValid);
     const int row = match.captured(2).toInt(&rowIsValid);
     return columnIsValid && rowIsValid ? std::optional<TileCoordinates>{{column, row}} : std::nullopt;
+}
+
+bool hasReadableTileHeader(const QString &path)
+{
+    IONs::TileHeader header;
+    std::string errorMessage;
+    return IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
+        .readHeader(header, errorMessage);
 }
 
 // Exécutée dans le pool de threads, sans accès à ProjectGrid : une image à la fois, et arrêt entre deux images si la
@@ -337,7 +346,7 @@ ProjectGrid::ValidationResult ProjectGrid::checkAndMarkGridValidated()
         assignedPaths.insert(absolutePath);
         if (!QFileInfo::exists(tile.path))
             errors.append(tr("Fichier introuvable : %1").arg(tile.path));
-        else if (readPreviewImage(tile.path, QSize(32, 32)).isNull())
+        else if (!hasReadableTileHeader(tile.path))
             errors.append(tr("Image illisible : %1").arg(tile.path));
         if (!tile.empty)
             ++activeTiles;
