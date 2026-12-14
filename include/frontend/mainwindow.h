@@ -280,4 +280,7 @@ private:
     void closeProject();
     // Dossier proposé par la fenêtre d'export : le dernier choisi, sinon <travail>/<projet>.
     QString defaultExportDirectory() const;
+    // Nom du projet rendu sûr pour nommer un fichier (IONs::safeFileStem) : une cote comme « KIK/12345 » ne crée
+    // pas de sous-dossier et aucun caractère interdit par Windows ne passe. Le nom affiché, lui, reste inchangé.
+    QString projectFileStem() const;
 };

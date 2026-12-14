@@ -72,6 +72,7 @@
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -2292,7 +2293,7 @@ TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
         dialog->reject();
     });
 
-    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, steps));
+    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, FrontendNs::PipelineChoices{}).has_value());
 
     EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »").arg(steps[FIRST_STEP - 1].displayName));
     ASSERT_EQ(kept.size(), FIRST_STEP - 1);
@@ -2306,6 +2307,58 @@ TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
         EXPECT_EQ(actual, expected);
     }
     EXPECT_FALSE(labels.join(QStringLiteral(" ")).contains(QStringLiteral("maquette")));
+}
+
+// La confirmation propose les options des étapes recalculées (étape de départ comprise), pas celles des étapes
+// réutilisées, et renvoie les choix modifiés ; la liste des étapes recalculées suit le changement.
+TEST(RunRestartConfirmationTest, LetsTheOperatorChangeTheOptionsOfRecalculatedSteps) {
+    FrontendNs::PipelineChoices choices;
+    choices.estimateOverlap = true;
+    const auto steps = FrontendUtils::pipelineSteps(choices);
+    const auto seamStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
+        return step.technicalName == choices.seamStep;
+    });
+    ASSERT_NE(seamStep, steps.cend());
+    const int firstStep = static_cast<int>(seamStep - steps.cbegin()) + 1;
+
+    QWidget parent;
+    int comboCount = -1;
+    QString title;
+    QStringList recalculated;
+    QTimer::singleShot(0, &parent, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        const auto combos = dialog->findChildren<QComboBox *>();
+        comboCount = static_cast<int>(combos.size());
+        for (QComboBox *combo : combos) {
+            const int index = combo->findData(QStringLiteral("dynamic-programming-dijkstra"));
+            if (index >= 0)
+                combo->setCurrentIndex(index);
+        }
+        title = dialog->windowTitle();
+        const auto lists = dialog->findChildren<QListWidget *>();
+        if (lists.size() == 2) {
+            for (int row = 0; row < lists[1]->count(); ++row)
+                recalculated.append(lists[1]->item(row)->text());
+        }
+        dialog->accept();
+    });
+
+    const auto result = DialogHelpers::confirmRunRestart(&parent, firstStep, choices);
+
+    EXPECT_EQ(comboCount, 2);   // couture et vérification
+    ASSERT_TRUE(result.has_value());
+    const FrontendNs::PipelineChoices restart = result.value_or(FrontendNs::PipelineChoices{});
+    EXPECT_EQ(restart.seamStep, "dynamic-programming-dijkstra");
+    EXPECT_EQ(restart.matchingStep, choices.matchingStep);
+    EXPECT_TRUE(restart.estimateOverlap);
+    const auto newSteps = FrontendUtils::pipelineSteps(restart);
+    EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »")
+                         .arg(newSteps[static_cast<std::size_t>(firstStep - 1)].displayName));
+    ASSERT_FALSE(recalculated.isEmpty());
+    EXPECT_EQ(recalculated.front(),
+              QStringLiteral("%1 : résultat recalculé").arg(newSteps[static_cast<std::size_t>(firstStep - 1)].displayName));
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
