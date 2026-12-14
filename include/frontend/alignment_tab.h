@@ -105,6 +105,8 @@ private:
     std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
     bool m_hadManualCorrectionBefore = false;
     bool m_modifiedDuringSession = false;
+    QVector<QPointF> m_initialPointsInA;
+    QVector<QPointF> m_initialPointsInB;
     QVector<QPointF> m_syncedPointsInA;
     QVector<QPointF> m_syncedPointsInB;
 };

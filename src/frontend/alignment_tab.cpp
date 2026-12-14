@@ -627,6 +627,8 @@ void AlignmentTab::startInteractiveCorrection()
         }
     }
     m_modifiedDuringSession = false;
+    m_initialPointsInA = pointsInA;
+    m_initialPointsInB = pointsInB;
     m_syncedPointsInA = pointsInA;
     m_syncedPointsInB = pointsInB;
     m_actionsBar->setVisible(false);
@@ -659,11 +661,19 @@ void AlignmentTab::refreshPickingUi()
     if (pointsInA != m_syncedPointsInA || pointsInB != m_syncedPointsInB) {
         m_syncedPointsInA = pointsInA;
         m_syncedPointsInB = pointsInB;
-        m_modifiedDuringSession = true;
-        if (count > 0)
-            emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
-        else
-            emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, m_hadManualCorrectionBefore);
+        // Un retour (ex. Ctrl+Z) exactement sur les points automatiques pré-chargés restaure l'état automatique d'origine.
+        const bool restoredPreloadedAutoBaseline = !m_hadManualCorrectionBefore
+            && pointsInA == m_initialPointsInA && pointsInB == m_initialPointsInB;
+        if (restoredPreloadedAutoBaseline) {
+            m_modifiedDuringSession = false;
+            emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, false);
+        } else {
+            m_modifiedDuringSession = true;
+            if (count > 0)
+                emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
+            else
+                emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, m_hadManualCorrectionBefore);
+        }
     }
 
     if (pending) {
@@ -709,6 +719,8 @@ void AlignmentTab::rebuildPickedPointsList(const QVector<QPointF> &pointsInA, co
 void AlignmentTab::cancelPointPickingUi()
 {
     m_modifiedDuringSession = false;
+    m_initialPointsInA.clear();
+    m_initialPointsInB.clear();
     m_syncedPointsInA.clear();
     m_syncedPointsInB.clear();
     if (m_canvas)
