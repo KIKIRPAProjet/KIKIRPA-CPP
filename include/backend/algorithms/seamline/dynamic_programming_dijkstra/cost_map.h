@@ -51,6 +51,7 @@ namespace DynamicProgrammingDijkstraNs {
         std::string treatment = "sigmoid";      // "sigmoid", "linear", "squared" ou "caped"
         bool recall = false;                    // rappel vers le centre
         double recallWeight = 0.05;             // (lam) poids du rappel vers le centre
+        bool firstImageOnLowSide = true;         // côté gauche/haut dans l’axe de parcours de la couture
     };
 
     // Sortie de computeCostMaps. Types identiques au Python :

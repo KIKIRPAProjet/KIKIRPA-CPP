@@ -32,7 +32,6 @@ namespace DynamicProgrammingDijkstraNs {
         constexpr double SIGMOID_SLOPE = -4.0;
         constexpr double MAX_TREATED_COST = 5.0;
         constexpr double RECALL_HALF_WIDTH = 0.5;
-        constexpr double SHARPNESS_TERRITORY_WEIGHT = 0.25;
 
         struct OverlapPair {
             const cv::Mat& first;
@@ -184,11 +183,14 @@ namespace DynamicProgrammingDijkstraNs {
             return textureFactor;
         }
 
-        void addSharpnessTerritoryBias(cv::Mat& treated, const cv::Mat& overlapA, const cv::Mat& overlapB) {
+        void addSharpnessTerritoryBias(cv::Mat& treated, const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                       bool firstImageOnLowSide) {
             const cv::Mat sharpnessAdvantage =
                 SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
-            const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(sharpnessAdvantage);
-            cv::addWeighted(treated, 1.0, territoryBias, SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
+            const cv::Mat territoryBias =
+                SeamlineSharpnessNs::buildTerritoryBias(sharpnessAdvantage, firstImageOnLowSide);
+            cv::addWeighted(treated, 1.0, territoryBias,
+                            SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
         }
 
         cv::Mat computeCombinedCost(const DifferenceTerms& terms, const OverlapPair& overlaps,
@@ -315,7 +317,7 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
         cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
-        addSharpnessTerritoryBias(treated, overlapA, overlapB);
+        addSharpnessTerritoryBias(treated, overlapA, overlapB, parameters.firstImageOnLowSide);
         applyCenterRecall(treated, parameters);
 
         CostMaps maps;

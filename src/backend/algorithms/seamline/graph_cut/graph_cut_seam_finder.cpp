@@ -169,7 +169,8 @@ namespace GraphCutNs {
 
         void prioritizePairSharpness(const std::vector<cv::UMat>& pairImages,
                                      const std::vector<cv::Point>& pairCorners,
-                                     const std::vector<cv::UMat>& pairMasks) {
+                                     const std::vector<cv::UMat>& pairMasks,
+                                     const cv::Mat& eligibleMask) {
             const cv::Mat imageA = pairImages[0].getMat(cv::ACCESS_READ);
             const cv::Mat imageB = pairImages[1].getMat(cv::ACCESS_READ);
             const cv::Rect tileRectA(pairCorners[0], imageA.size());
@@ -185,7 +186,8 @@ namespace GraphCutNs {
             cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
             cv::Mat maskAreaA = maskA(areaA);
             cv::Mat maskAreaB = maskB(areaB);
-            SeamlineSharpnessNs::applySharpnessPriority(sharpnessAdvantage, maskAreaA, maskAreaB);
+            SeamlineSharpnessNs::applySharpnessPriority(
+                sharpnessAdvantage, maskAreaA, maskAreaB, eligibleMask);
         }
 
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
@@ -203,8 +205,22 @@ namespace GraphCutNs {
                     std::vector<cv::UMat> pairImages{loadedImages[firstIndex], loadedImages[secondIndex]};
                     std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
                     std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
+                    const cv::Rect tileRectA(pairCorners[0], pairImages[0].size());
+                    const cv::Rect tileRectB(pairCorners[1], pairImages[1].size());
+                    const cv::Rect overlap = tileRectA & tileRectB;
+                    const cv::Rect areaA = overlap - tileRectA.tl();
+                    const cv::Rect areaB = overlap - tileRectB.tl();
+                    cv::Mat eligibleMask;
+                    {
+                        cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_READ);
+                        cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_READ);
+                        cv::Mat activeA, activeB;
+                        cv::compare(maskA(areaA), MASK_EMPTY, activeA, cv::CMP_GT);
+                        cv::compare(maskB(areaB), MASK_EMPTY, activeB, cv::CMP_GT);
+                        cv::bitwise_and(activeA, activeB, eligibleMask);
+                    }
                     seamFinder->find(pairImages, pairCorners, pairMasks);
-                    prioritizePairSharpness(pairImages, pairCorners, pairMasks);
+                    prioritizePairSharpness(pairImages, pairCorners, pairMasks, eligibleMask);
                 }
                 for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                     if (lastRound[tileIndex] == firstIndex) loadedImages[tileIndex].release();

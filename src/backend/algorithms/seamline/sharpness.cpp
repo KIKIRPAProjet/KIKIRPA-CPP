@@ -14,6 +14,7 @@ namespace SeamlineSharpnessNs {
 
     namespace {
         constexpr int SHARPNESS_WINDOW = 9;
+        constexpr double SHARPNESS_PREFILTER_SIGMA = 0.8;
         constexpr float SHARPNESS_EPSILON = 1.0e-6F;
         constexpr float PRIORITY_THRESHOLD = 0.2F;
         constexpr unsigned char MASK_BACKGROUND = 0;
@@ -24,6 +25,7 @@ namespace SeamlineSharpnessNs {
 
             cv::Mat floatImage;
             image.convertTo(floatImage, CV_MAKETYPE(CV_32F, image.channels()));
+            cv::GaussianBlur(floatImage, floatImage, cv::Size(0, 0), SHARPNESS_PREFILTER_SIGMA);
             cv::Mat localEnergy = cv::Mat::zeros(image.size(), CV_32F);
             for (int channel = 0; channel < image.channels(); ++channel) {
                 cv::Mat sourceChannel;
@@ -58,7 +60,8 @@ namespace SeamlineSharpnessNs {
             cv::norm(imageA, cv::NORM_INF), cv::norm(imageB, cv::NORM_INF));
         const double intensityNoiseFloor = intensityScale * intensityScale * 1.0e-10;
         const float epsilon = static_cast<float>(std::max({
-            maximumA * 0.01, intensityNoiseFloor, static_cast<double>(SHARPNESS_EPSILON)}));
+            std::max(maximumA, maximumB) * 0.01, intensityNoiseFloor,
+            static_cast<double>(SHARPNESS_EPSILON)}));
 
         cv::Mat denominator = sharpnessA + sharpnessB + epsilon;
         cv::Mat advantage;
@@ -66,7 +69,7 @@ namespace SeamlineSharpnessNs {
         return advantage;
     }
 
-    cv::Mat buildTerritoryBias(const cv::Mat& sharpnessAdvantage) {
+    cv::Mat buildTerritoryBias(const cv::Mat& sharpnessAdvantage, bool aOwnsLowCoordinate) {
         CV_Assert(!sharpnessAdvantage.empty() && sharpnessAdvantage.type() == CV_32F);
         cv::Mat bias(sharpnessAdvantage.size(), CV_32F);
         const int width = sharpnessAdvantage.cols;
@@ -78,25 +81,30 @@ namespace SeamlineSharpnessNs {
                 const float advantage = std::clamp(advantageRow[x], -1.0F, 1.0F);
                 // A owns the left/top side of the seam. Penalize the path on
                 // the side of the source that is locally less sharp.
+                const float aSidePosition = aOwnsLowCoordinate ? position : 1.0F - position;
                 biasRow[x] = advantage >= 0.0F
-                    ? advantage * (1.0F - position)
-                    : -advantage * position;
+                    ? advantage * (1.0F - aSidePosition)
+                    : -advantage * aSidePosition;
             }
         }
         return bias;
     }
 
     void applySharpnessPriority(const cv::Mat& sharpnessAdvantage,
-                                cv::Mat& maskA, cv::Mat& maskB) {
+                                cv::Mat& maskA, cv::Mat& maskB,
+                                const cv::Mat& eligibleMask) {
         CV_Assert(!sharpnessAdvantage.empty() && sharpnessAdvantage.type() == CV_32F &&
                   sharpnessAdvantage.size() == maskA.size() && maskA.size() == maskB.size() &&
-                  maskA.type() == CV_8U && maskB.type() == CV_8U);
+                  maskA.type() == CV_8U && maskB.type() == CV_8U &&
+                  eligibleMask.type() == CV_8U && eligibleMask.size() == maskA.size());
 
         for (int y = 0; y < sharpnessAdvantage.rows; ++y) {
             const float* advantageRow = sharpnessAdvantage.ptr<float>(y);
             unsigned char* maskRowA = maskA.ptr<unsigned char>(y);
             unsigned char* maskRowB = maskB.ptr<unsigned char>(y);
+            const unsigned char* eligibleRow = eligibleMask.ptr<unsigned char>(y);
             for (int x = 0; x < sharpnessAdvantage.cols; ++x) {
+                if (eligibleRow[x] == MASK_BACKGROUND) continue;
                 const float advantage = advantageRow[x];
                 if (std::abs(advantage) <= PRIORITY_THRESHOLD) continue;
                 const bool favorA = advantage > 0.0F;

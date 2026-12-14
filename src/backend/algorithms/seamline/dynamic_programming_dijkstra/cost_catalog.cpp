@@ -1,6 +1,7 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -112,15 +113,21 @@ namespace DynamicProgrammingDijkstraNs {
     CostMaps computeGrainRobustCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
                                     double blurSigma) {
         // Flou en unités brutes : le grain du capteur ne guide plus le chemin. blurSigma règle la force du flou.
-        // Keep enough precision for high-bit-depth source values while filtering.
-        // Rounding 16-bit intensities to float before blur can shift a constant
-        // inter-image difference and break the scale used by noise normalization.
-        cv::Mat doubleOverlapA, doubleOverlapB;
-        overlapA.convertTo(doubleOverlapA, CV_MAKETYPE(CV_64F, overlapA.channels()));
-        overlapB.convertTo(doubleOverlapB, CV_MAKETYPE(CV_64F, overlapB.channels()));
-        cv::GaussianBlur(doubleOverlapA, doubleOverlapA, cv::Size(0, 0), blurSigma);
-        cv::GaussianBlur(doubleOverlapB, doubleOverlapB, cv::Size(0, 0), blurSigma);
-        return computeCostMaps(doubleOverlapA, doubleOverlapB, parameters);
+        // Keep 16-bit inputs in their nominal depth for noise normalization;
+        // other supported depths retain the existing float-filtering behavior.
+        cv::Mat blurInputA, blurInputB;
+        if (overlapA.depth() == CV_16U) {
+            blurInputA = overlapA;
+            blurInputB = overlapB;
+        }
+        else {
+            overlapA.convertTo(blurInputA, CV_MAKETYPE(CV_32F, overlapA.channels()));
+            overlapB.convertTo(blurInputB, CV_MAKETYPE(CV_32F, overlapB.channels()));
+        }
+        cv::Mat blurredA, blurredB;
+        cv::GaussianBlur(blurInputA, blurredA, cv::Size(0, 0), blurSigma);
+        cv::GaussianBlur(blurInputB, blurredB, cv::Size(0, 0), blurSigma);
+        return computeCostMaps(blurredA, blurredB, parameters);
     }
 
     CostMaps computeLocalNormalizationCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
@@ -147,6 +154,12 @@ namespace DynamicProgrammingDijkstraNs {
         maps.colorTerm = colorTerm;                            // CV_32F, écarts d'apparence
         gradientTerm.convertTo(maps.gradientTerm, CV_32F);     // variations d'intensité
         combined.convertTo(maps.treated, CV_32F);              // carte de coût finale, qui guide la couture
+        const cv::Mat sharpnessAdvantage =
+            SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
+        const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(
+            sharpnessAdvantage, parameters.firstImageOnLowSide);
+        cv::addWeighted(maps.treated, 1.0, territoryBias,
+                        SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, maps.treated);
         return maps;
     }
 

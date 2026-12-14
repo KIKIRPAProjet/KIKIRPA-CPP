@@ -3,6 +3,7 @@ add_executable(seam_tests
     test_seam_finder_pipeline.cpp
     test_cost_map.cpp
     test_cost_catalog.cpp
+    test_sharpness.cpp
     test_dynamic_programming.cpp
     test_dijkstra.cpp
     test_solver.cpp

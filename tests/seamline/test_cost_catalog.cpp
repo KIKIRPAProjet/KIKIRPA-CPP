@@ -1,5 +1,6 @@
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <gtest/gtest.h>
 #include <opencv2/core/base.hpp>
@@ -128,7 +129,7 @@ TEST(CostCatalog, HighlightPenaltyAddsWeightOnSaturatedPixels) {
     EXPECT_NEAR(with.at<float>(0, 0) - base.at<float>(0, 0), 0.0, 1e-7);
 }
 
-TEST(CostCatalog, LocalNormIgnoresTreatmentAndStaysInUnitInterval) {
+TEST(CostCatalog, LocalNormIgnoresTreatmentAndAddsSharpnessPriority) {
     cv::Mat a, b;
     randomPair(a, b);
     CostMapParameters s, l;
@@ -139,7 +140,18 @@ TEST(CostCatalog, LocalNormIgnoresTreatmentAndStaysInUnitInterval) {
     double lo = 0.0, hi = 0.0;
     cv::minMaxLoc(ms, &lo, &hi);
     EXPECT_GE(lo, 0.0);
-    EXPECT_LE(hi, 1.0 + 1e-6);
+    EXPECT_LE(hi, 1.0 + SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT + 1e-6);
+}
+
+TEST(CostCatalog, LocalNormSharpnessPriorityReversesWithImageOrder) {
+    cv::Mat a, b;
+    randomPair(a, b);
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+
+    const cv::Mat forward = computeCost(a, b, CostFunction::LocalNormalization, parameters).treated;
+    const cv::Mat reverse = computeCost(b, a, CostFunction::LocalNormalization, parameters).treated;
+    EXPECT_GT(maxAbsDiff(forward, reverse), 1e-6);
 }
 
 TEST(CostCatalog, NamesMatchTheNotebook) {
