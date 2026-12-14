@@ -24,7 +24,11 @@ namespace SeamlineSharpnessNs {
             CV_Assert(!image.empty() && (image.channels() == 1 || image.channels() == 3));
 
             cv::Mat floatImage;
-            image.convertTo(floatImage, CV_MAKETYPE(CV_32F, image.channels()));
+            // Normalize 16-bit samples before converting to float. At large
+            // raw intensities float32 rounding can create false Laplacian
+            // energy (and an artificial sharpness preference) on flat tiles.
+            const double scale = image.depth() == CV_16U ? 1.0 / 65535.0 : 1.0;
+            image.convertTo(floatImage, CV_MAKETYPE(CV_32F, image.channels()), scale);
             cv::GaussianBlur(floatImage, floatImage, cv::Size(0, 0), SHARPNESS_PREFILTER_SIGMA);
             cv::Mat localEnergy = cv::Mat::zeros(image.size(), CV_32F);
             for (int channel = 0; channel < image.channels(); ++channel) {
@@ -57,7 +61,8 @@ namespace SeamlineSharpnessNs {
         cv::minMaxLoc(sharpnessA, nullptr, &maximumA);
         cv::minMaxLoc(sharpnessB, nullptr, &maximumB);
         const double intensityScale = std::max(
-            cv::norm(imageA, cv::NORM_INF), cv::norm(imageB, cv::NORM_INF));
+            cv::norm(imageA, cv::NORM_INF), cv::norm(imageB, cv::NORM_INF)) /
+            (imageA.depth() == CV_16U ? 65535.0 : 1.0);
         const double intensityNoiseFloor = intensityScale * intensityScale * 1.0e-10;
         const float epsilon = static_cast<float>(std::max({
             std::max(maximumA, maximumB) * 0.01, intensityNoiseFloor,
