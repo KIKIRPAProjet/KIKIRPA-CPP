@@ -389,10 +389,8 @@ QString ArtworkCanvas::fileRevision(const QString &path) const
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
     bool showProvenance = tileProvenanceVisible;
-    if(modeValue == FrontendUtils::kModeSeam)
-    {
-        showProvenance = seamModeProvenanceVisible;
-    }
+    if (modeValue == FrontendUtils::kModeSeam)
+        showProvenance = seamModeProvenanceVisible || tileProvenanceVisible;
 
     if (!showProvenance|| m_resultTiles.isEmpty() ||
         imageRect.isEmpty()) return;
