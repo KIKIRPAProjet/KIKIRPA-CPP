@@ -705,6 +705,16 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     setupSampleResults();
     setMode(FrontendUtils::kModeExport);
     QApplication::processEvents();
+    auto* cropBtn = ui()->centerArea()->findChild<QPushButton*>(
+        QStringLiteral("cropButton"));
+
+    ASSERT_NE(cropBtn, nullptr);
+    EXPECT_TRUE(cropBtn->isCheckable());
+
+    cropBtn->click();
+
+    EXPECT_TRUE(cropBtn->isChecked());
+    EXPECT_TRUE(canvas()->isCropToolActive());
 
     QPushButton *applyCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("applyCropButton"));
     QPushButton *resetCropBtn = ui()->centerArea()->findChild<QPushButton *>(QStringLiteral("resetCropButton"));
@@ -723,34 +733,124 @@ TEST_F(UndoRedoTestFixture, FinalImageCropAndResetUndoRedo)
     const QSize originalPreviewSize = canvas()->mosaicPreview().size();
     applyCropBtn->click();
     QApplication::processEvents();
+    EXPECT_FALSE(cropBtn->isChecked());
+    EXPECT_FALSE(canvas()->isCropToolActive());
     EXPECT_TRUE(canvas()->isCropped());
     const QSize croppedSize = canvas()->mosaicPreview().size();
     EXPECT_LT(croppedSize.width(), originalPreviewSize.width());
+    const QRect croppedDisplay = canvas()->mosaicDisplayedRect();
+
+    EXPECT_EQ(croppedDisplay.size(), cropRect.size());
+    EXPECT_LT(croppedDisplay.width(), displayed.width());
+    EXPECT_LT(croppedDisplay.height(), displayed.height());
 
     resetCropBtn->click();
     QApplication::processEvents();
     EXPECT_FALSE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), originalPreviewSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), displayed);
 
     // Annule la réinitialisation -> image de nouveau recadrée
     triggerUndo();
     EXPECT_TRUE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), croppedSize);
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
 
     // Annule le recadrage -> image complète + cadre de sélection restauré
     triggerUndo();
     EXPECT_FALSE(canvas()->isCropped());
     EXPECT_EQ(canvas()->mosaicPreview().size(), originalPreviewSize);
     EXPECT_EQ(cropSelectionRect(), cropRect);
+    EXPECT_TRUE(canvas()->hasActiveCropSelection());
+    EXPECT_TRUE(canvas()->isCropToolActive());
+    EXPECT_TRUE(canvas()->canApplyCrop());
+    EXPECT_TRUE(cropBtn->isChecked());
 
     // Annule la sélection
     triggerUndo();
     EXPECT_TRUE(cropSelectionRect().isEmpty());
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+    EXPECT_FALSE(cropBtn->isChecked());
 
     // Rétablit la sélection et le recadrage
     triggerRedo();
     triggerRedo();
     EXPECT_TRUE(canvas()->isCropped());
+    EXPECT_EQ(canvas()->mosaicDisplayedRect(), croppedDisplay);
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+    EXPECT_FALSE(cropBtn->isChecked());
+}
+
+TEST_F(UndoRedoTestFixture, EnterCannotApplyCropOutsideFinalImage)
+{
+    setupSampleResults();
+
+    ui()->topToolbars()->setModeEnabled(
+        FrontendUtils::kModeSeam, true);
+
+    ASSERT_TRUE(ui()->topToolbars()->isModeEnabled(
+        FrontendUtils::kModeSeam));
+
+    setMode(FrontendUtils::kModeExport);    QApplication::processEvents();
+
+    const QRect displayed = mosaicDisplayedRect();
+    ASSERT_FALSE(displayed.isEmpty());
+
+    constexpr int CROP_MARGIN = 20;
+    const QRect selection = displayed.adjusted(
+        CROP_MARGIN, CROP_MARGIN, -CROP_MARGIN, -CROP_MARGIN);
+
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(selection);
+    ASSERT_TRUE(canvas()->canApplyCrop());
+
+    setMode(FrontendUtils::kModeSeam);
+    QApplication::processEvents();
+
+    EXPECT_FALSE(canvas()->isCropToolActive());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+
+    QKeyEvent enterEvent(
+        QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(m_window.get(), &enterEvent);
+
+    EXPECT_FALSE(canvas()->isCropped());
+    EXPECT_EQ(cropSelectionRect(), selection);
+
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    EXPECT_TRUE(canvas()->isCropToolActive());
+    EXPECT_TRUE(canvas()->canApplyCrop());
+    EXPECT_EQ(cropSelectionRect(), selection);
+}
+
+TEST_F(UndoRedoTestFixture, HiddenSelectionCannotBeApplied)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    constexpr int CROP_MARGIN = 20;
+    const QRect selection = mosaicDisplayedRect().adjusted(
+        CROP_MARGIN, CROP_MARGIN, -CROP_MARGIN, -CROP_MARGIN);
+
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(selection);
+
+    ASSERT_TRUE(canvas()->canApplyCrop());
+
+    canvas()->setCropToolActive(false);
+
+    EXPECT_TRUE(canvas()->hasActiveCropSelection());
+    EXPECT_FALSE(canvas()->canApplyCrop());
+
+    canvas()->applyCrop();
+
+    EXPECT_FALSE(canvas()->isCropped());
+    EXPECT_EQ(cropSelectionRect(), selection);
 }
 
 TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)

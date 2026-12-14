@@ -619,5 +619,5 @@ Un audit a relevé du code qu'aucun step, aucune fenêtre ni aucun test n'appela
 | `Vote2DNs::VoteRejectorClass::toEqualizationJson` | `filterPairMatches`, puis la translation de `PairMatches::featureMatches` |
 | `DataNs::TileImage`, `DataNs::TileImages` (`algorithm_types.h`) | `DataNs::TileClass` (fiche sans pixels) et `IONs::readTileLevel` |
 | `DataNs::BlockId`, `TileClass::getBlockAt` (`tile.h`) | — |
-| outils Zoom, Sélection, Point et Mesure de la barre latérale (`left_toolbar.cpp`) | — : aucun code ne réagissait à leur choix. Restent Main et Recadrer ; `LeftToolbar::kCropToolIndex` vaut 1, et la barre ne s'affiche plus qu'en mode Image finale |
+| outils Zoom, Sélection, Point et Mesure de la barre latérale (`left_toolbar.cpp`) | Barre latérale et outils associés (`left_toolbar.cpp`, `left_toolbar.h`) | Barre supprimée. L'outil Recadrer est désormais intégré aux commandes du mode Image finale. Le déplacement de la vue reste disponible directement dans le canvas. || — : aucun code ne réagissait à leur choix. Restent Main et Recadrer ; `LeftToolbar::kCropToolIndex` vaut 1, et la barre ne s'affiche plus qu'en mode Image finale |
 | lien explicite `opencv_dnn` (`cmake/backend.cmake`) | `${OpenCV_LIBS}`, qui contient déjà `opencv_dnn` : `dnn` est un composant exigé par `find_package(OpenCV …)` |
