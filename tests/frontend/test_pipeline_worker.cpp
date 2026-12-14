@@ -8,7 +8,6 @@
 #include "homepage.h"
 #include "image_layer.h"
 #include "image_layer_loader.h"
-#include "left_toolbar.h"
 #include "mainwindow.h"
 #include "masks_tab.h"
 #include "menubar_manager.h"
@@ -254,7 +253,6 @@ namespace {
     constexpr int CANVAS_GRAY = 0x48;
     constexpr int HALF_OPACITY = 50;
     constexpr int DOUBLE_ZOOM = 200;
-    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
 
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;
@@ -2569,7 +2567,8 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     selectMode("mode4");   // Image finale
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 
-    canvas->setActiveTool(CROP_TOOL);
+    canvas->setCropToolActive(true);
+    ASSERT_TRUE(canvas->isCropToolActive());
     canvas->setZoom(DOUBLE_ZOOM);
     const QPoint center(canvas->width() / 2, canvas->height() / 2);
     const QPoint delta(100, 60);
