@@ -558,4 +558,35 @@ TEST_F(ProjectGridTest, GrowingGridKeepsEachTileInItsCell)
         EXPECT_TRUE(grid.state().gridTiles.at(cell).path.isEmpty());
 }
 
+TEST_F(ProjectGridTest, ResizingGridRestoresNamedCoordinateOrder)
+{
+    ProjectGrid::State initialState;
+    initialState.gridRows = 2;
+    initialState.gridColumns = 5;
+    initialState.gridTiles.resize(initialState.gridRows * initialState.gridColumns);
+
+    int currentCell = 0;
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row) {
+            const QString path = QStringLiteral("tile_C%1_R%2.tif").arg(column).arg(row);
+            initialState.tilePaths.append(path);
+            initialState.gridTiles[currentCell++].path = path;
+        }
+    }
+
+    ProjectGrid grid;
+    grid.setState(initialState);
+    grid.setGridRows(3);
+    grid.setGridColumns(3);
+
+    ASSERT_EQ(grid.state().gridTiles.size(), 9);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const int cell = row * 3 + column;
+            EXPECT_EQ(grid.state().gridTiles.at(cell).path,
+                      QStringLiteral("tile_C%1_R%2.tif").arg(column).arg(row));
+        }
+    }
+}
+
 }
