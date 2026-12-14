@@ -2749,12 +2749,16 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_NE(alignment, nullptr);
     auto *seamMode = window.findChild<QPushButton *>(QStringLiteral("mode3"));
     ASSERT_NE(seamMode, nullptr);
+    auto *seamProvenance = window.findChild<QPushButton *>(QStringLiteral("tileProvenanceButton"));
+    ASSERT_NE(seamProvenance, nullptr);
     fused->setChecked(true);
     seamMode->click();
     const QImage mosaicWithoutProvenance = canvas->grab().toImage();
-    provenance->setChecked(true);
+    seamProvenance->click();
     EXPECT_NE(canvas->grab().toImage(), mosaicWithoutProvenance);
-    provenance->setChecked(false);
+    EXPECT_FALSE(provenance->isChecked());
+    seamProvenance->click();
+    EXPECT_EQ(canvas->grab().toImage(), mosaicWithoutProvenance);
 
     ASSERT_FALSE(results.pairs.isEmpty());
     FrontendUtils::PairAlignmentInfo pairWithRejectedPoint = results.pairs.front();
