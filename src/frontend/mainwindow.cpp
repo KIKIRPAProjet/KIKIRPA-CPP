@@ -424,8 +424,12 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runDispatched, this, [this]() {
         // Un nouveau calcul peut remplacer les paires et écraser le TIFF au même chemin ;
         // une simple reprise après pause conserve l'historique d'annulation.
-        if (!pipelineRunner->isResumingFromPause())
+        if (!pipelineRunner->isResumingFromPause()) {
+            if ((m_projectUndoStack && !m_projectUndoStack->isClean()) || m_activePickingModified)
+                m_nonUndoableModified = true;
             clearUndoHistory();
+            refreshProjectModifiedState();
+        }
         if (!pipelineResultsStale) {
             // Le projet doit conserver le script qui réécrit les checkpoints du cache, même si le calcul est interrompu.
             resultsConfiguration = {runScript, runPipelineChoices};
@@ -2112,7 +2116,6 @@ void MainWindow::saveProject()
 
 bool MainWindow::saveProjectToFile()
 {
-    const ProjectGrid::State &gridState = projectGrid->state();
     QString path = projectPath;
     if (path.isEmpty()) {
         // Proposé dans <travail>/<projet>/, que l'utilisateur peut quitter : le cache suit la clé, pas le fichier.
@@ -2125,6 +2128,13 @@ bool MainWindow::saveProjectToFile()
     }
     if (path.isEmpty())
         return false;
+    // Finalise toute saisie de points active avant de sérialiser et de marquer la pile undo propre,
+    // afin que l'annulation ultérieure de cette correction rende bien le projet modifié.
+    if (workspaceUI && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab()) {
+        workspaceUI->rightPanel()->alignmentTab()->commitPointPickingIfNeeded(true);
+        workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
+    }
+    const ProjectGrid::State &gridState = projectGrid->state();
     QString errorMessage;
     nlohmann::json backendScript;
     try {
@@ -2737,13 +2747,6 @@ void MainWindow::closeEvent(QCloseEvent *event)
             return;
         }
 
-        // Le calcul a pu se terminer, échouer ou passer en pause pendant la question : cancelRun() ne ferait alors
-        // rien et n'émettrait aucun signal, et l'attente ci-dessous ne finirait jamais.
-        if (!pipelineRunner->isRunning()) {
-            event->accept();
-            return;
-        }
-
         // Empêche la fermeture immédiate de la fenêtre
         event->ignore();
         isClosing = true;
@@ -2937,7 +2940,7 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
         m_restoringUndoState = false;
         m_insideUndoableCommand = false;
     });
-    projectGrid->setState(gridState);
+    projectGrid->setState(gridState, true);
     m_pairs = results.pairs;
     m_currentPairIndex = results.currentPairIndex;
     pipelineResultsStale = results.pipelineResultsStale;
@@ -2991,7 +2994,7 @@ void MainWindow::restoreGridOnlySnapshot(const ProjectGrid::State &gridState,
         m_restoringUndoState = false;
         m_insideUndoableCommand = false;
     });
-    projectGrid->setState(gridState);
+    projectGrid->setState(gridState, true);
     resultsNeedRecalculation = !finalMosaicMatchesChoices();
     refreshManualCorrectionState();
     refreshProjectInfo(reloadReference);
@@ -3016,7 +3019,10 @@ void MainWindow::handleProjectCacheCleared()
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         top->setExportVisible(false);
     }
+    if ((m_projectUndoStack && !m_projectUndoStack->isClean()) || m_activePickingModified)
+        m_nonUndoableModified = true;
     clearUndoHistory();
+    refreshProjectModifiedState();
     refreshManualCorrectionState();
 }
 

@@ -87,7 +87,7 @@ public:
     ~ProjectGrid() override;
 
     const State &state() const;
-    void setState(const State &state);
+    void setState(const State &state, bool scheduleMissingPyramids = false);
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
     struct ValidationResult {

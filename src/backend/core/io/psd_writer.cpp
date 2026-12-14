@@ -83,6 +83,9 @@ namespace IONs {
         // Cache lecteur dimensionné pour tenir au moins une bande horizontale complète (évite le thrashing entre
         // les passes R/G/B/A de chaque calque et les 3 passes du composite), plafonné à 128 Mio par lecteur.
         constexpr std::size_t MAXIMUM_READER_CACHE_BYTES = 128ULL * 1024 * 1024;
+        constexpr std::size_t MINIMUM_STRIP_READER_CACHE_BYTES =
+            static_cast<std::size_t>(2) * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE *
+            RGB_CHANNEL_COUNT * BYTES_PER_SAMPLE;
         constexpr std::size_t OUTPUT_STREAM_BUFFER_BYTES = 4ULL * 1024 * 1024;
         constexpr int PIXEL_TYPE_16UC3 = CV_16UC3;   // NOLINT(bugprone-signed-bitwise)
         constexpr int PIXEL_TYPE_16UC1 = CV_16UC1;   // NOLINT(bugprone-signed-bitwise)
@@ -372,14 +375,20 @@ namespace IONs {
             TileLayout layout;
         };
 
-        // Sonde les dimensions réelles des tuiles du TIFF pour dimensionner le cache lecteur sans jamais rejeter
-        // une tuile valide (même sur un recadrage étroit ou des tuiles plus grandes que BLOCK_SIZE).
+        // Sonde les dimensions réelles des tuiles (ou des bandes) du TIFF pour dimensionner le cache lecteur sans jamais
+        // rejeter un bloc valide (même sur un recadrage étroit ou une bande compressée > 1 bloc).
         TileLayout probeTileLayout(const fs::path& path, int expectedType) {
             TileLayout layout;
             const std::size_t defaultElemBytes = CV_ELEM_SIZE(expectedType);
             layout.tileBytes = static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * defaultElemBytes;
             const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(openTiff(path, "r"), &TIFFClose);
-            if (!tiff || TIFFIsTiled(tiff.get()) == 0) return layout;
+            if (!tiff) return layout;
+            if (TIFFIsTiled(tiff.get()) == 0) {
+                const tmsize_t stripBytes = TIFFStripSize(tiff.get());
+                if (stripBytes > 0)
+                    layout.tileBytes = std::max(layout.tileBytes, static_cast<std::size_t>(stripBytes));
+                return layout;
+            }
             std::uint32_t tileWidth = 0;
             std::uint32_t tileLength = 0;
             const tmsize_t tiffTileBytes = TIFFTileSize(tiff.get());
@@ -402,8 +411,10 @@ namespace IONs {
                 (std::max(1, spec.regionWidth) - 1) / tileWidth + 2);
             const std::size_t blockBytes = std::max<std::size_t>(1, spec.layout.tileBytes);
             const std::size_t budgetCeiling = std::max(MAXIMUM_READER_CACHE_BYTES, blockBytes);
-            const std::size_t minimumBytes =
+            std::size_t minimumBytes =
                 blockBytes > budgetCeiling / std::size_t{2} ? budgetCeiling : std::size_t{2} * blockBytes;
+            if (!spec.layout.tiled)
+                minimumBytes = std::max(minimumBytes, std::min(MINIMUM_STRIP_READER_CACHE_BYTES, budgetCeiling));
             const std::size_t bandBytes = blocksAcross > budgetCeiling / blockBytes
                 ? budgetCeiling
                 : blocksAcross * blockBytes;

@@ -111,8 +111,22 @@ namespace IONs {
                    (channelCount == 1 || channelCount == 3 || channelCount == 4);
         }
 
-        // Choisit des fichiers temporaires non compressés lorsque l'espace disque disponible offre une marge
-        // suffisante, et conserve la compression demandée lorsque l'espace libre est contraint.
+        void accumulatePaddedLevelBytes(std::uint64_t& total, cv::Size size, std::uint64_t elemBytes) {
+            const std::uint64_t tileBytes =
+                static_cast<std::uint64_t>(DataNs::BLOCK_SIZE) * static_cast<std::uint64_t>(DataNs::BLOCK_SIZE) *
+                elemBytes;
+            const std::uint64_t blocks = exportBlockCount(size);
+            const std::uint64_t levelBytes =
+                (tileBytes > 0 && blocks > std::numeric_limits<std::uint64_t>::max() / tileBytes)
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : blocks * tileBytes;
+            total = total > std::numeric_limits<std::uint64_t>::max() - levelBytes
+                ? std::numeric_limits<std::uint64_t>::max()
+                : total + levelBytes;
+        }
+
+        // Choisit des fichiers temporaires non compressés lorsque l'espace disque disponible suffit pour la grille
+        // physique de tuiles des niveaux intermédiaires et du fichier de sortie ouvert simultanément.
         TiledTiffOptions chooseStageOptions(const FsNs::path& destinationPath,
                                             const std::vector<cv::Size>& dimensions,
                                             int baseType,
@@ -125,19 +139,17 @@ namespace IONs {
             if (dimensions.size() <= 1 || outputOptions.compression == TiffCompression::None) return stageOptions;
 
             const std::uint64_t elemBytes = CV_ELEM_SIZE(baseType);
-            const std::uint64_t level0Bytes =
-                static_cast<std::uint64_t>(dimensions[0].width) * static_cast<std::uint64_t>(dimensions[0].height) *
-                elemBytes;
-            const std::uint64_t level1Bytes =
-                static_cast<std::uint64_t>(dimensions[1].width) * static_cast<std::uint64_t>(dimensions[1].height) *
-                elemBytes;
-            const std::uint64_t uncompressedScratchBytes = (level0Bytes + level1Bytes) * std::uint64_t{2};
+            std::uint64_t requiredScratchBytes = 0;
+            accumulatePaddedLevelBytes(requiredScratchBytes, dimensions[0], elemBytes);
+            accumulatePaddedLevelBytes(requiredScratchBytes, dimensions[1], elemBytes);
+            for (const cv::Size& levelSize : dimensions)
+                accumulatePaddedLevelBytes(requiredScratchBytes, levelSize, elemBytes);
 
             const FsNs::path probeDirectory =
                 destinationPath.has_parent_path() ? destinationPath.parent_path() : FsNs::current_path();
             std::error_code spaceError;
             const FsNs::space_info spaceInfo = FsNs::space(probeDirectory, spaceError);
-            if (!spaceError && spaceInfo.available >= uncompressedScratchBytes)
+            if (!spaceError && spaceInfo.available >= requiredScratchBytes)
                 stageOptions.compression = TiffCompression::None;
             return stageOptions;
         }
@@ -300,6 +312,7 @@ namespace IONs {
                 }
                 if (!writer.writeBlocksBatch(origins, blocks, errorMessage)) return false;
             }
+            session.close();
             return writer.close(errorMessage);
         }
 
@@ -381,6 +394,7 @@ namespace IONs {
             std::uint32_t width = 0, height = 0, tileW = 0, tileH = 0;
             std::uint16_t samples = 0, bits = 0, planar = 0, orient = ORIENTATION_TOPLEFT;
             std::uint16_t compression = COMPRESSION_NONE, predictor = PREDICTOR_NONE;
+            std::uint16_t fillOrder = FILLORDER_MSB2LSB;
             if (!TIFFGetField(sourceTiff, TIFFTAG_IMAGEWIDTH, &width) ||
                 !TIFFGetField(sourceTiff, TIFFTAG_IMAGELENGTH, &height) ||
                 !TIFFGetField(sourceTiff, TIFFTAG_TILEWIDTH, &tileW) ||
@@ -393,6 +407,7 @@ namespace IONs {
             TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_ORIENTATION, &orient);
             TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_COMPRESSION, &compression);
             TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_PREDICTOR, &predictor);
+            TIFFGetFieldDefaulted(sourceTiff, TIFFTAG_FILLORDER, &fillOrder);
 
             std::uint16_t targetCompression = COMPRESSION_ADOBE_DEFLATE;
             switch (options.compression) {
@@ -413,7 +428,7 @@ namespace IONs {
                 tileW != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
                 tileH != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
                 samples != 3 || bits != BITS_PER_SAMPLE_16 || planar != PLANARCONFIG_CONTIG ||
-                orient != ORIENTATION_TOPLEFT ||
+                orient != ORIENTATION_TOPLEFT || fillOrder != FILLORDER_MSB2LSB ||
                 compression != targetCompression || predictor != targetPredictor ||
                 TIFFNumberOfTiles(sourceTiff) != expectedTiles) {
                 return false;
@@ -1083,6 +1098,15 @@ namespace IONs {
                         return false;
                 }
                 if (includeAlpha) {
+                    for (int col = 0; col < baseColumnCount; ++col) {
+                        const cv::Mat& rgb = rgbBlocks[static_cast<std::size_t>(col)];
+                        const cv::Mat& mask = maskBlocks[static_cast<std::size_t>(col)];
+                        if (rgb.type() != CV_16UC3 || mask.type() != CV_8UC1 || rgb.size() != mask.size()) {
+                            errorMessage =
+                                "alpha export requires a 16-bit RGB source and an 8-bit single-channel mask";
+                            return false;
+                        }
+                    }
                     std::vector<cv::Mat> rgbaBlocks(static_cast<std::size_t>(baseColumnCount));
                     cv::parallel_for_(cv::Range(0, baseColumnCount), [&](const cv::Range& range) {
                         for (int col = range.start; col < range.end; ++col) {
