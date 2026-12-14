@@ -5,6 +5,9 @@
 
 #include <QWidget>
 
+#include <array>
+#include <utility>
+
 class MainWindow;
 class ProjectGrid;
 class QComboBox;
@@ -31,7 +34,9 @@ public:
 private:
     // Construit les menus de méthodes, puis la liste des étapes et le bouton de relance ciblée.
     void setupMethodControls(QVBoxLayout *layout);
-    QComboBox *addStage(const QString &title);
+    QComboBox *addStage(FrontendNs::PipelineOption option);
+    // Menu de chaque option, dans l'ordre de la chaîne.
+    std::array<std::pair<FrontendNs::PipelineOption, QComboBox *>, 5> optionCombos() const;
     void setupStepList(QVBoxLayout *layout);
 
     // Remplit la liste des étapes pour ces méthodes.
