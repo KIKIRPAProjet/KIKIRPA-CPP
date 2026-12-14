@@ -9,6 +9,7 @@
 #include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "core/data/algorithm_types.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include "core/pipeline/pipeline_builder.h"
 #include "core/data/tile.h"
 #include "core/step/data_store.h"
 #include "steps/overlap_estimation_step.h"
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -321,9 +323,9 @@ TEST(OverlapEstimationStepTest, MeasuresPairsWithDifferentTileSizes) {
     EXPECT_NEAR(estimates[1].estimate.translationBInA.y, TILE_SHIFT, TRANSLATION_TOLERANCE);
 }
 
-// Un recouvrement horizontal trop petit pour donner une bande d'un pixel : les paires horizontales échouent seules,
-// les paires verticales sont publiées.
-TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenANominalBandIsEmpty) {
+// Un recouvrement horizontal trop petit pour donner une bande d'un pixel : les paires horizontales échouent, ce qui
+// arrête le step avec un message demandant d'augmenter le recouvrement horizontal ; rien n'est publié.
+TEST(OverlapEstimationStepTest, StopsWhenAnOverlapIsNotFound) {
     Directory dir;
     const auto source = makeTexture();
     auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
@@ -342,12 +344,89 @@ TEST(OverlapEstimationStepTest, KeepsOtherPairsWhenANominalBandIsEmpty) {
     input.verticalOverlap = TEST_OVERLAP;
     StepsNs::OverlapEstimationStepClass step(input);
     step.setDataStore(data);
-    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_FALSE(step.execute()) << step.getResult().dump();
 
-    const auto& estimates = step.getOutput().value;
+    const std::string error = step.getResult().at("error").get<std::string>();
+    EXPECT_NE(error.find("augmentez le recouvrement horizontal"), std::string::npos) << error;
+    EXPECT_EQ(error.find("augmentez le recouvrement vertical"), std::string::npos) << error;
+    EXPECT_EQ(step.getResult().at("failures").size(), 2u);
+    EXPECT_TRUE(data.get<DataNs::OverlapEstimates>("overlapEstimates").empty());
+}
+
+// Grille 2 × 2 dont les paires horizontales (A-B, C-D) n'ont pas de bande nominale : leur recouvrement n'est pas trouvé.
+struct GridWithMissingHorizontalOverlaps {
+    Directory dir;
+    StepNs::DataStoreClass data;
+    StepsNs::OverlapEstimationStepClass step;
+
+    GridWithMissingHorizontalOverlaps() : step(missingHorizontalInput()) {
+        const auto source = makeTexture();
+        auto tileA = saveTile(dir, source, {0, 0}, TILE_ID_A);
+        auto tileB = saveTile(dir, source, {1, 0}, TILE_ID_B);
+        auto tileC = saveTile(dir, source, {0, 1}, TILE_ID_C);
+        auto tileD = saveTile(dir, source, {1, 1}, TILE_ID_D);
+        tileA->setNeighbours(nullptr, tileB.get(), nullptr, tileC.get());
+        tileB->setNeighbours(tileA.get(), nullptr, nullptr, tileD.get());
+        tileC->setNeighbours(nullptr, tileD.get(), tileA.get(), nullptr);
+        tileD->setNeighbours(tileC.get(), nullptr, tileB.get(), nullptr);
+        data.replace("tiles", DataNs::TileList{tileA, tileB, tileC, tileD});
+        step.setDataStore(data);
+    }
+
+    static StepsNs::OverlapEstimationInput missingHorizontalInput() {
+        StepsNs::OverlapEstimationInput input = defaultParameters();
+        input.overlap = EMPTY_BAND_OVERLAP;
+        input.verticalOverlap = TEST_OVERLAP;
+        return input;
+    }
+};
+
+// Les deux paires sans recouvrement ont des points saisis à la main (l'une dans l'autre sens) : le step continue,
+// publie les paires mesurées et signale les paires laissées aux corrections manuelles.
+TEST(OverlapEstimationStepTest, ContinuesWhenTheMissingPairsHaveManualPoints) {
+    GridWithMissingHorizontalOverlaps grid;
+    grid.step.setManuallyCorrectedPairs({{TILE_ID_B, TILE_ID_A}, {TILE_ID_C, TILE_ID_D}});
+    ASSERT_TRUE(grid.step.execute()) << grid.step.getResult().dump();
+
+    const auto& estimates = grid.step.getOutput().value;
     ASSERT_EQ(estimates.size(), 2u);
     for (const auto& estimate : estimates) EXPECT_EQ(estimate.direction, DataNs::Direction::Bottom);
-    EXPECT_EQ(step.getResult().at("failures").size(), 2u);
+    EXPECT_EQ(grid.step.getResult().at("failures").size(), 2u);
+    EXPECT_EQ(grid.step.getResult().at("manualPairs").size(), 2u);
+    EXPECT_EQ(grid.data.get<DataNs::OverlapEstimates>("overlapEstimates").size(), 2u);
+}
+
+// Une seule des deux paires a des points : l'autre arrête toujours le step, et seule elle est citée.
+TEST(OverlapEstimationStepTest, StillStopsForAMissingPairWithoutManualPoints) {
+    GridWithMissingHorizontalOverlaps grid;
+    grid.step.setManuallyCorrectedPairs({{TILE_ID_A, TILE_ID_B}});
+    ASSERT_FALSE(grid.step.execute()) << grid.step.getResult().dump();
+
+    const std::string error = grid.step.getResult().at("error").get<std::string>();
+    const std::string missingPair = "(" + std::to_string(TILE_ID_C) + "-" + std::to_string(TILE_ID_D) + ")";
+    EXPECT_NE(error.find(missingPair), std::string::npos) << error;
+    EXPECT_EQ(error.find(std::to_string(TILE_ID_A) + "-" + std::to_string(TILE_ID_B)), std::string::npos) << error;
+}
+
+// buildPipeline donne à overlap-estimation les paires corrigées de manual-matches, sans toucher à ses paramètres
+// (son checkpoint reste valide quand une correction change).
+TEST(OverlapEstimationStepTest, BuildPipelineSharesManualCorrections) {
+    const auto stepJson = [](const std::string& name) { return PipelineNs::createStep(name)->getConfigJson(); };
+    nlohmann::json manualMatches = stepJson("manual-matches");
+    for (auto& parameter : manualMatches.at("parameters"))
+        if (parameter.at("name") == "corrections")
+            parameter["value"] = nlohmann::json::array(
+                {{{"tileIdA", 1}, {"tileIdB", 0}, {"pointsInA", {{10.0, 20.0}}}, {"pointsInB", {{110.0, 20.0}}}}});
+    const nlohmann::json script = {{"pipeline", {{"steps", {stepJson("import"), stepJson("overlap-estimation"),
+                                                            stepJson("phase-correlation"), manualMatches}}}}};
+    const nlohmann::json defaultOverlapParameters = stepJson("overlap-estimation").at("parameters");
+
+    const PipelineNs::PipelineClass pipeline = PipelineNs::buildPipeline(script);
+    const auto* overlapStep = dynamic_cast<const StepsNs::OverlapEstimationStepClass*>(pipeline.getSteps().at(1).get());
+    ASSERT_NE(overlapStep, nullptr);
+    const std::set<std::pair<int, int>> expected{{0, 1}};
+    EXPECT_EQ(overlapStep->getManuallyCorrectedPairs(), expected);
+    EXPECT_EQ(overlapStep->getConfigJson().at("parameters"), defaultOverlapParameters);
 }
 
 // Région lue à partir de la colonne MASK_TEST_EDGE_X : son bord gauche est un bord de découpe.

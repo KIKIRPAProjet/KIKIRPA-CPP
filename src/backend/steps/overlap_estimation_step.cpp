@@ -217,6 +217,37 @@ namespace StepsNs {
             }
         }
 
+        // Message d'arrêt quand des paires restent sans recouvrement trouvé : les paires en cause, par direction, et le
+        // recouvrement à augmenter. Les raisons détaillées restent dans result["failures"].
+        // `isBlocking(index)` : la paire manquante arrête le step (elle n'a pas de points saisis à la main).
+        template <typename IsBlocking>
+        std::string describeMissingOverlaps(const std::vector<NeighbourPair>& pairs, const std::vector<PairResult>& results,
+                                            const OverlapEstimationInput& input, IsBlocking isBlocking) {
+            std::string message = "overlap-estimation : le recouvrement n'a pas été trouvé pour certaines paires de tuiles.";
+            std::size_t missingCount = 0;
+            for (const DataNs::Direction direction : {DataNs::Direction::Right, DataNs::Direction::Bottom}) {
+                std::string pairList;
+                for (std::size_t index = 0; index < pairs.size(); ++index) {
+                    if (pairs[index].direction != direction || results[index].estimate.has_value() || !isBlocking(index))
+                        continue;
+                    if (!pairList.empty()) pairList += ", ";
+                    pairList += std::to_string(pairs[index].tileA->getId()) + "-" + std::to_string(pairs[index].tileB->getId());
+                    ++missingCount;
+                }
+                if (pairList.empty()) continue;
+                const bool horizontal = direction == DataNs::Direction::Right;
+                const long percent = std::lround(
+                    static_cast<double>(overlapForDirection(direction, input.overlap, input.verticalOverlap)) * 100.0);
+                message += std::string("\n- Paires ") + (horizontal ? "horizontales" : "verticales") + " (" + pairList +
+                           ") : augmentez le recouvrement " + (horizontal ? "horizontal" : "vertical") +
+                           " (actuellement " + std::to_string(percent) + " %).";
+            }
+            message += "\n" + std::to_string(missingCount) + " paire(s) sur " + std::to_string(pairs.size()) +
+                       " sans recouvrement ni points d'alignement saisis. Augmentez le recouvrement dans l'onglet Grille, ou "
+                       "saisissez les points d'alignement de ces paires, puis relancez l'assemblage.";
+            return message;
+        }
+
     }
 
     OverlapEstimationStepClass::OverlapEstimationStepClass(const OverlapEstimationInput& input) {
@@ -259,6 +290,16 @@ namespace StepsNs {
         }
     }
 
+    void OverlapEstimationStepClass::setManuallyCorrectedPairs(std::set<std::pair<int, int>> pairs) {
+        manuallyCorrectedPairs.clear();
+        for (const auto& [firstId, secondId] : pairs)
+            manuallyCorrectedPairs.emplace(std::min(firstId, secondId), std::max(firstId, secondId));
+    }
+
+    bool OverlapEstimationStepClass::isManuallyCorrected(int tileIdA, int tileIdB) const {
+        return manuallyCorrectedPairs.count({std::min(tileIdA, tileIdB), std::max(tileIdA, tileIdB)}) != 0;
+    }
+
     bool OverlapEstimationStepClass::estimatePairs(const OverlapEstimationInput& input) {
         // Première passe grossière (au pixel près) : une marge automatique plus large que celle de la corrélation de
         // phase, pour absorber un recouvrement réel éloigné du nominal ; les steps d'appariement affinent ensuite.
@@ -280,7 +321,21 @@ namespace StepsNs {
 
         collectResults(pairs, results, output.value, result);
         result["pairs"] = output.value.size();
-        if (output.value.empty()) throw std::runtime_error("overlap-estimation: no pair could be estimated");
+        // Une seule paire sans recouvrement trouvé (même après recalage) arrête l'exécution, sauf si l'utilisateur a
+        // saisi ses points d'alignement : manual-matches la relie alors, l'appariement partant du recouvrement nominal.
+        const auto isBlocking = [&](std::size_t index) {
+            return !isManuallyCorrected(pairs[index].tileA->getId(), pairs[index].tileB->getId());
+        };
+        bool hasBlockingPair = false;
+        for (std::size_t index = 0; index < pairs.size(); ++index) {
+            if (results[index].estimate.has_value()) continue;
+            if (isBlocking(index)) {
+                hasBlockingPair = true;
+            } else {
+                result["manualPairs"].push_back({{"idA", pairs[index].tileA->getId()}, {"idB", pairs[index].tileB->getId()}});
+            }
+        }
+        if (hasBlockingPair) throw std::runtime_error(describeMissingOverlaps(pairs, results, input, isBlocking));
         dataStore->replace(output.key, output.value);
         return true;
     }

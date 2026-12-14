@@ -23,14 +23,15 @@ Ce qu'il **écrit** dans `overlapEstimates` : une entrée par paire mesurée, av
 - `estimate.peakRatio` : le rapport pic / second pic de la mesure, c'est-à-dire sa confiance ;
 - `commonAreaInA`, `commonAreaInB` : la zone commune dans le repère local de chaque tuile, de même taille des deux côtés, en pixels de pleine résolution.
 
-Les paires **non** mesurées sont absentes de la sortie : elles ne sont pas publiées avec des valeurs nulles.
+Toutes les paires voisines doivent être mesurées : si une seule reste sans recouvrement trouvé (après recalage), le step échoue et rien n'est publié (voir [Erreurs](#erreurs)).
 
 `getResult()` :
 
 | Clé | Contenu |
 |---|---|
 | `pairs` | nombre de paires effectivement estimées |
-| `failures` | une entrée `{ idA, idB, reason }` par paire non mesurée |
+| `failures` | une entrée `{ idA, idB, reason }` par paire non mesurée (le step a alors échoué) |
+| `manualPairs` | présent si des paires sans recouvrement trouvé ont des points d'alignement saisis à la main : `[{ idA, idB }, ...]` (voir [Paires corrigées à la main](#paires-corrigées-à-la-main)) |
 | `overlapCalibration` | présent si un recouvrement nominal a été recalé (`[{"dir", "nominal", "calibrated", "recoveredPairs"}, ...]`) |
 | `error` | présent seulement quand `execute()` renvoie `false` |
 
@@ -57,9 +58,15 @@ Ces quatre réglages sont ceux de la corrélation de phase, avec les mêmes noms
 3. Pour chaque paire : lecture des pixels des deux tuiles, puis `OverlapEstimatorClass::estimate` sur les bandes de recouvrement nominal.
 4. `OverlapEstimatorClass::computeCommonAreas` convertit la translation mesurée en deux rectangles de même taille, un par repère local.
 5. Recalage (si `overlapCalibration`) : les paires refusées d'une direction dont le recouvrement a été recalé sont estimées une seconde fois.
-6. Publication des paires mesurées sous `overlapEstimates`.
+6. Arrêt si une paire reste sans recouvrement trouvé ; sinon publication des paires mesurées sous `overlapEstimates`.
 
-Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite dans `failures` et le step **continue**.
+Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite dans `failures`. Les autres paires sont tout de même mesurées (pour donner la liste complète), puis le step **s'arrête**.
+
+## Paires corrigées à la main
+
+Quand le step s'arrête, l'utilisateur peut saisir les points d'alignement des paires en cause dans l'interface : ils vont dans le paramètre `corrections` de [`manual-matches`](ManualMatchesStep.md), placé plus loin dans le script. `buildPipeline` lit ces corrections et donne au step la liste des paires corrigées (`setManuallyCorrectedPairs`). Une paire de cette liste dont le recouvrement n'est pas trouvé **n'arrête pas** le step : elle reste dans `failures`, est citée dans `manualPairs` et n'est pas publiée dans `overlapEstimates`. L'appariement la mesure alors au recouvrement nominal, puis `manual-matches` remplace sa mesure par les points saisis.
+
+Cette liste n'est **pas** un paramètre du step : ajouter ou modifier une correction ne rend pas invalide le checkpoint d'`overlap-estimation`, et le calcul peut toujours reprendre à `manual-matches`.
 
 ## Erreurs
 
@@ -70,7 +77,13 @@ Une paire dont la mesure échoue, ou dont la zone commune est vide, est inscrite
 - la liste de tuiles contient une tuile nulle ;
 - les pixels d'une tuile ne peuvent pas être lus ;
 - aucune paire voisine n'existe (`tiles` isolées ou vide) ;
-- **aucune** paire n'a pu être estimée — les raisons sont alors dans `failures`.
+- **au moins une** paire n'a pas pu être estimée, même après recalage, et n'a pas de points d'alignement saisis à la main. `error` liste alors, par direction, les paires en cause et demande d'augmenter le recouvrement horizontal ou vertical (avec sa valeur actuelle) dans l'onglet Grille ; les raisons détaillées sont dans `failures`. Exemple :
+
+  ```
+  overlap-estimation : le recouvrement n'a pas été trouvé pour certaines paires de tuiles.
+  - Paires horizontales (0-1, 2-3) : augmentez le recouvrement horizontal (actuellement 20 %).
+  2 paire(s) sur 4 sans recouvrement ni points d'alignement saisis. Augmentez le recouvrement dans l'onglet Grille, ou saisissez les points d'alignement de ces paires, puis relancez l'assemblage.
+  ```
 
 ## Checkpoint
 
@@ -102,7 +115,7 @@ En revanche, une tuile est **relue une fois par paire à laquelle elle appartien
 
 ## Tests
 
-[`tests/steps/test_overlap_estimation_step.cpp`](../../tests/steps/test_overlap_estimation_step.cpp), label `unit` : échec sans `DataStore`, `overlap` invalide, paire horizontale, paire verticale, grille 2×2 (quatre paires), paire sans recouvrement estimable, et aller-retour `importConfig` de la configuration par défaut.
+[`tests/steps/test_overlap_estimation_step.cpp`](../../tests/steps/test_overlap_estimation_step.cpp), label `unit` : échec sans `DataStore`, `overlap` invalide, paire horizontale, paire verticale, grille 2×2 (quatre paires), arrêt quand un recouvrement n'est pas trouvé (`StopsWhenAnOverlapIsNotFound`), poursuite quand les paires manquantes ont des points saisis (`ContinuesWhenTheMissingPairsHaveManualPoints`, `StillStopsForAMissingPairWithoutManualPoints`), transmission des paires corrigées par `buildPipeline` (`BuildPipelineSharesManualCorrections`), et aller-retour `importConfig` de la configuration par défaut.
 
 L'aller-retour sauvegarde → chargement du type `OverlapEstimates` est couvert par `Reprise.TypesDuPipeline` dans [`tests/core/test_reprise.cpp`](../../tests/core/test_reprise.cpp).
 
@@ -115,7 +128,7 @@ Quand `overlap-estimation` est placé avant l'appariement, les trois steps d'app
 - `phase-correlation` la ramène au niveau `level`, puis la donne à l'algorithme dans `DataNs::PairContext::estimatedTranslation`. Il cherche alors le décalage autour de cette translation, au lieu de partir du recouvrement nominal ;
 - `sift` et `lightglue` prennent la zone commune qu'elle donne, au lieu de refaire leur propre première passe.
 
-Une paire absente de `overlapEstimates` (non mesurée) garde l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
+Comme le step échoue dès qu'une paire n'est pas mesurée, une paire absente de `overlapEstimates` n'arrive plus que si le step n'est pas dans le script ; elle garde alors l'ancien comportement : recouvrement nominal pour `phase-correlation`, première passe interne pour `sift` et `lightglue`. Sans ce step dans le script, rien ne change.
 
 `overlapEstimates` n'est pas une entrée déclarée de ces steps : un script sans `overlap-estimation` reste valide. C'est donc l'ordre du script qui compte : `overlap-estimation` doit venir **avant** l'appariement.
 
