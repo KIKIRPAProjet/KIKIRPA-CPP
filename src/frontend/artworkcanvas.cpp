@@ -798,7 +798,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
     const qreal scale = zoomPercent / 100.0;
     const QPointF viewCenter(width() / 2.0, height() / 2.0);
-    // Dessine `content` dans le repère zoomé et déplacé de la vue ; s'il a dessiné, affiche le zoom, fixe à l'écran.
+    // Dessine `content` dans le repère zoomé et déplacé de la vue.
     const auto drawInView = [&](const auto &content) {
         p.save();
         p.translate(viewCenter + m_panOffset);
@@ -806,11 +806,6 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         p.translate(-viewCenter);
         const bool drawn = content();
         p.restore();
-        if (drawn) {
-            p.setPen(QColor("#dddddd"));
-            p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                       FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
-        }
         return drawn;
     };
 
