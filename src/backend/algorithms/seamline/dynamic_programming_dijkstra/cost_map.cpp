@@ -1,5 +1,6 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_map.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
@@ -31,6 +32,7 @@ namespace DynamicProgrammingDijkstraNs {
         constexpr double SIGMOID_SLOPE = -4.0;
         constexpr double MAX_TREATED_COST = 5.0;
         constexpr double RECALL_HALF_WIDTH = 0.5;
+        constexpr double SHARPNESS_TERRITORY_WEIGHT = 0.25;
 
         struct OverlapPair {
             const cv::Mat& first;
@@ -306,6 +308,10 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
         cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
+        const cv::Mat sharpnessAdvantage =
+            SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
+        const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(sharpnessAdvantage);
+        cv::addWeighted(treated, 1.0, territoryBias, SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
         applyCenterRecall(treated, parameters);
 
         CostMaps maps;

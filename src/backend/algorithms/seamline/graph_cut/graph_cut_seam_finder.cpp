@@ -6,6 +6,7 @@
 #include "algorithms/seamline/dynamic_programming_dijkstra/dijkstra.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/dynamic_programming.h"
 #include "algorithms/seamline/graph_cut/image_pretreatment.h"
+#include "algorithms/seamline/sharpness.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
 #include "core/io/tile_pixel_reader.h"
@@ -182,6 +183,24 @@ namespace GraphCutNs {
                     std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
                     std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
                     seamFinder->find(pairImages, pairCorners, pairMasks);
+
+                    const cv::Mat imageA = pairImages[0].getMat(cv::ACCESS_READ);
+                    const cv::Mat imageB = pairImages[1].getMat(cv::ACCESS_READ);
+                    const cv::Rect tileRectA(pairCorners[0], imageA.size());
+                    const cv::Rect tileRectB(pairCorners[1], imageB.size());
+                    const cv::Rect overlap = tileRectA & tileRectB;
+                    if (!overlap.empty()) {
+                        const cv::Rect areaA = overlap - tileRectA.tl();
+                        const cv::Rect areaB = overlap - tileRectB.tl();
+                        const cv::Mat sharpnessAdvantage =
+                            SeamlineSharpnessNs::computeSharpnessAdvantage(imageA(areaA), imageB(areaB));
+                        cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_RW);
+                        cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
+                        cv::Mat maskAreaA = maskA(areaA);
+                        cv::Mat maskAreaB = maskB(areaB);
+                        SeamlineSharpnessNs::applySharpnessPriority(
+                            sharpnessAdvantage, maskAreaA, maskAreaB);
+                    }
                 }
                 for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                     if (lastRound[tileIndex] == firstIndex) loadedImages[tileIndex].release();

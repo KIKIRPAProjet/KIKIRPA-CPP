@@ -1,0 +1,102 @@
+#include "algorithms/seamline/sharpness.h"
+
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+
+namespace SeamlineSharpnessNs {
+
+    namespace {
+        constexpr int SHARPNESS_WINDOW = 9;
+        constexpr float SHARPNESS_EPSILON = 1.0e-6F;
+        constexpr float PRIORITY_THRESHOLD = 0.2F;
+
+        cv::Mat computeLocalSharpness(const cv::Mat& image) {
+            CV_Assert(!image.empty() && (image.channels() == 1 || image.channels() == 3));
+
+            cv::Mat floatImage;
+            image.convertTo(floatImage, CV_MAKETYPE(CV_32F, image.channels()));
+            cv::Mat localEnergy = cv::Mat::zeros(image.size(), CV_32F);
+            for (int channel = 0; channel < image.channels(); ++channel) {
+                cv::Mat sourceChannel;
+                cv::extractChannel(floatImage, sourceChannel, channel);
+                cv::Mat laplacian;
+                cv::Laplacian(sourceChannel, laplacian, CV_32F, 3);
+                localEnergy += laplacian.mul(laplacian);
+            }
+            localEnergy /= static_cast<float>(image.channels());
+
+            cv::Mat smoothedEnergy;
+            cv::boxFilter(localEnergy, smoothedEnergy, CV_32F,
+                cv::Size(SHARPNESS_WINDOW, SHARPNESS_WINDOW), cv::Point(-1, -1), true,
+                cv::BORDER_REFLECT101);
+            cv::sqrt(smoothedEnergy, smoothedEnergy);
+            return smoothedEnergy;
+        }
+    }
+
+    cv::Mat computeSharpnessAdvantage(const cv::Mat& imageA, const cv::Mat& imageB) {
+        CV_Assert(!imageA.empty() && !imageB.empty() && imageA.size() == imageB.size() &&
+                  imageA.channels() == imageB.channels() &&
+                  (imageA.channels() == 1 || imageA.channels() == 3));
+
+        const cv::Mat sharpnessA = computeLocalSharpness(imageA);
+        const cv::Mat sharpnessB = computeLocalSharpness(imageB);
+        double maximumA = 0.0;
+        double maximumB = 0.0;
+        cv::minMaxLoc(sharpnessA, nullptr, &maximumA);
+        cv::minMaxLoc(sharpnessB, nullptr, &maximumB);
+        const float epsilon = static_cast<float>(std::max(maximumA, maximumB) * 0.01) +
+                              SHARPNESS_EPSILON;
+
+        cv::Mat denominator = sharpnessA + sharpnessB + epsilon;
+        cv::Mat advantage;
+        cv::divide(sharpnessA - sharpnessB, denominator, advantage);
+        return advantage;
+    }
+
+    cv::Mat buildTerritoryBias(const cv::Mat& sharpnessAdvantage) {
+        CV_Assert(!sharpnessAdvantage.empty() && sharpnessAdvantage.type() == CV_32F);
+        cv::Mat bias(sharpnessAdvantage.size(), CV_32F);
+        const int width = sharpnessAdvantage.cols;
+        for (int y = 0; y < sharpnessAdvantage.rows; ++y) {
+            const float* advantageRow = sharpnessAdvantage.ptr<float>(y);
+            float* biasRow = bias.ptr<float>(y);
+            for (int x = 0; x < width; ++x) {
+                const float position = width > 1 ? static_cast<float>(x) / static_cast<float>(width - 1) : 0.5F;
+                const float advantage = std::clamp(advantageRow[x], -1.0F, 1.0F);
+                // A owns the left/top side of the seam. Penalize the path on
+                // the side of the source that is locally less sharp.
+                biasRow[x] = advantage >= 0.0F
+                    ? advantage * (1.0F - position)
+                    : -advantage * position;
+            }
+        }
+        return bias;
+    }
+
+    void applySharpnessPriority(const cv::Mat& sharpnessAdvantage,
+                                cv::Mat& maskA, cv::Mat& maskB) {
+        CV_Assert(!sharpnessAdvantage.empty() && sharpnessAdvantage.type() == CV_32F &&
+                  sharpnessAdvantage.size() == maskA.size() && maskA.size() == maskB.size() &&
+                  maskA.type() == CV_8U && maskB.type() == CV_8U);
+
+        for (int y = 0; y < sharpnessAdvantage.rows; ++y) {
+            const float* advantageRow = sharpnessAdvantage.ptr<float>(y);
+            unsigned char* maskRowA = maskA.ptr<unsigned char>(y);
+            unsigned char* maskRowB = maskB.ptr<unsigned char>(y);
+            for (int x = 0; x < sharpnessAdvantage.cols; ++x) {
+                if (advantageRow[x] > PRIORITY_THRESHOLD) {
+                    maskRowA[x] = 255;
+                    maskRowB[x] = 0;
+                }
+                else if (advantageRow[x] < -PRIORITY_THRESHOLD) {
+                    maskRowA[x] = 0;
+                    maskRowB[x] = 255;
+                }
+            }
+        }
+    }
+
+}
