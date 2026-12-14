@@ -419,3 +419,13 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
         EXPECT_EQ(FrontendNs::matchAssemblyReport(unverified, path), FrontendNs::AssemblyReportMatch::Unverified);
     }
 }
+
+TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {
+    state.referenceImagePath = QStringLiteral("reference.png");
+    state.referenceOffset = QPointF(10.5, -7.25);
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
+        QStringLiteral("Étude_3f9a2c1b"), {}, 3, state));
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.referenceOffset, state.referenceOffset);
+}

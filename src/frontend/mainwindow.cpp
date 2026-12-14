@@ -1843,6 +1843,7 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
                 masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
             else
                 masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setReferenceOffset(projectGrid->state().referenceOffset);
         }
     }
 
@@ -2624,6 +2625,21 @@ void MainWindow::setupUndoConnections()
                             updateStatus(tr("Rétabli : %1").arg(description));
                         }));
                 });
+        connect(canvasView, &ArtworkCanvas::referenceOffsetEdited, this, [this, canvasView](QPointF after) {
+            const QPointF before = projectGrid->state().referenceOffset;
+            if (before == after)
+                return;
+            const auto apply = [this, canvasView](QPointF offset) {
+                projectGrid->setReferenceOffset(offset);
+                canvasView->setReferenceOffset(offset);
+                markProjectModified();
+            };
+            apply(after);
+            if (m_projectUndoStack)
+                m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                    tr("Déplacer la référence"), [apply, before]() { apply(before); },
+                    [apply, after]() { apply(after); }));
+        });
         connect(canvasView, &ArtworkCanvas::cropStateEdited, this,
                 [this, canvasView](const QString &description,
                                    const ArtworkCanvas::MosaicCropState &before,

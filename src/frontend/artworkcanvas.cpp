@@ -115,6 +115,8 @@ void ArtworkCanvas::resizeEvent(QResizeEvent* event)
 void ArtworkCanvas::hideEvent(QHideEvent* event)
 {
     m_panning = false;
+    m_lastReferencePos.reset();
+    m_referenceDragDelta = {};
     cancelGridDrag();
     QWidget::hideEvent(event);
 }
@@ -174,6 +176,8 @@ void ArtworkCanvas::setMode(int mode)
     if (modeValue != mode) {
         m_panning = false;
         cancelGridDrag();
+        m_lastReferencePos.reset();
+        m_referenceDragDelta = {};
         modeValue = mode;
         updateGridNavigation();
         if (modeValue != GRID_MODE)
@@ -404,6 +408,15 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
 
+    if (modeValue == kModeExport && m_activeTool != kCropTool && m_referenceMoveEnabled
+        && referenceVisible && hasReferenceImage() && !mosaicDisplayedRect().isEmpty()
+        && event->button() == Qt::LeftButton) {
+        m_referenceDragDelta = {};
+        m_lastReferencePos = event->position();
+        event->accept();
+        return;
+    }
+
     if (modeValue == kModePair && m_pickingPoints && event->button() == Qt::RightButton) {
         undoLastPickedPoint();
         event->accept();
@@ -446,8 +459,22 @@ void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
     QWidget::mouseDoubleClickEvent(event);
 }
 
+void ArtworkCanvas::updateReferenceDrag(const QPointF &position)
+{
+    // Les deux positions passent par la même transformation, même après un zoom.
+    const QTransform toScene = viewTransform().inverted();
+    m_referenceDragDelta += toScene.map(position) - toScene.map(*m_lastReferencePos);
+    m_lastReferencePos = position;
+    update();
+}
+
 void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_lastReferencePos && (event->buttons() & Qt::LeftButton)) {
+        updateReferenceDrag(event->position());
+        event->accept();
+        return;
+    }
     if (!hasActiveImages()) {
         const bool hovered = emptyImportCardRect().contains(event->pos());
         if (hovered != m_emptyCardHovered) {
@@ -631,6 +658,15 @@ void ArtworkCanvas::leaveEvent(QEvent *event)
 
 void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (m_lastReferencePos && event->button() == Qt::LeftButton) {
+        updateReferenceDrag(event->position());
+        m_referenceOffset += m_referenceDragDelta;
+        m_referenceDragDelta = {};
+        m_lastReferencePos.reset();
+        emit referenceOffsetEdited(m_referenceOffset);
+        event->accept();
+        return;
+    }
     if (modeValue == GRID_MODE) {
         const int sourceCell = dragStartCell;
         const int targetCell = gridCellAt(event->pos());
@@ -924,6 +960,12 @@ bool ArtworkCanvas::hasBrightnessCorrection() const
 {
     return std::any_of(imageLayers.cbegin(), imageLayers.cend(),
                        [](const ImageLayer &layer) { return !layer.correctedImage.isNull(); });
+}
+
+void ArtworkCanvas::resetReferenceOffset()
+{
+    setReferenceOffset({});
+    emit referenceOffsetEdited(m_referenceOffset);
 }
 
 void ArtworkCanvas::setReferenceVisible(bool visible)
