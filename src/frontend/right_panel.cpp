@@ -114,7 +114,7 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
                                      || m_centerArea->canvas()->isPairOverlayMode());
     });
     connect(m_provenanceButton, &QPushButton::toggled, this, [this](bool checked) {
-        m_centerArea->canvas()->setTileProvenanceVisible(checked);
+        m_centerArea->canvas()->setSeamModeProvenanceVisible(checked);
         m_mainWindow->updateStatus(checked
             ? tr("Provenance des tuiles affichée (une couleur par tuile).")
             : tr("Provenance des tuiles masquée."));
@@ -129,7 +129,7 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
             [this]() {
         const QSignalBlocker provenanceBlocker(m_provenanceButton);
         const QSignalBlocker seamLineBlocker(m_seamLineButton);
-        m_provenanceButton->setChecked(m_centerArea->canvas()->isTileProvenanceVisible());
+        m_provenanceButton->setChecked(m_centerArea->canvas()->isSeamModeProvenanceVisible());
         m_seamLineButton->setChecked(m_centerArea->canvas()->isSeamModeLineVisible());
     });
 }

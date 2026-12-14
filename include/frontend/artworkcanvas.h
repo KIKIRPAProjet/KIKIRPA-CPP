@@ -210,6 +210,8 @@ public:
     void setSeamVisible(bool visible); //afficher ou masquer la ligne de couture en mode Image finale
     void setSeamModeLineVisible(bool visible); // afficher ou masquer la ligne de couture en mode Ligne de couture
     bool isSeamModeLineVisible() const { return seamModeLineVisible; }
+    void setSeamModeProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine en mode Ligne de couture
+    bool isSeamModeProvenanceVisible() const {return seamModeProvenanceVisible;}
     void setTileProvenanceVisible(bool visible); // colorer les pixels selon leur tuile d'origine
     bool isTileProvenanceVisible() const { return tileProvenanceVisible; }
     void setAlignmentErrorVisible(bool visible); //afficher ou masquer l'erreur d'alignement par paire
@@ -456,6 +458,7 @@ private:
     QVector<FrontendUtils::PairAlignmentInfo> m_allPairs;
     bool seamVisible = false;
     bool seamModeLineVisible = true;
+    bool seamModeProvenanceVisible = false;
     bool tileProvenanceVisible = false;
     bool tileOutlinesVisible = false;
     bool controlPointsVisible = true;

@@ -993,6 +993,15 @@ void ArtworkCanvas::setSeamModeLineVisible(bool visible)
     }
 }
 
+void ArtworkCanvas::setSeamModeProvenanceVisible(bool visible)
+{
+    if (seamModeProvenanceVisible != visible) {
+        seamModeProvenanceVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
 void ArtworkCanvas::setTileProvenanceVisible(bool visible)
 {
     if (tileProvenanceVisible != visible) {
