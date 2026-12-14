@@ -42,6 +42,7 @@ namespace MemoryNs {
 
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Implémentations multi-plateformes Windows, Linux et macOS.
     std::optional<std::uint64_t> availableMemoryBytes() {
 #if defined(_WIN32)
         MEMORYSTATUSEX status{};

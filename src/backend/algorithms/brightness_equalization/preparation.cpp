@@ -33,9 +33,16 @@ namespace BrightnessEqualizationNs {
         constexpr double FULL_VALIDITY_WEIGHT_THRESHOLD = 1.0 - 1e-5;
         constexpr double MINIMUM_BLUR_WEIGHT = 1e-12;
 
+        struct ValidityThresholds {
+            double lowThreshold = 0.0;
+            double highThreshold = 1.0;
+            double channelCeiling = 0.0;
+        };
+
         template <typename Sample>
-        cv::Mat computeSourceValidityTyped(const cv::Mat& image, const cv::Mat& luminance,
-                                           double lowThreshold, double highThreshold, double channelCeiling) {
+        // NOLINTNEXTLINE(readability-function-size) -- Calcul parallèle mono-passe du masque de validité par type.
+        cv::Mat computeSourceValidityTyped(const cv::Mat& image, const ValidityThresholds& thresholds,
+                                           const cv::Mat& luminance) {
             cv::Mat validMask(image.size(), CV_8U);
             const int channels = image.channels();
             const int colorChannels = std::min(channels, 3);
@@ -47,11 +54,11 @@ namespace BrightnessEqualizationNs {
                     auto* dst = validMask.ptr<std::uint8_t>(row);
                     for (int col = 0; col < width; ++col) {
                         const double l = lum[col];
-                        bool valid = (l > lowThreshold && l < highThreshold);
+                        bool valid = (l > thresholds.lowThreshold && l < thresholds.highThreshold);
                         if (valid) {
                             const int base = col * channels;
                             for (int ch = 0; ch < colorChannels; ++ch) {
-                                if (!(static_cast<double>(pixels[base + ch]) < channelCeiling)) {
+                                if (!(static_cast<double>(pixels[base + ch]) < thresholds.channelCeiling)) {
                                     valid = false;
                                     break;
                                 }
@@ -64,6 +71,7 @@ namespace BrightnessEqualizationNs {
             return validMask;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Dispatch par profondeur OpenCV vers la version typée ou générique.
         cv::Mat sourceValidity(
             const cv::Mat& image,
             const Parameters& parameters,
@@ -74,19 +82,16 @@ namespace BrightnessEqualizationNs {
                     (std::uint32_t{ 1 } << parameters.effectiveBitDepth) - 1)
                 : PreparationClass::maximumValueOfDepth(image.depth());
             const double channelCeiling = maximumValue * parameters.highThreshold;
+            const ValidityThresholds thresholds{parameters.lowThreshold, parameters.highThreshold, channelCeiling};
             switch (image.depth()) {
                 case CV_8U:
-                    return computeSourceValidityTyped<std::uint8_t>(
-                        image, luminance, parameters.lowThreshold, parameters.highThreshold, channelCeiling);
+                    return computeSourceValidityTyped<std::uint8_t>(image, thresholds, luminance);
                 case CV_16U:
-                    return computeSourceValidityTyped<std::uint16_t>(
-                        image, luminance, parameters.lowThreshold, parameters.highThreshold, channelCeiling);
+                    return computeSourceValidityTyped<std::uint16_t>(image, thresholds, luminance);
                 case CV_32F:
-                    return computeSourceValidityTyped<float>(
-                        image, luminance, parameters.lowThreshold, parameters.highThreshold, channelCeiling);
+                    return computeSourceValidityTyped<float>(image, thresholds, luminance);
                 case CV_64F:
-                    return computeSourceValidityTyped<double>(
-                        image, luminance, parameters.lowThreshold, parameters.highThreshold, channelCeiling);
+                    return computeSourceValidityTyped<double>(image, thresholds, luminance);
                 default: break;
             }
             cv::Mat validMask =

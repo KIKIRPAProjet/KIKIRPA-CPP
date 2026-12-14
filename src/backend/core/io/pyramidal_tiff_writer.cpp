@@ -6,15 +6,16 @@
 #include "core/io/tiff_deflate_codec.h"
 #include "core/io/unicode_path.h"
 
-#include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -145,6 +146,7 @@ namespace IONs {
         }
 
         // Écrit le niveau en blocs de TILE_SIZE x TILE_SIZE, en parallélisant la compression DEFLATE sur les cœurs CPU.
+        // NOLINTNEXTLINE(readability-function-size) -- Compression parallèle par lots de 32 tuiles avec repli libtiff.
         bool writeLevel(TIFF* tiffFile, const cv::Mat& levelImage, std::string& errorMessage) {
             const int tileSide = static_cast<int>(TILE_SIZE);
             std::vector<cv::Point> tileOrigins;

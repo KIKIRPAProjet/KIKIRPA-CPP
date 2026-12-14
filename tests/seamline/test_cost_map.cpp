@@ -197,10 +197,20 @@ TEST(CostMap, PercentileReturnsZerosWhenCeilingIsZero) {
 }
 
 TEST(CostMap, FourChannelRgbaOverlapsProduceFiniteCosts) {
-    cv::Mat a(32, 32, CV_16UC4);
-    cv::Mat b(32, 32, CV_16UC4);
-    cv::randu(a, cv::Scalar(100, 200, 300, 65535), cv::Scalar(5000, 6000, 7000, 65535));
-    cv::randu(b, cv::Scalar(100, 200, 300, 65535), cv::Scalar(5000, 6000, 7000, 65535));
+    constexpr int TEST_SIDE = 32;
+    constexpr double MIN_R = 100.0;
+    constexpr double MIN_G = 200.0;
+    constexpr double MIN_B = 300.0;
+    constexpr double MAX_R = 5000.0;
+    constexpr double MAX_G = 6000.0;
+    constexpr double MAX_B = 7000.0;
+    constexpr double OPAQUE_16BIT = 65535.0;
+    cv::Mat a(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    cv::Mat b(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    const cv::Scalar low(MIN_R, MIN_G, MIN_B, OPAQUE_16BIT);
+    const cv::Scalar high(MAX_R, MAX_G, MAX_B, OPAQUE_16BIT);
+    cv::randu(a, low, high);
+    cv::randu(b, low, high);
     const CostMaps maps = computeCostMaps(a, b);
     EXPECT_EQ(maps.treated.size(), a.size());
     EXPECT_TRUE(cv::checkRange(maps.treated));

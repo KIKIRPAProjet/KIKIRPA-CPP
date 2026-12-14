@@ -1,15 +1,18 @@
 // src/backend/core/io/tiff_deflate_codec.cpp
 #include "core/io/tiff_deflate_codec.h"
 
+#include <opencv2/core/cvdef.h>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 #ifdef KIKIRPA_HAS_ZLIB
+#include <zconf.h>
 #include <zlib.h>
 #endif
 
@@ -17,17 +20,22 @@ namespace IONs {
 
     namespace {
 
+        struct RowPredictorLayout {
+            int rowSamples = 0;
+            int channels = 0;
+        };
+
         template <typename SampleT>
-        void applyHorizontalPredictorRow(const SampleT* src, SampleT* dst, int rowSamples, int channels) {
-            for (int i = 0; i < channels; ++i) dst[i] = src[i];
-            for (int i = channels; i < rowSamples; ++i)
-                dst[i] = static_cast<SampleT>(src[i] - src[i - channels]);
+        void applyHorizontalPredictorRow(const SampleT* src, SampleT* dst, const RowPredictorLayout& layout) {
+            for (int i = 0; i < layout.channels; ++i) dst[i] = src[i];
+            for (int i = layout.channels; i < layout.rowSamples; ++i)
+                dst[i] = static_cast<SampleT>(src[i] - src[i - layout.channels]);
         }
 
         template <typename SampleT>
-        void undoHorizontalPredictorRow(SampleT* row, int rowSamples, int channels) {
-            for (int i = channels; i < rowSamples; ++i)
-                row[i] = static_cast<SampleT>(row[i] + row[i - channels]);
+        void undoHorizontalPredictorRow(SampleT* row, const RowPredictorLayout& layout) {
+            for (int i = layout.channels; i < layout.rowSamples; ++i)
+                row[i] = static_cast<SampleT>(row[i] + row[i - layout.channels]);
         }
 
     } // namespace
@@ -40,6 +48,7 @@ namespace IONs {
 #endif
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Prédicteur horizontal 8/16 bits + compression zlib en une passe.
     bool encodeDeflateTileWithPredictor(const cv::Mat& paddedTile, int deflateQuality,
                                         std::vector<std::uint8_t>& compressedOut) {
 #ifdef KIKIRPA_HAS_ZLIB
@@ -51,23 +60,27 @@ namespace IONs {
 
         const std::size_t rawBytes = paddedTile.total() * paddedTile.elemSize();
         std::vector<std::uint8_t> predicted(rawBytes);
-        const int rowSamples = paddedTile.cols * channels;
+        const RowPredictorLayout layout{paddedTile.cols * channels, channels};
         if (depth == CV_8U) {
             for (int row = 0; row < paddedTile.rows; ++row) {
                 const auto* src = paddedTile.ptr<std::uint8_t>(row);
-                auto* dst = predicted.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(rowSamples);
-                applyHorizontalPredictorRow(src, dst, rowSamples, channels);
+                auto* dst =
+                    predicted.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(layout.rowSamples);
+                applyHorizontalPredictorRow(src, dst, layout);
             }
         } else {
             for (int row = 0; row < paddedTile.rows; ++row) {
                 const auto* src = paddedTile.ptr<std::uint16_t>(row);
                 auto* dst = reinterpret_cast<std::uint16_t*>(
-                    predicted.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(rowSamples) * sizeof(std::uint16_t));
-                applyHorizontalPredictorRow(src, dst, rowSamples, channels);
+                    predicted.data() +
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(layout.rowSamples) * sizeof(std::uint16_t));
+                applyHorizontalPredictorRow(src, dst, layout);
             }
         }
 
-        const int level = std::clamp(deflateQuality, 1, 9);
+        constexpr int MIN_DEFLATE_LEVEL = 1;
+        constexpr int MAX_DEFLATE_LEVEL = 9;
+        const int level = std::clamp(deflateQuality, MIN_DEFLATE_LEVEL, MAX_DEFLATE_LEVEL);
         uLongf destLen = compressBound(static_cast<uLong>(rawBytes));
         compressedOut.resize(static_cast<std::size_t>(destLen));
         if (compress2(compressedOut.data(), &destLen, predicted.data(), static_cast<uLong>(rawBytes), level) != Z_OK) {
@@ -84,6 +97,7 @@ namespace IONs {
 #endif
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Décompression zlib + inversion du prédicteur horizontal 8/16 bits.
     bool decodeDeflateTileWithPredictor(const std::uint8_t* compressed, std::size_t compressedSize,
                                         cv::Size tileSize, int imageType, cv::Mat& decodedOut) {
 #ifdef KIKIRPA_HAS_ZLIB
@@ -104,13 +118,13 @@ namespace IONs {
             return false;
         }
 
-        const int rowSamples = tileSize.width * channels;
+        const RowPredictorLayout layout{tileSize.width * channels, channels};
         if (depth == CV_8U) {
             for (int row = 0; row < tileSize.height; ++row)
-                undoHorizontalPredictorRow(decodedOut.ptr<std::uint8_t>(row), rowSamples, channels);
+                undoHorizontalPredictorRow(decodedOut.ptr<std::uint8_t>(row), layout);
         } else {
             for (int row = 0; row < tileSize.height; ++row)
-                undoHorizontalPredictorRow(decodedOut.ptr<std::uint16_t>(row), rowSamples, channels);
+                undoHorizontalPredictorRow(decodedOut.ptr<std::uint16_t>(row), layout);
         }
         return true;
 #else

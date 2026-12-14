@@ -30,7 +30,6 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <ios>
 #include <limits>
 #include <map>
@@ -38,7 +37,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -288,6 +286,7 @@ namespace StepsNs {
 
         // Rendu par rangées de blocs (préserve le cache de bandes) et compression DEFLATE parallèle multi-cœurs.
         // Après un échec, les writers détruits suppriment leurs temporaires.
+        // NOLINTNEXTLINE(readability-function-size) -- Rendu parallèle par lots horizontaux + écriture batch multi-cœurs.
         FusionRenderStatistics writeMosaic(const FusionContext& context, const DataNs::Mosaic& mosaic) {
             MosaicWriters writers;
             FusionRendererClass renderer(context);
@@ -335,13 +334,9 @@ namespace StepsNs {
                 }
 
                 // Écrit l'image (DEFLATE multi-thread) puis provenance et masque (très légers, également en batch).
-                if (!writers.image.writeBlocksBatch(origins, imageBlocks, errorMessage)) {
-                    isWritten = false;
-                } else if (!writers.provenance.writeBlocksBatch(origins, provenanceBlocks, errorMessage)) {
-                    isWritten = false;
-                } else if (!writers.mask.writeBlocksBatch(origins, maskBlocks, errorMessage)) {
-                    isWritten = false;
-                }
+                isWritten = writers.image.writeBlocksBatch(origins, imageBlocks, errorMessage) &&
+                            writers.provenance.writeBlocksBatch(origins, provenanceBlocks, errorMessage) &&
+                            writers.mask.writeBlocksBatch(origins, maskBlocks, errorMessage);
                 index += count;
             }
             if (!isWritten || !closeWriters(writers, errorMessage))

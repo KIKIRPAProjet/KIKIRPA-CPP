@@ -20,6 +20,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/stitching/detail/seam_finders.hpp>
@@ -34,7 +35,6 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
-#include <initializer_list>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -142,9 +142,14 @@ namespace GraphCutNs {
             std::uint64_t imageCacheBudgetBytes = 0;
         };
 
+        struct SeamCutWorkload {
+            std::uint64_t largestTileBytes = 0;
+            std::uint64_t maxOverlapPixels = 0;
+        };
+
         // Dimensionne le nombre de paires exécutées en parallèle et le plafond du cache d'images réduites en fonction
         // de la RAM réellement disponible, de la taille des tuiles réduites (CV_32FC3) et du graphe OpenCV par paire.
-        SeamCutMemoryPlan computeSeamCutMemoryPlan(std::uint64_t largestTileBytes, std::uint64_t maxOverlapPixels) {
+        SeamCutMemoryPlan computeSeamCutMemoryPlan(const SeamCutWorkload& workload) {
             constexpr std::uint64_t MIB = 1024ULL * 1024ULL;
             constexpr std::uint64_t MIN_TOTAL_BUDGET = 256ULL * MIB;
             constexpr std::uint64_t DEFAULT_TOTAL_BUDGET = 1024ULL * MIB;
@@ -158,8 +163,8 @@ namespace GraphCutNs {
                 : DEFAULT_TOTAL_BUDGET;
 
             const std::uint64_t workerGraphBytes =
-                std::max(MIN_WORKER_GRAPH_BYTES, maxOverlapPixels * BYTES_PER_OVERLAP_PIXEL);
-            const std::uint64_t bytesPerConcurrentPair = workerGraphBytes + 2ULL * largestTileBytes;
+                std::max(MIN_WORKER_GRAPH_BYTES, workload.maxOverlapPixels * BYTES_PER_OVERLAP_PIXEL);
+            const std::uint64_t bytesPerConcurrentPair = workerGraphBytes + 2ULL * workload.largestTileBytes;
             const std::size_t hwThreads = static_cast<std::size_t>(std::max(1, cv::getNumThreads()));
             const std::size_t budgetPairs = bytesPerConcurrentPair > 0
                 ? static_cast<std::size_t>(totalBudget / bytesPerConcurrentPair)
@@ -171,7 +176,7 @@ namespace GraphCutNs {
             const std::uint64_t remainingForCache =
                 totalBudget > reservedForWorkers ? totalBudget - reservedForWorkers : 0ULL;
             const std::uint64_t minBatchCacheBytes =
-                static_cast<std::uint64_t>(maxConcurrentPairs) * 2ULL * largestTileBytes;
+                static_cast<std::uint64_t>(maxConcurrentPairs) * 2ULL * workload.largestTileBytes;
             return {maxConcurrentPairs, std::max(remainingForCache, minBatchCacheBytes)};
         }
 
@@ -221,9 +226,12 @@ namespace GraphCutNs {
 
             const std::int64_t overlapPixels = static_cast<std::int64_t>(overlap.width) * overlap.height;
             constexpr std::int64_t COARSE_TO_FINE_THRESHOLD = 120000;
+            constexpr int MIN_COARSE_OVERLAP_SIDE = 48;
+            constexpr std::int64_t COARSE_SUB4_THRESHOLD = 800000;
+            constexpr int COARSE_SUB4_MIN_SIDE = 160;
             const int minOverlapSide = std::min(overlap.width, overlap.height);
 
-            if (overlapPixels <= COARSE_TO_FINE_THRESHOLD || minOverlapSide < 48) {
+            if (overlapPixels <= COARSE_TO_FINE_THRESHOLD || minOverlapSide < MIN_COARSE_OVERLAP_SIDE) {
                 runDirectCut(subImgA, cropRectA.tl(), subMaskA, subImgB, cropRectB.tl(), subMaskB);
                 subMaskA.copyTo(maskA(localA));
                 subMaskB.copyTo(maskB(localB));
@@ -232,7 +240,7 @@ namespace GraphCutNs {
 
             // Passe 1 : coupe grossière sous-échantillonnée dans un repère local aligné sur cropOrigin.
             const cv::Point cropOrigin(std::min(cropRectA.x, cropRectB.x), std::min(cropRectA.y, cropRectB.y));
-            const int sub = (overlapPixels > 800000 && minOverlapSide >= 160) ? 4 : 2;
+            const int sub = (overlapPixels > COARSE_SUB4_THRESHOLD && minOverlapSide >= COARSE_SUB4_MIN_SIDE) ? 4 : 2;
             const auto downRect = [sub, cropOrigin](const cv::Rect& r) {
                 const int x0 = (r.x - cropOrigin.x) / sub;
                 const int y0 = (r.y - cropOrigin.y) / sub;
@@ -355,7 +363,7 @@ namespace GraphCutNs {
             }
             if (pairs.empty()) return true;
 
-            const SeamCutMemoryPlan plan = computeSeamCutMemoryPlan(largestTileBytes, maxOverlapPixels);
+            const SeamCutMemoryPlan plan = computeSeamCutMemoryPlan({largestTileBytes, maxOverlapPixels});
             std::vector<cv::Mat> cpuMasks(tileCount);
             for (std::size_t i = 0; i < tileCount; ++i) {
                 if (remainingPairs[i] > 0) cpuMasks[i] = reducedTiles.masks[i].getMat(cv::ACCESS_READ).clone();
@@ -510,6 +518,7 @@ namespace GraphCutNs {
 
         // Écrit les étiquettes des masques réduits CPU dans une carte CV_16U couvrant `region` (origine `region.tl()`).
         // Thread-safe : ne lit que des cv::Mat en lecture seule sans verrouiller de cv::UMat.
+        // NOLINTNEXTLINE(readability-function-size) -- Variante CPU thread-safe de paintSmallMasksInRegion.
         void paintSmallCpuMasksInRegion(const std::vector<cv::Point>& corners,
                                         const std::vector<cv::Mat>& masks,
                                         const cv::Rect& region,
@@ -881,7 +890,7 @@ namespace GraphCutNs {
                 if (raw.channels() == 4) cv::cvtColor(raw, raw, cv::COLOR_BGRA2RGB);
             }
             if (raw.empty()) return {};
-            const cv::Mat rgb = toCorrectableDepth(toThreeChannelsRgb(raw));
+            cv::Mat rgb = toCorrectableDepth(toThreeChannelsRgb(raw));
             if (request.correction.gain == 1.0 && request.correction.fieldStrength == 0.0 && rgb.depth() == CV_16U)
                 return rgb;
             const BrightnessEqualizationNs::RegionInTile placement{request.regionInTile.tl(), request.fullTileSize};
@@ -1407,6 +1416,7 @@ namespace GraphCutNs {
         // cellule de 512 px. Les propriétaires d'une cellule ne dépendent que de la cellule : deux tuiles qui la
         // partagent la voient identique, et le pavage reste exact. Mémoire : une tuile en 8 bits et une cellule, jamais
         // la mosaïque. Renvoie les pixels de repli, comptés une fois par cellule.
+        // NOLINTNEXTLINE(readability-function-size) -- Vectorisation parallèle par tuile avec chemin court à 1 tuile.
         std::int64_t extractTerritoriesByTile(const TerritoryExtraction& extraction) {
             const std::size_t tileCount = extraction.tileRects.size();
             if (tileCount <= 1) {
@@ -1478,6 +1488,7 @@ namespace GraphCutNs {
         return true;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Recense les paires qui se chevauchent et les raffine en parallèle.
     std::vector<RefinedPairCut> GraphCutSeamFinderClass::refineSeams(const SeamRefineRequest& request) {
         std::vector<RefinedPairCut> cuts;
         refinementReport = {};

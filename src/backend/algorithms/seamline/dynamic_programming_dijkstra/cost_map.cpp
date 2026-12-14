@@ -6,15 +6,18 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace DynamicProgrammingDijkstraNs {
@@ -193,6 +196,7 @@ namespace DynamicProgrammingDijkstraNs {
             return combined.mul(computeTextureFactor(overlaps, terms.gradientNoise));
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Applique le traitement sigmoïde parallèle ou carré/borné.
         cv::Mat applyTreatment(const cv::Mat& combined, const CostMapParameters& parameters,
                                bool isNoiseNormalization) {
             if (parameters.treatment == "sigmoid" && isNoiseNormalization) {
@@ -216,6 +220,7 @@ namespace DynamicProgrammingDijkstraNs {
             return combined;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Précalcule le rappel au centre 1D puis l'ajoute en parallèle.
         void applyCenterRecall(cv::Mat& treated, const CostMapParameters& parameters) {
             if (!parameters.recall) return;
             const int width = treated.cols;
@@ -297,6 +302,7 @@ namespace DynamicProgrammingDijkstraNs {
 
     // Mémoire : chaque matrice intermédiaire vit dans un bloc { } ou est libérée par release()
     // dès sa dernière utilisation. Les calculs et leur ordre sont ceux de la version d'origine.
+    // NOLINTNEXTLINE(readability-function-size) -- Pipeline séquentiel avec libération explicite des matrices intermédiaires.
     CostMaps computeCostMaps(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters) {
         validateCostMapInputs(overlapA, overlapB, parameters);
         cv::Mat effectiveA = overlapA;
@@ -329,8 +335,11 @@ namespace DynamicProgrammingDijkstraNs {
         CostMaps maps;
         maps.colorTerm = terms.color;
         maps.gradientTerm = terms.gradient;
-        maps.treated = treated.type() == CV_32F ? std::move(treated) : cv::Mat();
-        if (maps.treated.empty()) treated.convertTo(maps.treated, CV_32F);
+        if (treated.type() == CV_32F) {
+            maps.treated = std::move(treated);
+        } else {
+            treated.convertTo(maps.treated, CV_32F);
+        }
         return maps;
     }
 

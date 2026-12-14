@@ -90,6 +90,7 @@ std::size_t chooseBackgroundPyramidWorkers(const QVector<PyramidTask> &tasks)
             largestTaskBytes = std::max(largestTaskBytes, estimated);
         } catch (...) {
             // Un en-tête atypique sera signalé par preparePyramidCache.
+            continue;
         }
     }
     if (largestTaskBytes == 0)

@@ -7,11 +7,11 @@
 #include "core/io/tiff_deflate_codec.h"
 #include "core/io/unicode_path.h"
 
-#include <opencv2/core.hpp>
 #include <opencv2/core/cvdef.h>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
@@ -216,12 +216,18 @@ namespace IONs {
             return writer.close(errorMessage);
         }
 
-        cv::Mat attachSixteenBitAlpha(const cv::Mat& rgb, const cv::Mat& mask) {
-            cv::Mat rgba(rgb.size(), CV_16UC4);
-            const int width = rgb.cols;
-            for (int row = 0; row < rgb.rows; ++row) {
-                const auto* src = rgb.ptr<std::uint16_t>(row);
-                const auto* alphaMask = mask.ptr<std::uint8_t>(row);
+        struct RgbAndAlphaMask {
+            const cv::Mat& rgb;
+            const cv::Mat& mask;
+        };
+
+        cv::Mat attachSixteenBitAlpha(const RgbAndAlphaMask& input) {
+            constexpr unsigned int ALPHA_8_TO_16_SCALE = 257U;
+            cv::Mat rgba(input.rgb.size(), CV_16UC4);
+            const int width = input.rgb.cols;
+            for (int row = 0; row < input.rgb.rows; ++row) {
+                const auto* src = input.rgb.ptr<std::uint16_t>(row);
+                const auto* alphaMask = input.mask.ptr<std::uint8_t>(row);
                 auto* dst = rgba.ptr<std::uint16_t>(row);
                 for (int col = 0; col < width; ++col) {
                     const int srcBase = col * 3;
@@ -230,12 +236,13 @@ namespace IONs {
                     dst[dstBase + 1] = src[srcBase + 1];
                     dst[dstBase + 2] = src[srcBase + 2];
                     dst[dstBase + 3] = static_cast<std::uint16_t>(
-                        static_cast<unsigned int>(alphaMask[col]) * 257U);
+                        static_cast<unsigned int>(alphaMask[col]) * ALPHA_8_TO_16_SCALE);
                 }
             }
             return rgba;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Prémultiplication alpha 16 bits + INTER_AREA + démuliplication.
         cv::Mat downsampleBlock(const cv::Mat& sourceBlock, cv::Size targetSize) {
             cv::Mat reducedBlock;
             if (sourceBlock.channels() != 4) {
@@ -278,8 +285,10 @@ namespace IONs {
         }
 
         // Vérifie si le niveau 0 de sourcePath peut être recopié en tuiles brutes (zéro décompression/recompression).
-        bool canCopyRawLevelZero(TIFF* sourceTiff, const TiledTiffOptions& options, int expectedWidth,
-                                 int expectedHeight, std::uint16_t& sourceCompression) {
+        // NOLINTNEXTLINE(readability-function-size) -- Contrôle complet de compatibilité des tags TIFF source/cible.
+        bool canCopyRawLevelZero(TIFF* sourceTiff, const TiledTiffOptions& options, cv::Size expectedSize,
+                                 std::uint16_t& sourceCompression) {
+            constexpr std::uint16_t BITS_PER_SAMPLE_16 = 16U;
             if (!sourceTiff || TIFFIsTiled(sourceTiff) == 0 || TIFFIsByteSwapped(sourceTiff) != 0)
                 return false;
             std::uint32_t width = 0, height = 0, tileW = 0, tileH = 0;
@@ -311,12 +320,13 @@ namespace IONs {
             }
             const std::uint16_t targetPredictor =
                 (targetCompression == COMPRESSION_NONE) ? PREDICTOR_NONE : PREDICTOR_HORIZONTAL;
-            const std::uint32_t expectedTiles = static_cast<std::uint32_t>(blockCountAlong(expectedWidth)) *
-                                                static_cast<std::uint32_t>(blockCountAlong(expectedHeight));
-            if (static_cast<int>(width) != expectedWidth || static_cast<int>(height) != expectedHeight ||
+            const std::uint32_t expectedTiles = static_cast<std::uint32_t>(blockCountAlong(expectedSize.width)) *
+                                                static_cast<std::uint32_t>(blockCountAlong(expectedSize.height));
+            if (static_cast<int>(width) != expectedSize.width || static_cast<int>(height) != expectedSize.height ||
                 tileW != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
                 tileH != static_cast<std::uint32_t>(DataNs::BLOCK_SIZE) ||
-                samples != 3 || bits != 16 || planar != PLANARCONFIG_CONTIG || orient != ORIENTATION_TOPLEFT ||
+                samples != 3 || bits != BITS_PER_SAMPLE_16 || planar != PLANARCONFIG_CONTIG ||
+                orient != ORIENTATION_TOPLEFT ||
                 compression != targetCompression || predictor != targetPredictor ||
                 TIFFNumberOfTiles(sourceTiff) != expectedTiles) {
                 return false;
@@ -325,12 +335,18 @@ namespace IONs {
             return true;
         }
 
+        struct RawTileRowSpec {
+            int blockRow = 0;
+            int columnCount = 0;
+        };
+
         // Lit une rangée complète de tuiles brutes (compressées) depuis `sourceTiff` à la ligne de bloc `blockRow`.
-        bool readRawTileRow(TIFF* sourceTiff, int blockRow, int columnCount, const toff_t* tileByteCounts,
+        // NOLINTNEXTLINE(readability-function-size) -- Lecture séquentielle des tuiles brutes d'une rangée TIFF.
+        bool readRawTileRow(TIFF* sourceTiff, const RawTileRowSpec& rowSpec, const toff_t* tileByteCounts,
                             std::vector<std::vector<std::uint8_t>>& rawRow, std::string& errorMessage) {
-            rawRow.resize(static_cast<std::size_t>(columnCount));
-            const int pixelY = blockRow * DataNs::BLOCK_SIZE;
-            for (int col = 0; col < columnCount; ++col) {
+            rawRow.resize(static_cast<std::size_t>(rowSpec.columnCount));
+            const int pixelY = rowSpec.blockRow * DataNs::BLOCK_SIZE;
+            for (int col = 0; col < rowSpec.columnCount; ++col) {
                 const int pixelX = col * DataNs::BLOCK_SIZE;
                 const ttile_t tileIndex = TIFFComputeTile(sourceTiff, static_cast<std::uint32_t>(pixelX),
                                                           static_cast<std::uint32_t>(pixelY), 0, 0);
@@ -352,6 +368,7 @@ namespace IONs {
         }
 
         // Assemble et réduit en 2x2 un bloc de niveau 1 à partir de 1 à 4 tuiles DEFLATE brutes du niveau 0.
+        // NOLINTNEXTLINE(readability-function-size) -- Décodage de 1 à 4 tuiles voisines + réduction 2x2.
         bool decodeAndDownsampleLevel1Block(const std::vector<std::vector<std::uint8_t>>& rawRow0,
                                             const std::vector<std::vector<std::uint8_t>>* rawRow1,
                                             int col1, const cv::Rect& outputRect, cv::Size fullSize,
@@ -391,38 +408,45 @@ namespace IONs {
             return true;
         }
 
+        struct RawLevelZeroContext {
+            const FsNs::path& sourcePath;
+            const std::vector<cv::Size>& dimensions;
+            const TiledTiffOptions& outputOptions;
+            const TiledTiffOptions& stageOptions;
+            const FsNs::path& level1StagePath;
+        };
+
         // Chemin rapide : copie brute zéro-CPU du niveau 0 + génération parallèle du niveau 1 en une seule lecture.
-        bool writeLevelZeroRawAndStageLevel1(const FsNs::path& sourcePath, const std::vector<cv::Size>& dimensions,
-                                             const TiledTiffOptions& options, const TiledTiffOptions& stageOptions,
-                                             TiledTiffWriterClass& outputWriter, const FsNs::path& level1StagePath,
+        // NOLINTNEXTLINE(readability-function-size) -- Copie brute niveau 0 et génération parallèle niveau 1 en une passe.
+        bool writeLevelZeroRawAndStageLevel1(const RawLevelZeroContext& ctx, TiledTiffWriterClass& outputWriter,
                                              bool& stagedLevel1, std::string& errorMessage) {
             stagedLevel1 = false;
-            const std::unique_ptr<TIFF, decltype(&TIFFClose)> rawSrc(openTiff(sourcePath, "r"), &TIFFClose);
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> rawSrc(openTiff(ctx.sourcePath, "r"), &TIFFClose);
             std::uint16_t srcCompression = COMPRESSION_NONE;
-            if (!canCopyRawLevelZero(rawSrc.get(), options, dimensions[0].width, dimensions[0].height, srcCompression))
+            if (!canCopyRawLevelZero(rawSrc.get(), ctx.outputOptions, ctx.dimensions[0], srcCompression))
                 return false;
 
             toff_t* tileByteCounts = nullptr;
             if (!TIFFGetField(rawSrc.get(), TIFFTAG_TILEBYTECOUNTS, &tileByteCounts) || tileByteCounts == nullptr)
                 return false;
 
-            const cv::Size fullSize = dimensions[0];
+            const cv::Size fullSize = ctx.dimensions[0];
             const int baseCols = blockCountAlong(fullSize.width);
             const int baseRows = blockCountAlong(fullSize.height);
             const bool buildLevel1InSamePass =
-                dimensions.size() > 1 && srcCompression == COMPRESSION_ADOBE_DEFLATE && hasParallelDeflateCodec();
+                ctx.dimensions.size() > 1 && srcCompression == COMPRESSION_ADOBE_DEFLATE && hasParallelDeflateCodec();
 
             TiledTiffWriterClass level1Writer;
             if (buildLevel1InSamePass) {
-                level1Writer.setOptions(stageOptions);
-                if (!level1Writer.open(level1StagePath, dimensions[1], CV_16UC3, errorMessage))
+                level1Writer.setOptions(ctx.stageOptions);
+                if (!level1Writer.open(ctx.level1StagePath, ctx.dimensions[1], CV_16UC3, errorMessage))
                     return false;
             }
 
-            const int level1Cols = buildLevel1InSamePass ? blockCountAlong(dimensions[1].width) : 0;
+            const int level1Cols = buildLevel1InSamePass ? blockCountAlong(ctx.dimensions[1].width) : 0;
             for (int row0 = 0; row0 < baseRows; row0 += 2) {
                 std::vector<std::vector<std::uint8_t>> rawRowA;
-                if (!readRawTileRow(rawSrc.get(), row0, baseCols, tileByteCounts, rawRowA, errorMessage))
+                if (!readRawTileRow(rawSrc.get(), {row0, baseCols}, tileByteCounts, rawRowA, errorMessage))
                     return false;
                 for (int col = 0; col < baseCols; ++col) {
                     if (!outputWriter.writeRawTile(cv::Point(col * DataNs::BLOCK_SIZE, row0 * DataNs::BLOCK_SIZE),
@@ -434,7 +458,7 @@ namespace IONs {
                 const bool hasSecondRow = (row0 + 1) < baseRows;
                 std::vector<std::vector<std::uint8_t>> rawRowB;
                 if (hasSecondRow) {
-                    if (!readRawTileRow(rawSrc.get(), row0 + 1, baseCols, tileByteCounts, rawRowB, errorMessage))
+                    if (!readRawTileRow(rawSrc.get(), {row0 + 1, baseCols}, tileByteCounts, rawRowB, errorMessage))
                         return false;
                     for (int col = 0; col < baseCols; ++col) {
                         if (!outputWriter.writeRawTile(
@@ -447,7 +471,7 @@ namespace IONs {
 
                 if (buildLevel1InSamePass) {
                     const int top1 = (row0 / 2) * DataNs::BLOCK_SIZE;
-                    const int blockH1 = std::min(DataNs::BLOCK_SIZE, dimensions[1].height - top1);
+                    const int blockH1 = std::min(DataNs::BLOCK_SIZE, ctx.dimensions[1].height - top1);
                     std::vector<cv::Point> origins1(static_cast<std::size_t>(level1Cols));
                     std::vector<cv::Mat> blocks1(static_cast<std::size_t>(level1Cols));
                     std::vector<std::uint8_t> decodeOk(static_cast<std::size_t>(level1Cols), 0);
@@ -455,7 +479,8 @@ namespace IONs {
                         for (int col1 = range.start; col1 < range.end; ++col1) {
                             const int left1 = col1 * DataNs::BLOCK_SIZE;
                             const cv::Rect outRect(left1, top1,
-                                                   std::min(DataNs::BLOCK_SIZE, dimensions[1].width - left1), blockH1);
+                                                   std::min(DataNs::BLOCK_SIZE, ctx.dimensions[1].width - left1),
+                                                   blockH1);
                             origins1[static_cast<std::size_t>(col1)] = outRect.tl();
                             if (decodeAndDownsampleLevel1Block(rawRowA, hasSecondRow ? &rawRowB : nullptr, col1,
                                                                outRect, fullSize,
@@ -693,6 +718,7 @@ namespace IONs {
         return true;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Compression DEFLATE parallèle par lots puis écriture TIFF séquentielle.
     bool TiledTiffWriterClass::writeBlocksBatch(const std::vector<cv::Point>& origins,
                                                 const std::vector<cv::Mat>& blocks,
                                                 std::string& errorMessage) {
@@ -925,8 +951,8 @@ namespace IONs {
                 temporaryFiles.paths.push_back(level1StagePath);
             }
             std::string rawError;
-            if (writeLevelZeroRawAndStageLevel1(sourcePath, dimensions, options, stageOptions, outputWriter,
-                                                level1StagePath, hasPrebuiltLevel1, rawError)) {
+            const RawLevelZeroContext rawContext{sourcePath, dimensions, options, stageOptions, level1StagePath};
+            if (writeLevelZeroRawAndStageLevel1(rawContext, outputWriter, hasPrebuiltLevel1, rawError)) {
                 wroteLevelZeroViaRawCopy = true;
             } else if (!rawError.empty()) {
                 // Un échec d'écriture sur outputWriter après un début de copie brute doit être remonté.
@@ -969,8 +995,8 @@ namespace IONs {
                     cv::parallel_for_(cv::Range(0, baseColumnCount), [&](const cv::Range& range) {
                         for (int col = range.start; col < range.end; ++col) {
                             rgbaBlocks[static_cast<std::size_t>(col)] =
-                                attachSixteenBitAlpha(rgbBlocks[static_cast<std::size_t>(col)],
-                                                      maskBlocks[static_cast<std::size_t>(col)]);
+                                attachSixteenBitAlpha({rgbBlocks[static_cast<std::size_t>(col)],
+                                                       maskBlocks[static_cast<std::size_t>(col)]});
                         }
                     });
                     rgbBlocks = std::move(rgbaBlocks);

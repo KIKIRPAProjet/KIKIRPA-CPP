@@ -33,6 +33,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -201,14 +202,16 @@ namespace IONs {
         }
 
         template <typename Sample>
+        // NOLINTNEXTLINE(readability-function-size) -- Permutation R<->B en place et parallèle sans copie mémoire.
         void swapRedBlueInPlace(cv::Mat& image) {
-            const int channels = image.channels();
+            const auto channels = static_cast<std::size_t>(image.channels());
             const int width = image.cols;
             cv::parallel_for_(cv::Range(0, image.rows), [&](const cv::Range& range) {
                 for (int row = range.start; row < range.end; ++row) {
                     auto* pixels = image.ptr<Sample>(row);
                     for (int column = 0; column < width; ++column) {
-                        std::swap(pixels[column * channels], pixels[column * channels + 2]);
+                        const std::size_t base = static_cast<std::size_t>(column) * channels;
+                        std::swap(pixels[base], pixels[base + 2U]);
                     }
                 }
             });
@@ -296,6 +299,7 @@ namespace IONs {
         // Chemin rapide en streaming pour les TIFF non tuilés, orientation TOPLEFT, hauteur paire et niveau 0 lu
         // dans la source : lit par bandes de 64 lignes via libtiff (ordre RGB déjà déclaré, 0 swap BGR->RGB, 0
         // allocation de 600 Mo en RAM) et construit directement le niveau 1 + le maximum observé en une seule passe.
+        // NOLINTNEXTLINE(readability-function-size) -- Validation des tags TIFF et lecture en streaming 64 lignes.
         bool tryStreamReducedLevelFromTiff(const fs::path& sourcePath, PyramidCacheEntry& entry,
                                            cv::Mat& reducedLevelOut) {
             std::array<char, 2> magic{};
@@ -323,15 +327,18 @@ namespace IONs {
             TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_PHOTOMETRIC, &photometric);
             TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
 
+            constexpr std::uint16_t BITS_8 = 8U;
+            constexpr std::uint16_t BITS_16 = 16U;
+            constexpr std::uint32_t MAX_STREAM_ROWS_PER_STRIP = 64U;
             if (orientation != ORIENTATION_TOPLEFT || planar != PLANARCONFIG_CONTIG ||
-                sampleFormat != SAMPLEFORMAT_UINT || (bits != 8 && bits != 16) ||
+                sampleFormat != SAMPLEFORMAT_UINT || (bits != BITS_8 && bits != BITS_16) ||
                 (samples != 1 && samples != 3 && samples != 4))
                 return false;
             if ((samples == 1 && photometric != PHOTOMETRIC_MINISBLACK) ||
                 (samples >= 3 && photometric != PHOTOMETRIC_RGB))
                 return false;
 
-            const int cvDepth = (bits == 8) ? CV_8U : CV_16U;
+            const int cvDepth = (bits == BITS_8) ? CV_8U : CV_16U;
             const int cvType = CV_MAKETYPE(cvDepth, static_cast<int>(samples));
             const int fullW = static_cast<int>(width);
             const int fullH = static_cast<int>(height);
@@ -339,12 +346,12 @@ namespace IONs {
             const int halfH = fullH / 2;
             const tmsize_t scanlineBytes = TIFFScanlineSize(tiffFile.get());
             const std::size_t expectedRowBytes =
-                static_cast<std::size_t>(fullW) * static_cast<std::size_t>(samples) * (bits / 8U);
+                static_cast<std::size_t>(fullW) * static_cast<std::size_t>(samples) * (bits / BITS_8);
             if (scanlineBytes <= 0 || static_cast<std::size_t>(scanlineBytes) != expectedRowBytes)
                 return false;
 
             // N'utilise TIFFReadScanline que pour les bandes raisonnablement fines (<= 64 lignes par bande).
-            if (rowsPerStrip == 0 || rowsPerStrip > 64U) return false;
+            if (rowsPerStrip == 0 || rowsPerStrip > MAX_STREAM_ROWS_PER_STRIP) return false;
 
             constexpr int CHUNK_ROWS = 64;   // pair -> aligné sur 2 lignes pour INTER_AREA 2x2 exact
             cv::Mat chunk(CHUNK_ROWS, fullW, cvType);
@@ -514,6 +521,7 @@ namespace IONs {
         }
 
         template <typename Sample>
+        // NOLINTNEXTLINE(readability-function-size) -- Recherche parallèle du maximum observé hors canal alpha.
         double computeObservedMaximumTyped(const cv::Mat& image, int colorChannels) {
             const int channels = image.channels();
             const int width = image.cols;

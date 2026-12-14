@@ -386,6 +386,7 @@ namespace StepsNs {
 
         // Mesure toutes les paires voisines de `tiles`, puis reprend les paires refusées si le recalage du recouvrement
         // est demandé (détail dans result["overlapCalibration"]). Renvoie l'erreur qui arrête le step, vide sinon.
+        // NOLINTNEXTLINE(readability-function-size) -- Planification parallèle par paire puis reprise des paires rejetées.
         std::string measureAllPairs(const MeasureContext& context, const DataNs::TileList& tiles,
                                     std::vector<PairRecord>& records, Json& result) {
             std::vector<PairJob> jobs;

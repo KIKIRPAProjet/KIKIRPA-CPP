@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -111,6 +112,7 @@ namespace StepsNs {
             return reduceFromSource(tile, parameters);
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Réduction parallèle par tuile avec propagation déterministe d'erreur.
         std::vector<ReducedTile> reduceTiles(const DataNs::TileList& tiles,
                                             const BrightnessEqualizationNs::Parameters& parameters,
                                             std::string& errorMessage) {

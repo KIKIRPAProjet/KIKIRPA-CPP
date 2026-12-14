@@ -279,6 +279,7 @@ namespace StepsNs {
 
         constexpr std::size_t MAX_SIFT_WORKERS = 4;
 
+        // NOLINTNEXTLINE(readability-function-size) -- Mesure parallèle SIFT par paires avec cache de lecture par worker.
         void measurePairs(const std::vector<NeighborPair>& pairs, const PairProcessingContext& context,
                           SiftOutput& output, nlohmann::json& result) {
             std::vector<PairMeasurement> measurements(pairs.size());

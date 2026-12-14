@@ -10,10 +10,12 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -61,6 +63,7 @@ namespace PhaseCorrelationNs {
         }
 
         // spectrumA · conj(spectrumB) / |spectrumA · conj(spectrumB)| : seule la phase (donc la position) est conservée.
+        // NOLINTNEXTLINE(readability-function-size) -- Normalisation parallèle du spectre croisé complexe.
         cv::Mat normalizeCrossSpectrum(const cv::Mat& spectrumA, const cv::Mat& spectrumB) {
             cv::Mat crossSpectrum;
             cv::mulSpectrums(spectrumA, spectrumB, crossSpectrum, 0, /*conjB=*/true);
@@ -96,6 +99,7 @@ namespace PhaseCorrelationNs {
 
         // exp(-2π²σ²(u² + v²)) : multiplier le spectre par ce filtre floute la surface (σ = smoothingSigma px).
         // Deux canaux identiques, pour multiplier directement un spectre complexe.
+        // NOLINTNEXTLINE(readability-function-size) -- Précalcul séparable 1D + remplissage parallèle 2D du filtre gaussien.
         cv::Mat buildGaussianFilter(cv::Size size, double smoothingSigma) {
             cv::Mat gaussianFilter(size, CV_32FC2);
             const double exponentFactor = -2 * PI * PI * smoothingSigma * smoothingSigma;

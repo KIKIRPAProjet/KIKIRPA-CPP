@@ -249,6 +249,7 @@ namespace DynamicProgrammingDijkstraNs {
 
         // Une paire arbitre symétriquement entre ses deux tuiles sans toucher à un propriétaire tiers :
         // cela garantit qu'aux jonctions 4-tuiles, aucune couture active n'est contournée par l'ordre des paires.
+        // NOLINTNEXTLINE(readability-function-size) -- Arbitrage symétrique pixel par pixel sur l'overlap du bloc.
         bool applyPairCut(cv::Mat& owners, const cv::Rect& block, const PairCut& cut) {
             const cv::Rect area = block & cut.overlap;
             if (area.empty()) return false;

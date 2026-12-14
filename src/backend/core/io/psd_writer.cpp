@@ -7,6 +7,7 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 
+#include <opencv2/core/cvdef.h>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
@@ -22,7 +23,6 @@
 #include <ios>
 #include <iosfwd>
 #include <limits>
-#include <map>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -359,19 +359,25 @@ namespace IONs {
             std::unique_ptr<CachedTiffReaderClass> mask;
         };
 
-        std::size_t cacheBytesForBand(int regionWidth, int expectedType) {
+        struct BandCacheSpec {
+            int regionWidth = 0;
+            int expectedType = 0;
+        };
+
+        std::size_t cacheBytesForBand(const BandCacheSpec& spec) {
             const std::size_t blocksAcross = static_cast<std::size_t>(
-                (std::max(1, regionWidth) - 1) / DataNs::BLOCK_SIZE + 2);
+                (std::max(1, spec.regionWidth) - 1) / DataNs::BLOCK_SIZE + 2);
             const std::size_t blockBytes =
-                static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * CV_ELEM_SIZE(expectedType);
+                static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * CV_ELEM_SIZE(spec.expectedType);
             const std::size_t minimumBytes = 2ULL * blockBytes;
             const std::size_t bandBytes = blocksAcross * blockBytes;
             return std::clamp(bandBytes, minimumBytes, MAXIMUM_READER_CACHE_BYTES);
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Ouverture, réservation de bande et validation du type de pixels.
         bool openReader(const fs::path& path, int expectedType, int regionWidth,
                         std::unique_ptr<CachedTiffReaderClass>& reader, std::string& errorMessage) {
-            reader = std::make_unique<CachedTiffReaderClass>(path, cacheBytesForBand(regionWidth, expectedType));
+            reader = std::make_unique<CachedTiffReaderClass>(path, cacheBytesForBand({regionWidth, expectedType}));
             if (!reader->open(errorMessage)) return false;
             reader->reserveForRows(DataNs::BLOCK_SIZE);
             if (reader->getType() == expectedType) return true;

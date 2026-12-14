@@ -80,7 +80,12 @@ namespace BrightnessEqualizationNs {
             return normalizedCoordinate * normalizedCoordinate;
         }
 
-        std::vector<double> computeColumnExp(const RegionInTile& placement, int regionWidth, double fieldStrength) {
+        struct IntegerLutScaling {
+            unsigned int clipThreshold = 0;
+            std::uint16_t alphaScale = 1;
+        };
+
+        std::vector<double> computeColumnExp(int regionWidth, const RegionInTile& placement, double fieldStrength) {
             std::vector<double> columnExp(static_cast<std::size_t>(regionWidth), 1.0);
             if (fieldStrength == 0.0) return columnExp;
             for (int column = 0; column < regionWidth; ++column) {
@@ -92,8 +97,11 @@ namespace BrightnessEqualizationNs {
         }
 
         template <typename InputSample>
+        // NOLINTNEXTLINE(readability-function-size) -- Boucles spécialisées par nombre de canaux (RGB, gris, RGBA).
         void applyIntegerLut(const RegionCorrection& correction, const std::vector<std::uint16_t>& lut,
-                             unsigned int clipThreshold, std::uint16_t alphaScale) {
+                             const IntegerLutScaling& scaling) {
+            const unsigned int clipThreshold = scaling.clipThreshold;
+            const std::uint16_t alphaScale = scaling.alphaScale;
             const int channelCount = correction.region.channels();
             const int colorChannels = channelCount == 4 ? 3 : channelCount;
             const int width = correction.region.cols;
@@ -146,6 +154,7 @@ namespace BrightnessEqualizationNs {
         }
 
         template <typename InputSample>
+        // NOLINTNEXTLINE(readability-function-size) -- Boucle séparable entière avec suivi d'écrêtage et canal alpha.
         void applyIntegerSeparable(const RegionCorrection& correction, const cv::Range& rowRange) {
             const int channelCount = correction.region.channels();
             const int colorChannels = channelCount == 4 ? 3 : channelCount;
@@ -188,6 +197,7 @@ namespace BrightnessEqualizationNs {
         }
 
         template <typename FloatSample>
+        // NOLINTNEXTLINE(readability-function-size) -- Boucle séparable flottante avec suivi d'écrêtage et canal alpha.
         void applyFloatSeparable(const RegionCorrection& correction, const cv::Range& rowRange) {
             const int channelCount = correction.region.channels();
             const int colorChannels = channelCount == 4 ? 3 : channelCount;
@@ -231,7 +241,7 @@ namespace BrightnessEqualizationNs {
                                            double fieldStrength) {
             const auto conversion = makeDepthConversion(region.depth());
             return {region, cv::Mat(region.size(), CV_MAKETYPE(conversion.outputDepth, region.channels())), placement,
-                    gain, fieldStrength, conversion, computeColumnExp(placement, region.cols, fieldStrength), {}};
+                    gain, fieldStrength, conversion, computeColumnExp(region.cols, placement, fieldStrength), {}};
         }
 
         void applyCorrection(const RegionCorrection& correction) {
@@ -251,9 +261,10 @@ namespace BrightnessEqualizationNs {
                     lut[sample] = static_cast<std::uint16_t>(
                         std::clamp(std::round(scaled), 0.0, MAXIMUM_16_BIT_VALUE));
                 }
-                const auto alphaScale = static_cast<std::uint16_t>(std::round(correction.conversion.scale));
-                if (depth == CV_8U) applyIntegerLut<std::uint8_t>(correction, lut, clipThreshold, alphaScale);
-                else applyIntegerLut<std::uint16_t>(correction, lut, clipThreshold, alphaScale);
+                const IntegerLutScaling scaling{
+                    clipThreshold, static_cast<std::uint16_t>(std::round(correction.conversion.scale))};
+                if (depth == CV_8U) applyIntegerLut<std::uint8_t>(correction, lut, scaling);
+                else applyIntegerLut<std::uint16_t>(correction, lut, scaling);
                 return;
             }
 

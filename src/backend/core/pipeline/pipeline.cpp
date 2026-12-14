@@ -6,6 +6,7 @@
 #include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/pipeline/run_state.h"
+#include "core/step/data_store.h"
 #include "core/step/step.h"
 
 #include <algorithm>
@@ -45,6 +46,7 @@ namespace PipelineNs {
         //    est complet et à jour. Dès qu'un step est invalide, lui et tous les suivants sont à refaire ;
         //  - startFromStep permet de revenir plus tôt (refaire un step), jamais d'aller au-delà de validStepCount
         //    (les données des steps précédents manqueraient).
+        // NOLINTNEXTLINE(readability-function-size) -- Validation des checkpoints en tête et résolution du step de reprise.
         size_t resolveStart(const std::vector<std::unique_ptr<StepNs::StepClass>>& steps, const RunState& runState,
                             const CheckpointNs::CheckpointClass& checkpoint, const PipelineClass::Logger& log) {
             // On avance tant que le step d'index validStepCount est déjà fait ET a un checkpoint valide ; on s'arrête au premier qui ne l'est pas.
@@ -65,6 +67,7 @@ namespace PipelineNs {
                         }
                     } catch (const std::exception&) {
                         // Une sortie de checkpoint corrompue sera signalée proprement lors de la phase 3.
+                        previewStore.clear();
                     }
                 }
                 ++validStepCount;
@@ -130,6 +133,7 @@ namespace PipelineNs {
         return script;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Écriture atomique via fichier temporaire et gestion d'erreurs.
     void PipelineClass::saveScript(const Logger& log) const {
         if (scriptPath.empty()) return;
         try {

@@ -994,16 +994,18 @@ void MainWindow::applyManualPairOffset(int pairIndex, double dx, double dy)
     refreshEditedPairViews(pairIndex);
 
     if (!m_restoringUndoState && m_projectUndoStack) {
-        const ProjectGrid::State afterGrid = projectGrid->state();
-        const PipelineViewSnapshot afterResults = capturePipelineViewSnapshot();
+        auto beforeGridPtr = std::make_shared<ProjectGrid::State>(beforeGrid);
+        auto beforeResultsPtr = std::make_shared<PipelineViewSnapshot>(beforeResults);
+        auto afterGridPtr = std::make_shared<ProjectGrid::State>(projectGrid->state());
+        auto afterResultsPtr = std::make_shared<PipelineViewSnapshot>(capturePipelineViewSnapshot());
         const QString label = tr("Corriger la paire %1").arg(pairLabel);
         m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
             label,
-            [this, beforeGrid, beforeResults, label]() {
-                restoreProjectSnapshot(beforeGrid, beforeResults, tr("Annulé : %1").arg(label));
+            [this, beforeGridPtr, beforeResultsPtr, label]() {
+                restoreProjectSnapshot(*beforeGridPtr, *beforeResultsPtr, tr("Annulé : %1").arg(label));
             },
-            [this, afterGrid, afterResults, label]() {
-                restoreProjectSnapshot(afterGrid, afterResults, tr("Rétabli : %1").arg(label));
+            [this, afterGridPtr, afterResultsPtr, label]() {
+                restoreProjectSnapshot(*afterGridPtr, *afterResultsPtr, tr("Rétabli : %1").arg(label));
             }));
     }
 }
@@ -2949,13 +2951,15 @@ void MainWindow::applyGridChange(const QString &description, const std::function
             return;
         const bool referenceChanged = (afterGrid.referenceImagePath != beforeGrid.referenceImagePath);
         if (m_projectUndoStack) {
+            auto beforeGridPtr = std::make_shared<ProjectGrid::State>(beforeGrid);
+            auto afterGridPtr = std::make_shared<ProjectGrid::State>(afterGrid);
             m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
                 description,
-                [this, beforeGrid, description, referenceChanged]() {
-                    restoreGridOnlySnapshot(beforeGrid, tr("Annulé : %1").arg(description), referenceChanged);
+                [this, beforeGridPtr, description, referenceChanged]() {
+                    restoreGridOnlySnapshot(*beforeGridPtr, tr("Annulé : %1").arg(description), referenceChanged);
                 },
-                [this, afterGrid, description, referenceChanged]() {
-                    restoreGridOnlySnapshot(afterGrid, tr("Rétabli : %1").arg(description), referenceChanged);
+                [this, afterGridPtr, description, referenceChanged]() {
+                    restoreGridOnlySnapshot(*afterGridPtr, tr("Rétabli : %1").arg(description), referenceChanged);
                 },
                 true, nullptr, mergeId));
         }
@@ -2975,13 +2979,17 @@ void MainWindow::applyGridChange(const QString &description, const std::function
         return;
 
     if (m_projectUndoStack) {
+        auto beforeGridPtr = std::make_shared<ProjectGrid::State>(beforeGrid);
+        auto beforeResultsPtr = std::make_shared<PipelineViewSnapshot>(beforeResults);
+        auto afterGridPtr = std::make_shared<ProjectGrid::State>(afterGrid);
+        auto afterResultsPtr = std::make_shared<PipelineViewSnapshot>(afterResults);
         m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
             description,
-            [this, beforeGrid, beforeResults, description]() {
-                restoreProjectSnapshot(beforeGrid, beforeResults, tr("Annulé : %1").arg(description));
+            [this, beforeGridPtr, beforeResultsPtr, description]() {
+                restoreProjectSnapshot(*beforeGridPtr, *beforeResultsPtr, tr("Annulé : %1").arg(description));
             },
-            [this, afterGrid, afterResults, description]() {
-                restoreProjectSnapshot(afterGrid, afterResults, tr("Rétabli : %1").arg(description));
+            [this, afterGridPtr, afterResultsPtr, description]() {
+                restoreProjectSnapshot(*afterGridPtr, *afterResultsPtr, tr("Rétabli : %1").arg(description));
             },
             true, nullptr, mergeId));
     }
@@ -3057,10 +3065,12 @@ void MainWindow::recordCompletedPointPicking(int pairIndex, const FrontendUtils:
         projectGrid->setPipelineChoices(choices);
         refreshEditedPairViews(pairIndex);
     };
+    auto beforeCorrPtr = std::make_shared<nlohmann::json>(beforeCorrections);
+    auto afterCorrPtr = std::make_shared<nlohmann::json>(afterCorrections);
     m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
         tr("Corriger manuellement la paire %1").arg(afterPair.pairLabel()),
-        [apply, beforePair, beforeCorrections]() { apply(beforePair, beforeCorrections); },
-        [apply, afterPair, afterCorrections]() { apply(afterPair, afterCorrections); }));
+        [apply, beforePair, beforeCorrPtr]() { apply(beforePair, *beforeCorrPtr); },
+        [apply, afterPair, afterCorrPtr]() { apply(afterPair, *afterCorrPtr); }));
 }
 
 void MainWindow::recordCancelledPointPicking(int pairIndex,
@@ -3073,7 +3083,8 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
     // L'appelant a déjà annulé la saisie : ces valeurs représentent l'état d'origine,
     // même si tous les points de la version éditée avaient été retirés.
     const auto originalPair = m_pairs.at(pairIndex);
-    const auto originalCorrections = projectGrid->state().pipelineChoices.manualCorrections;
+    auto originalCorrPtr =
+        std::make_shared<nlohmann::json>(projectGrid->state().pipelineChoices.manualCorrections);
     const QString label = tr("Annuler le placement de points");
     m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
         label,
@@ -3083,13 +3094,13 @@ void MainWindow::recordCancelledPointPicking(int pairIndex,
             updateRedoAction();
             updateStatus(tr("Annulé : %1").arg(label));
         },
-        [this, pairIndex, originalPair, originalCorrections, label]() {
+        [this, pairIndex, originalPair, originalCorrPtr, label]() {
             if (pairIndex >= m_pairs.size() || m_pairs.at(pairIndex).tileIndexA != originalPair.tileIndexA
                 || m_pairs.at(pairIndex).tileIndexB != originalPair.tileIndexB)
                 return;
             if (auto *alignTab = workspaceUI->rightPanel()->alignmentTab())
                 alignTab->cancelPointPickingUi();
-            revertManualPairEdit(pairIndex, originalPair, originalCorrections);
+            revertManualPairEdit(pairIndex, originalPair, *originalCorrPtr);
             updateStatus(tr("Rétabli : %1").arg(label));
         }));
 }

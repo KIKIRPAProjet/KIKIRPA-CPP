@@ -205,6 +205,7 @@ namespace StepsNs {
             return rgb;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Correction d'intensité et calcul de carte de coût avec gestion d'erreur.
         bool computeCorrectedCost(const DynamicProgrammingDijkstraData& inputs,
                                   PairWork& work, const PairReadContext& context, cv::Mat& cost) {
             try {
@@ -502,6 +503,7 @@ namespace StepsNs {
                 chooseJunctionAt(inputs, work, row, column);
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Résolution de couture avec réutilisation du cache de coût de jonction.
         std::vector<cv::Point> resolvePairPath(const DynamicProgrammingDijkstraData& inputs,
                                                SeamlineWork& seamlineWork, PairWork& pairWork) {
             if (pairWork.error.empty()) {

@@ -14,7 +14,6 @@
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
-#include <opencv2/core/utility.hpp>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
@@ -175,6 +174,7 @@ namespace StepsNs {
             return std::min(taskCount, limit);
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Reprise parallèle des paires en échec après recalibration.
         int retryPairsForDirection(CalibrationRetryContext& context, DataNs::Direction direction, double calibrated) {
             std::vector<std::size_t> retryIndices;
             for (std::size_t index = 0; index < context.pairs.size(); ++index) {
@@ -312,6 +312,7 @@ namespace StepsNs {
         }
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Estimation parallèle de toutes les paires et reprise calibrée.
     bool OverlapEstimationStepClass::estimatePairs(const OverlapEstimationInput& input) {
         // Première passe grossière (au pixel près) : une marge automatique plus large que celle de la corrélation de
         // phase, pour absorber un recouvrement réel éloigné du nominal ; les steps d'appariement affinent ensuite.

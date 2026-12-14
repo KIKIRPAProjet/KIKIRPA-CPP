@@ -387,6 +387,7 @@ namespace StepsNs {
             return valid;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Copie pixels, masque d'écrêtage, provenance et masque valide.
         void copyPixels(std::size_t index, const cv::Rect& area, const cv::Mat& selected, RenderedBlock& rendered,
                         const cv::Mat* precomputedArtwork = nullptr) {
             if (!cv::countNonZero(selected)) return;
@@ -446,6 +447,7 @@ namespace StepsNs {
             return {area, luminance(crop), valid(crop)};
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Recense les paires actives, met en cache les luminances et fond les coutures.
         void blendSeamLuminance(DataNs::CompositeBlock& block, const std::vector<std::size_t>& indices) {
             struct ActivePair {
                 std::size_t indexA = 0;

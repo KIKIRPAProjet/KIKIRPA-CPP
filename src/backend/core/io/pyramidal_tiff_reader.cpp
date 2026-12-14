@@ -957,6 +957,7 @@ namespace IONs {
         return success;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Lecture du répertoire de base et de tous les SubIFD de la pyramide.
     bool PyramidalTiffSessionClass::readPyramidDimensions(
         std::vector<cv::Size>& dimensions,
         std::string& errorMessage

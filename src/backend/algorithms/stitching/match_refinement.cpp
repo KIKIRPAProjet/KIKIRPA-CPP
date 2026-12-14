@@ -7,6 +7,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -183,6 +184,7 @@ namespace StitchingNs {
 
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Validation puis raffinement parallèle des correspondances par patch.
     void refineMatchesInRegions(const RefinementRegion& regionA, const RefinementRegion& regionB,
                                 int searchRadius, DataNs::Matches& matches) {
         if (regionA.image.empty() || regionB.image.empty() || searchRadius <= 0 ||

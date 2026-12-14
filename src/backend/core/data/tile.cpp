@@ -1,5 +1,6 @@
 // src/backend/core/data/tile.cpp
 #include "core/data/tile.h"
+#include <opencv2/core/cvdef.h>
 #include <opencv2/core/fast_math.hpp>
 #include <opencv2/core/hal/interface.h>
 
@@ -22,6 +23,7 @@ namespace DataNs {
 
         constexpr int STORAGE_BITS_8 = 8;
         constexpr int STORAGE_BITS_16 = 16;
+        constexpr double PYRAMID_HALF_SCALE = 0.5;
 
         double maximumForBitDepth(int bitDepth) {
             return static_cast<double>((std::uint32_t{ 1 } << bitDepth) - 1);
@@ -42,8 +44,8 @@ namespace DataNs {
                 level.height = fullHeight;
             } else {
                 const Level& previous = pyramid[levelIndex - 1];
-                level.width = fullWidth > 0 ? std::max(1, cvRound(previous.width * 0.5)) : 0;
-                level.height = fullHeight > 0 ? std::max(1, cvRound(previous.height * 0.5)) : 0;
+                level.width = fullWidth > 0 ? std::max(1, cvRound(previous.width * PYRAMID_HALF_SCALE)) : 0;
+                level.height = fullHeight > 0 ? std::max(1, cvRound(previous.height * PYRAMID_HALF_SCALE)) : 0;
             }
             // Nombre de blocs nécessaires pour couvrir le niveau : division arrondie au supérieur, le dernier bloc pouvant être partiel.
             level.blocksCountX = (level.width + BLOCK_SIZE - 1) / BLOCK_SIZE;
