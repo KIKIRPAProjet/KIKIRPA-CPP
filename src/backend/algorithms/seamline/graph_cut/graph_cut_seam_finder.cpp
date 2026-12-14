@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -333,15 +334,16 @@ namespace GraphCutNs {
         // Exécute les coupes paire par paire par petits lots de paires mutuellement disjointes, avec parallélisme et
         // cache d'images réduites strictement bornés par le budget RAM : fonctionne en multi-cœurs aussi bien pour
         // 6 tuiles que pour 100+ tuiles, en libérant chaque tuile dès sa dernière utilisation (et éviction LRU si
-        // nécessaire).
+        // nécessaire), sans jamais matérialiser les O(N²) paires en mémoire.
         // NOLINTNEXTLINE(readability-function-size)
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
+            constexpr std::size_t MAX_PENDING_PAIRS = 4096;
             const std::size_t tileCount = reducedTiles.masks.size();
-            std::vector<std::pair<std::size_t, std::size_t>> pairs;
             std::vector<std::size_t> remainingPairs(tileCount, 0);
             std::vector<std::uint64_t> tileImageBytes(tileCount, 0);
             std::uint64_t largestTileBytes = 0;
             std::uint64_t maxOverlapPixels = 0;
+            std::size_t remainingCount = 0;
 
             for (std::size_t i = 0; i < tileCount; ++i) {
                 const cv::Size sz = reducedTiles.masks[i].size();
@@ -355,7 +357,7 @@ namespace GraphCutNs {
                     const cv::Rect rectB(reducedTiles.corners[secondIndex], reducedTiles.masks[secondIndex].size());
                     const cv::Rect overlap = rectA & rectB;
                     if (overlap.empty()) continue;
-                    pairs.emplace_back(firstIndex, secondIndex);
+                    ++remainingCount;
                     ++remainingPairs[firstIndex];
                     ++remainingPairs[secondIndex];
                     largestTileBytes = std::max({largestTileBytes, tileImageBytes[firstIndex], tileImageBytes[secondIndex]});
@@ -364,7 +366,7 @@ namespace GraphCutNs {
                         static_cast<std::uint64_t>(overlap.width) * static_cast<std::uint64_t>(overlap.height));
                 }
             }
-            if (pairs.empty()) return true;
+            if (remainingCount == 0) return true;
 
             const SeamCutMemoryPlan plan = computeSeamCutMemoryPlan({largestTileBytes, maxOverlapPixels});
             std::vector<cv::Mat> cpuMasks(tileCount);
@@ -377,33 +379,51 @@ namespace GraphCutNs {
             std::uint64_t cachedBytes = 0;
             std::uint64_t stepCounter = 0;
 
-            std::vector<bool> scheduled(pairs.size(), false);
-            std::size_t remainingCount = pairs.size();
-            std::size_t firstUnscheduled = 0;
+            std::vector<std::pair<std::size_t, std::size_t>> pendingPairs;
+            pendingPairs.reserve(std::min(remainingCount, MAX_PENDING_PAIRS));
+            std::size_t nextFirst = 0;
+            std::size_t nextSecond = 1;
+            const auto refillPending = [&]() {
+                while (pendingPairs.size() < MAX_PENDING_PAIRS && nextFirst + 1 < tileCount) {
+                    const cv::Rect rectA(reducedTiles.corners[nextFirst], reducedTiles.masks[nextFirst].size());
+                    while (pendingPairs.size() < MAX_PENDING_PAIRS && nextSecond < tileCount) {
+                        const cv::Rect rectB(reducedTiles.corners[nextSecond], reducedTiles.masks[nextSecond].size());
+                        if (!(rectA & rectB).empty()) pendingPairs.emplace_back(nextFirst, nextSecond);
+                        ++nextSecond;
+                    }
+                    if (nextSecond >= tileCount) {
+                        ++nextFirst;
+                        nextSecond = nextFirst + 1;
+                    }
+                }
+            };
 
             while (remainingCount > 0) {
-                while (firstUnscheduled < pairs.size() && scheduled[firstUnscheduled]) ++firstUnscheduled;
+                refillPending();
 
-                // Sélection gloutonne dans l'ordre ligne-major des paires : préserve la localité spatiale et garantit
-                // l'ordre lexicographique strict pour toute paire partageant une tuile (déterminisme multi-cœurs).
+                // Sélection gloutonne dans l'ordre lexicographique strict : préserve la localité spatiale et garantit
+                // qu'aucune paire ne double une paire antérieure partageant une tuile (déterminisme multi-cœurs).
                 std::vector<bool> inBatch(tileCount, false);
                 std::vector<bool> deferred(tileCount, false);
                 std::vector<std::pair<std::size_t, std::size_t>> batch;
                 batch.reserve(plan.maxConcurrentPairs);
-                for (std::size_t p = firstUnscheduled; p < pairs.size() && batch.size() < plan.maxConcurrentPairs; ++p) {
-                    if (scheduled[p]) continue;
-                    const auto [a, b] = pairs[p];
-                    if (inBatch[a] || inBatch[b] || deferred[a] || deferred[b]) {
+                std::size_t keepPos = 0;
+                for (std::size_t p = 0; p < pendingPairs.size(); ++p) {
+                    const auto pair = pendingPairs[p];
+                    const auto [a, b] = pair;
+                    if (batch.size() < plan.maxConcurrentPairs && !inBatch[a] && !inBatch[b] && !deferred[a] &&
+                        !deferred[b]) {
+                        inBatch[a] = true;
+                        inBatch[b] = true;
+                        batch.push_back(pair);
+                        --remainingCount;
+                    } else {
                         deferred[a] = true;
                         deferred[b] = true;
-                        continue;
+                        pendingPairs[keepPos++] = pair;
                     }
-                    inBatch[a] = true;
-                    inBatch[b] = true;
-                    scheduled[p] = true;
-                    batch.push_back(pairs[p]);
-                    --remainingCount;
                 }
+                pendingPairs.resize(keepPos);
 
                 // Calcule les tuiles manquantes pour ce lot et évince en LRU si le budget cache serait dépassé.
                 std::vector<std::size_t> tilesToLoad;
@@ -1419,15 +1439,47 @@ namespace GraphCutNs {
             return fallback;
         }
 
+        bool areSpansSortedByRow(const std::vector<RefinedRowSpan>& spans) {
+            return std::is_sorted(spans.begin(), spans.end(),
+                                  [](const RefinedRowSpan& left, const RefinedRowSpan& right) {
+                                      return left.y < right.y;
+                                  });
+        }
+
+        // Dimensionne le nombre de masques de territoire pleine résolution alloués simultanément selon la RAM libre.
+        std::size_t chooseTerritoryExtractionWorkers(const std::vector<cv::Rect>& tileRects) {
+            const std::size_t tileCount = tileRects.size();
+            if (tileCount <= 1) return tileCount;
+            std::uint64_t largestMaskBytes = 0;
+            for (const cv::Rect& rect : tileRects) {
+                if (rect.empty()) continue;
+                const std::uint64_t pixels =
+                    static_cast<std::uint64_t>(rect.width) * static_cast<std::uint64_t>(rect.height);
+                largestMaskBytes = std::max(largestMaskBytes, pixels);
+            }
+            if (largestMaskBytes == 0) return 1;
+            constexpr std::uint64_t MIB = std::uint64_t{1024} * std::uint64_t{1024};
+            constexpr std::uint64_t DEFAULT_BUDGET = std::uint64_t{1024} * MIB;
+            constexpr std::uint64_t CONTOUR_MEMORY_MULTIPLIER = std::uint64_t{2};
+            const std::optional<std::uint64_t> available = MemoryNs::availableMemoryBytes();
+            const std::uint64_t budget = available ? (*available / std::uint64_t{4}) : DEFAULT_BUDGET;
+            const std::uint64_t bytesPerWorker = largestMaskBytes * CONTOUR_MEMORY_MULTIPLIER;
+            const std::size_t hwThreads = static_cast<std::size_t>(std::max(1, cv::getNumThreads()));
+            const std::size_t budgetWorkers =
+                bytesPerWorker > 0 ? static_cast<std::size_t>(budget / bytesPerWorker) : hwThreads;
+            return std::clamp<std::size_t>(budgetWorkers, 1, std::min(hwThreads, tileCount));
+        }
+
         // Vectorise chaque territoire d'un seul tenant : un masque de la taille de la tuile est rempli cellule par
         // cellule, puis ses contours sont extraits. Un territoire a donc un polygone par région connexe, et non un par
         // cellule de 512 px. Les propriétaires d'une cellule ne dépendent que de la cellule : deux tuiles qui la
-        // partagent la voient identique, et le pavage reste exact. Mémoire : une tuile en 8 bits et une cellule, jamais
-        // la mosaïque. Renvoie les pixels de repli, comptés une fois par cellule.
-        // NOLINTNEXTLINE(readability-function-size) -- Vectorisation parallèle par tuile avec chemin court à 1 tuile.
+        // partagent la voient identique, et le pavage reste exact. Le parallélisme est borné par le budget RAM afin
+        // que les masques pleine résolution simultanés restent dans la mémoire disponible.
+        // NOLINTNEXTLINE(readability-function-size) -- Vectorisation parallèle bornée par tuile.
         std::int64_t extractTerritoriesByTile(const TerritoryExtraction& extraction) {
             const std::size_t tileCount = extraction.tileRects.size();
-            if (tileCount <= 1) {
+            const std::size_t workerCount = chooseTerritoryExtractionWorkers(extraction.tileRects);
+            if (workerCount <= 1) {
                 std::int64_t totalFallback = 0;
                 for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
                     const cv::Rect& tileRect = extraction.tileRects[tileIndex];
@@ -1441,17 +1493,22 @@ namespace GraphCutNs {
             }
 
             std::vector<std::int64_t> tileFallbacks(tileCount, 0);
-            cv::parallel_for_(cv::Range(0, static_cast<int>(tileCount)), [&](const cv::Range& range) {
-                for (int index = range.start; index < range.end; ++index) {
-                    const auto tileIndex = static_cast<std::size_t>(index);
-                    const cv::Rect& tileRect = extraction.tileRects[tileIndex];
-                    if (tileRect.empty()) continue;
-                    cv::Mat tileMask = cv::Mat::zeros(tileRect.size(), CV_8U);
-                    tileFallbacks[tileIndex] = fillTileMaskFromCells(extraction, tileIndex, tileMask);
-                    appendContoursToTerritory(tileMask, tileRect.tl() + extraction.origin,
-                                              extraction.territoryOf(tileIndex));
-                }
-            });
+            std::atomic<std::size_t> nextTile{0};
+            cv::parallel_for_(
+                cv::Range(0, static_cast<int>(workerCount)),
+                [&](const cv::Range&) {
+                    while (true) {
+                        const std::size_t tileIndex = nextTile.fetch_add(1, std::memory_order_relaxed);
+                        if (tileIndex >= tileCount) break;
+                        const cv::Rect& tileRect = extraction.tileRects[tileIndex];
+                        if (tileRect.empty()) continue;
+                        cv::Mat tileMask = cv::Mat::zeros(tileRect.size(), CV_8U);
+                        tileFallbacks[tileIndex] = fillTileMaskFromCells(extraction, tileIndex, tileMask);
+                        appendContoursToTerritory(tileMask, tileRect.tl() + extraction.origin,
+                                                  extraction.territoryOf(tileIndex));
+                    }
+                },
+                static_cast<double>(workerCount));
 
             std::int64_t totalFallback = 0;
             for (std::int64_t value : tileFallbacks) totalFallback += value;
@@ -1509,35 +1566,38 @@ namespace GraphCutNs {
         const SeamRefineRequest req16{request.tilePaths, request.fullResolution, map16, request.gridScale,
                                       request.smallOrigin};
 
-        std::vector<std::pair<std::size_t, std::size_t>> overlappingPairs;
+        constexpr std::size_t PAIR_REFINEMENT_CHUNK_SIZE = 256;
+        std::vector<std::pair<std::size_t, std::size_t>> pairChunk;
+        pairChunk.reserve(PAIR_REFINEMENT_CHUNK_SIZE);
+        const auto flushChunk = [&]() {
+            if (pairChunk.empty()) return;
+            std::vector<PairRefinement> chunkResults(pairChunk.size());
+            if (pairChunk.size() == 1) {
+                chunkResults[0] = refineOnePair(req16, geometry, sourceOptions, pairChunk[0].first, pairChunk[0].second);
+            } else {
+                cv::parallel_for_(cv::Range(0, static_cast<int>(pairChunk.size())), [&](const cv::Range& range) {
+                    for (int i = range.start; i < range.end; ++i) {
+                        const auto pairIndex = static_cast<std::size_t>(i);
+                        chunkResults[pairIndex] = refineOnePair(req16, geometry, sourceOptions,
+                                                                pairChunk[pairIndex].first, pairChunk[pairIndex].second);
+                    }
+                });
+            }
+            for (std::size_t i = 0; i < pairChunk.size(); ++i) {
+                recordPairRefinement(std::move(chunkResults[i]),
+                                     {static_cast<int>(pairChunk[i].first), static_cast<int>(pairChunk[i].second)},
+                                     {cuts, refinementReport});
+            }
+            pairChunk.clear();
+        };
         for (std::size_t indexA = 0; indexA + 1 < tileRects.size(); ++indexA) {
             for (std::size_t indexB = indexA + 1; indexB < tileRects.size(); ++indexB) {
-                if (!(tileRects[indexA] & tileRects[indexB]).empty())
-                    overlappingPairs.emplace_back(indexA, indexB);
+                if ((tileRects[indexA] & tileRects[indexB]).empty()) continue;
+                pairChunk.emplace_back(indexA, indexB);
+                if (pairChunk.size() == PAIR_REFINEMENT_CHUNK_SIZE) flushChunk();
             }
         }
-        std::vector<PairRefinement> pairResults(overlappingPairs.size());
-        if (overlappingPairs.size() <= 1) {
-            for (std::size_t i = 0; i < overlappingPairs.size(); ++i) {
-                pairResults[i] = refineOnePair(req16, geometry, sourceOptions,
-                                               overlappingPairs[i].first, overlappingPairs[i].second);
-            }
-        } else {
-            cv::parallel_for_(cv::Range(0, static_cast<int>(overlappingPairs.size())), [&](const cv::Range& range) {
-                for (int i = range.start; i < range.end; ++i) {
-                    const auto pairIndex = static_cast<std::size_t>(i);
-                    pairResults[pairIndex] = refineOnePair(req16, geometry, sourceOptions,
-                                                           overlappingPairs[pairIndex].first,
-                                                           overlappingPairs[pairIndex].second);
-                }
-            });
-        }
-        for (std::size_t i = 0; i < overlappingPairs.size(); ++i) {
-            recordPairRefinement(std::move(pairResults[i]),
-                                 {static_cast<int>(overlappingPairs[i].first),
-                                  static_cast<int>(overlappingPairs[i].second)},
-                                 {cuts, refinementReport});
-        }
+        flushChunk();
         return cuts;
     }
 
@@ -1681,17 +1741,12 @@ namespace GraphCutNs {
 
                 std::vector<RefinedPairCut> cuts;
                 if (gridScale < 1.0) {
-                    std::vector<std::pair<std::size_t, std::size_t>> overlappingPairs;
-                    for (std::size_t indexA = 0; indexA + 1 < localRects.size(); ++indexA) {
-                        for (std::size_t indexB = indexA + 1; indexB < localRects.size(); ++indexB) {
-                            if (!(localRects[indexA] & localRects[indexB]).empty())
-                                overlappingPairs.emplace_back(indexA, indexB);
-                        }
-                    }
-                    std::vector<PairRefinement> pairResults(overlappingPairs.size());
-                    const auto refineLargePair = [&](std::size_t pairIdx) {
-                        const std::size_t indexA = overlappingPairs[pairIdx].first;
-                        const std::size_t indexB = overlappingPairs[pairIdx].second;
+                    constexpr std::size_t PAIR_REFINEMENT_CHUNK_SIZE = 256;
+                    std::vector<std::pair<std::size_t, std::size_t>> pairChunk;
+                    pairChunk.reserve(PAIR_REFINEMENT_CHUNK_SIZE);
+                    const auto refineLargePair = [&](const std::pair<std::size_t, std::size_t>& pair) -> PairRefinement {
+                        const std::size_t indexA = pair.first;
+                        const std::size_t indexB = pair.second;
                         const cv::Rect overlap = localRects[indexA] & localRects[indexB];
                         const int osx0 = std::max(0, static_cast<int>(overlap.x * gridScale) - 1);
                         const int osy0 = std::max(0, static_cast<int>(overlap.y * gridScale) - 1);
@@ -1706,10 +1761,8 @@ namespace GraphCutNs {
                         const std::int64_t pairMapArea = static_cast<std::int64_t>(smallOverlapRegion.width) *
                                                          smallOverlapRegion.height;
                         if (pairMapArea > MAX_SMALL_MAP_PIXELS) {
-                            pairResults[pairIdx] = skipPair("reduced overlap map of " + std::to_string(pairMapArea) +
-                                                            " pixels exceeds the limit of " +
-                                                            std::to_string(MAX_SMALL_MAP_PIXELS));
-                            return;
+                            return skipPair("reduced overlap map of " + std::to_string(pairMapArea) +
+                                            " pixels exceeds the limit of " + std::to_string(MAX_SMALL_MAP_PIXELS));
                         }
                         cv::Mat smallOverlapMap(smallOverlapRegion.size(), CV_16U, cv::Scalar(NO_TILE));
                         paintSmallCpuMasksInRegion(compSmallCorners, compMasksCpu, smallOverlapRegion, smallOverlapMap,
@@ -1722,23 +1775,38 @@ namespace GraphCutNs {
                         // géométrie reste celle de la composante, sans décalage pleine résolution.
                         const SeamRefineRequest pairReq{compPaths, compFull, smallOverlapMap, gridScale,
                                                         smallOverlapRegion.tl()};
-                        pairResults[pairIdx] = refineOnePair(pairReq, geometry, subFinder.sourceOptions, indexA, indexB);
+                        return refineOnePair(pairReq, geometry, subFinder.sourceOptions, indexA, indexB);
                     };
-                    if (overlappingPairs.size() <= 1) {
-                        for (std::size_t i = 0; i < overlappingPairs.size(); ++i) refineLargePair(i);
-                    } else {
-                        cv::parallel_for_(cv::Range(0, static_cast<int>(overlappingPairs.size())),
-                                          [&](const cv::Range& range) {
-                                              for (int i = range.start; i < range.end; ++i)
-                                                  refineLargePair(static_cast<std::size_t>(i));
-                                          });
+                    const auto flushChunk = [&]() {
+                        if (pairChunk.empty()) return;
+                        std::vector<PairRefinement> chunkResults(pairChunk.size());
+                        if (pairChunk.size() == 1) {
+                            chunkResults[0] = refineLargePair(pairChunk[0]);
+                        } else {
+                            cv::parallel_for_(cv::Range(0, static_cast<int>(pairChunk.size())),
+                                              [&](const cv::Range& range) {
+                                                  for (int i = range.start; i < range.end; ++i) {
+                                                      const auto idx = static_cast<std::size_t>(i);
+                                                      chunkResults[idx] = refineLargePair(pairChunk[idx]);
+                                                  }
+                                              });
+                        }
+                        for (std::size_t i = 0; i < pairChunk.size(); ++i) {
+                            recordPairRefinement(std::move(chunkResults[i]),
+                                                 {static_cast<int>(comp[pairChunk[i].first]),
+                                                  static_cast<int>(comp[pairChunk[i].second])},
+                                                 {cuts, report});
+                        }
+                        pairChunk.clear();
+                    };
+                    for (std::size_t indexA = 0; indexA + 1 < localRects.size(); ++indexA) {
+                        for (std::size_t indexB = indexA + 1; indexB < localRects.size(); ++indexB) {
+                            if ((localRects[indexA] & localRects[indexB]).empty()) continue;
+                            pairChunk.emplace_back(indexA, indexB);
+                            if (pairChunk.size() == PAIR_REFINEMENT_CHUNK_SIZE) flushChunk();
+                        }
                     }
-                    for (std::size_t i = 0; i < overlappingPairs.size(); ++i) {
-                        recordPairRefinement(std::move(pairResults[i]),
-                                             {static_cast<int>(comp[overlappingPairs[i].first]),
-                                              static_cast<int>(comp[overlappingPairs[i].second])},
-                                             {cuts, report});
-                    }
+                    flushChunk();
                 }
 
                 BlockTileIndexMap blockTiles;
@@ -1807,9 +1875,28 @@ namespace GraphCutNs {
         for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex)
             indexRectIntoBlocks(tileRects[tileIndex], tileIndex, blockTiles);
 
+        // Normalise une seule fois d'éventuels spans non triés par ligne (tri stable pour préserver l'ordre intra-ligne),
+        // sans aucune copie lorsque les spans sont déjà triés (cas nominal de refineSeams).
+        const bool needsNormalization = std::any_of(
+            refinedCuts.begin(), refinedCuts.end(),
+            [](const RefinedPairCut& cut) { return !areSpansSortedByRow(cut.spans); });
+        std::vector<RefinedPairCut> normalizedCuts;
+        if (needsNormalization) {
+            normalizedCuts = refinedCuts;
+            for (RefinedPairCut& cut : normalizedCuts) {
+                if (!areSpansSortedByRow(cut.spans)) {
+                    std::stable_sort(cut.spans.begin(), cut.spans.end(),
+                                     [](const RefinedRowSpan& left, const RefinedRowSpan& right) {
+                                         return left.y < right.y;
+                                     });
+                }
+            }
+        }
+        const std::vector<RefinedPairCut>& activeCuts = needsNormalization ? normalizedCuts : refinedCuts;
+
         BlockCutIndexMap blockCuts;
-        for (std::size_t cutIndex = 0; cutIndex < refinedCuts.size(); ++cutIndex)
-            indexRectIntoBlocks(refinedCuts[cutIndex].region, cutIndex, blockCuts);
+        for (std::size_t cutIndex = 0; cutIndex < activeCuts.size(); ++cutIndex)
+            indexRectIntoBlocks(activeCuts[cutIndex].region, cutIndex, blockCuts);
 
         const SmallMapView smallMap{map16, cv::Point(0, 0), scale};
         const auto computeCellOwners = [&](const BlockKey& key, const std::vector<std::size_t>& activeTiles,
@@ -1819,7 +1906,7 @@ namespace GraphCutNs {
             fillBlockOwnersFromSmallMap(geometry, activeTiles, smallMap, blockRect, blockOwners, fallbackCount);
             const auto cutEntry = blockCuts.find(key);
             if (cutEntry != blockCuts.end())
-                applyRefinedCutsToBlock(refinedCuts, cutEntry->second, blockRect, blockOwners);
+                applyRefinedCutsToBlock(activeCuts, cutEntry->second, blockRect, blockOwners);
             return blockRect;
         };
         fallbackPixelCount = extractTerritoriesByTile(

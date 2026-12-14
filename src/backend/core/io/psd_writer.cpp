@@ -11,6 +11,8 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <tiff.h>
+#include <tiffio.h>
 
 #include <algorithm>
 #include <array>
@@ -359,27 +361,62 @@ namespace IONs {
             std::unique_ptr<CachedTiffReaderClass> mask;
         };
 
-        struct BandCacheSpec {
-            int regionWidth = 0;
-            int expectedType = 0;
+        struct TileLayout {
+            int tileWidth = DataNs::BLOCK_SIZE;
+            std::size_t tileBytes = 0;
+            bool tiled = false;
         };
 
+        struct BandCacheSpec {
+            int regionWidth = 0;
+            TileLayout layout;
+        };
+
+        // Sonde les dimensions réelles des tuiles du TIFF pour dimensionner le cache lecteur sans jamais rejeter
+        // une tuile valide (même sur un recadrage étroit ou des tuiles plus grandes que BLOCK_SIZE).
+        TileLayout probeTileLayout(const fs::path& path, int expectedType) {
+            TileLayout layout;
+            const std::size_t defaultElemBytes = CV_ELEM_SIZE(expectedType);
+            layout.tileBytes = static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * defaultElemBytes;
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(openTiff(path, "r"), &TIFFClose);
+            if (!tiff || TIFFIsTiled(tiff.get()) == 0) return layout;
+            std::uint32_t tileWidth = 0;
+            std::uint32_t tileLength = 0;
+            const tmsize_t tiffTileBytes = TIFFTileSize(tiff.get());
+            if (!TIFFGetField(tiff.get(), TIFFTAG_TILEWIDTH, &tileWidth) || tileWidth == 0 ||
+                !TIFFGetField(tiff.get(), TIFFTAG_TILELENGTH, &tileLength) || tileLength == 0 ||
+                tiffTileBytes <= 0 || tileWidth > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+                return layout;
+            }
+            const std::size_t expectedTileBytes =
+                static_cast<std::size_t>(tileWidth) * static_cast<std::size_t>(tileLength) * defaultElemBytes;
+            layout.tileWidth = static_cast<int>(tileWidth);
+            layout.tileBytes = std::max(static_cast<std::size_t>(tiffTileBytes), expectedTileBytes);
+            layout.tiled = true;
+            return layout;
+        }
+
         std::size_t cacheBytesForBand(const BandCacheSpec& spec) {
+            const int tileWidth = std::max(1, spec.layout.tileWidth);
             const std::size_t blocksAcross = static_cast<std::size_t>(
-                (std::max(1, spec.regionWidth) - 1) / DataNs::BLOCK_SIZE + 2);
-            const std::size_t blockBytes =
-                static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * CV_ELEM_SIZE(spec.expectedType);
-            const std::size_t minimumBytes = 2ULL * blockBytes;
-            const std::size_t bandBytes = blocksAcross * blockBytes;
-            return std::clamp(bandBytes, minimumBytes, MAXIMUM_READER_CACHE_BYTES);
+                (std::max(1, spec.regionWidth) - 1) / tileWidth + 2);
+            const std::size_t blockBytes = std::max<std::size_t>(1, spec.layout.tileBytes);
+            const std::size_t budgetCeiling = std::max(MAXIMUM_READER_CACHE_BYTES, blockBytes);
+            const std::size_t minimumBytes =
+                blockBytes > budgetCeiling / std::size_t{2} ? budgetCeiling : std::size_t{2} * blockBytes;
+            const std::size_t bandBytes = blocksAcross > budgetCeiling / blockBytes
+                ? budgetCeiling
+                : blocksAcross * blockBytes;
+            return std::clamp(bandBytes, minimumBytes, budgetCeiling);
         }
 
         // NOLINTNEXTLINE(readability-function-size) -- Ouverture, réservation de bande et validation du type de pixels.
         bool openReader(const fs::path& path, int expectedType, int regionWidth,
                         std::unique_ptr<CachedTiffReaderClass>& reader, std::string& errorMessage) {
-            reader = std::make_unique<CachedTiffReaderClass>(path, cacheBytesForBand({regionWidth, expectedType}));
+            const TileLayout layout = probeTileLayout(path, expectedType);
+            reader = std::make_unique<CachedTiffReaderClass>(path, cacheBytesForBand({regionWidth, layout}));
             if (!reader->open(errorMessage)) return false;
-            reader->reserveForRows(DataNs::BLOCK_SIZE);
+            if (!layout.tiled) reader->reserveForRows(DataNs::BLOCK_SIZE);
             if (reader->getType() == expectedType) return true;
             errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(path);
             return false;

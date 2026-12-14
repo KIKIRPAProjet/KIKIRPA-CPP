@@ -58,6 +58,7 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QRect>
+#include <QTimer>
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
 
@@ -70,6 +71,9 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#include <atomic>
+#include <memory>
+#include <exception>
 
 namespace {
 
@@ -114,6 +118,25 @@ namespace {
         return suffixIndex == index;
     }
 
+    constexpr int EXPORT_PROGRESS_INTERVAL_MS = 100;
+    constexpr int INDETERMINATE_PROGRESS = -1;
+
+    enum class ExportDisplayPhase {
+        Preparing,
+        Image,
+        Pyramid,
+        Preview
+    };
+
+    // Partagé entre le thread d'export et celui de l'interface.
+    // Aucun widget Qt n'est manipulé par le thread de travail.
+    struct ExportProgressState {
+        std::atomic<int> percentage{ INDETERMINATE_PROGRESS };
+        std::atomic<ExportDisplayPhase> phase{
+            ExportDisplayPhase::Preparing
+        };
+    };
+
     // Tout ce dont le fil d'export a besoin, copié avant son départ : il ne touche à aucun widget.
     struct ExportJob {
         int formatIndex = Tiff16Index;
@@ -127,6 +150,8 @@ namespace {
         std::filesystem::path previewPath;
         bool includeAlpha = false;
         bool includePyramid = true;
+        std::shared_ptr<ExportProgressState> progress =
+            std::make_shared<ExportProgressState>();
     };
 
     struct ExportJobResult {
@@ -189,6 +214,7 @@ namespace {
         ExportJobResult result;
         std::string error;
         bool exported = false;
+        job.progress->phase.store(ExportDisplayPhase::Image);
         switch (job.formatIndex) {
             case JpegIndex:
                 exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error,
@@ -202,15 +228,27 @@ namespace {
                 exported = IONs::writePhotoshopDocument(job.photoshop, error);
                 break;
             default: {
+                job.progress->percentage.store(0);
                 const bool reusedCache = canReuseCachedPyramidalTiff(job);
                 if (reusedCache) {
                     exported = IONs::copyFileWithoutReplacing(job.cachedPyramidalTiffPath, job.destinationPath, error);
                 } else {
+                    IONs::TiledTiffOptions options = job.tiffOptions;
+                    options.progress = [progress = job.progress](
+                        int percentage,
+                        IONs::TiffExportPhase phase) {
+                            progress->percentage.store(percentage);
+                            progress->phase.store(
+                                phase == IONs::TiffExportPhase::Pyramid
+                                ? ExportDisplayPhase::Pyramid
+                                : ExportDisplayPhase::Image);
+                        };
                     exported = IONs::createPyramidalTiledTiffFromTiff(
                         job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
-                        job.tiffOptions, error, job.region);
+                        options, error, job.region);
                 }
                 if (exported && !job.previewPath.empty()) {
+                    job.progress->phase.store(ExportDisplayPhase::Preview);
                     bool previewReady = false;
                     if (reusedCache) {
                         const std::filesystem::path cachedPreview =
@@ -251,7 +289,7 @@ void MainWindow::showExportDialog()
     }
 
     auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
-    if (canvas && !canvas->isCropped() && canvas->hasActiveCropSelection()) {
+    if (canvas && canvas->canApplyCrop()) {
         canvas->applyCrop();
     }
 
@@ -560,7 +598,9 @@ void MainWindow::showExportDialog()
             }
         };
         dialog.setEnabled(false);
-        const ExportJobResult exportResult = [this, &job, &dialog]() {
+
+        const ExportJobResult exportResult =
+            [this, &job, &dialog, isCropped, format]() {
             setExportInProgress(true);
             BlockCloseDuringExportFilter closeGuard(m_exportInProgress);
             dialog.installEventFilter(&closeGuard);
@@ -568,13 +608,116 @@ void MainWindow::showExportDialog()
                 dialog.removeEventFilter(&closeGuard);
                 setExportInProgress(false);
             });
+
+            const auto progress = job.progress;
+            const QString formatName = format->currentText();
+
+            updateProgress(
+                tr("Préparation de l’export…"),
+                INDETERMINATE_PROGRESS);
             QFutureWatcher<ExportJobResult> watcher;
             QEventLoop loop(&dialog);
-            connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
-            watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
-            if (!watcher.isFinished()) loop.exec();
-            return watcher.result();
-        }();
+            QTimer progressTimer;
+
+            progressTimer.setInterval(EXPORT_PROGRESS_INTERVAL_MS);
+
+            connect(
+                &progressTimer,
+                &QTimer::timeout,
+                &dialog,
+                [this, progress, isCropped, formatName]() {
+                    const ExportDisplayPhase phase =
+                        progress->phase.load();
+
+                    const int percentage =
+                        progress->percentage.load();
+
+                    switch (phase) {
+                    case ExportDisplayPhase::Preparing:
+                        updateProgress(
+                            tr("Préparation de l’export…"),
+                            INDETERMINATE_PROGRESS);
+                        break;
+
+                    case ExportDisplayPhase::Image:
+                        updateProgress(
+                            isCropped
+                            ? tr("Recadrage et export %1…").arg(formatName)
+                            : tr("Export %1…").arg(formatName),
+                            percentage);
+                        break;
+
+                    case ExportDisplayPhase::Pyramid:
+                        updateProgress(
+                            tr("Génération de la pyramide TIFF…"),
+                            percentage);
+                        break;
+
+                    case ExportDisplayPhase::Preview:
+                        updateProgress(
+                            tr("Création de l’aperçu JPEG…"),
+                            INDETERMINATE_PROGRESS);
+                        break;
+                    }
+                });
+
+            connect(
+                &watcher,
+                &QFutureWatcher<ExportJobResult>::finished,
+                &loop,
+                &QEventLoop::quit);
+
+            progressTimer.start();
+
+            ExportJobResult result;
+
+            try {
+                watcher.setFuture(QtConcurrent::run(
+                    [job = std::move(job)]() {
+                        try {
+                            return runExportJob(job);
+                        }
+                        catch (const std::exception& exception) {
+                            ExportJobResult failure;
+                            failure.error = QString::fromUtf8(exception.what());
+
+                            if (failure.error.isEmpty())
+                                failure.error = QObject::tr(
+                                    "Erreur pendant l'export.");
+
+                            return failure;
+                        }
+                        catch (...) {
+                            ExportJobResult failure;
+                            failure.error = QObject::tr(
+                                "Erreur inattendue pendant l'export.");
+
+                            return failure;
+                        }
+                    }));
+
+                if (!watcher.isFinished())
+                    loop.exec();
+
+                result = watcher.result();
+            }
+            catch (const std::exception& exception) {
+                result.error = QString::fromUtf8(exception.what());
+            }
+            catch (...) {
+                result.error = tr("Erreur inattendue pendant l’export.");
+            }
+
+            progressTimer.stop();
+
+            if (result.error.isEmpty())
+                updateProgress(tr("Export terminé"), 100);
+            else
+                updateProgress(tr("Échec de l’export"), 0);
+
+            return result;
+            }();
+
         dialog.setEnabled(true);
         if (!exportResult.error.isEmpty()) {
             QMessageBox::warning(&dialog, tr("Export impossible"),

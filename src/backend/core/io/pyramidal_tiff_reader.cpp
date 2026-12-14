@@ -12,12 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <memory>
-#include <ios>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,11 +108,14 @@ namespace IONs {
         };
 
         struct RowOffsetReadContext {
+            TIFF* tiffFile;
+            TIFFSeekProc seekProc;
+            TIFFReadWriteProc readProc;
             const cv::Rect& region;
             cv::Mat& output;
             std::string& errorMessage;
-            std::ifstream& stream;
             std::uint64_t* stripOffsets;
+            std::uint64_t* stripByteCounts;
             size_t pixelSize;
             size_t imageRowBytes;
             size_t copiedBytes;
@@ -462,21 +464,29 @@ namespace IONs {
 
         bool readRowByOffset(const RowOffsetReadContext& context, int row) {
             const int stripIndex = row / context.stripHeight;
-            // stripOffsets est prêté par libtiff : vérifier sa borne avant l'accès.
             if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= context.stripCount) {
                 context.errorMessage = "TIFF strip index is out of range";
                 return false;
             }
-            const std::uint64_t offset = context.stripOffsets[stripIndex] +
+            const std::uint64_t relativeOffset =
                 static_cast<std::uint64_t>(row - stripIndex * context.stripHeight) * context.imageRowBytes +
                 static_cast<std::uint64_t>(context.region.x) * context.pixelSize;
-            context.stream.seekg(static_cast<std::streamoff>(offset));
-            context.stream.read(
-                reinterpret_cast<char*>(context.output.ptr(row - context.region.y)),
-                static_cast<std::streamsize>(context.copiedBytes));
-            if (context.stream) return true;
-            context.errorMessage = "cannot read TIFF rows at their offset";
-            return false;
+            const std::uint64_t stripLength = context.stripByteCounts[stripIndex];
+            const std::uint64_t stripOffset = context.stripOffsets[stripIndex];
+            if (relativeOffset > stripLength || context.copiedBytes > stripLength - relativeOffset ||
+                stripOffset > std::numeric_limits<std::uint64_t>::max() - relativeOffset) {
+                context.errorMessage = "TIFF row is outside its strip";
+                return false;
+            }
+            const thandle_t handle = TIFFClientdata(context.tiffFile);
+            const std::uint64_t position = stripOffset + relativeOffset;
+            const auto expectedBytes = static_cast<tmsize_t>(context.copiedBytes);
+            if (context.seekProc(handle, position, SEEK_SET) != position ||
+                context.readProc(handle, context.output.ptr(row - context.region.y), expectedBytes) != expectedBytes) {
+                context.errorMessage = "cannot read TIFF rows at their offset";
+                return false;
+            }
+            return true;
         }
 
         // L'échec est fatal; unsupported indique seulement que le chemin par offsets ne s'applique pas.
@@ -484,12 +494,14 @@ namespace IONs {
             unsupported = true;
             uint32_t rowsPerStrip = 0;
             std::uint64_t* stripOffsets = nullptr;
+            std::uint64_t* stripByteCounts = nullptr;
+            const TIFFSeekProc seekProc = TIFFGetSeekProc(opened.tiffFile);
+            const TIFFReadWriteProc readProc = TIFFGetReadProc(opened.tiffFile);
             if (!TIFFGetFieldDefaulted(opened.tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
-                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr)
+                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr ||
+                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPBYTECOUNTS, &stripByteCounts) || stripByteCounts == nullptr ||
+                seekProc == nullptr || readProc == nullptr)
                 return false;
-            std::ifstream stream(opened.tiffPath, std::ios::binary);
-            if (!stream) return false;   // le fichier est déjà ouvert par libtiff : si le partage le refuse, on
-                                         // retombe sur les bandes au lieu d'échouer.
             unsupported = false;
 
             const size_t pixelSize = CV_ELEM_SIZE(image.type);
@@ -497,8 +509,8 @@ namespace IONs {
             const size_t copiedBytes = static_cast<size_t>(opened.request.region.width) * pixelSize;
             const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
             const RowOffsetReadContext context{
-                opened.request.region, opened.output, opened.errorMessage, stream, stripOffsets, pixelSize,
-                imageRowBytes, copiedBytes, stripHeight,
+                opened.tiffFile, seekProc, readProc, opened.request.region, opened.output, opened.errorMessage,
+                stripOffsets, stripByteCounts, pixelSize, imageRowBytes, copiedBytes, stripHeight,
                 static_cast<std::uint32_t>(TIFFNumberOfStrips(opened.tiffFile))};
             for (int row = opened.request.region.y;
                  row < opened.request.region.y + opened.request.region.height; ++row) {
@@ -905,6 +917,10 @@ namespace IONs {
 
     bool PyramidalTiffSessionClass::open(std::string& errorMessage) {
         errorMessage.clear();
+        if (!implementation) {
+            errorMessage = "TIFF session has been moved from";
+            return false;
+        }
         if (implementation->tiffFile) return true;
         TIFF* handle = openTiffForReading(implementation->tiffPath, errorMessage);
         if (handle == nullptr) return false;

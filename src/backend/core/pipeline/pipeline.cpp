@@ -97,6 +97,19 @@ namespace PipelineNs {
             ~ScopedProgressCallback() { step.setProgressCallback({}); }
         };
 
+        // Supprime le temporaire en sortie de portée (y compris sur exception) tant que le remplacement n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
+            }
+        };
+
     }
 
     void PipelineClass::configure(const Json& scriptJson) {
@@ -138,24 +151,18 @@ namespace PipelineNs {
         if (scriptPath.empty()) return;
         try {
             if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
-            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié.
-            const fs::path temporaryPath = IONs::makeTemporaryPath(scriptPath);
+            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié ni laissé orphelin si le JSON lève.
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(scriptPath)};
             {
-                std::ofstream output(temporaryPath, std::ios::binary);
+                std::ofstream output(temporaryFile.path, std::ios::binary);
                 output << std::setw(2) << exportScript() << '\n';
                 output.close();
-                if (!output) {
-                    std::error_code removeError;
-                    fs::remove(temporaryPath, removeError);
-                    throw std::runtime_error("write failed");
-                }
+                if (!output) throw std::runtime_error("write failed");
             }
             std::string replaceError;
-            if (!IONs::replaceFile(temporaryPath, scriptPath, replaceError)) {
-                std::error_code removeError;
-                fs::remove(temporaryPath, removeError);
+            if (!IONs::replaceFile(temporaryFile.path, scriptPath, replaceError))
                 throw std::runtime_error(replaceError);
-            }
+            temporaryFile.committed = true;
         } catch (const std::exception& exception) {
             report(log, "warning: cannot write " + IONs::pathToUtf8(scriptPath) + ": " + exception.what(), true);
         }
@@ -237,6 +244,19 @@ namespace PipelineNs {
             for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
+            restorePendingRerun();
+            runState.status = RunStatus::Failed;
+            saveScript(log);
+            return false;
+        }
+
+        // Un compte rendu restauré peut ne plus tenir (ex. overlap-estimation : une paire non mesurée dont la
+        // correction manuelle a été retirée) : le calcul s'arrête alors sur ce step, comme s'il venait d'échouer.
+        for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex) {
+            const std::string restoredError = steps[stepIndex]->checkRestoredResult();
+            if (restoredError.empty()) continue;
+            report(log, "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount) + " failed: " + restoredError, true);
+            failedStepIndex = stepIndex;
             restorePendingRerun();
             runState.status = RunStatus::Failed;
             saveScript(log);

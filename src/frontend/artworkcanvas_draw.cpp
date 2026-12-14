@@ -399,7 +399,12 @@ QString ArtworkCanvas::fileRevision(const QString &path) const
 // Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
-    if (!tileProvenanceVisible || m_resultTiles.isEmpty() ||
+    const bool showProvenance =
+    modeValue == FrontendUtils::kModeSeam
+        ? seamModeProvenanceVisible
+        : tileProvenanceVisible;
+
+    if (!showProvenance|| m_resultTiles.isEmpty() ||
         imageRect.isEmpty()) return;
     const QTransform world = p.worldTransform();
     const QRectF viewport(rect());
@@ -464,8 +469,32 @@ QRect ArtworkCanvas::contentRect() const
         return {};
     return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
 }
+// Position de la mosaïque complète dans le repère du recadrage.
+// Le même repère sert à l'aperçu, aux régions haute résolution
+// et aux superpositions.
+QRectF ArtworkCanvas::mosaicSourceDisplayRect(
+    const QRectF& displayedRect) const
+{
+    if (modeValue != FrontendUtils::kModeExport || !m_isCropped)
+        return displayedRect;
 
-bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
+    if (m_cropNormalizedRect.isEmpty())
+        return displayedRect;
+
+    const qreal sourceWidth =
+        displayedRect.width() / m_cropNormalizedRect.width();
+
+    const qreal sourceHeight =
+        displayedRect.height() / m_cropNormalizedRect.height();
+
+    return QRectF(
+        displayedRect.left() - m_cropNormalizedRect.x() * sourceWidth,
+        displayedRect.top() - m_cropNormalizedRect.y() * sourceHeight,
+        sourceWidth,
+        sourceHeight);
+}
+
+bool ArtworkCanvas::drawMosaicPreview(QPainter& p, bool withSeams)
 {
     // En mode Ligne de couture, toujours la mosaïque entière (les coutures sont dans son repère).
     // En mode Image finale, si l'opérateur a validé un recadrage, on affiche la région recadrée.
@@ -506,16 +535,10 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
     }
 
     if (showCropped) {
-        const qreal cropW = qMax(1e-9, m_cropNormalizedRect.width());
-        const qreal cropH = qMax(1e-9, m_cropNormalizedRect.height());
-        const QRectF fullMosaicRect(
-            imageRect.left() - (m_cropNormalizedRect.x() / cropW) * imageRect.width(),
-            imageRect.top() - (m_cropNormalizedRect.y() / cropH) * imageRect.height(),
-            imageRect.width() / cropW,
-            imageRect.height() / cropH);
+        const QRectF fullMosaicRect = mosaicSourceDisplayRect(imageRect);
         const QSize baseSize = !m_originalMosaicPreview.isNull() ? m_originalMosaicPreview.size() : preview.size();
         p.save();
-        p.setClipRect(imageRect);
+        p.setClipRect(imageRect, Qt::IntersectClip);
         drawMosaicOverlays(p, fullMosaicRect, baseSize);
         if (withSeams) drawSeamLines(p, fullMosaicRect);
         p.restore();

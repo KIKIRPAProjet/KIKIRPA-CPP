@@ -36,28 +36,35 @@ namespace CheckpointNs {
 
     namespace {
 
+        // Supprime le temporaire en sortie de portée (y compris sur exception) tant que le remplacement n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
+            }
+        };
+
         // Écrit `value` dans <directory>/<key>.json : une sortie du DataStoreClass = un fichier, nommé d'après sa clé.
         // Écriture en flux direct dans un temporaire puis remplacement atomique (évite un dump() géant en RAM et les
         // fichiers tronqués).
         void writeJson(const fs::path& directory, const std::string& key, const Json& value) {
             const fs::path targetPath = directory / (key + ".json");
-            const fs::path temporaryPath = IONs::makeTemporaryPath(targetPath);
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(targetPath)};
             {
-                std::ofstream output(temporaryPath, std::ios::binary);
+                std::ofstream output(temporaryFile.path, std::ios::binary);
                 output << value;
                 output.close();
-                if (!output) {
-                    std::error_code removeError;
-                    fs::remove(temporaryPath, removeError);
-                    throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath));
-                }
+                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath));
             }
             std::string replaceError;
-            if (!IONs::replaceFile(temporaryPath, targetPath, replaceError)) {
-                std::error_code removeError;
-                fs::remove(temporaryPath, removeError);
+            if (!IONs::replaceFile(temporaryFile.path, targetPath, replaceError))
                 throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath) + ": " + replaceError);
-            }
+            temporaryFile.committed = true;
         }
 
         // Lit <directory>/<key>.json. Lève std::runtime_error s'il est absent.

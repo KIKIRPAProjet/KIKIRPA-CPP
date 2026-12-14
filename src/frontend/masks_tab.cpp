@@ -231,6 +231,7 @@ void MasksTab::syncLayerVisibilityControls()
     if (!hasPositionedTiles) {
         m_canvas->setTileOutlinesVisible(false);
         m_canvas->setTileProvenanceVisible(false);
+        m_canvas->setSeamModeProvenanceVisible(false);
     }
     if (!m_canvas->hasExcludedMaskOverlay())
         m_canvas->setExcludedMaskVisible(false);

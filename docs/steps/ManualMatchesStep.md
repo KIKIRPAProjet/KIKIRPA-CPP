@@ -2,6 +2,8 @@
 
 `StepsNs::ManualMatchesStepClass`, enregistré sous `manual-matches`, applique les corrections faites à la main sur les points de contrôle d'une paire de tuiles (tâche 7). Il remplace les points des paires corrigées, recalcule leur translation et laisse les autres paires inchangées. Une paire que l'appariement ou `vote-2d` a écartée est ajoutée : c'est ainsi qu'on relie à la main une tuile qu'aucune paire ne reliait plus, et qu'`absolute-pos` poserait sinon à sa seule position de grille nominale, en la signalant dans `isolatedTiles` (#327 ; avant, il échouait : « some tiles are disconnected from the reference »). Il se place après le step d'appariement et après `vote-2d` s'il est présent, juste avant `absolute-pos` : appariement → `vote-2d` → `manual-matches` → `absolute-pos`. Placé avant `vote-2d`, il verrait ses points saisis à la main refiltrés, voire la paire rejetée s'il en reste trop peu.
 
+Les paires corrigées sont aussi transmises par `buildPipeline` à `overlap-estimation` et aux steps d'appariement : une paire non mesurée ne les arrête pas si elle a des points saisis ici, et un appariement qui ne mesure aucune paire continue avec une liste vide si au moins une paire est corrigée (voir [OverlapEstimationStep.md](OverlapEstimationStep.md#paires-corrigées-à-la-main)).
+
 Ce step est la partie backend de la tâche. L'interface graphique écrit les corrections saisies dans le paramètre `corrections` du script, puis relance le run.
 
 ## Entrées et sorties

@@ -8,7 +8,6 @@
 #include "homepage.h"
 #include "image_layer.h"
 #include "image_layer_loader.h"
-#include "left_toolbar.h"
 #include "mainwindow.h"
 #include "masks_tab.h"
 #include "menubar_manager.h"
@@ -254,7 +253,6 @@ namespace {
     constexpr int CANVAS_GRAY = 0x48;
     constexpr int HALF_OPACITY = 50;
     constexpr int DOUBLE_ZOOM = 200;
-    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
 
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;
@@ -2802,12 +2800,16 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_NE(alignment, nullptr);
     auto *seamMode = window.findChild<QPushButton *>(QStringLiteral("mode3"));
     ASSERT_NE(seamMode, nullptr);
+    auto *seamProvenance = window.findChild<QPushButton *>(QStringLiteral("tileProvenanceButton"));
+    ASSERT_NE(seamProvenance, nullptr);
     fused->setChecked(true);
     seamMode->click();
     const QImage mosaicWithoutProvenance = canvas->grab().toImage();
-    provenance->setChecked(true);
+    seamProvenance->click();
     EXPECT_NE(canvas->grab().toImage(), mosaicWithoutProvenance);
-    provenance->setChecked(false);
+    EXPECT_FALSE(provenance->isChecked());
+    seamProvenance->click();
+    EXPECT_EQ(canvas->grab().toImage(), mosaicWithoutProvenance);
 
     ASSERT_FALSE(results.pairs.isEmpty());
     FrontendUtils::PairAlignmentInfo pairWithRejectedPoint = results.pairs.front();
@@ -2904,7 +2906,17 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     selectMode("mode4");   // Image finale
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 
-    canvas->setActiveTool(CROP_TOOL);
+    const QRect originalDisplay = canvas->mosaicDisplayedRect();
+    auto* cropButton = window.findChild<QPushButton*>(
+        QStringLiteral("cropButton"));
+
+    ASSERT_NE(cropButton, nullptr);
+    ASSERT_TRUE(cropButton->isVisible());
+
+    cropButton->click();
+
+    EXPECT_TRUE(cropButton->isChecked());
+    EXPECT_TRUE(canvas->isCropToolActive());
     canvas->setZoom(DOUBLE_ZOOM);
     const QPoint center(canvas->width() / 2, canvas->height() / 2);
     const QPoint delta(100, 60);
@@ -2913,7 +2925,15 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     sendMouse(*canvas, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
     ASSERT_TRUE(canvas->hasActiveCropSelection());
     canvas->applyCrop();
+    EXPECT_FALSE(canvas->isCropToolActive());
+    EXPECT_FALSE(cropButton->isChecked());
+    EXPECT_FALSE(canvas->canApplyCrop());
     ASSERT_TRUE(canvas->isCropped());
+    const QRect croppedDisplay = canvas->mosaicDisplayedRect();
+
+    EXPECT_FALSE(croppedDisplay.isEmpty());
+    EXPECT_LT(croppedDisplay.width(), originalDisplay.width());
+    EXPECT_LT(croppedDisplay.height(), originalDisplay.height());
     EXPECT_LT(canvas->mosaicPreview().width(), originalMosaic.width());
     EXPECT_LT(canvas->mosaicPreview().height(), originalMosaic.height());
     const QRectF normalizedCrop = canvas->cropNormalizedRect();
@@ -2924,11 +2944,19 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
     // concerne que l'export.
     selectMode("mode3");
+    EXPECT_FALSE(cropButton->isVisible());
+    EXPECT_FALSE(cropButton->isChecked());
+    EXPECT_FALSE(canvas->isCropToolActive());
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), originalDisplay.size());
     canvas->setZoom(100);   // zoom de seamViewBeforeCrop (fitToWindow)
     EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
     selectMode("mode4");
+    EXPECT_TRUE(cropButton->isVisible());
+    EXPECT_FALSE(cropButton->isChecked());
     ASSERT_TRUE(canvas->isCropped());
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), croppedDisplay.size());
     canvas->resetCrop();
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), originalDisplay.size());
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 }
 
