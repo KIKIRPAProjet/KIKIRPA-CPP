@@ -289,23 +289,3 @@ void PipelineRunnerClass::cancelRun() {
         worker->requestCancel();
     }
 }
-
-void PipelineRunnerClass::showComparison() {
-    emit comparisonRequested();
-}
-
-void PipelineRunnerClass::toggleComparison() {
-    comparisonVisible = !comparisonVisible;
-    emit comparisonVisibilityChanged(comparisonVisible);
-    emit statusChanged(comparisonVisible
-        ? tr("Comparaison affichée : curseur de séparation actif.")
-        : tr("Comparaison côte à côte affichée."));
-}
-
-void PipelineRunnerClass::keepComparisonA() {
-    emit statusChanged(tr("Résultat A conservé ; les étapes suivantes sont à refaire."));
-}
-
-void PipelineRunnerClass::keepComparisonB() {
-    emit statusChanged(tr("Résultat B conservé ; les étapes suivantes sont à refaire."));
-}

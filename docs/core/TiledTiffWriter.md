@@ -52,8 +52,6 @@ La destination n'est remplacée **que par un fichier complet** :
 - si `close()` échoue, ou si le writer est détruit sans `close()` (exception, retour anticipé), le temporaire est supprimé (RAII) et une destination existante reste intacte ;
 - le renommage final remplace la destination d'un coup (`MoveFileExW` sous Windows, `rename` ailleurs).
 
-`IONs::copyFileReplacing` applique la même règle à une copie : l'export s'en sert pour publier `mosaic.tif`.
-
 ## Recopier une région d'un TIFF tuilé
 
 `IONs::copyRegionToTiledTiff(source, région, destination, errorMessage)` extrait une région du niveau 0 d'un TIFF

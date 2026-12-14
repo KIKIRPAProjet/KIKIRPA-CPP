@@ -100,8 +100,8 @@ namespace StepsNs {
     // (<cacheDirectory>/mosaic) sont supprimés après un export réussi, et leur dossier s'il ne reste rien : le
     // fichier publié garde tous les pixels 16 bits, et `fusion` sait refaire la mosaïque. Sur une grille 10 x 10,
     // c'est 40 à 60 Gio récupérés. Jamais le fichier qui vient d'être publié : si le dossier de sortie tombe sur le
-    // cache, la destination peut être l'un des trois, et copyFileReplacing n'a alors rien copié. Deux conséquences
-    // à connaître, et la raison du défaut à faux :
+    // cache, la destination pourrait être l'un des trois. Deux conséquences à connaître, et la raison du défaut à
+    // faux :
     //   - une **reprise** (`--resume`) refait `fusion`, dont l'empreinte porte sur ces trois fichiers, puis refait
     //     l'export, qui écrit une copie de plus (" (1)") ;
     //   - l'aperçu de la mosaïque de l'interface n'a plus rien à lire.

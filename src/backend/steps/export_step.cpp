@@ -635,8 +635,8 @@ namespace StepsNs {
         }
 
         // Les trois TIFF du cache de la mosaïque, et leur dossier s'il ne reste rien dedans. Jamais le fichier
-        // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination peut être
-        // l'un des trois, et copyFileReplacing n'a alors rien copié — le supprimer détruirait l'export lui-même.
+        // qui vient d'être publié : avec un dossier de sortie qui tombe sur le cache, la destination pourrait être
+        // l'un des trois — le supprimer détruirait l'export lui-même.
         // Ne lève pas : un cache qu'on n'arrive pas à supprimer ne doit pas faire échouer un export réussi.
         // Un fichier n'est un cache que si `fusion` l'a dit : son dossier porte DataNs::MOSAIC_CACHE_MARKER, déposé
         // par fusion là où il écrit. Le nom du dossier ne suffit pas : une mosaïque venue d'ailleurs (checkpoint

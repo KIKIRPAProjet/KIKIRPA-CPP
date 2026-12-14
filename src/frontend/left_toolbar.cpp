@@ -7,7 +7,6 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
-#include <QPolygonF>
 #include <QVBoxLayout>
 #include <QToolButton>
 #include <QStringList>
@@ -29,7 +28,7 @@ QIcon makeToolIcon(int index)
     p.setBrush(Qt::NoBrush);
 
     switch (index) {
-    case 0: { // Main (pan)
+    case LeftToolbar::kPanToolIndex: { // Main (pan)
         p.drawLine(QPointF(6.5, 9.5), QPointF(6.5, 4.8));
         p.drawLine(QPointF(9.2, 9.0), QPointF(9.2, 3.6));
         p.drawLine(QPointF(11.9, 9.0), QPointF(11.9, 4.2));
@@ -42,34 +41,7 @@ QIcon makeToolIcon(int index)
         p.drawPath(palm);
         break;
     }
-    case 1: { // Zoom (loupe)
-        p.drawEllipse(QRectF(4.0, 4.0, 9.0, 9.0));
-        p.drawLine(QPointF(11.8, 11.8), QPointF(16.2, 16.2));
-        break;
-    }
-    case 2: { // Sélection (flèche)
-        QPolygonF arrow;
-        arrow << QPointF(5.5, 3.5) << QPointF(5.5, 15.0) << QPointF(8.8, 12.0)
-              << QPointF(11.4, 16.5) << QPointF(13.2, 15.5) << QPointF(10.6, 11.1)
-              << QPointF(14.8, 10.8);
-        p.setBrush(QColor(QStringLiteral("#e2e2e2")));
-        p.drawPolygon(arrow);
-        break;
-    }
-    case 3: { // Point (cible)
-        p.drawLine(QPointF(10.0, 4.0), QPointF(10.0, 16.0));
-        p.drawLine(QPointF(4.0, 10.0), QPointF(16.0, 10.0));
-        p.drawEllipse(QRectF(7.2, 7.2, 5.6, 5.6));
-        break;
-    }
-    case 4: { // Mesure (règle)
-        p.drawLine(QPointF(4.2, 13.8), QPointF(15.8, 6.2));
-        p.drawLine(QPointF(6.2, 12.5), QPointF(7.2, 14.0));
-        p.drawLine(QPointF(9.8, 10.1), QPointF(11.1, 12.1));
-        p.drawLine(QPointF(13.5, 7.7), QPointF(14.5, 9.2));
-        break;
-    }
-    case 5: { // Recadrer (deux coins de cadre)
+    case LeftToolbar::kCropToolIndex: { // Recadrer (deux coins de cadre)
         p.drawLine(QPointF(6.0, 3.5), QPointF(6.0, 14.0));
         p.drawLine(QPointF(6.0, 14.0), QPointF(16.5, 14.0));
         p.drawLine(QPointF(3.5, 6.0), QPointF(14.0, 6.0));
@@ -91,11 +63,10 @@ LeftToolbar::LeftToolbar(QWidget *parent)
     auto *toolLayout = new QVBoxLayout(this);
     toolLayout->setContentsMargins(4, 5, 4, 5);
 
-    m_toolNames = {tr("Main (H)"), tr("Zoom (Z)"), tr("Sélection (V)"),
-        tr("Point (P)"), tr("Mesure (I)"), tr("Recadrer (C)")};
+    // Les outils Zoom, Sélection, Point et Mesure ont été retirés : aucun code ne réagissait à leur choix.
+    m_toolNames = {tr("Main (H)"), tr("Recadrer (C)")};
 
-    const QList<Qt::Key> shortcuts = {Qt::Key_H, Qt::Key_Z, Qt::Key_V,
-                                      Qt::Key_P, Qt::Key_I, Qt::Key_C};
+    const QList<Qt::Key> shortcuts = {Qt::Key_H, Qt::Key_C};
 
     auto *toolGroup = new QButtonGroup(this);
     toolGroup->setExclusive(true);
@@ -108,7 +79,7 @@ LeftToolbar::LeftToolbar(QWidget *parent)
         tool->setShortcut(QKeySequence(shortcuts.at(i)));
         tool->setFixedSize(kToolButtonSize, kToolButtonSize);
         tool->setCheckable(true);
-        if (i == 0)
+        if (i == kPanToolIndex)
             tool->setChecked(true);
         toolGroup->addButton(tool, i);
         if (i == kCropToolIndex) {

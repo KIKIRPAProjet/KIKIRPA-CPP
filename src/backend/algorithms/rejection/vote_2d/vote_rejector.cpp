@@ -356,21 +356,5 @@ bool VoteRejectorClass::filterPairMatches(PairMatches& pairMatches, Alignment& o
     return true;
 }
 
-Json VoteRejectorClass::toEqualizationJson(int tileIdA, int tileIdB, const Alignment& alignment) {
-    bool hasTransform = alignment.transformBToA.rows == HOMOGRAPHY_MATRIX_SIZE &&
-                        alignment.transformBToA.cols == HOMOGRAPHY_MATRIX_SIZE;
-    double translationX = hasTransform ? alignment.transformBToA.at<double>(0, 2) : 0.0;
-    double translationY = hasTransform ? alignment.transformBToA.at<double>(1, 2) : 0.0;
-    return {
-        {"a", tileIdA},
-        {"b", tileIdB},
-        {"translation", {translationX, translationY}},
-        {"tileIdA", tileIdA},
-        {"tileIdB", tileIdB},
-        {"translationX", translationX},
-        {"translationY", translationY}
-    };
-}
-
 } // namespace Vote2DNs
 // NOLINTEND(misc-include-cleaner)

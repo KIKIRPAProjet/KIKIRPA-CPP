@@ -69,9 +69,10 @@ target_include_directories(kikirpa_backend PUBLIC
     "${ONNXRUNTIME_INCLUDE_DIR}"
 )
 
-# Lie ONNX Runtime et le module dnn d'OpenCV au backend.
+# Lie ONNX Runtime au backend. Le module dnn d'OpenCV est déjà dans ${OpenCV_LIBS} : il fait partie des
+# composants exigés par find_package(OpenCV ... dnn) (cmake/dependencies_manager.cmake).
 target_link_libraries(kikirpa_backend PUBLIC
-    "${ONNXRUNTIME_LIB}" opencv_dnn
+    "${ONNXRUNTIME_LIB}"
 )
 
 # Définit le chemin racine du projet pour le code LightGlue.

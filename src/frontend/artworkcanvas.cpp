@@ -182,8 +182,15 @@ void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const
     m_pendingPreviewPath = path;
     m_pendingPreviewRevision = revision;
     m_pendingPreviewGeneration = m_pyramidCacheGeneration;
-    m_previewWatcher->setFuture(QtConcurrent::run([path, size]() {
-        return readPreviewImage(path, size);
+    // Une exception levée dans le fil de lecture (mémoire insuffisante, cv::Exception, TIFF corrompu) serait
+    // relancée par result() dans le slot finished, hors de tout try : Qt appellerait std::terminate. On la
+    // transforme ici en image nulle, traitée comme une lecture en échec.
+    m_previewWatcher->setFuture(QtConcurrent::run([path, size]() -> QImage {
+        try {
+            return readPreviewImage(path, size);
+        } catch (...) {
+            return {};
+        }
     }));
 }
 
@@ -200,8 +207,12 @@ void ArtworkCanvas::requestViewport(const QString &path, const QString &sourcePa
     m_pendingViewportPath = path;
     m_pendingViewportRevision = revision;
     m_pendingViewportGeneration = m_pyramidCacheGeneration;
-    m_viewportWatcher->setFuture(QtConcurrent::run([path, sourcePath, origin, size, zoom]() {
-        return FrontendUtils::readPyramidalViewport(path, origin, size, zoom, sourcePath);
+    m_viewportWatcher->setFuture(QtConcurrent::run([path, sourcePath, origin, size, zoom]() -> FrontendUtils::PyramidalViewport {
+        try {
+            return FrontendUtils::readPyramidalViewport(path, origin, size, zoom, sourcePath);
+        } catch (...) {
+            return {};   // même traitement qu'une lecture en échec (voir requestPreview)
+        }
     }));
 }
 
@@ -848,7 +859,7 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
 
     const qreal scale = zoomPercent / 100.0;
     const QPointF viewCenter(width() / 2.0, height() / 2.0);
-    // Dessine `content` dans le repère zoomé et déplacé de la vue ; s'il a dessiné, affiche le zoom, fixe à l'écran.
+    // Dessine `content` dans le repère zoomé et déplacé de la vue.
     const auto drawInView = [&](const auto &content) {
         p.save();
         p.translate(viewCenter + m_panOffset);
@@ -856,11 +867,6 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
         p.translate(-viewCenter);
         const bool drawn = content();
         p.restore();
-        if (drawn) {
-            p.setPen(QColor("#dddddd"));
-            p.drawText(QRect(14, height() - 30, 160, 20), Qt::AlignLeft,
-                       FrontendUtils::formatZoomPercent(zoomPercent) + QStringLiteral(" %"));
-        }
         return drawn;
     };
 

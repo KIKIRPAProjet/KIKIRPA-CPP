@@ -21,9 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
-#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,7 +32,6 @@ namespace GraphCutNs {
     constexpr double SCALE_16S_TO_16U = 2.0;
     constexpr double MAX_16BIT_VAL = 65535.0;
     constexpr double SCALE_16BIT_TO_FLOAT = 255.0 / 65535.0;
-    constexpr int BUFFER_SIZE = 32;
     constexpr int MASK_FILLED = 255;
 
     namespace {
@@ -136,32 +133,6 @@ namespace GraphCutNs {
         cv::Mat floatImage;
         image.convertTo(floatImage, CV_32FC3, SCALE_16BIT_TO_FLOAT);
         return floatImage;
-    }
-
-    // Extrait la colonne et la ligne d'un nom se terminant par _C<nombre>_R<nombre>.tif ou .tiff, comme les images lues par
-    // le step import (format par défaut img_C(\d+)_R(\d+)\.tif : colonne d'abord, puis ligne).
-    // Construit un identifiant tel que "r03_c07" (ligne, colonne). Sert seulement au positionnement autonome
-    // (PositioningNs::computeTilePositions), qui part de chemins de fichiers : le pipeline, lui, identifie les tuiles
-    // par TileClass::getId().
-    // Renvoie false si le nom ne correspond pas au format attendu.
-    bool ImagePretreatmentClass::parseTileName(const std::string& path, int& row, int& column, std::string& tileId) {
-        static const std::regex pattern("_C(\\d+)_R(\\d+)\\.tiff?$", std::regex::icase);
-
-        // Conserver uniquement le nom du fichier, sans son répertoire
-        std::string fileName = path;
-        const size_t lastSlash = fileName.find_last_of("/\\");
-        if (lastSlash != std::string::npos) fileName = fileName.substr(lastSlash + 1);
-
-        std::smatch matchGroups;
-        if (!std::regex_search(fileName, matchGroups, pattern) || matchGroups.size() <= 2) return false;
-        column = std::stoi(matchGroups[1].str());
-        row = std::stoi(matchGroups[2].str());
-
-        // Utiliser au moins deux chiffres par coordonnée pour former l'identifiant
-        char buffer[BUFFER_SIZE];
-        std::snprintf(buffer, sizeof(buffer), "r%02d_c%02d", row, column);
-        tileId = buffer;
-        return true;
     }
 
     namespace {

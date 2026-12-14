@@ -1982,17 +1982,20 @@ TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     ASSERT_TRUE(parameters->isChecked());
 
     seams->click();   // Ligne de couture
-    EXPECT_FALSE(parameters->isEnabled());
-    EXPECT_FALSE(parameters->isChecked());
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
     pressTab();
+    EXPECT_FALSE(parameters->isChecked());
 
     tiles->click();
     ASSERT_TRUE(parameters->isEnabled());
-    EXPECT_TRUE(parameters->isChecked());
+    EXPECT_FALSE(parameters->isChecked());
 
     pressTab();
-    EXPECT_FALSE(parameters->isChecked());
+    EXPECT_TRUE(parameters->isChecked());
     seams->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
     pressTab();
     tiles->click();
     EXPECT_TRUE(parameters->isEnabled());
