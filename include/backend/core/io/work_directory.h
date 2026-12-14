@@ -32,7 +32,8 @@ namespace IONs {
     std::filesystem::path cacheDirectoryForKey(const std::string& cacheKey);
 
     // Une clé de cache est un seul nom de dossier, déjà sûr : non vide, sans séparateur ni caractère interdit, ni
-    // « . » ou « .. », ni nom réservé par Windows (safeFileStem la rend inchangée).
+    // « . » ou « .. », ni nom réservé par Windows (safeFileStem la rend inchangée). Exception : COM¹ à COM³ et LPT¹ à
+    // LPT³ restent acceptés, pour que les clés tirées avant qu'ils soient écartés gardent leur cache et leur reprise.
     bool isValidCacheKey(const std::string& cacheKey);
 
     // true si `directory` est un sous-dossier direct de <travail>/.cache, nommé par une clé valide, une fois les

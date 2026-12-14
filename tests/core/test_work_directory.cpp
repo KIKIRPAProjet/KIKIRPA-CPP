@@ -138,6 +138,12 @@ TEST(WorkDirectoryTest, OnlySingleSafeFolderNamesAreValidCacheKeys) {
                                       "CON", "aux.txt"})
         EXPECT_FALSE(IONs::isValidCacheKey(invalid)) << invalid;
     EXPECT_THROW(static_cast<void>(IONs::cacheDirectoryForKey("..")), std::invalid_argument);
+    // Clé tirée avant que COM¹ à COM³ soient écartés : toujours valide, sans quoi le projet perdrait son cache.
+    EXPECT_TRUE(IONs::isValidCacheKey("COM¹.etude_12345678"));
+    EXPECT_TRUE(IONs::isValidCacheKey("lpt³_0a1b2c3d"));
+    EXPECT_NO_THROW(static_cast<void>(IONs::cacheDirectoryForKey("COM¹.etude_12345678")));
+    // Une nouvelle clé, elle, ne produit plus ces noms.
+    EXPECT_EQ(IONs::newProjectCacheKey("COM¹.etude").rfind("_COM¹.etude_", 0), 0U);
 }
 
 TEST(WorkDirectoryTest, ReservedWindowsNamesArePrefixed) {

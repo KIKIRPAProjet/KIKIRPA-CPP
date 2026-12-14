@@ -84,9 +84,14 @@ namespace IONs {
             throw std::runtime_error("cannot resolve the current user's Documents directory");
         }
 
+        // COM¹ à COM³ et LPT¹ à LPT³ n'ont pas toujours été écartés : une clé de cache tirée avant
+        // (« COM¹.etude_12345678 ») doit rester valide, sinon bindToProjectCache la remplacerait et le projet
+        // perdrait son cache et sa reprise. Les noms proposés pour de nouveaux fichiers, eux, les écartent.
+        enum class ReservedNames : std::uint8_t { All, WithoutSuperscriptDigits };
+
         // Noms de périphériques réservés par Windows, quelle que soit la casse, même suivis d'une extension
         // (« AUX.etude » est refusé comme « AUX »).
-        bool isReservedWindowsName(const std::string& name) {
+        bool isReservedWindowsName(const std::string& name, ReservedNames reservedNames) {
             std::string baseName = name.substr(0, name.find('.'));
             while (!baseName.empty() && baseName.back() == ' ') baseName.pop_back();
             std::transform(baseName.begin(), baseName.end(), baseName.begin(),
@@ -98,6 +103,7 @@ namespace IONs {
                 return false;
             const std::string_view number = std::string_view(baseName).substr(PREFIX_LENGTH);
             if (number.size() == 1) return number.front() >= '1' && number.front() <= '9';   // COM1, LPT9
+            if (reservedNames == ReservedNames::WithoutSuperscriptDigits) return false;
             // Windows réserve aussi COM¹ à COM³ et LPT¹ à LPT³ : chiffres en exposant, deux octets en UTF-8.
             constexpr std::array<std::string_view, 3> SUPERSCRIPT_DIGITS{"\xC2\xB9", "\xC2\xB2", "\xC2\xB3"};
             return std::find(SUPERSCRIPT_DIGITS.begin(), SUPERSCRIPT_DIGITS.end(), number) != SUPERSCRIPT_DIGITS.end();
@@ -113,6 +119,24 @@ namespace IONs {
             }
         }
 
+        // Octet par octet : un caractère UTF-8 hors ASCII n'a que des octets >= 0x80, jamais confondus avec un
+        // caractère interdit, et il est gardé tel quel.
+        std::string sanitizeFileStem(const std::string& name, ReservedNames reservedNames) {
+            std::string result;
+            result.reserve(name.size());
+            for (const unsigned char character : name) {
+                if (!isForbiddenInFileName(character)) result.push_back(static_cast<char>(character));
+                else if (!result.empty() && result.back() != '-') result.push_back('-');
+            }
+            // Windows refuse un nom qui finit par un espace ou un point, et un nom fait de points (".", "..").
+            while (!result.empty() && (result.back() == ' ' || result.back() == '.' || result.back() == '-'))
+                result.pop_back();
+            while (!result.empty() && (result.front() == ' ' || result.front() == '.'))
+                result.erase(result.begin());
+            if (result.empty()) return "projet";
+            return isReservedWindowsName(result, reservedNames) ? "_" + result : result;
+        }
+
     }
 
     fs::path workDirectory() {
@@ -126,10 +150,12 @@ namespace IONs {
         return workDirectory() / CACHE_DIRECTORY_NAME / pathFromUtf8(cacheKey);
     }
 
-    // safeFileStem ne laisse ni séparateur, ni caractère interdit, ni « . » / « .. » (réduits à "projet"), ni nom
-    // réservé : une clé qu'il rend inchangée est donc un seul nom de dossier, utilisable tel quel.
+    // sanitizeFileStem ne laisse ni séparateur, ni caractère interdit, ni « . » / « .. » (réduits à "projet"), ni
+    // nom réservé : une clé qu'il rend inchangée est donc un seul nom de dossier, utilisable tel quel. Les noms en
+    // exposant (COM¹…) restent acceptés pour ne pas invalider les clés tirées avant qu'ils soient écartés.
     bool isValidCacheKey(const std::string& cacheKey) {
-        return !cacheKey.empty() && safeFileStem(cacheKey) == cacheKey;
+        return !cacheKey.empty() &&
+               sanitizeFileStem(cacheKey, ReservedNames::WithoutSuperscriptDigits) == cacheKey;
     }
 
     // Comparaison sur les chemins canoniques : un dossier de cache qui serait un lien ou une jonction vers
@@ -157,22 +183,8 @@ namespace IONs {
         return workDirectory() / pathFromUtf8(safeFileStem(projectName));
     }
 
-    // Octet par octet : un caractère UTF-8 hors ASCII n'a que des octets >= 0x80, jamais confondus avec un
-    // caractère interdit, et il est gardé tel quel.
     std::string safeFileStem(const std::string& name) {
-        std::string result;
-        result.reserve(name.size());
-        for (const unsigned char character : name) {
-            if (!isForbiddenInFileName(character)) result.push_back(static_cast<char>(character));
-            else if (!result.empty() && result.back() != '-') result.push_back('-');
-        }
-        // Windows refuse un nom qui finit par un espace ou un point, et un nom fait de points (".", "..").
-        while (!result.empty() && (result.back() == ' ' || result.back() == '.' || result.back() == '-'))
-            result.pop_back();
-        while (!result.empty() && (result.front() == ' ' || result.front() == '.'))
-            result.erase(result.begin());
-        if (result.empty()) return "projet";
-        return isReservedWindowsName(result) ? "_" + result : result;
+        return sanitizeFileStem(name, ReservedNames::All);
     }
 
     std::string newProjectCacheKey(const std::string& projectName) {
