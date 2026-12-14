@@ -8,7 +8,6 @@
 #include "homepage.h"
 #include "image_layer.h"
 #include "image_layer_loader.h"
-#include "left_toolbar.h"
 #include "mainwindow.h"
 #include "masks_tab.h"
 #include "menubar_manager.h"
@@ -73,6 +72,7 @@
 #include <QtWidgets/QTextBrowser>
 #include <QtWidgets/QToolButton>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -253,7 +253,6 @@ namespace {
     constexpr int CANVAS_GRAY = 0x48;
     constexpr int HALF_OPACITY = 50;
     constexpr int DOUBLE_ZOOM = 200;
-    constexpr int CROP_TOOL = LeftToolbar::kCropToolIndex;
 
     void writeGrayPatch(const fs::path& path, int x, int gray) {
         constexpr int patchWidth = 112;
@@ -1982,17 +1981,20 @@ TEST(TopToolbarsAvailabilityTest, ParametersControlReflectsTheCurrentMode) {
     ASSERT_TRUE(parameters->isChecked());
 
     seams->click();   // Ligne de couture
-    EXPECT_FALSE(parameters->isEnabled());
-    EXPECT_FALSE(parameters->isChecked());
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
     pressTab();
+    EXPECT_FALSE(parameters->isChecked());
 
     tiles->click();
     ASSERT_TRUE(parameters->isEnabled());
-    EXPECT_TRUE(parameters->isChecked());
+    EXPECT_FALSE(parameters->isChecked());
 
     pressTab();
-    EXPECT_FALSE(parameters->isChecked());
+    EXPECT_TRUE(parameters->isChecked());
     seams->click();
+    EXPECT_TRUE(parameters->isEnabled());
+    EXPECT_TRUE(parameters->isChecked());
     pressTab();
     tiles->click();
     EXPECT_TRUE(parameters->isEnabled());
@@ -2291,7 +2293,7 @@ TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
         dialog->reject();
     });
 
-    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, steps));
+    EXPECT_FALSE(DialogHelpers::confirmRunRestart(&parent, FIRST_STEP, FrontendNs::PipelineChoices{}).has_value());
 
     EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »").arg(steps[FIRST_STEP - 1].displayName));
     ASSERT_EQ(kept.size(), FIRST_STEP - 1);
@@ -2305,6 +2307,58 @@ TEST(RunRestartConfirmationTest, ListsTheRealStepNames) {
         EXPECT_EQ(actual, expected);
     }
     EXPECT_FALSE(labels.join(QStringLiteral(" ")).contains(QStringLiteral("maquette")));
+}
+
+// La confirmation propose les options des étapes recalculées (étape de départ comprise), pas celles des étapes
+// réutilisées, et renvoie les choix modifiés ; la liste des étapes recalculées suit le changement.
+TEST(RunRestartConfirmationTest, LetsTheOperatorChangeTheOptionsOfRecalculatedSteps) {
+    FrontendNs::PipelineChoices choices;
+    choices.estimateOverlap = true;
+    const auto steps = FrontendUtils::pipelineSteps(choices);
+    const auto seamStep = std::find_if(steps.cbegin(), steps.cend(), [&choices](const auto &step) {
+        return step.technicalName == choices.seamStep;
+    });
+    ASSERT_NE(seamStep, steps.cend());
+    const int firstStep = static_cast<int>(seamStep - steps.cbegin()) + 1;
+
+    QWidget parent;
+    int comboCount = -1;
+    QString title;
+    QStringList recalculated;
+    QTimer::singleShot(0, &parent, [&]() {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (dialog == nullptr)
+            return;
+        const auto combos = dialog->findChildren<QComboBox *>();
+        comboCount = static_cast<int>(combos.size());
+        for (QComboBox *combo : combos) {
+            const int index = combo->findData(QStringLiteral("dynamic-programming-dijkstra"));
+            if (index >= 0)
+                combo->setCurrentIndex(index);
+        }
+        title = dialog->windowTitle();
+        const auto lists = dialog->findChildren<QListWidget *>();
+        if (lists.size() == 2) {
+            for (int row = 0; row < lists[1]->count(); ++row)
+                recalculated.append(lists[1]->item(row)->text());
+        }
+        dialog->accept();
+    });
+
+    const auto result = DialogHelpers::confirmRunRestart(&parent, firstStep, choices);
+
+    EXPECT_EQ(comboCount, 2);   // couture et vérification
+    ASSERT_TRUE(result.has_value());
+    const FrontendNs::PipelineChoices restart = result.value_or(FrontendNs::PipelineChoices{});
+    EXPECT_EQ(restart.seamStep, "dynamic-programming-dijkstra");
+    EXPECT_EQ(restart.matchingStep, choices.matchingStep);
+    EXPECT_TRUE(restart.estimateOverlap);
+    const auto newSteps = FrontendUtils::pipelineSteps(restart);
+    EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »")
+                         .arg(newSteps[static_cast<std::size_t>(firstStep - 1)].displayName));
+    ASSERT_FALSE(recalculated.isEmpty());
+    EXPECT_EQ(recalculated.front(),
+              QStringLiteral("%1 : résultat recalculé").arg(newSteps[static_cast<std::size_t>(firstStep - 1)].displayName));
 }
 
 TEST_F(PipelineWorkerTestClass, MinimizingJournalDoesNotInterruptPipeline) {
@@ -2746,12 +2800,16 @@ TEST_F(PipelineWorkerTestClass, LayerControlsChangeRenderedPixelsInFinalImage) {
     ASSERT_NE(alignment, nullptr);
     auto *seamMode = window.findChild<QPushButton *>(QStringLiteral("mode3"));
     ASSERT_NE(seamMode, nullptr);
+    auto *seamProvenance = window.findChild<QPushButton *>(QStringLiteral("tileProvenanceButton"));
+    ASSERT_NE(seamProvenance, nullptr);
     fused->setChecked(true);
     seamMode->click();
     const QImage mosaicWithoutProvenance = canvas->grab().toImage();
-    provenance->setChecked(true);
+    seamProvenance->click();
     EXPECT_NE(canvas->grab().toImage(), mosaicWithoutProvenance);
-    provenance->setChecked(false);
+    EXPECT_FALSE(provenance->isChecked());
+    seamProvenance->click();
+    EXPECT_EQ(canvas->grab().toImage(), mosaicWithoutProvenance);
 
     ASSERT_FALSE(results.pairs.isEmpty());
     FrontendUtils::PairAlignmentInfo pairWithRejectedPoint = results.pairs.front();
@@ -2848,7 +2906,17 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     selectMode("mode4");   // Image finale
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 
-    canvas->setActiveTool(CROP_TOOL);
+    const QRect originalDisplay = canvas->mosaicDisplayedRect();
+    auto* cropButton = window.findChild<QPushButton*>(
+        QStringLiteral("cropButton"));
+
+    ASSERT_NE(cropButton, nullptr);
+    ASSERT_TRUE(cropButton->isVisible());
+
+    cropButton->click();
+
+    EXPECT_TRUE(cropButton->isChecked());
+    EXPECT_TRUE(canvas->isCropToolActive());
     canvas->setZoom(DOUBLE_ZOOM);
     const QPoint center(canvas->width() / 2, canvas->height() / 2);
     const QPoint delta(100, 60);
@@ -2857,7 +2925,15 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     sendMouse(*canvas, QEvent::MouseButtonRelease, center + delta, Qt::LeftButton, Qt::NoButton);
     ASSERT_TRUE(canvas->hasActiveCropSelection());
     canvas->applyCrop();
+    EXPECT_FALSE(canvas->isCropToolActive());
+    EXPECT_FALSE(cropButton->isChecked());
+    EXPECT_FALSE(canvas->canApplyCrop());
     ASSERT_TRUE(canvas->isCropped());
+    const QRect croppedDisplay = canvas->mosaicDisplayedRect();
+
+    EXPECT_FALSE(croppedDisplay.isEmpty());
+    EXPECT_LT(croppedDisplay.width(), originalDisplay.width());
+    EXPECT_LT(croppedDisplay.height(), originalDisplay.height());
     EXPECT_LT(canvas->mosaicPreview().width(), originalMosaic.width());
     EXPECT_LT(canvas->mosaicPreview().height(), originalMosaic.height());
     const QRectF normalizedCrop = canvas->cropNormalizedRect();
@@ -2868,11 +2944,19 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     // Ligne de couture montre toujours la mosaïque entière : ses coutures sont dans ce repère, le recadrage ne
     // concerne que l'export.
     selectMode("mode3");
+    EXPECT_FALSE(cropButton->isVisible());
+    EXPECT_FALSE(cropButton->isChecked());
+    EXPECT_FALSE(canvas->isCropToolActive());
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), originalDisplay.size());
     canvas->setZoom(100);   // zoom de seamViewBeforeCrop (fitToWindow)
     EXPECT_EQ(canvas->grab().toImage(), seamViewBeforeCrop);
     selectMode("mode4");
+    EXPECT_TRUE(cropButton->isVisible());
+    EXPECT_FALSE(cropButton->isChecked());
     ASSERT_TRUE(canvas->isCropped());
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), croppedDisplay.size());
     canvas->resetCrop();
+    EXPECT_EQ(canvas->mosaicDisplayedRect().size(), originalDisplay.size());
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 }
 

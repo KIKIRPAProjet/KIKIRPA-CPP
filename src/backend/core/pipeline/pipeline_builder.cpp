@@ -15,6 +15,7 @@
 #include "steps/import_step.h"
 #include "steps/intensity_correction_step.h"
 #include "steps/lightglue_step.h"
+#include "steps/manual_pairs_aware.h"
 #include "steps/manual_matches_step.h"
 #include "steps/phase_correlation_step.h"
 #include "steps/overlap_estimation_step.h"
@@ -30,6 +31,7 @@
 #include <ios>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -101,6 +103,39 @@ namespace PipelineNs {
             }
         }
 
+        // Paires {tileIdA, tileIdB} du paramètre "corrections" de manual-matches. Les entrées mal formées sont
+        // ignorées ici : manual-matches les refusera lui-même, avec un message précis.
+        std::set<std::pair<int, int>> correctedPairsOf(const StepNs::StepClass& manualMatchesStep) {
+            std::set<std::pair<int, int>> pairs;
+            const ConfigNs::StepConfig config = manualMatchesStep.getConfigJson().get<ConfigNs::StepConfig>();
+            for (const ConfigNs::StepParameter& parameter : config.parameters) {
+                if (parameter.name != "corrections" || !parameter.value.is_array()) continue;
+                for (const Json& correction : parameter.value) {
+                    if (!correction.is_object() || !correction.contains("tileIdA") || !correction.contains("tileIdB") ||
+                        !correction.at("tileIdA").is_number_integer() || !correction.at("tileIdB").is_number_integer())
+                        continue;
+                    pairs.emplace(correction.at("tileIdA").get<int>(), correction.at("tileIdB").get<int>());
+                }
+            }
+            return pairs;
+        }
+
+        // Une paire dont l'utilisateur a saisi les points (manual-matches plus loin dans le script) ne doit pas arrêter
+        // overlap-estimation ni l'appariement quand elle n'est pas mesurée : c'est justement pour elle que les points ont
+        // été saisis. Transmis hors paramètres (ManualPairsAwareClass), pour qu'une correction ne rende pas invalides
+        // leurs checkpoints ; à la reprise, ils revérifient leur compte rendu (StepClass::checkRestoredResult).
+        void shareManualCorrections(const std::vector<std::unique_ptr<StepNs::StepClass>>& steps) {
+            std::set<std::pair<int, int>> correctedPairs;
+            for (const auto& step : steps)
+                if (step->getConfigJson().value("name", std::string()) == "manual-matches") {
+                    const auto pairs = correctedPairsOf(*step);
+                    correctedPairs.insert(pairs.begin(), pairs.end());
+                }
+            for (const auto& step : steps)
+                if (auto* manualPairsAware = dynamic_cast<StepsNs::ManualPairsAwareClass*>(step.get()))
+                    manualPairsAware->setManuallyCorrectedPairs(correctedPairs);
+        }
+
     }
 
     // La std::map étant triée par clé, les noms sortent par ordre alphabétique.
@@ -122,7 +157,7 @@ namespace PipelineNs {
     PipelineClass buildPipeline(const Json& scriptJson) {
         validateScriptStructure(scriptJson);
 
-        PipelineClass pipeline;
+        std::vector<std::unique_ptr<StepNs::StepClass>> steps;
         std::map<std::string, std::string> producedDataTypeByKey;   // clé -> type des données produites par les steps déjà lus
         const Json& stepsJson = scriptJson.at("pipeline").at("steps");
         for (size_t stepIndex = 0; stepIndex < stepsJson.size(); ++stepIndex) {
@@ -135,8 +170,12 @@ namespace PipelineNs {
             checkStepInputs(stepConfig, stepPath, stepConfig.name, producedDataTypeByKey);
             for (const ConfigNs::DataSlot& outputSlot : stepConfig.outputs) producedDataTypeByKey[outputSlot.key] = outputSlot.dataType;
 
-            pipeline.addStep(std::move(step));
+            steps.push_back(std::move(step));
         }
+        shareManualCorrections(steps);
+
+        PipelineClass pipeline;
+        for (auto& step : steps) pipeline.addStep(std::move(step));
         if (scriptJson.contains("run")) pipeline.setRunState(RunState::fromJson(scriptJson.at("run")));   // état d'un run précédent
         return pipeline;
     }

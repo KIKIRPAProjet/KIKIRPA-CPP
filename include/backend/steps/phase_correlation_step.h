@@ -6,6 +6,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
 #include "core/step/step.h"
+#include "steps/manual_pairs_aware.h"
 
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
@@ -119,9 +120,12 @@ namespace StepsNs {
     // Échecs : une paire non mesurable est ignorée et listée dans getResult()["failures"] ({idA, idB, reason}). Le
     //   step lui-même échoue (cause dans getResult()["error"]) si aucune paire ne réussit, si un paramètre est invalide,
     //   si le DataStoreClass n'a pas de tuiles, ou si une image est illisible.
-    class PhaseCorrelationStepClass : public StepNs::StepClass {
+    class PhaseCorrelationStepClass : public StepNs::StepClass, public ManualPairsAwareClass {
 
         public:
+            // À la reprise : une liste vide n'est gardée que si manual-matches fournit encore des paires.
+            std::string checkRestoredResult() override { return recheckEmptyMatches(result); }
+
             explicit PhaseCorrelationStepClass(const PhaseCorrelationInput& initialInput = {});
             bool execute() override;
 

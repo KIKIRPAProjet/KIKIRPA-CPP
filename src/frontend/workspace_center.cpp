@@ -21,6 +21,7 @@ WorkspaceCenter::WorkspaceCenter(MainWindow *mainWindow, QWidget *parent)
 {
     auto *centerLayout = new QVBoxLayout(this);
     centerLayout->setContentsMargins(0,0,0,0);
+    centerLayout->setSpacing(0);
 
     createProjectMode();
     centerLayout->addWidget(m_projectInfoPanel,1);
@@ -107,39 +108,31 @@ void WorkspaceCenter::createCanvasAndControls()
     fit->setToolTip(tr("Ajuster à la fenêtre (Ctrl+0)"));
     auto *oneToOne = FrontendUtils::makeButton(QStringLiteral("100 %"), canvasControls);
     oneToOne->setToolTip(tr("Réinitialiser le zoom à 100 %"));
-    auto *overviewBtn = FrontendUtils::makeButton(tr("Vue d'ensemble"), canvasControls);
-    overviewBtn->setToolTip(tr("Revenir à la vue de toutes les tuiles (Échap)"));
-    overviewBtn->setObjectName(QStringLiteral("pairOverviewButton"));
-    overviewBtn->setVisible(false);
-    overviewBtn->setEnabled(false);
     auto *overlayDiff = FrontendUtils::makeButton(tr("Superposer (différence)"), canvasControls);
     overlayDiff->setCheckable(true);
     overlayDiff->setObjectName(QStringLiteral("pairOverlayButton"));
     overlayDiff->setVisible(false);
-
-    auto *provenanceBtn = FrontendUtils::makeButton(tr("Provenance des tuiles"), canvasControls);
-    provenanceBtn->setCheckable(true);
-    provenanceBtn->setToolTip(tr("Colorer chaque zone selon la tuile d'origine des pixels"));
-    provenanceBtn->setObjectName(QStringLiteral("tileProvenanceButton"));
-    provenanceBtn->setVisible(false);
-
-    auto *seamLineBtn = FrontendUtils::makeButton(tr("Ligne de couture"), canvasControls);
-    seamLineBtn->setCheckable(true);
-    seamLineBtn->setChecked(true);
-    seamLineBtn->setToolTip(tr("Afficher ou masquer les lignes de couture entre les tuiles"));
-    seamLineBtn->setObjectName(QStringLiteral("seamLineToggleButton"));
-    seamLineBtn->setVisible(false);
 
     canvasControlsLayout->addWidget(minus);
     canvasControlsLayout->addWidget(plus);
     canvasControlsLayout->addWidget(m_zoomLabel);
     canvasControlsLayout->addWidget(fit);
     canvasControlsLayout->addWidget(oneToOne);
-    canvasControlsLayout->addWidget(overviewBtn);
     canvasControlsLayout->addWidget(overlayDiff);
-    canvasControlsLayout->addWidget(provenanceBtn);
-    canvasControlsLayout->addWidget(seamLineBtn);
     canvasControlsLayout->addStretch();
+
+    auto* cropButton = FrontendUtils::makeButton(
+        tr("Recadrer"), canvasControls);
+
+    cropButton->setObjectName(QStringLiteral("cropButton"));
+    cropButton->setCheckable(true);
+    cropButton->setChecked(false);
+    cropButton->setVisible(false);
+
+    cropButton->setToolTip(
+        tr("Tracer une zone de recadrage sur l'image (C)"));
+
+    canvasControlsLayout->addWidget(cropButton);
 
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
     applyCropButton->setObjectName(QStringLiteral("applyCropButton"));
@@ -170,18 +163,9 @@ void WorkspaceCenter::createCanvasAndControls()
     connect(m_canvas, &ArtworkCanvas::zoomChanged, this, [this](qreal zoom) {
         m_zoomLabel->setText(FrontendUtils::formatZoomPercent(zoom) + QStringLiteral(" %"));
     });
-    connect(overviewBtn, &QPushButton::clicked, this, [this]() {
-        if (m_canvas->isPickingPoints()) {
-            emit m_canvas->pointPickingCancelled();
-        }
-        m_canvas->setPairOverlayMode(false);
-        m_canvas->setPairIsolated(false);
-        m_mainWindow->updateStatus(tr("Vue Alignement : toutes les tuiles et leurs paires."));
-    });
-    connect(m_canvas, &ArtworkCanvas::pairViewModeChanged, this, [this, overviewBtn, overlayDiff]() {
+    connect(m_canvas, &ArtworkCanvas::pairViewModeChanged, this, [this, overlayDiff]() {
         const QSignalBlocker blocker(overlayDiff);
         overlayDiff->setChecked(m_canvas->isPairOverlayMode());
-        overviewBtn->setEnabled(m_canvas->isPairIsolated() || m_canvas->isPairOverlayMode());
     });
     connect(overlayDiff, &QPushButton::toggled, this, [this](bool checked) {
         m_canvas->setPairOverlayMode(checked);
@@ -189,36 +173,52 @@ void WorkspaceCenter::createCanvasAndControls()
             ? tr("Vue Paire : superposition (différence) activée.")
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
     });
-    connect(provenanceBtn, &QPushButton::toggled, this, [this](bool checked) {
-        m_canvas->setTileProvenanceVisible(checked);
-        m_mainWindow->updateStatus(checked
-            ? tr("Provenance des tuiles affichée (une couleur par tuile).")
-            : tr("Provenance des tuiles masquée."));
-    });
-    connect(seamLineBtn, &QPushButton::toggled, this, [this](bool checked) {
-        m_canvas->setSeamModeLineVisible(checked);
-        m_mainWindow->updateStatus(checked
-            ? tr("Lignes de couture affichées.")
-            : tr("Lignes de couture masquées."));
-    });
-    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, [provenanceBtn, seamLineBtn, this]() {
-        const QSignalBlocker provenanceBlocker(provenanceBtn);
-        const QSignalBlocker seamBlocker(seamLineBtn);
-        provenanceBtn->setChecked(m_canvas->isTileProvenanceVisible());
-        seamLineBtn->setChecked(m_canvas->isSeamModeLineVisible());
-    });
-    connect(applyCropButton, &QPushButton::clicked, this, [this]() {
-        if (m_canvas->hasActiveCropSelection()) {
+    connect(m_canvas, &ArtworkCanvas::cropToolActiveChanged,
+        cropButton, [cropButton](bool active) {
+            const QSignalBlocker blocker(cropButton);
+            cropButton->setChecked(active);
+        });
+    connect(cropButton, &QPushButton::toggled,
+        this, [this](bool active) {
+            m_canvas->setCropToolActive(active);
+
+            if (active) {
+                m_canvas->setFocus();
+
+                m_mainWindow->updateStatus(
+                    tr("Tracez une zone de recadrage sur l'image."));
+            }
+            else {
+                m_mainWindow->updateStatus(
+                    tr("Outil de recadrage désactivé."));
+            }
+        });
+
+    connect(applyCropButton, &QPushButton::clicked,
+        this, [this, cropButton]() {
+            if (!m_canvas->canApplyCrop()) {
+                cropButton->setChecked(true);
+
+                m_mainWindow->updateStatus(
+                    m_canvas->hasActiveCropSelection()
+                    ? tr("Vérifiez la sélection avant de la valider.")
+                    : tr("Tracez d'abord une zone sur l'image."));
+
+                return;
+            }
+
             m_canvas->applyCrop();
-            m_mainWindow->updateStatus(tr("Recadrage validé et appliqué à l'image."));
-        } else {
-            m_mainWindow->updateStatus(tr("Tracez d'abord une zone sur l'image avec l'outil Recadrer."));
-        }
-    });
-    connect(resetCropButton, &QPushButton::clicked, this, [this]() {
-        m_canvas->resetCrop();
-        m_mainWindow->updateStatus(tr("Recadrage réinitialisé : image complète restaurée."));
-    });
+
+            m_mainWindow->updateStatus(
+                tr("Recadrage validé et appliqué à l'image."));
+        });
+    connect(resetCropButton, &QPushButton::clicked,
+        this, [this]() {
+            m_canvas->resetCrop();
+
+            m_mainWindow->updateStatus(
+                tr("Image complète restaurée."));
+        });
     connect(exportButton, &QPushButton::clicked, this, [this]() {
         m_mainWindow->showExportDialog();
     });

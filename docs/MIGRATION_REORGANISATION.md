@@ -100,7 +100,7 @@ Les noms des paramètres du step `phase-correlation` (`niveau`, `lissage`, `seui
 | `Pipeline::getData()` | `getDataStore()` |
 | `parseRunState(json)` | `RunState::fromJson(json)` |
 | `registeredSteps()` | `getRegisteredStepNames()` |
-| `Tuile::setVoisins`, `getNiveau`, `blocDe` | `TileClass::setNeighbours`, `getLevel`, `getBlockAt` |
+| `Tuile::setVoisins`, `getNiveau`, `blocDe` | `TileClass::setNeighbours`, `getLevel`, `getBlockAt` (supprimé depuis, §19) |
 
 Champs des types de `algorithm_types.h` :
 
@@ -111,7 +111,7 @@ Champs des types de `algorithm_types.h` :
 | `PairContext` | `dir`, `overlap`, `translation` | `direction`, `overlapFraction`, `estimatedTranslation` |
 | `Alignment` | `transform`, `inliers` | `transformBToA`, `inlierMask` |
 | `TilePositionData` | `tile_id`, `rotation` | `tileId`, `rotationRadians` |
-| `TileImage` | `path`, `col`, `row`, `image` | `filePath`, `gridColumn`, `gridRow`, `pixels` |
+| `TileImage` (supprimé depuis, §19) | `path`, `col`, `row`, `image` | `filePath`, `gridColumn`, `gridRow`, `pixels` |
 | `Direction` | `LeftRight`, `BottomRight` (alias) | `Right`, `Bottom` |
 
 ## 6. Conventions appliquées
@@ -178,7 +178,7 @@ Ce qui ne change pas :
 | `algorithms/stitching/recouvrement/EstimationRecouvrement.h` | `algorithms/stitching/overlap_estimation/overlap_estimator.h` (`OverlapEstimationNs`) |
 | `algorithms/stitching/sift/SiftMatcher.h`, `SiftMatcherAlgorithm.h` | `algorithms/stitching/sift/sift_matcher.h`, `sift_matcher_algorithm.h` (`SiftNs`) |
 | `algorithms/stitching/lightglue/LightGlueMatcher.h` | `algorithms/stitching/lightglue/lightglue_matcher.h` (`LightGlueNs`) |
-| `algorithms/stitching/positioning/TilePositioner.h` (`stitching::positioning`) | `algorithms/stitching/positioning/tile_positioner.h` (`PositioningNs`) |
+| `algorithms/stitching/positioning/TilePositioner.h` (`stitching::positioning`) | `algorithms/stitching/positioning/tile_positioner.h` (`PositioningNs`), supprimé depuis (§19) |
 | `algorithms/rejection/OutlierRejector.h` (`stitching::rejection`) | `algorithms/rejection/outlier_rejector.h` (`RejectionNs`) |
 | `algorithms/rejection/ransac/Ransac{Algorithm,Preprocessor,Rejector,Types}.h` (`stitching::rejection::ransac`) | `algorithms/rejection/ransac/ransac_{algorithm,preprocessor,rejector,types}.h` (`RansacNs`) |
 | `algorithms/egalisation/` (`stitching::egalisation`) | `algorithms/brightness_equalization/` (`BrightnessEqualizationNs`) |
@@ -276,7 +276,7 @@ RANSAC a été supprimé ensuite par #63, et le vote a changé de dossier : voir
 
 | Avant | Après |
 |---|---|
-| `positioning::computeTilePositions(tile_paths, settings, positions, log)` | `PositioningNs::computeTilePositions(tilePaths, settings, positions, log)` |
+| `positioning::computeTilePositions(tile_paths, settings, positions, log)` | `PositioningNs::computeTilePositions(tilePaths, settings, positions, log)`, supprimé depuis (§19) |
 | `PositioningSettings { overlap, matcher, rejector, matcherParams, rejectorParams }` | `PositioningSettings { overlapFraction, matcherName, rejectorName, matcherParameters, rejectorParameters }` |
 
 ### Égalisation de luminosité
@@ -354,14 +354,14 @@ Les PR mergées après #76 n'ont pas fait de réorganisation d'ensemble, mais ce
 |---|---|
 | `algorithms/rejection/ransac/ransac_{algorithm,preprocessor,rejector,types}.h` (`RansacNs`) | **supprimés** : RANSAC n'existe plus |
 | `RansacNs::VoteRejectorClass` (dans `ransac_rejector.h`) | `Vote2DNs::VoteRejectorClass` dans `algorithms/rejection/vote_2d/vote_rejector.h`, avec les alias `RejectionNs::VoteRejectorClass` et `RejectionNs::VoteRejector` |
-| — | `VoteRejectorClass::filterMatches`, `filterPairMatches`, `toEqualizationJson` |
+| — | `VoteRejectorClass::filterMatches`, `filterPairMatches`, `toEqualizationJson` (supprimé depuis, §19) |
 | `PositioningSettings::rejectorName = "ransac"` | valeurs acceptées : `"vote"` (par défaut) ou `"vote_2d"` |
 
 ### Positionnement (#77)
 
 | Avant | Après |
 |---|---|
-| `solvePositions` (namespace anonyme de `tile_positioner.cpp`) | `PositioningNs::solveRelativePositions(tileCount, offsets, …)` dans `algorithms/stitching/positioning/position_solver.h`, partagé par `computeTilePositions` et le step `absolute-pos` |
+| `solvePositions` (namespace anonyme de `tile_positioner.cpp`) | `PositioningNs::solveRelativePositions(tileCount, offsets, …)` dans `algorithms/stitching/positioning/position_solver.h`, partagé par `computeTilePositions` (supprimé depuis, §19) et le step `absolute-pos` |
 
 ### Steps et types ajoutés (#27, #32, #77, #80)
 
@@ -406,7 +406,7 @@ Une vingtaine de PR mergées, dont cinq changent des noms, des fichiers ou des c
 |---|---|---|
 | `core/io/tiled_tiff_writer.h` (`IONs::TiledTiffWriterClass`) | #118 | écrire une grande image bloc par bloc, sans l'avoir entière en mémoire |
 | `core/io/file_fingerprint.h` (`IONs::computeFileFingerprint`) | #118 | l'empreinte d'un fichier produit, dans `externalInputsFingerprint()` |
-| `core/io/file_replacement.h` (`IONs::replaceFile`, `copyFileReplacing`) | #118 | écrire sous un nom temporaire puis remplacer |
+| `core/io/file_replacement.h` (`IONs::replaceFile`, `copyFileReplacing`, supprimé depuis, §19) | #118 | écrire sous un nom temporaire puis remplacer |
 | `core/io/unicode_path.h` (`IONs::pathFromUtf8`, `pathToUtf8`, `openTiff`, `readImage`, `writeImage`) | #103 | **tout** chemin de fichier (voir plus bas) |
 | `core/data/pair_residual.h` (`DataNs::PairResidual`) | #100 | les résidus par paire d'`absolute-pos` |
 | `core/data/verification_report.h`, `core/checkpoint/final_verification_checkpoint.h` | #116 | le rapport de `final-verification` |
@@ -488,7 +488,7 @@ PR mergées : #149 et #151 (17/11), #152, #145, #137 et #150 (18/11). Une branch
 |---|---|
 | `TilePositionData::tileId` : texte `"rLL_cCC"` | `int tileId` = `TileClass::getId()`, comme `PairMatches` et `Seamline` |
 | trois identifiants (`getId()`, `rLL_cCC`, indice dans `tiles`) | un seul identifiant, `TileClass::getId()` = rang de la tuile ligne par ligne, puis colonne par colonne, calculé par `import`. L'**indice** dans `tiles` reste utilisé par `TileTerritory::tileIndex` et `IntensityCorrection::tileGains` |
-| ligne et colonne relues dans le nom du fichier par `absolute-pos`, `graphcut` et `fusion` (`parseTileName`) | `TileClass::getGridRow()` / `getGridColumn()`, fixées par `import` (`setGridPosition`). `parseTileName` ne sert plus qu'au code mort `computeTilePositions` |
+| ligne et colonne relues dans le nom du fichier par `absolute-pos`, `graphcut` et `fusion` (`parseTileName`) | `TileClass::getGridRow()` / `getGridColumn()`, fixées par `import` (`setGridPosition`). `parseTileName` ne servait plus qu'au code mort `computeTilePositions` ; tous deux supprimés depuis (§19) |
 | fichiers `..._C<colonne>_R<ligne>.tif` exigés (#86) | noms libres : liste `tiles` d'`import` (`{ file, row, column }`, sans `id`), ou `format` |
 | TIFF pyramidal `<nom>_pyramid.tif` | `<nom>_<empreinte du chemin>_pyramid.tif` dans `<cacheDirectory>/pyramids/` : deux images de même nom (`a.tif`, `a.tiff`) ne s'écrasent plus |
 
@@ -603,3 +603,21 @@ Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'
 | `sift` et `lightglue` sans `minConfidence` ni affinage | `sift` pyramidal (`chooseDetectionLevel`) + affinage pleine résolution ; `lightglue` expose `minConfidence` et affine en pleine résolution (#355) |
 | pas de saisie manuelle ni d'export 8 bits / JPEG | step `manual-matches`, export `export` non destructif avec `filename` et `.jpg`/`.jpeg`, et `exportTiffRegionToEightBitTiff` (#364) |
 | SVG du logo dans `Logo/` | SVG déplacés dans `resources/logo/` |
+
+## 19. Nettoyage du code mort (14/12/2026)
+
+Un audit a relevé du code qu'aucun step, aucune fenêtre ni aucun test n'appelait (vérifié par `git grep` sur `src/`, `include/`, `tests/` et `cmake/` ; les sources sont prises par `GLOB_RECURSE`, aucun CMake ne les nomme). Une branche qui s'en servait doit passer par le remplaçant indiqué.
+
+| Supprimé | À utiliser à la place |
+|---|---|
+| `include/frontend/PipelineJson.h`, `src/frontend/PipelineJson.cpp` (`FrontendNs::makeStep`, `parameterFromText`, `pipelineToJson`, `pipelineToString`, `writePipelineJson`) | `FrontendNs::ProjectSetupModelClass::createBackendScript` (`project_setup_model.h`) |
+| `algorithms/stitching/positioning/tile_positioner.{h,cpp}` (`PositioningNs::computeTilePositions`, `PositioningSettings`) | le step `absolute-pos`, qui part des matches du pipeline, et `PositioningNs::solveRelativePositions` (`position_solver.h`) |
+| `GraphCutNs::ImagePretreatmentClass::parseTileName` | `TileClass::getGridRow()` / `getGridColumn()` ; il n'était plus appelé que par `computeTilePositions` |
+| `algorithms/seamline/dynamic_programming_dijkstra/overlay.{h,cpp}` (`drawSeamNetwork`) | — (illustration jamais branchée) |
+| `StepsNs::readTileRegion` (`matching_step_utils.h`) | `StepsNs::readMatchingRegion` ou `IONs::TilePixelReaderClass` |
+| `IONs::copyFileReplacing` (`file_replacement.h`) | `IONs::copyFileWithoutReplacing`, ou un temporaire suivi de `IONs::replaceFile` |
+| `Vote2DNs::VoteRejectorClass::toEqualizationJson` | `filterPairMatches`, puis la translation de `PairMatches::featureMatches` |
+| `DataNs::TileImage`, `DataNs::TileImages` (`algorithm_types.h`) | `DataNs::TileClass` (fiche sans pixels) et `IONs::readTileLevel` |
+| `DataNs::BlockId`, `TileClass::getBlockAt` (`tile.h`) | — |
+| outils Zoom, Sélection, Point et Mesure de la barre latérale (`left_toolbar.cpp`) | Barre latérale et outils associés (`left_toolbar.cpp`, `left_toolbar.h`) | Barre supprimée. L'outil Recadrer est désormais intégré aux commandes du mode Image finale. Le déplacement de la vue reste disponible directement dans le canvas. || — : aucun code ne réagissait à leur choix. Restent Main et Recadrer ; `LeftToolbar::kCropToolIndex` vaut 1, et la barre ne s'affiche plus qu'en mode Image finale |
+| lien explicite `opencv_dnn` (`cmake/backend.cmake`) | `${OpenCV_LIBS}`, qui contient déjà `opencv_dnn` : `dnn` est un composant exigé par `find_package(OpenCV …)` |

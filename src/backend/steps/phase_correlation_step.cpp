@@ -594,8 +594,9 @@ namespace StepsNs {
         publishRecords(records, output, result);
         result["level"] = input.level;
         result["pairs"] = output.pairs.size();
-        if (output.pairs.empty()) {
-            result["error"] = "no pair could be measured";
+        // Aucune paire mesurée : on continue (liste vide) seulement si manual-matches fournit des paires.
+        if (output.pairs.empty() && !allowsEmptyMatches()) {
+            result["error"] = NO_PAIR_MEASURED;
             return false;
         }
         dataStore->replace("matches", output.pairs);   // pour les steps suivants (rejet des aberrants, placement global)

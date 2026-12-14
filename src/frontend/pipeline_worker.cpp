@@ -314,6 +314,15 @@ namespace {
             rawError.contains(QLatin1String("cannot start at"), Qt::CaseInsensitive)) {
             return QObject::tr("Impossible de reprendre le calcul à partir des sauvegardes existantes. Relancez depuis la première étape.");
         }
+        // overlap-estimation : le message backend est déjà rédigé pour l'utilisateur (paires en cause, recouvrement à
+        // augmenter) ; il est affiché tel quel, sans le préfixe technique.
+        const QString overlapPrefix = QStringLiteral("overlap-estimation : ");
+        if (stepTechnicalName == QLatin1String("overlap-estimation") &&
+            rawError.contains(QStringLiteral("le recouvrement n'a pas été trouvé"))) {
+            QString message = rawError.startsWith(overlapPrefix) ? rawError.mid(overlapPrefix.size()) : rawError;
+            if (!message.isEmpty()) message[0] = message[0].toUpper();
+            return message;
+        }
         if (rawError.contains(QLatin1String("no pair could be measured"), Qt::CaseInsensitive) ||
             rawError.contains(QLatin1String("no pair could be estimated"), Qt::CaseInsensitive)) {
             return QObject::tr("Aucune correspondance fiable n'a pu être trouvée entre les tuiles voisines (points communs insuffisants ou recouvrement imprécis).");
