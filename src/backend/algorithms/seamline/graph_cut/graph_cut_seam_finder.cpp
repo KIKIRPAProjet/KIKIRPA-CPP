@@ -167,6 +167,26 @@ namespace GraphCutNs {
             return true;
         }
 
+        void prioritizePairSharpness(const std::vector<cv::UMat>& pairImages,
+                                     const std::vector<cv::Point>& pairCorners,
+                                     const std::vector<cv::UMat>& pairMasks) {
+            const cv::Mat imageA = pairImages[0].getMat(cv::ACCESS_READ);
+            const cv::Mat imageB = pairImages[1].getMat(cv::ACCESS_READ);
+            const cv::Rect tileRectA(pairCorners[0], imageA.size());
+            const cv::Rect tileRectB(pairCorners[1], imageB.size());
+            const cv::Rect overlap = tileRectA & tileRectB;
+            if (overlap.empty()) return;
+
+            const cv::Rect areaA = overlap - tileRectA.tl();
+            const cv::Rect areaB = overlap - tileRectB.tl();
+            const cv::Mat sharpnessAdvantage =
+                SeamlineSharpnessNs::computeSharpnessAdvantage(imageA(areaA), imageB(areaB));
+            cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_RW);
+            cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
+            SeamlineSharpnessNs::applySharpnessPriority(
+                sharpnessAdvantage, maskA(areaA), maskB(areaB));
+        }
+
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
             cv::Ptr<cv::detail::SeamFinder> seamFinder =
                 cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR);
@@ -183,24 +203,7 @@ namespace GraphCutNs {
                     std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
                     std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
                     seamFinder->find(pairImages, pairCorners, pairMasks);
-
-                    const cv::Mat imageA = pairImages[0].getMat(cv::ACCESS_READ);
-                    const cv::Mat imageB = pairImages[1].getMat(cv::ACCESS_READ);
-                    const cv::Rect tileRectA(pairCorners[0], imageA.size());
-                    const cv::Rect tileRectB(pairCorners[1], imageB.size());
-                    const cv::Rect overlap = tileRectA & tileRectB;
-                    if (!overlap.empty()) {
-                        const cv::Rect areaA = overlap - tileRectA.tl();
-                        const cv::Rect areaB = overlap - tileRectB.tl();
-                        const cv::Mat sharpnessAdvantage =
-                            SeamlineSharpnessNs::computeSharpnessAdvantage(imageA(areaA), imageB(areaB));
-                        cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_RW);
-                        cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
-                        cv::Mat maskAreaA = maskA(areaA);
-                        cv::Mat maskAreaB = maskB(areaB);
-                        SeamlineSharpnessNs::applySharpnessPriority(
-                            sharpnessAdvantage, maskAreaA, maskAreaB);
-                    }
+                    prioritizePairSharpness(pairImages, pairCorners, pairMasks);
                 }
                 for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
                     if (lastRound[tileIndex] == firstIndex) loadedImages[tileIndex].release();

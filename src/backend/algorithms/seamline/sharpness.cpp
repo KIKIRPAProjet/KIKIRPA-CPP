@@ -1,6 +1,7 @@
 #include "algorithms/seamline/sharpness.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -47,8 +48,11 @@ namespace SeamlineSharpnessNs {
         double maximumB = 0.0;
         cv::minMaxLoc(sharpnessA, nullptr, &maximumA);
         cv::minMaxLoc(sharpnessB, nullptr, &maximumB);
-        const float epsilon = static_cast<float>(std::max(maximumA, maximumB) * 0.01) +
-                              SHARPNESS_EPSILON;
+        const double intensityScale = std::max(
+            cv::norm(imageA, cv::NORM_INF), cv::norm(imageB, cv::NORM_INF));
+        const double intensityNoiseFloor = intensityScale * intensityScale * 1.0e-10;
+        const float epsilon = static_cast<float>(std::max({
+            maximumA * 0.01, intensityNoiseFloor, static_cast<double>(SHARPNESS_EPSILON)}));
 
         cv::Mat denominator = sharpnessA + sharpnessB + epsilon;
         cv::Mat advantage;
