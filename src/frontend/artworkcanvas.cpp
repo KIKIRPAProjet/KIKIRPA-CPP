@@ -511,6 +511,9 @@ void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 
 void ArtworkCanvas::updateReferenceDrag(const QPointF &position)
 {
+    if (!m_lastReferencePos)
+        return;
+
     // Les deux positions passent par la même transformation, même après un zoom.
     const QTransform toScene = viewTransform().inverted();
     m_referenceDragDelta += toScene.map(position) - toScene.map(*m_lastReferencePos);
