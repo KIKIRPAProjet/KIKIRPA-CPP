@@ -30,6 +30,7 @@
 #include <QGraphicsOpacityEffect>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -39,11 +40,14 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QObject>
+#include <QPainter>
+#include <QPen>
+#include <QPixmap>
+#include <QPolygonF>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
 #include <QStackedLayout>
-#include <QStyle>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -84,6 +88,26 @@ namespace {
         if (recentPaths != storedPaths)
             settings.setValue(QStringLiteral("recentProjects"), recentPaths);
         return recentPaths;
+    }
+
+    QIcon makeTrashIcon()
+    {
+        // Icône vectorielle 2x HiDPI sur grille 20x20 : QStyle::SP_TrashIcon rend un cylindre peu lisible sous Windows.
+        QPixmap pm(40, 40);
+        pm.setDevicePixelRatio(2.0);
+        pm.fill(Qt::transparent);
+
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(QStringLiteral("#e2e2e2")), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawRect(QRectF(7.5, 3.0, 5.0, 2.3));
+        p.drawLine(QPointF(3.5, 5.3), QPointF(16.5, 5.3));
+        QPolygonF body;
+        body << QPointF(5.0, 5.3) << QPointF(6.0, 17.0) << QPointF(14.0, 17.0) << QPointF(15.0, 5.3);
+        p.drawPolyline(body);
+        p.drawLine(QPointF(8.4, 8.3), QPointF(8.6, 14.2));
+        p.drawLine(QPointF(11.6, 8.3), QPointF(11.4, 14.2));
+        return QIcon(pm);
     }
 
 }
@@ -212,7 +236,8 @@ void HomePage::refreshRecentProjects()
         cardLayout->addWidget(name, 0, 0);
         auto *deleteButton = new QToolButton(card);
         deleteButton->setObjectName(QStringLiteral("deleteRecentProjectButton"));
-        deleteButton->setIcon(style()->standardIcon(QStyle::SP_TrashIcon));
+        deleteButton->setIcon(makeTrashIcon());
+        deleteButton->setIconSize(QSize(18, 18));
         deleteButton->setToolTip(tr("Supprimer ce projet"));
         deleteButton->setAccessibleName(tr("Supprimer le projet %1").arg(recentName));
         deleteButton->setAutoRaise(true);
