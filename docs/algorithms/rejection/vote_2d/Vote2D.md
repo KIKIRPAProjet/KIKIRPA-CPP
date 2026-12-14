@@ -142,9 +142,6 @@ public:
 
     // Raison du dernier échec de estimate() (vide après un succès).
     const std::string& getFailureReason() const;
-
-    // Formate la translation de alignment.transformBToA en objet JSON.
-    static Json toEqualizationJson(int tileIdA, int tileIdB, const DataNs::Alignment& alignment);
 };
 
 using VoteRejector = VoteRejectorClass;
@@ -180,7 +177,7 @@ using VoteRejector = Vote2DNs::VoteRejector;
 - **`computePairConfidence(inlierCount, deltas, secondPeakRatio)`** : confiance de l'étape 6.
 - **`computeMedian`**, **`collectInliersForCenter`**, **`refineTranslation`** : étape 4.
 - **`markInliers`** et **`retainInlierPoints`** : masque des inliers et filtrage des points.
-- **`VoteRejectorClass::estimate`**, **`filterMatches`**, **`filterPairMatches`**, **`toEqualizationJson`** : interface publique.
+- **`VoteRejectorClass::estimate`**, **`filterMatches`**, **`filterPairMatches`** : interface publique.
 
 ---
 
