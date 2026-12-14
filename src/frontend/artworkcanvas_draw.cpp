@@ -643,11 +643,10 @@ void ArtworkCanvas::drawPairView(QPainter &p)
 void ArtworkCanvas::drawTilesOverview(QPainter &p)
 {
     const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());
-    const bool hasSelection = !m_allPairs.isEmpty();
     for (const ResultTile &tile : m_resultTiles) {
         drawPhoto(p, placements.at(tile.id).rect.toRect(), tile.imagePath);
-        const bool inSelectedPair = hasSelection && (tile.id == currentPair.tileIndexA || tile.id == currentPair.tileIndexB);
-        drawTileLabel(p, placements.at(tile.id).rect, tile.name, inSelectedPair);
+        // En vue d'ensemble, aucune paire n'est sélectionnée : tous les noms gardent le style normal.
+        drawTileLabel(p, placements.at(tile.id).rect, tile.name, false);
     }
     // Recouvrements d'abord, puis points et liens par-dessus, puis les jonctions des paires en échec.
     for (const int pass : {0, 1, 2}) {

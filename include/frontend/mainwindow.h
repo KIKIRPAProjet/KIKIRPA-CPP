@@ -94,6 +94,7 @@ private:
     void refreshPairViews();
     void refreshCurrentPairSelection();
     void refreshEditedPairViews(int pairIndex);
+    void refreshPairStatusAndBanner();
     void refreshManualCorrectionState();
     // Remplace les paires et les lignes de couture affichées par celles du dernier calcul (vides : tout est effacé).
     void applyPipelineResults(const PipelineResults &results);

@@ -249,20 +249,21 @@ void AlignmentTab::createTable(QVBoxLayout *layout)
         if (selected.isEmpty())
             return;
         const int pairIndex = m_table->item(selected.first()->row(), COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt();
-        if (pairIndex != m_currentPairIndex)
+        // En vue d'ensemble, m_currentPairIndex vaut encore l'ancien index : on émet quand même pour isoler la paire.
+        if (pairIndex != m_currentPairIndex || !hasActiveSelection())
             emit pairSelectionRequested(pairIndex);
-    });
-    connect(m_table, &QTableWidget::itemDoubleClicked, this, [this](QTableWidgetItem *item) {
-        if (!item)
-            return;
-        const int pairIndex = m_table->item(item->row(), COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt();
-        emit pairIsolationRequested(pairIndex);
     });
 }
 
 // Fiche de la paire choisie : état, explication, puis « Corriger… » et « Valider » (ou saisie de points).
 void AlignmentTab::createDetails(QVBoxLayout *layout)
 {
+    m_noSelectionLabel = FrontendUtils::mutedLabel(
+        tr("Cliquez sur une paire dans le tableau ou sur le canevas pour l'inspecter."), this);
+    m_noSelectionLabel->setWordWrap(true);
+    m_noSelectionLabel->setVisible(false);
+    layout->addWidget(m_noSelectionLabel);
+
     m_details = new QWidget(this);
     auto *detailsLayout = new QVBoxLayout(m_details);
     detailsLayout->setContentsMargins(0, 2, 0, 0);
@@ -399,7 +400,7 @@ void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pai
 
     refreshSummaryLabels();
     rebuildTable();
-    m_details->setVisible(!m_pairs.isEmpty());
+    updateSelectionVisibility();
     if (m_pairs.isEmpty() && m_relaunchBar)
         m_relaunchBar->setVisible(false);
     if (!sameSelectedPair) {
@@ -470,10 +471,27 @@ void AlignmentTab::updateRowInPlace(const FrontendUtils::PairAlignmentInfo &pair
     }
 }
 
+bool AlignmentTab::hasActiveSelection() const
+{
+    // Sans canevas (tests unitaires isolés), une paire reste considérée sélectionnée dès que la liste n'est pas vide.
+    return !m_pairs.isEmpty() && (!m_canvas || m_canvas->isSinglePairShown());
+}
+
+void AlignmentTab::updateSelectionVisibility()
+{
+    const bool hasSelection = hasActiveSelection();
+    m_details->setVisible(hasSelection);
+    m_noSelectionLabel->setVisible(!m_pairs.isEmpty() && !hasSelection);
+}
+
 void AlignmentTab::selectCurrentRow()
 {
     const QSignalBlocker blocker(m_table);
     m_table->clearSelection();
+    if (!hasActiveSelection()) {
+        m_table->setCurrentItem(nullptr);
+        return;
+    }
     for (int row = 0; row < m_table->rowCount(); ++row) {
         if (m_table->item(row, COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt() == m_currentPairIndex) {
             m_table->selectRow(row);
@@ -491,6 +509,7 @@ void AlignmentTab::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
     if (m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size())
         m_pairs[m_currentPairIndex] = pair;
     selectCurrentRow();
+    updateSelectionVisibility();
     updateDetails(pair);
 
     if (pairChanged && wasPicking) {
