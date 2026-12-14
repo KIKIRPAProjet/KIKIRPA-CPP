@@ -691,7 +691,7 @@ void ProjectGrid::addTileToSelectedCell(const QString &path)
         : tr("Tuile remplacée dans la case sélectionnée : %1").arg(tileInfo.fileName()));
 }
 
-void ProjectGrid::removeSelectedTile()
+void ProjectGrid::removeSelectedTile(bool compact)
 {
     const int cell = gridState.selectedGridCell;
     if (cell < 0 || cell >= gridState.gridTiles.size()) {
@@ -707,11 +707,29 @@ void ProjectGrid::removeSelectedTile()
     gridState.gridTiles[cell] = GridTile{};
     if (!removed.path.isEmpty())
         forgetUnusedTilePath(gridState, removed.path);
+
+    if (compact) {
+        QVector<GridTile> compacted;
+        compacted.reserve(gridState.gridTiles.size());
+        for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
+            if (!tile.path.isEmpty() || tile.empty)
+                compacted.append(tile);
+        }
+        const int cols = qMax(1, gridState.gridColumns);
+        const int neededRows = compacted.isEmpty()
+            ? gridState.gridRows
+            : qBound(1, (static_cast<int>(compacted.size()) + cols - 1) / cols, 20);
+        gridState.gridRows = qMin(gridState.gridRows, neededRows);
+        compacted.resize(qMax(gridState.gridRows * cols, static_cast<int>(compacted.size())));
+        gridState.gridTiles = std::move(compacted);
+        gridState.selectedGridCell = qBound(0, gridState.selectedGridCell, qMax(0, gridState.gridRows * cols - 1));
+    }
+
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();
     emit gridUpdated();
     emit gridChanged();
-    emit statusRequested(tr("Tuile retirée de la case sélectionnée."));
+    emit statusRequested(tr("Tuile retirée de la grille."));
 }
 
 void ProjectGrid::reportPyramidProgress(const QString& message)

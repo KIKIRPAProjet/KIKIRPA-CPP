@@ -268,6 +268,38 @@ TEST_F(ProjectGridTest, RemovingTileInvalidatesPipelineState)
     EXPECT_EQ(gridChangedCount, 1);
 }
 
+TEST_F(ProjectGridTest, RemovingTileWithCompactionShiftsRemainingTilesAndShrinksRows)
+{
+    ASSERT_TRUE(directory.isValid());
+    QStringList paths;
+    for (int i = 0; i < 3; ++i) {
+        const QString p = directory.filePath(QStringLiteral("tile_%1.tif").arg(i));
+        QImage img(4, 4, QImage::Format_RGB888);
+        img.fill(Qt::white);
+        ASSERT_TRUE(img.save(p, "TIFF"));
+        paths.append(QFileInfo(p).absoluteFilePath());
+    }
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 2;
+    state.gridColumns = 2;
+    state.tilePaths = paths;
+    state.gridTiles.resize(4);
+    for (int i = 0; i < 3; ++i)
+        state.gridTiles[i].path = paths.at(i);
+    state.selectedGridCell = 0;
+    grid.setState(state);
+
+    grid.removeSelectedTile(true);
+
+    EXPECT_EQ(grid.state().gridRows, 1);
+    EXPECT_EQ(grid.state().gridTiles.size(), 2);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(1));
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+    EXPECT_EQ(grid.state().tilePaths.size(), 2);
+}
+
 // La référence ne sert qu'à la comparaison : l'importer après un calcul ne doit pas effacer la mosaïque (#288).
 TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
 {

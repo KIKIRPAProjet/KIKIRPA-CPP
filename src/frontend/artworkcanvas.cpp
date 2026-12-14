@@ -6,9 +6,11 @@
 
 #include <QApplication>
 #include <QtConcurrent>
+#include <QContextMenuEvent>
 #include <QEvent>
 #include <QHideEvent>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
@@ -885,6 +887,30 @@ int ArtworkCanvas::gridCellAt(const QPoint& point) const
 
 // Dessine la zone de recouvrement (orange) et les points retenus (verts) / rejetés (rouges) de la paire courante.
 // exemple avant la connection au backend : les positions (x, y) des points sont simulées en attendant la connexion avec Matches::pointsInA / pointsInB du backend.
+void ArtworkCanvas::contextMenuEvent(QContextMenuEvent *event)
+{
+    if (modeValue != GRID_MODE || !cellDeleteRequestedCallback) {
+        QWidget::contextMenuEvent(event);
+        return;
+    }
+    const int cell = gridCellAt(event->pos());
+    if (cell < 0 || cell >= gridTiles.size()
+            || (gridTiles.at(cell).path.isEmpty() && !gridTiles.at(cell).empty)) {
+        event->ignore();
+        return;
+    }
+    selectedGridCell = cell;
+    if (selectionChangedCallback)
+        selectionChangedCallback(cell);
+    update();
+
+    QMenu menu(this);
+    QAction *deleteAction = menu.addAction(tr("Supprimer la tuile"));
+    if (menu.exec(event->globalPos()) == deleteAction)
+        cellDeleteRequestedCallback();
+    event->accept();
+}
+
 void ArtworkCanvas::paintEvent(QPaintEvent *)
 {
     QPainter p(this);

@@ -460,7 +460,7 @@ void GridTab::setupConnections()
                                   tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes
                 && keepsCorrections(tr("Supprimer la tuile")))
             m_mainWindow->applyGridChange(tr("Retirer la tuile"),
-                                          [this]() { m_projectGrid->removeSelectedTile(); });
+                                          [this]() { m_projectGrid->removeSelectedTile(true); });
     });
     connect(m_importReferenceButton, &QPushButton::clicked, this,
             [this]() { m_mainWindow->chooseReferenceImage(); });
