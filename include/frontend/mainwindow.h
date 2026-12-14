@@ -94,6 +94,7 @@ private:
     void refreshPairViews();
     void refreshCurrentPairSelection();
     void refreshEditedPairViews(int pairIndex);
+    void refreshPairStatusAndBanner();
     void refreshManualCorrectionState();
     // Remplace les paires et les lignes de couture affichées par celles du dernier calcul (vides : tout est effacé).
     void applyPipelineResults(const PipelineResults &results);
@@ -239,7 +240,6 @@ private slots:
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
-    void showComparisonDialog();
     // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
     void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
 

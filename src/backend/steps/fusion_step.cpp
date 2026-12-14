@@ -363,7 +363,7 @@ namespace StepsNs {
             output.value = mosaicCachePaths(mosaicDirectory, context.canvasSize);
             const auto statistics = writeMosaic(context, output.value);
             dataStore->replace(output.key, output.value);
-            result["image"] = output.value.imagePath.u8string();
+            result["image"] = IONs::pathToUtf8(output.value.imagePath);
             result["canvasSize"] = {output.value.canvasSize.width, output.value.canvasSize.height};
             result["blockCount"] = blockRectangles(output.value.canvasSize).size();
             result["rendering"] = renderReport(statistics);

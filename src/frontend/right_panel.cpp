@@ -8,12 +8,16 @@
 #include "assembly_tab.h"
 #include "alignment_tab.h"
 #include "verification_tab.h"
+#include "frontendutils.h"
 
 #include <QFrame>
 #include <QFontMetrics>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStyle>
+#include <QVBoxLayout>
 
 namespace {
 
@@ -66,6 +70,80 @@ RightPanel::RightPanel(MainWindow *mainWindow, ProjectGrid *projectGrid,
 
     m_verificationTab = new VerificationTab(canvas, this);
     addTab(makeScrollable(m_verificationTab, this), tr("Vérification"));
+
+    m_canvasControlsPage = new QWidget(this);
+    auto *controlsLayout = new QVBoxLayout(m_canvasControlsPage);
+    controlsLayout->setContentsMargins(10, 10, 10, 10);
+    controlsLayout->setSpacing(8);
+
+    m_overviewButton = FrontendUtils::makeButton(tr("Vue d'ensemble"), m_canvasControlsPage);
+    m_overviewButton->setToolTip(tr("Revenir à la vue de toutes les tuiles (Échap)"));
+    m_overviewButton->setObjectName(QStringLiteral("pairOverviewButton"));
+    m_overviewButton->setVisible(false);
+    m_overviewButton->setEnabled(false);
+
+    m_provenanceButton = FrontendUtils::makeButton(tr("Provenance des tuiles"), m_canvasControlsPage);
+    m_provenanceButton->setCheckable(true);
+    m_provenanceButton->setToolTip(tr("Colorer chaque zone selon la tuile d'origine des pixels"));
+    m_provenanceButton->setObjectName(QStringLiteral("tileProvenanceButton"));
+    m_provenanceButton->setVisible(false);
+
+    m_seamLineButton = FrontendUtils::makeButton(tr("Ligne de couture"), m_canvasControlsPage);
+    m_seamLineButton->setCheckable(true);
+    m_seamLineButton->setChecked(true);
+    m_seamLineButton->setToolTip(tr("Afficher ou masquer les lignes de couture entre les tuiles"));
+    m_seamLineButton->setObjectName(QStringLiteral("seamLineToggleButton"));
+    m_seamLineButton->setVisible(false);
+
+    controlsLayout->addWidget(m_overviewButton);
+    controlsLayout->addWidget(m_provenanceButton);
+    controlsLayout->addWidget(m_seamLineButton);
+    controlsLayout->addStretch();
+    m_canvasControlsTabIndex = addTab(makeScrollable(m_canvasControlsPage, this), tr("Affichage"));
+
+    connect(m_overviewButton, &QPushButton::clicked, this, [this]() {
+        if (m_centerArea->canvas()->isPickingPoints())
+            emit m_centerArea->canvas()->pointPickingCancelled();
+        m_centerArea->canvas()->setPairOverlayMode(false);
+        m_centerArea->canvas()->setPairIsolated(false);
+        m_mainWindow->updateStatus(tr("Vue Alignement : toutes les tuiles et leurs paires."));
+    });
+    connect(m_centerArea->canvas(), &ArtworkCanvas::pairViewModeChanged, this,
+            [this]() {
+        m_overviewButton->setEnabled(m_centerArea->canvas()->isPairIsolated()
+                                     || m_centerArea->canvas()->isPairOverlayMode());
+    });
+    connect(m_provenanceButton, &QPushButton::toggled, this, [this](bool checked) {
+        m_centerArea->canvas()->setTileProvenanceVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Provenance des tuiles affichée (une couleur par tuile).")
+            : tr("Provenance des tuiles masquée."));
+    });
+    connect(m_seamLineButton, &QPushButton::toggled, this, [this](bool checked) {
+        m_centerArea->canvas()->setSeamModeLineVisible(checked);
+        m_mainWindow->updateStatus(checked
+            ? tr("Lignes de couture affichées.")
+            : tr("Lignes de couture masquées."));
+    });
+    connect(m_centerArea->canvas(), &ArtworkCanvas::layerVisibilityChanged, this,
+            [this]() {
+        const QSignalBlocker provenanceBlocker(m_provenanceButton);
+        const QSignalBlocker seamLineBlocker(m_seamLineButton);
+        m_provenanceButton->setChecked(m_centerArea->canvas()->isTileProvenanceVisible());
+        m_seamLineButton->setChecked(m_centerArea->canvas()->isSeamModeLineVisible());
+    });
+}
+
+void RightPanel::setCanvasControlsMode(int mode)
+{
+    const bool isPairMode = mode == FrontendUtils::kModePair;
+    const bool isSeamMode = mode == FrontendUtils::kModeSeam;
+    if (!m_canvasControlsPage)
+        return;
+
+    m_overviewButton->setVisible(isPairMode);
+    m_provenanceButton->setVisible(isSeamMode);
+    m_seamLineButton->setVisible(isSeamMode);
 }
 
 void RightPanel::showGridTab()
@@ -127,7 +205,8 @@ void RightPanel::updateMinimumWidthFromContent()
                           static_cast<QWidget *>(m_assemblyTab),
                           static_cast<QWidget *>(m_alignmentTab),
                           static_cast<QWidget *>(m_masksTab),
-                          static_cast<QWidget *>(m_verificationTab)}) {
+                          static_cast<QWidget *>(m_verificationTab),
+                          m_canvasControlsPage}) {
         if (page) {
             contentWidth = qMax(contentWidth, page->minimumSizeHint().width() + scrollMargin);
         }

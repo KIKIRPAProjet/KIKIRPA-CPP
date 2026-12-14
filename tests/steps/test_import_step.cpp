@@ -79,7 +79,7 @@ namespace {
                                            {{"valueType", "int"}, {"name", "columns"}, {"value", columns}},
                                            {{"valueType", "json"}, {"name", "tiles"}, {"value", tiles}},
                                            {{"valueType", "string"}, {"name", "cacheDirectory"},
-                                            {"value", effectiveCache.u8string()}}}}});
+                                            {"value", IONs::pathToUtf8(effectiveCache)}}}}});
         return step;
     }
 

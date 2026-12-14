@@ -12,6 +12,8 @@ class AlignmentTab;
 class MasksTab;
 class AssemblyTab;
 class VerificationTab;
+class QWidget;
+class QPushButton;
 struct PipelineResults;
 
 class RightPanel : public QTabWidget
@@ -30,6 +32,8 @@ public:
     MasksTab *masksTab() const { return m_masksTab; }
     void showGridTab();
     void showPairTab();
+    int canvasControlsTabIndex() const { return m_canvasControlsTabIndex; }
+    void setCanvasControlsMode(int mode);
 
     void updateGridState(const ProjectGrid::State &gridState);
     void setImageLayers(const QVector<ImageLayer> &layers, const QRectF &bounds = {});
@@ -52,5 +56,10 @@ private:
     MasksTab *m_masksTab = nullptr;
     AssemblyTab *m_assemblyTab = nullptr;
     VerificationTab *m_verificationTab = nullptr;
+    QWidget *m_canvasControlsPage = nullptr;
+    QPushButton *m_overviewButton = nullptr;
+    QPushButton *m_provenanceButton = nullptr;
+    QPushButton *m_seamLineButton = nullptr;
+    int m_canvasControlsTabIndex = -1;
     int m_alignmentTabIndex = -1;   // index de l'onglet Paire (sa page est une zone de défilement)
 };

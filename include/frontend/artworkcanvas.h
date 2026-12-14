@@ -170,8 +170,6 @@ public:
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
                           std::function<void()> cellDeleteRequested = nullptr);
-    void toggleComparison() { comparison = !comparison; update(); }
-    void setComparisonVisible(bool visible) { comparison = visible; update(); }
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -221,6 +219,9 @@ public:
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
     bool isPairIsolated() const { return m_pairIsolated; }
     bool isPairOverlayMode() const { return pairOverlayMode; }
+    // Vrai quand le canevas n'affiche qu'une paire (isolée ou superposée) : c'est la paire sélectionnée. Faux en vue
+    // d'ensemble, où aucune paire n'est sélectionnée.
+    bool isSinglePairShown() const { return m_pairIsolated || pairOverlayMode; }
     void startPointPicking(const QVector<QPointF> &initialPointsA = {}, const QVector<QPointF> &initialPointsB = {});
     void undoLastPickedPoint();
     void stopPointPicking();
@@ -394,7 +395,6 @@ private:
     int selectedGridCell = 0;
     int dragStartCell = -1;
     int dragTargetCell = -1;
-    bool comparison = false;
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     QImage m_referenceImage;

@@ -450,7 +450,6 @@ Une tuile en 16 bits couleur occupe 6 octets par pixel : une tuile de 100 millio
 | Égalisation de luminosité (`BrightnessEqualizationNs`) | égaliser la luminosité entre tuiles | compare les pixels des recouvrements réduits à 1/8 (après masquage de saturation) ; moindres carrés robustes par composante pour trouver un gain par tuile et un champ d'éclairage commun | ✅ step `intensity-correction` (appliqué par `fusion` et `dynamic-programming-dijkstra`) | [BrightnessEqualization.md](algorithms/brightness_equalization/BrightnessEqualization.md) |
 | Graph cut (`GraphCutNs`) | couture entre les tuiles | la coupe de graphe d'OpenCV cherche la frontière où les deux tuiles se ressemblent le plus, paire par paire ; on en tire les territoires | ✅ step `graphcut` | [GraphCutStep.md](steps/GraphCutStep.md) |
 | DP / Dijkstra (`DynamicProgrammingDijkstraNs`) | couture, autre méthode | carte de coût sur le recouvrement (gradients, différences de couleur), puis chemin de coût minimal avec réseau global des jonctions 2×2 (`junctions.h`) : programmation dynamique, Dijkstra, ou DP puis Dijkstra dans un couloir | ✅ step `dynamic-programming-dijkstra`, qui produit `seamlines` et `territories` (lus par `fusion`) ; algorithme testé dans `tests/seamline/` | [dp-dijkstrat.md](steps/dp-dijkstrat.md) (step) |
-| Ancien positionneur (`PositioningNs::computeTilePositions`) | ancienne chaîne complète SIFT → vote → moindres carrés | — | ⚠️ code mort : appelé par aucun step ni aucun test | — |
 
 ---
 
@@ -493,7 +492,7 @@ Tout ce qu'il faut existe déjà côté backend :
 
 | Le front veut… | Il utilise |
 |---|---|
-| construire le pipeline à partir des choix de l'utilisateur | `FrontendNs::pipelineToJson`, puis `PipelineNs::buildPipeline` (les erreurs de configuration arrivent en `std::invalid_argument`, à afficher) |
+| construire le pipeline à partir des choix de l'utilisateur | `FrontendNs::ProjectSetupModelClass::createBackendScript`, puis `PipelineNs::buildPipeline` (les erreurs de configuration arrivent en `std::invalid_argument`, à afficher) |
 | connaître les steps et leurs paramètres pour les proposer | `PipelineNs::getRegisteredStepNames()`, puis `createStep(nom)->getConfigJson()` |
 | lancer sans geler la fenêtre | `PipelineRunnerClass` et `PipelineWorkerClass`, qui exécutent `pipeline.run(logger)` dans un thread de travail |
 | afficher le journal | le `logger` reçoit chaque message (`Step 2/7 OK …`). Il est appelé **depuis le thread de travail** : passer par un signal Qt en connexion différée pour mettre à jour l'interface |

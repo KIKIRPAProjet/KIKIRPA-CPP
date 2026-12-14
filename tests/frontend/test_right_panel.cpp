@@ -6,6 +6,7 @@
 #include "pipeline_results.h"
 #include "right_panel.h"
 #include "verification_tab.h"
+#include "frontendutils.h"
 
 #include "core/data/quality_report.h"
 #include "core/io/unicode_path.h"
@@ -158,6 +159,39 @@ TEST_F(RightPanelLayoutTestClass, ReferenceLabelShortensTheNameAndKeepsThePathIn
     EXPECT_LT(referenceLabel()->text().size(), LONG_NAME_CHARACTERS);
     EXPECT_TRUE(referenceLabel()->text().contains(QStringLiteral("…")));
     EXPECT_EQ(referenceLabel()->toolTip(), path);
+}
+
+TEST_F(RightPanelLayoutTestClass, ViewControlsAreInTheRightPanelAndFollowTheActiveMode)
+{
+    RightPanel *panel = rightPanel();
+    ASSERT_NE(panel, nullptr);
+    const int controlsIndex = panel->canvasControlsTabIndex();
+    ASSERT_GE(controlsIndex, 0);
+
+    QWidget *controlsPage = panel->widget(controlsIndex);
+    ASSERT_NE(controlsPage, nullptr);
+    auto *overview = controlsPage->findChild<QPushButton *>(QStringLiteral("pairOverviewButton"));
+    auto *provenance = controlsPage->findChild<QPushButton *>(QStringLiteral("tileProvenanceButton"));
+    auto *seamLine = controlsPage->findChild<QPushButton *>(QStringLiteral("seamLineToggleButton"));
+    ASSERT_NE(overview, nullptr);
+    ASSERT_NE(provenance, nullptr);
+    ASSERT_NE(seamLine, nullptr);
+
+    QWidget *canvasControls = m_window->findChild<QWidget *>(QStringLiteral("canvasControls"));
+    ASSERT_NE(canvasControls, nullptr);
+    EXPECT_EQ(canvasControls->findChild<QPushButton *>(QStringLiteral("pairOverviewButton")), nullptr);
+    EXPECT_EQ(canvasControls->findChild<QPushButton *>(QStringLiteral("tileProvenanceButton")), nullptr);
+    EXPECT_EQ(canvasControls->findChild<QPushButton *>(QStringLiteral("seamLineToggleButton")), nullptr);
+
+    panel->setCanvasControlsMode(FrontendUtils::kModeSeam);
+    EXPECT_TRUE(overview->isHidden());
+    EXPECT_FALSE(provenance->isHidden());
+    EXPECT_FALSE(seamLine->isHidden());
+
+    panel->setCanvasControlsMode(FrontendUtils::kModePair);
+    EXPECT_FALSE(overview->isHidden());
+    EXPECT_TRUE(provenance->isHidden());
+    EXPECT_TRUE(seamLine->isHidden());
 }
 
 // Le minimum se déduit du contenu des onglets : il ne se recalculait qu'à la construction et au
