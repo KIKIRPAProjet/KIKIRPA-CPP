@@ -37,7 +37,8 @@ namespace IONs {
         constexpr int BITS_PER_BYTE = 8;
         constexpr int MAXIMUM_PYRAMID_LEVELS = 32;
         constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
-        constexpr double MASK_8_TO_16_BIT_MULTIPLIER = 257.0;
+        constexpr int EXPORT_PERCENT_SCALE = 100;
+        constexpr int EXPORT_BLOCK_PERCENT_LIMIT = 99;
         constexpr double MAX_16_BIT_CHANNEL_VALUE = 65535.0;
         // Estimation prudente de la taille du fichier, pour choisir BigTIFF avant d'écrire : la compression peut
         // ne rien gagner sur une image bruitée, chaque bloc a ses entrées dans les tables d'offsets, plus une
@@ -47,6 +48,61 @@ namespace IONs {
         constexpr long double WORST_CASE_COMPRESSION_RATIO = 1.5L;
         constexpr long double BYTES_PER_BLOCK_ENTRY = 256.0L;
         constexpr long double HEADER_MARGIN_BYTES = 1024.0L * 1024.0L;
+
+        // Nombre de blocs nécessaires, y compris les blocs partiels des bords.
+        std::uint64_t exportBlockCount(const cv::Size& size) {
+            const auto blockSize =
+                static_cast<std::uint64_t>(DataNs::BLOCK_SIZE);
+
+            const auto blocksX =
+                (static_cast<std::uint64_t>(size.width) + blockSize - 1)
+                / blockSize;
+
+            const auto blocksY =
+                (static_cast<std::uint64_t>(size.height) + blockSize - 1)
+                / blockSize;
+
+            return blocksX * blocksY;
+        }
+
+        // Avec une pyramide, le niveau de base est d'abord écrit dans
+        // un fichier temporaire, puis copié dans le fichier définitif.
+        std::uint64_t totalExportBlockCount(
+            const std::vector<cv::Size>& dimensions) {
+            std::uint64_t total = 0;
+
+            for (const cv::Size& size : dimensions)
+                total += exportBlockCount(size);
+
+            return total;
+        }
+
+        struct TiffExportProgressTracker {
+            TiffExportProgress callback;
+            std::uint64_t totalBlocks = 0;
+            std::uint64_t completedBlocks = 0;
+            int lastPercentage = -1;
+            TiffExportPhase lastPhase = TiffExportPhase::BaseImage;
+
+            void advance(TiffExportPhase phase) {
+                if (!callback || totalBlocks == 0)
+                    return;
+
+                ++completedBlocks;
+
+                const int percentage = std::min(
+                    EXPORT_BLOCK_PERCENT_LIMIT,
+                    static_cast<int>(
+                        completedBlocks * EXPORT_PERCENT_SCALE / totalBlocks));
+
+                if (percentage == lastPercentage && phase == lastPhase)
+                    return;
+
+                lastPercentage = percentage;
+                lastPhase = phase;
+                callback(percentage, phase);
+            }
+        };
 
         bool isSupportedType(int imageType) {
             const int depth = CV_MAT_DEPTH(imageType);
@@ -913,6 +969,9 @@ namespace IONs {
             dimensions.emplace_back((dimensions.back().width + 1) / 2, (dimensions.back().height + 1) / 2);
         }
         options.pyramidLevelCount = static_cast<int>(dimensions.size());
+        TiffExportProgressTracker exportProgress;
+        exportProgress.callback = options.progress;
+        exportProgress.totalBlocks = totalExportBlockCount(dimensions);
 
         struct TemporaryFiles {
             std::vector<FsNs::path> paths;
@@ -938,7 +997,6 @@ namespace IONs {
         outputWriter.setOptions(options);
         if (!outputWriter.open(destinationPath, fullSize, baseType, errorMessage)) return false;
         if (outputIsBigTiff) *outputIsBigTiff = outputWriter.isBigTiff();
-
         // Lorsque la pyramide est demandée sur la mosaïque entière sans alpha, on copie les tuiles compressées brutes
         // du niveau 0 sans décompression/recompression et on construit le niveau 1 en parallèle dans la même passe.
         const bool reuseSourceDirectly = !includeAlpha && region == fullCanvas;
@@ -954,6 +1012,9 @@ namespace IONs {
             const RawLevelZeroContext rawContext{sourcePath, dimensions, options, stageOptions, level1StagePath};
             if (writeLevelZeroRawAndStageLevel1(rawContext, outputWriter, hasPrebuiltLevel1, rawError)) {
                 wroteLevelZeroViaRawCopy = true;
+                const std::uint64_t baseBlocks = exportBlockCount(fullSize);
+                for (std::uint64_t block = 0; block < baseBlocks; ++block)
+                    exportProgress.advance(TiffExportPhase::BaseImage);
             } else if (!rawError.empty()) {
                 // Un échec d'écriture sur outputWriter après un début de copie brute doit être remonté.
                 errorMessage = rawError;
@@ -1003,6 +1064,8 @@ namespace IONs {
                 }
                 if (!outputWriter.writeBlocksBatch(origins, rgbBlocks, errorMessage)) return false;
                 if (stageBase && !baseWriter.writeBlocksBatch(origins, rgbBlocks, errorMessage)) return false;
+                for (int col = 0; col < baseColumnCount; ++col)
+                    exportProgress.advance(TiffExportPhase::BaseImage);
             }
             if (stageBase && !baseWriter.close(errorMessage)) return false;
         }
@@ -1036,6 +1099,8 @@ namespace IONs {
                         return false;
                 }
                 if (!outputWriter.writeBlocksBatch(origins, blocks, errorMessage)) return false;
+                for (int col = 0; col < level1Cols; ++col)
+                    exportProgress.advance(TiffExportPhase::Pyramid);
             }
             level1Session.close();
             previousPath = level1StagePath;
@@ -1100,6 +1165,8 @@ namespace IONs {
                 });
                 if (!outputWriter.writeBlocksBatch(origins, reducedBlocks, errorMessage)) return false;
                 if (needNextLevel && !levelWriter.writeBlocksBatch(origins, reducedBlocks, errorMessage)) return false;
+                for (int col = 0; col < levelColumnCount; ++col)
+                    exportProgress.advance(TiffExportPhase::Pyramid);
             }
 
             if (level == 1 && reuseSourceDirectly) sourceSession.close();

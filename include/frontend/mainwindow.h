@@ -52,7 +52,6 @@ private:
     friend class AlignmentTab;
     friend class MasksTab;
     friend class LogPanel;
-    friend class LeftToolbar;
     friend class RightPanel;
     friend class TopToolbars;
     friend class WorkspaceCenter;

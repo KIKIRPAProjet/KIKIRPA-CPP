@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,6 +31,16 @@ namespace IONs {
 
     enum class TiffCompression : std::uint8_t { None, Lzw, Deflate, Zstd };
 
+    // Étape de l'écriture d'un TIFF depuis une mosaïque existante.
+    enum class TiffExportPhase : std::uint8_t {
+        BaseImage,
+        Pyramid
+    };
+
+    // Pourcentage global des blocs traités et phase en cours.
+    // Le callback est exécuté sur le thread d'export.
+    using TiffExportProgress =
+        std::function<void(int, TiffExportPhase)>;
     struct TiledTiffOptions {
         TiffCompression compression = TiffCompression::Deflate;
         int deflateQuality = 1;
@@ -43,6 +54,7 @@ namespace IONs {
         std::string copyright;
         std::string cameraMake;
         std::string cameraModel;
+        TiffExportProgress progress;
     };
 
     // Écrit une image pleine résolution dans un TIFF tuilé, bloc par bloc, sans jamais l'avoir entière en mémoire.

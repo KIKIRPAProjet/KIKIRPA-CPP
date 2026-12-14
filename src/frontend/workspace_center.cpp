@@ -127,6 +127,19 @@ void WorkspaceCenter::createCanvasAndControls()
     canvasControlsLayout->addWidget(overlayDiff);
     canvasControlsLayout->addStretch();
 
+    auto* cropButton = FrontendUtils::makeButton(
+        tr("Recadrer"), canvasControls);
+
+    cropButton->setObjectName(QStringLiteral("cropButton"));
+    cropButton->setCheckable(true);
+    cropButton->setChecked(false);
+    cropButton->setVisible(false);
+
+    cropButton->setToolTip(
+        tr("Tracer une zone de recadrage sur l'image (C)"));
+
+    canvasControlsLayout->addWidget(cropButton);
+
     auto *applyCropButton = FrontendUtils::makeButton(tr("Valider le recadrage"), canvasControls);
     applyCropButton->setObjectName(QStringLiteral("applyCropButton"));
     applyCropButton->setVisible(false); // Visible uniquement en mode Image finale
@@ -166,18 +179,52 @@ void WorkspaceCenter::createCanvasAndControls()
             ? tr("Vue Paire : superposition (différence) activée.")
             : tr("Vue Paire : examen des 2 tuiles côte à côte."));
     });
-    connect(applyCropButton, &QPushButton::clicked, this, [this]() {
-        if (m_canvas->hasActiveCropSelection()) {
+    connect(m_canvas, &ArtworkCanvas::cropToolActiveChanged,
+        cropButton, [cropButton](bool active) {
+            const QSignalBlocker blocker(cropButton);
+            cropButton->setChecked(active);
+        });
+    connect(cropButton, &QPushButton::toggled,
+        this, [this](bool active) {
+            m_canvas->setCropToolActive(active);
+
+            if (active) {
+                m_canvas->setFocus();
+
+                m_mainWindow->updateStatus(
+                    tr("Tracez une zone de recadrage sur l'image."));
+            }
+            else {
+                m_mainWindow->updateStatus(
+                    tr("Outil de recadrage désactivé."));
+            }
+        });
+
+    connect(applyCropButton, &QPushButton::clicked,
+        this, [this, cropButton]() {
+            if (!m_canvas->canApplyCrop()) {
+                cropButton->setChecked(true);
+
+                m_mainWindow->updateStatus(
+                    m_canvas->hasActiveCropSelection()
+                    ? tr("Vérifiez la sélection avant de la valider.")
+                    : tr("Tracez d'abord une zone sur l'image."));
+
+                return;
+            }
+
             m_canvas->applyCrop();
-            m_mainWindow->updateStatus(tr("Recadrage validé et appliqué à l'image."));
-        } else {
-            m_mainWindow->updateStatus(tr("Tracez d'abord une zone sur l'image avec l'outil Recadrer."));
-        }
-    });
-    connect(resetCropButton, &QPushButton::clicked, this, [this]() {
-        m_canvas->resetCrop();
-        m_mainWindow->updateStatus(tr("Recadrage réinitialisé : image complète restaurée."));
-    });
+
+            m_mainWindow->updateStatus(
+                tr("Recadrage validé et appliqué à l'image."));
+        });
+    connect(resetCropButton, &QPushButton::clicked,
+        this, [this]() {
+            m_canvas->resetCrop();
+
+            m_mainWindow->updateStatus(
+                tr("Image complète restaurée."));
+        });
     connect(exportButton, &QPushButton::clicked, this, [this]() {
         m_mainWindow->showExportDialog();
     });
