@@ -227,6 +227,14 @@ public:
     bool isSinglePairShown() const { return m_pairIsolated || pairOverlayMode; }
     void startPointPicking(const QVector<QPointF> &initialPointsA = {}, const QVector<QPointF> &initialPointsB = {});
     void undoLastPickedPoint();
+    // Retire la paire de points manuels à l'indice donné (sans toucher aux autres).
+    void removePickedPoint(int index);
+    // Vide tous les points manuels saisis pour repartir de zéro (annulable par Ctrl+Z).
+    void clearPickedPoints();
+    // Indice de la paire de points manuels sélectionnée (-1 si aucune).
+    int selectedPickedPointIndex() const { return m_selectedManualPairIndex; }
+    // Sélectionne une paire de points manuels (-1 pour désélectionner).
+    void selectPickedPoint(int index);
     void stopPointPicking();
     bool isPickingPoints() const { return m_pickingPoints; }
     PointPickingState pointPickingState() const;
@@ -276,6 +284,7 @@ public:
         void pairClicked(int pairIndex);
         void pairViewModeChanged();
         void manualPointsChanged();
+        void selectedManualPointChanged(int index);
         void pointPickingStarted();
         void pointPickingStopped();
         void pointPickingCancelled();
@@ -330,6 +339,14 @@ private:
     void drawManualPickingOverlay(QPainter &p, const QRectF &rectA, double scaleA,
                                   const QRectF &rectB, double scaleB);
     bool handlePointPickingClick(const QPointF &scenePos);
+    // Teste si scenePos touche un point manuel A ou B ; renseigne pairIndex et isTileB.
+    bool hitTestManualPoint(const QPointF &scenePos, int &pairIndex, bool &isTileB) const;
+    // Indice de la paire dont la barre (segment A-B) passe sous scenePos, ou -1.
+    int hitTestManualLink(const QPointF &scenePos) const;
+    // Vrai si scenePos se trouve à l'intérieur de la tuile A ou de la tuile B affichées.
+    bool isOverPairTile(const QPointF &scenePos) const;
+    // Déplace uniquement le point A ou B en cours de glisser-déposer, borné à sa tuile.
+    void updateDraggedManualPoint(const QPointF &scenePos);
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
@@ -432,6 +449,12 @@ private:
     QPointF m_hoverScenePos;
     QVector<QPointF> m_manualPointsA;
     QVector<QPointF> m_manualPointsB;
+    int m_selectedManualPairIndex = -1;
+    int m_hoveredManualPairIndex = -1;
+    bool m_draggingManualPoint = false;
+    int m_draggedPairIndex = -1;
+    bool m_draggedInTileB = false;
+    PointPickingState m_dragStateBefore;
     FrontendUtils::PairAlignmentInfo currentPair;
 
     QPointF m_panOffset;

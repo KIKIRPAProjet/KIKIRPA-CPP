@@ -338,6 +338,59 @@ PipelineChoices validatedChoices(const PipelineChoices &choices) {
   return valid;
 }
 
+std::size_t pipelineOptionStepIndex(const PipelineChoices &choices, PipelineOption option) {
+  const std::vector<std::string> names = pipelineStepNames(choices);
+  const auto indexOf = [&names](const std::string &name) {
+    return static_cast<std::size_t>(std::find(names.begin(), names.end(), name) - names.begin());
+  };
+  switch (option) {
+  case PipelineOption::Overlap:
+    return 1;   // overlap-estimation suit toujours import
+  case PipelineOption::Matching:
+    return indexOf(choices.matchingStep);
+  case PipelineOption::Intensity:
+    return indexOf("intensity-correction");
+  case PipelineOption::Seam:
+    return indexOf(choices.seamStep);
+  case PipelineOption::Verification:
+    return indexOf("export") + 1;   // la vérification suit l'export
+  }
+  return names.size();
+}
+
+bool isPipelineOptionEditable(const PipelineChoices &choices, PipelineOption option, int firstStep) {
+  return firstStep >= 1 && pipelineOptionStepIndex(choices, option) + 1 >= static_cast<std::size_t>(firstStep);
+}
+
+PipelineChoices restartChoices(const PipelineChoices &current, const PipelineChoices &requested, int firstStep) {
+  PipelineChoices choices = current;
+  // Les index sont ceux des choix actuels : une option modifiable ne règle que son step et les suivants, elle ne peut
+  // donc pas déplacer une option figée, qui la précède.
+  for (const PipelineOption option : ALL_PIPELINE_OPTIONS) {
+    if (!isPipelineOptionEditable(current, option, firstStep))
+      continue;
+    switch (option) {
+    case PipelineOption::Overlap:
+      choices.estimateOverlap = requested.estimateOverlap;
+      break;
+    case PipelineOption::Matching:
+      choices.matchingStep = requested.matchingStep;
+      choices.lightGlueMinConfidence = requested.lightGlueMinConfidence;
+      break;
+    case PipelineOption::Intensity:
+      choices.intensityMethod = requested.intensityMethod;
+      break;
+    case PipelineOption::Seam:
+      choices.seamStep = requested.seamStep;
+      break;
+    case PipelineOption::Verification:
+      choices.verificationStep = requested.verificationStep;
+      break;
+    }
+  }
+  return choices;
+}
+
 void ProjectSetupModelClass::setSetup(ProjectSetup newSetup) {
   setup = std::move(newSetup);
 }

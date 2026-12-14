@@ -263,7 +263,7 @@ void MainWindow::showExportDialog()
     auto *imagePathLayout = new QHBoxLayout();
     auto *imagePathEdit = new QLineEdit(&dialog);
     const QString defaultImageName = projectName.isEmpty() ? QStringLiteral("mosaic.tif")
-                                                           : (projectName + QStringLiteral(".tif"));
+                                                           : (projectFileStem() + QStringLiteral(".tif"));
     // Le dernier dossier choisi pour ce projet, sinon <travail>/<projet>/ (créé à l'export s'il n'existe pas).
     const QString defaultImagePath = QDir(defaultExportDirectory()).filePath(defaultImageName);
     imagePathEdit->setText(defaultImagePath);
@@ -588,7 +588,7 @@ void MainWindow::showExportDialog()
         markProjectModified();
 
         if (report->isChecked()) {
-            const QString reportName = projectName + QStringLiteral("_rapport.html");
+            const QString reportName = projectFileStem() + QStringLiteral("_rapport.html");
             const QString defaultPath = QDir(lastExportDirectory).filePath(reportName);
             const QString path = QFileDialog::getSaveFileName(&dialog, tr("Enregistrer le rapport"),
                 defaultPath, tr("Rapport HTML (*.html)"));
