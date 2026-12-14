@@ -110,8 +110,6 @@ void MenuBarManager::setupMenus(QMenuBar *menuBar, QAction *undoAction, QAction 
             &QAction::triggered, this, [this]() { emit runRequested(1); });
     connect(assemblyMenu->addAction(tr("Relancer à partir de…")),
             &QAction::triggered, this, [this]() { emit runRequested(0); });
-    connect(assemblyMenu->addAction(tr("Comparer deux exécutions…")),
-            &QAction::triggered, this, &MenuBarManager::comparisonRequested);
 
     auto *helpMenu = menuBar->addMenu(tr("Aide"));
     connect(helpMenu->addAction(tr("À propos")),

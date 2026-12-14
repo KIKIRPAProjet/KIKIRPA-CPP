@@ -1,10 +1,8 @@
 #include "dialog_helpers.h"
 
 #include "frontendutils.h"
-#include "pipeline_runner.h"
 
 #include <QCoreApplication>
-#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileInfo>
@@ -299,52 +297,6 @@ void DialogHelpers::showReferenceComparisonDialog(QWidget *parent,
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     layout->addWidget(buttons);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    dialog.exec();
-}
-
-void DialogHelpers::showComparisonDialog(QWidget *parent,
-                                         PipelineRunnerClass *pipelineRunner)
-{
-    QDialog dialog(parent);
-    dialog.setWindowTitle(translate("Comparer deux exécutions"));
-    dialog.resize(440, 240);
-    auto *layout = new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel(
-        translate("Comparer les sorties de deux algorithmes de couture."), &dialog));
-    auto *algorithms = new QHBoxLayout;
-    auto *a = new QComboBox(&dialog);
-    auto *b = new QComboBox(&dialog);
-    const QStringList choices = {
-        translate("Programmation dynamique"),
-        translate("Coupe de graphe"),
-        translate("Dijkstra")
-    };
-    a->addItems(choices);
-    b->addItems(choices);
-    b->setCurrentIndex(1);
-    algorithms->addWidget(a);
-    algorithms->addWidget(b);
-    layout->addLayout(algorithms);
-    layout->addWidget(new QLabel(
-        translate("Mesures : saut à la couture · détails conservés · durée"), &dialog));
-    auto *buttons = new QDialogButtonBox(&dialog);
-    auto *show = buttons->addButton(translate("Comparer"), QDialogButtonBox::ActionRole);
-    auto *keepA = buttons->addButton(translate("Garder A"), QDialogButtonBox::ActionRole);
-    auto *keepB = buttons->addButton(translate("Garder B"), QDialogButtonBox::ActionRole);
-    buttons->addButton(QDialogButtonBox::Close);
-    layout->addWidget(buttons);
-    QObject::connect(show, &QPushButton::clicked, &dialog, [&dialog, pipelineRunner]() {
-        pipelineRunner->toggleComparison();
-        dialog.accept();
-    });
-    QObject::connect(keepA, &QPushButton::clicked, &dialog, [&dialog, pipelineRunner]() {
-        pipelineRunner->keepComparisonA();
-        dialog.accept();
-    });
-    QObject::connect(keepB, &QPushButton::clicked, &dialog, [&dialog, pipelineRunner]() {
-        pipelineRunner->keepComparisonB();
-        dialog.accept();
-    });
     dialog.exec();
 }
 
