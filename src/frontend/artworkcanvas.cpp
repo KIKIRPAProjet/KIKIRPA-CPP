@@ -913,6 +913,7 @@ void ArtworkCanvas::setSeamModeProvenanceVisible(bool visible)
     if (seamModeProvenanceVisible != visible) {
         seamModeProvenanceVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
