@@ -210,23 +210,27 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
                 }
             });
         } catch (const std::exception &exception) {
-            stopRequested.store(true, std::memory_order_relaxed);
             launchError = QString::fromUtf8(exception.what());
             if (launchError.isEmpty())
                 launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
             break;
         } catch (...) {
-            stopRequested.store(true, std::memory_order_relaxed);
             launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
             break;
         }
     }
 
-    for (std::thread &worker : workers) {
-        if (worker.joinable())
-            worker.join();
-    }
-    if (!launchError.isEmpty()) {
+    // Si aucun fil n'a pu être démarré, repli séquentiel sur le fil courant ; sinon les fils démarrés vident la file.
+    if (workers.empty() && !launchError.isEmpty()) {
+        if (!isStopped()) {
+            for (const PyramidTask &task : tasks) {
+                auto result = executeTaskSafely(task);
+                if (!result)
+                    return;
+                promise.addResult(std::move(*result));
+            }
+            return;
+        }
         if (!promise.isCanceled()) {
             PyramidGenerationResult failure;
             failure.fileName = QStringLiteral("worker");
@@ -234,6 +238,11 @@ void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<
             promise.addResult(std::move(failure));
         }
         return;
+    }
+
+    for (std::thread &worker : workers) {
+        if (worker.joinable())
+            worker.join();
     }
     if (publishException)
         std::rethrow_exception(publishException);
@@ -1094,10 +1103,27 @@ void ProjectGrid::handlePyramidGenerationFinished()
     emit pyramidGenerationChanged();
     const int processed = pyramidSuccesses + pyramidFailures;
     if (pyramidWatcher.isCanceled()) {
-        if (pyramidCancelRequested)
+        if (pyramidCancelRequested) {
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
                                 .arg(processed).arg(pyramidTotal),
                                 QStringLiteral("warning"));
+            return;
+        }
+        try {
+            pyramidWatcher.future().waitForFinished();
+        } catch (const std::exception &exception) {
+            const QString msg = QString::fromUtf8(exception.what());
+            const QString errorMessage = msg.isEmpty()
+                ? tr("Erreur interne lors de la préparation des vignettes.")
+                : msg;
+            reportPyramidProgress(errorMessage);
+            emit logRequested(tr("Préparation des vignettes interrompue : %1").arg(errorMessage),
+                              QStringLiteral("error"));
+        } catch (...) {
+            const QString errorMessage = tr("Erreur inconnue lors de la préparation des vignettes.");
+            reportPyramidProgress(errorMessage);
+            emit logRequested(errorMessage, QStringLiteral("error"));
+        }
         return;
     }
     const bool hasFailures = pyramidFailures > 0;

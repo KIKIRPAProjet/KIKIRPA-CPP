@@ -1913,7 +1913,8 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
                 masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
             else
                 masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
-            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setReferenceOffset(projectGrid->state().referenceOffset);
+            if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+                canvasView->setReferenceOffset(projectGrid->state().referenceOffset);
         }
     }
 
@@ -2835,7 +2836,8 @@ void MainWindow::setupUndoConnections()
             const auto apply = [this, canvasView](QPointF offset) {
                 projectGrid->setReferenceOffset(offset);
                 canvasView->setReferenceOffset(offset);
-                markProjectModified();
+                if (!m_projectUndoStack)
+                    markProjectModified();
             };
             apply(after);
             if (m_projectUndoStack)
