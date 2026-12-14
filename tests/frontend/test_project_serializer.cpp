@@ -46,6 +46,8 @@ protected:
 };
 
 TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
+    state.tilePaths = {directory.filePath(QStringLiteral("tuile-01.tif")),
+                       directory.filePath(QStringLiteral("tuile-02.tif"))};
     state.pipelineChoices.matchingStep = "sift";
     state.pipelineChoices.verificationStep = "final-verification";
     state.pipelineChoices.lightGlueMinConfidence = 0.73;
@@ -62,6 +64,7 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.lastExportDirectory, directory.filePath(QStringLiteral("exports")));
     EXPECT_EQ(loaded.mode, 3);
     EXPECT_EQ(loaded.backendScript, script());
+    EXPECT_EQ(loaded.gridState.tilePaths, state.tilePaths);
     EXPECT_EQ(loaded.resultsConfiguration.script, script());
     EXPECT_EQ(loaded.resultsConfiguration.choices, resultsConfiguration.choices);
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
@@ -91,6 +94,22 @@ TEST_F(ProjectSerializerTestClass, LoadsVersionOneProjectsWithDefaultNewChoices)
               FrontendNs::DEFAULT_LIGHTGLUE_MIN_CONFIDENCE);
     EXPECT_TRUE(loaded.resultsConfiguration.script.is_null());
     EXPECT_TRUE(loaded.assemblyReportJson.isEmpty());
+}
+
+TEST_F(ProjectSerializerTestClass, RejectsTilePathCountExceedingRemainingFileData) {
+    QFile file(projectPath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << QByteArray("POLYPTIK_PROJECT") << quint32(1);
+    stream << QStringLiteral("Test") << QStringLiteral("Test_0000") << QString() << 0;
+    stream << QString() << quint32(1000000000);
+    file.close();
+
+    ProjectData loaded;
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+    EXPECT_EQ(error, QStringLiteral("Le contenu du projet Polyptik est invalide."));
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsUnreasonablyLargeSerializedCounts) {

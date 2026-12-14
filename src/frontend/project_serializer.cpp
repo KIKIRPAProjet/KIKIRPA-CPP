@@ -162,9 +162,27 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
     }
 
     ProjectData loaded;
+    const auto invalidData = [errorMessage]() {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+        return false;
+    };
     int mode = 0;
     stream >> loaded.projectName >> loaded.cacheKey >> loaded.lastExportDirectory >> mode;
-    stream >> loaded.gridState.tileDirectory >> loaded.gridState.tilePaths;
+    stream >> loaded.gridState.tileDirectory;
+    quint32 tilePathCount = 0;
+    stream >> tilePathCount;
+    const qint64 remainingBytes = stream.device() ? stream.device()->bytesAvailable() : -1;
+    if (stream.status() != QDataStream::Ok || remainingBytes < 0 ||
+        static_cast<quint64>(tilePathCount) > static_cast<quint64>(remainingBytes / 4))
+        return invalidData();
+    for (quint32 index = 0; index < tilePathCount; ++index) {
+        QString tilePath;
+        stream >> tilePath;
+        if (stream.status() != QDataStream::Ok)
+            return invalidData();
+        loaded.gridState.tilePaths.append(tilePath);
+    }
     stream >> loaded.gridState.gridRows >> loaded.gridState.gridColumns >> loaded.gridState.captureOrder;
     stream >> loaded.gridState.horizontalOverlap >> loaded.gridState.verticalOverlap;
     stream >> loaded.gridState.overlapsLinked >> loaded.gridState.uncertaintyMargin;
@@ -172,20 +190,14 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
 
     quint32 gridTileCount = 0;
     stream >> gridTileCount;
-    if (stream.status() != QDataStream::Ok || gridTileCount > MAX_GRID_TILE_COUNT) {
-        if (errorMessage)
-            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-        return false;
-    }
+    if (stream.status() != QDataStream::Ok || gridTileCount > MAX_GRID_TILE_COUNT)
+        return invalidData();
     loaded.gridState.gridTiles.reserve(static_cast<int>(gridTileCount));
     for (quint32 index = 0; index < gridTileCount; ++index) {
         GridTile tile;
         stream >> tile.path >> tile.empty;
-        if (stream.status() != QDataStream::Ok) {
-            if (errorMessage)
-                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-            return false;
-        }
+        if (stream.status() != QDataStream::Ok)
+            return invalidData();
         loaded.gridState.gridTiles.append(tile);
     }
 
