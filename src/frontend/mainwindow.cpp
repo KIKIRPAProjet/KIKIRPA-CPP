@@ -519,12 +519,6 @@ void MainWindow::setupPipelineConnections()
         updateActiveUndoStack();
         refreshManualCorrectionState();
     });
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
-            this, &MainWindow::showComparisonDialog);
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
-            this, [this](bool visible) {
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setComparisonVisible(visible);
-    });
     connect(pipelineRunner, &PipelineRunnerClass::logMessageWithSeverity,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(pipelineRunner, &PipelineRunnerClass::intermediatePreviewReady,
@@ -730,8 +724,6 @@ void MainWindow::setupMenuConnections()
 
     connect(menuBarManager, &MenuBarManager::runRequested,
             this, &MainWindow::requestRun);
-    connect(menuBarManager, &MenuBarManager::comparisonRequested,
-            pipelineRunner, &PipelineRunnerClass::showComparison);
     connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
     connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
             [this]() { setLogVisible(false); });
@@ -2351,11 +2343,6 @@ void MainWindow::setRunScript(const QString &scriptJson)
     runPipelineChoices = projectGrid->state().pipelineChoices;
     runScript = nlohmann::json::parse(scriptJson.toStdString());
     pipelineRunner->setScriptJson(scriptJson);
-}
-
-void MainWindow::showComparisonDialog()
-{
-    DialogHelpers::showComparisonDialog(this, pipelineRunner);
 }
 
 void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
