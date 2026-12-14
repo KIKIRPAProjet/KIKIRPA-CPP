@@ -183,8 +183,9 @@ namespace GraphCutNs {
                 SeamlineSharpnessNs::computeSharpnessAdvantage(imageA(areaA), imageB(areaB));
             cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_RW);
             cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
-            SeamlineSharpnessNs::applySharpnessPriority(
-                sharpnessAdvantage, maskA(areaA), maskB(areaB));
+            cv::Mat maskAreaA = maskA(areaA);
+            cv::Mat maskAreaB = maskB(areaB);
+            SeamlineSharpnessNs::applySharpnessPriority(sharpnessAdvantage, maskAreaA, maskAreaB);
         }
 
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {

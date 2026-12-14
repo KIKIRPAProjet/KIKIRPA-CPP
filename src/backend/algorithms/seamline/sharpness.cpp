@@ -1,10 +1,14 @@
 #include "algorithms/seamline/sharpness.h"
 
+#include <opencv2/core/base.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace SeamlineSharpnessNs {
 
@@ -12,6 +16,8 @@ namespace SeamlineSharpnessNs {
         constexpr int SHARPNESS_WINDOW = 9;
         constexpr float SHARPNESS_EPSILON = 1.0e-6F;
         constexpr float PRIORITY_THRESHOLD = 0.2F;
+        constexpr unsigned char MASK_BACKGROUND = 0;
+        constexpr unsigned char MASK_FOREGROUND = 255;
 
         cv::Mat computeLocalSharpness(const cv::Mat& image) {
             CV_Assert(!image.empty() && (image.channels() == 1 || image.channels() == 3));
@@ -91,14 +97,11 @@ namespace SeamlineSharpnessNs {
             unsigned char* maskRowA = maskA.ptr<unsigned char>(y);
             unsigned char* maskRowB = maskB.ptr<unsigned char>(y);
             for (int x = 0; x < sharpnessAdvantage.cols; ++x) {
-                if (advantageRow[x] > PRIORITY_THRESHOLD) {
-                    maskRowA[x] = 255;
-                    maskRowB[x] = 0;
-                }
-                else if (advantageRow[x] < -PRIORITY_THRESHOLD) {
-                    maskRowA[x] = 0;
-                    maskRowB[x] = 255;
-                }
+                const float advantage = advantageRow[x];
+                if (std::abs(advantage) <= PRIORITY_THRESHOLD) continue;
+                const bool favorA = advantage > 0.0F;
+                maskRowA[x] = favorA ? MASK_FOREGROUND : MASK_BACKGROUND;
+                maskRowB[x] = favorA ? MASK_BACKGROUND : MASK_FOREGROUND;
             }
         }
     }
