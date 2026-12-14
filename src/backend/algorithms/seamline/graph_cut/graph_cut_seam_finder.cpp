@@ -1458,9 +1458,9 @@ namespace GraphCutNs {
                 largestMaskBytes = std::max(largestMaskBytes, pixels);
             }
             if (largestMaskBytes == 0) return 1;
-            constexpr std::uint64_t MIB = 1024ULL * 1024ULL;
-            constexpr std::uint64_t DEFAULT_BUDGET = 1024ULL * MIB;
-            constexpr std::uint64_t CONTOUR_MEMORY_MULTIPLIER = 2ULL;
+            constexpr std::uint64_t MIB = std::uint64_t{1024} * std::uint64_t{1024};
+            constexpr std::uint64_t DEFAULT_BUDGET = std::uint64_t{1024} * MIB;
+            constexpr std::uint64_t CONTOUR_MEMORY_MULTIPLIER = std::uint64_t{2};
             const std::optional<std::uint64_t> available = MemoryNs::availableMemoryBytes();
             const std::uint64_t budget = available ? (*available / std::uint64_t{4}) : DEFAULT_BUDGET;
             const std::uint64_t bytesPerWorker = largestMaskBytes * CONTOUR_MEMORY_MULTIPLIER;
@@ -1744,7 +1744,9 @@ namespace GraphCutNs {
                     constexpr std::size_t PAIR_REFINEMENT_CHUNK_SIZE = 256;
                     std::vector<std::pair<std::size_t, std::size_t>> pairChunk;
                     pairChunk.reserve(PAIR_REFINEMENT_CHUNK_SIZE);
-                    const auto refineLargePair = [&](std::size_t indexA, std::size_t indexB) -> PairRefinement {
+                    const auto refineLargePair = [&](const std::pair<std::size_t, std::size_t>& pair) -> PairRefinement {
+                        const std::size_t indexA = pair.first;
+                        const std::size_t indexB = pair.second;
                         const cv::Rect overlap = localRects[indexA] & localRects[indexB];
                         const int osx0 = std::max(0, static_cast<int>(overlap.x * gridScale) - 1);
                         const int osy0 = std::max(0, static_cast<int>(overlap.y * gridScale) - 1);
@@ -1779,14 +1781,13 @@ namespace GraphCutNs {
                         if (pairChunk.empty()) return;
                         std::vector<PairRefinement> chunkResults(pairChunk.size());
                         if (pairChunk.size() == 1) {
-                            chunkResults[0] = refineLargePair(pairChunk[0].first, pairChunk[0].second);
+                            chunkResults[0] = refineLargePair(pairChunk[0]);
                         } else {
                             cv::parallel_for_(cv::Range(0, static_cast<int>(pairChunk.size())),
                                               [&](const cv::Range& range) {
                                                   for (int i = range.start; i < range.end; ++i) {
                                                       const auto idx = static_cast<std::size_t>(i);
-                                                      chunkResults[idx] =
-                                                          refineLargePair(pairChunk[idx].first, pairChunk[idx].second);
+                                                      chunkResults[idx] = refineLargePair(pairChunk[idx]);
                                                   }
                                               });
                         }

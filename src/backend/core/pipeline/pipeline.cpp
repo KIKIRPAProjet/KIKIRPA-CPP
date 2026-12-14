@@ -97,6 +97,19 @@ namespace PipelineNs {
             ~ScopedProgressCallback() { step.setProgressCallback({}); }
         };
 
+        // Supprime le temporaire en sortie de portée (y compris sur exception) tant que le remplacement n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
+            }
+        };
+
     }
 
     void PipelineClass::configure(const Json& scriptJson) {
@@ -136,17 +149,6 @@ namespace PipelineNs {
     // NOLINTNEXTLINE(readability-function-size) -- Écriture atomique via fichier temporaire et gestion d'erreurs.
     void PipelineClass::saveScript(const Logger& log) const {
         if (scriptPath.empty()) return;
-        struct TemporaryFileGuard {
-            fs::path path;
-            bool committed = false;
-
-            ~TemporaryFileGuard() {
-                if (!committed && !path.empty()) {
-                    std::error_code removeError;
-                    fs::remove(path, removeError);
-                }
-            }
-        };
         try {
             if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
             // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié ni laissé orphelin si le JSON lève.

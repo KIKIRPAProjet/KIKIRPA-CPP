@@ -109,6 +109,8 @@ namespace IONs {
 
         struct RowOffsetReadContext {
             TIFF* tiffFile;
+            TIFFSeekProc seekProc;
+            TIFFReadWriteProc readProc;
             const cv::Rect& region;
             cv::Mat& output;
             std::string& errorMessage;
@@ -462,7 +464,6 @@ namespace IONs {
 
         bool readRowByOffset(const RowOffsetReadContext& context, int row) {
             const int stripIndex = row / context.stripHeight;
-            // stripOffsets et stripByteCounts sont prêtés par libtiff : vérifier les bornes avant l'accès.
             if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= context.stripCount) {
                 context.errorMessage = "TIFF strip index is out of range";
                 return false;
@@ -477,13 +478,11 @@ namespace IONs {
                 context.errorMessage = "TIFF row is outside its strip";
                 return false;
             }
-            // Lit directement via le handle libtiff déjà ouvert par la session (aucune réouverture par chemin).
             const thandle_t handle = TIFFClientdata(context.tiffFile);
             const std::uint64_t position = stripOffset + relativeOffset;
-            if (TIFFGetSeekProc(context.tiffFile)(handle, position, SEEK_SET) != position ||
-                TIFFGetReadProc(context.tiffFile)(handle, context.output.ptr(row - context.region.y),
-                                                  static_cast<tmsize_t>(context.copiedBytes)) !=
-                    static_cast<tmsize_t>(context.copiedBytes)) {
+            const auto expectedBytes = static_cast<tmsize_t>(context.copiedBytes);
+            if (context.seekProc(handle, position, SEEK_SET) != position ||
+                context.readProc(handle, context.output.ptr(row - context.region.y), expectedBytes) != expectedBytes) {
                 context.errorMessage = "cannot read TIFF rows at their offset";
                 return false;
             }
@@ -496,10 +495,12 @@ namespace IONs {
             uint32_t rowsPerStrip = 0;
             std::uint64_t* stripOffsets = nullptr;
             std::uint64_t* stripByteCounts = nullptr;
+            const TIFFSeekProc seekProc = TIFFGetSeekProc(opened.tiffFile);
+            const TIFFReadWriteProc readProc = TIFFGetReadProc(opened.tiffFile);
             if (!TIFFGetFieldDefaulted(opened.tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
                 !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr ||
                 !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPBYTECOUNTS, &stripByteCounts) || stripByteCounts == nullptr ||
-                TIFFGetSeekProc(opened.tiffFile) == nullptr || TIFFGetReadProc(opened.tiffFile) == nullptr)
+                seekProc == nullptr || readProc == nullptr)
                 return false;
             unsupported = false;
 
@@ -508,8 +509,8 @@ namespace IONs {
             const size_t copiedBytes = static_cast<size_t>(opened.request.region.width) * pixelSize;
             const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
             const RowOffsetReadContext context{
-                opened.tiffFile, opened.request.region, opened.output, opened.errorMessage, stripOffsets,
-                stripByteCounts, pixelSize, imageRowBytes, copiedBytes, stripHeight,
+                opened.tiffFile, seekProc, readProc, opened.request.region, opened.output, opened.errorMessage,
+                stripOffsets, stripByteCounts, pixelSize, imageRowBytes, copiedBytes, stripHeight,
                 static_cast<std::uint32_t>(TIFFNumberOfStrips(opened.tiffFile))};
             for (int row = opened.request.region.y;
                  row < opened.request.region.y + opened.request.region.height; ++row) {

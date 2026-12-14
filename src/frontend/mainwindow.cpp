@@ -1187,6 +1187,8 @@ void MainWindow::refreshPairStatusAndBanner()
 
 void MainWindow::refreshCurrentPairSelection()
 {
+    if (!workspaceUI)
+        return;
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
         m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
@@ -1206,7 +1208,7 @@ void MainWindow::refreshCurrentPairSelection()
 
 void MainWindow::refreshEditedPairViews(int pairIndex)
 {
-    if (pairIndex < 0 || pairIndex >= m_pairs.size())
+    if (!workspaceUI || pairIndex < 0 || pairIndex >= m_pairs.size())
         return;
 
     const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
@@ -2555,12 +2557,19 @@ void MainWindow::updateProgress(
     const QString& stepName,
     int percentage)
 {
-    workspaceUI->currentStepLabel()->setText(stepName);
+    if (!workspaceUI)
+        return;
+    if (QLabel *stepLabel = workspaceUI->currentStepLabel())
+        stepLabel->setText(stepName);
 
     QProgressBar* bar = workspaceUI->progressBar();
+    if (!bar)
+        return;
 
-    QLabel* percentLabel = bar->parentWidget()->findChild<QLabel*>(
-        QStringLiteral("progressPercentLabel"));
+    QWidget *barParent = bar->parentWidget();
+    QLabel* percentLabel = barParent
+        ? barParent->findChild<QLabel*>(QStringLiteral("progressPercentLabel"))
+        : nullptr;
 
     // Une valeur négative indique une opération dont la durée
     // ou le nombre d'éléments restants n'est pas connu.

@@ -37,7 +37,7 @@ namespace IONs {
         constexpr int BITS_PER_BYTE = 8;
         constexpr int MAXIMUM_PYRAMID_LEVELS = 32;
         constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
-        constexpr int EXPORT_PERCENT_SCALE = 100;
+        constexpr std::uint64_t EXPORT_PERCENT_SCALE = 100;
         constexpr int EXPORT_BLOCK_PERCENT_LIMIT = 99;
         constexpr double MAX_16_BIT_CHANNEL_VALUE = 65535.0;
         // Estimation prudente de la taille du fichier, pour choisir BigTIFF avant d'écrire : la compression peut
@@ -131,7 +131,7 @@ namespace IONs {
             const std::uint64_t level1Bytes =
                 static_cast<std::uint64_t>(dimensions[1].width) * static_cast<std::uint64_t>(dimensions[1].height) *
                 elemBytes;
-            const std::uint64_t uncompressedScratchBytes = (level0Bytes + level1Bytes) * 2ULL;
+            const std::uint64_t uncompressedScratchBytes = (level0Bytes + level1Bytes) * std::uint64_t{2};
 
             const FsNs::path probeDirectory =
                 destinationPath.has_parent_path() ? destinationPath.parent_path() : FsNs::current_path();

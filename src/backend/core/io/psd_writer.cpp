@@ -402,7 +402,8 @@ namespace IONs {
                 (std::max(1, spec.regionWidth) - 1) / tileWidth + 2);
             const std::size_t blockBytes = std::max<std::size_t>(1, spec.layout.tileBytes);
             const std::size_t budgetCeiling = std::max(MAXIMUM_READER_CACHE_BYTES, blockBytes);
-            const std::size_t minimumBytes = std::min(2ULL * blockBytes, budgetCeiling);
+            const std::size_t minimumBytes =
+                blockBytes > budgetCeiling / std::size_t{2} ? budgetCeiling : std::size_t{2} * blockBytes;
             const std::size_t bandBytes = blocksAcross > budgetCeiling / blockBytes
                 ? budgetCeiling
                 : blocksAcross * blockBytes;

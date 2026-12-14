@@ -512,8 +512,8 @@ namespace StepsNs {
             for (const auto& [row, column] : candidates)
                 chooseJunctionAt(inputs, work, row, column);
             // Libère les cartes de coût en cache des paires en échec avant le passage sur le chemin de repli.
-            for (const auto& [edgeKey, ignoredError] : work.junctionErrors) {
-                const auto cached = work.cachedPairCosts.find(edgeKey);
+            for (const auto& entry : work.junctionErrors) {
+                const auto cached = work.cachedPairCosts.find(entry.first);
                 if (cached == work.cachedPairCosts.end()) continue;
                 const std::size_t costBytes = cached->second.total() * cached->second.elemSize();
                 work.cachedPairCostBytes =
