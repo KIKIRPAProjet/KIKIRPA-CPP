@@ -219,6 +219,9 @@ public:
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
     bool isPairIsolated() const { return m_pairIsolated; }
     bool isPairOverlayMode() const { return pairOverlayMode; }
+    // Vrai quand le canevas n'affiche qu'une paire (isolée ou superposée) : c'est la paire sélectionnée. Faux en vue
+    // d'ensemble, où aucune paire n'est sélectionnée.
+    bool isSinglePairShown() const { return m_pairIsolated || pairOverlayMode; }
     void startPointPicking(const QVector<QPointF> &initialPointsA = {}, const QVector<QPointF> &initialPointsB = {});
     void undoLastPickedPoint();
     void stopPointPicking();
