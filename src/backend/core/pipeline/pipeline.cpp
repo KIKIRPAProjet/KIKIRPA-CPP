@@ -250,6 +250,19 @@ namespace PipelineNs {
             return false;
         }
 
+        // Un compte rendu restauré peut ne plus tenir (ex. overlap-estimation : une paire non mesurée dont la
+        // correction manuelle a été retirée) : le calcul s'arrête alors sur ce step, comme s'il venait d'échouer.
+        for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex) {
+            const std::string restoredError = steps[stepIndex]->checkRestoredResult();
+            if (restoredError.empty()) continue;
+            report(log, "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount) + " failed: " + restoredError, true);
+            failedStepIndex = stepIndex;
+            restorePendingRerun();
+            runState.status = RunStatus::Failed;
+            saveScript(log);
+            return false;
+        }
+
         // 4. Exécution des steps restants.
         runState.status = RunStatus::Running;
         saveScript(log);

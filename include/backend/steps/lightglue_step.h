@@ -4,6 +4,7 @@
 #include "algorithms/stitching/feature_matcher.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/step.h"
+#include "steps/manual_pairs_aware.h"
 
 
 #include <functional>
@@ -36,9 +37,12 @@ namespace StepsNs {
 
     // Apparie les zones communes des voisines droite/bas. Une paire en échec est ignorée ;
     // execute() renvoie false si aucune paire ne réussit ou si une erreur globale survient.
-    class LightGlueStepClass : public StepNs::StepClass {
+    class LightGlueStepClass : public StepNs::StepClass, public ManualPairsAwareClass {
 
         public:
+            // À la reprise : une liste vide n'est gardée que si manual-matches fournit encore des paires.
+            std::string checkRestoredResult() override { return recheckEmptyMatches(result); }
+
             using MatcherFactory = std::function<std::unique_ptr<StitchingNs::FeatureMatcherClass>(const nlohmann::json&)>;
 
             // La fabrique optionnelle remplace seulement l'inférence dans les tests du step.

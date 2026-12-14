@@ -435,8 +435,9 @@ namespace StepsNs {
             const PairProcessingContext context{input, matcher, estimator, findOverlapEstimates(*dataStore)};
             measurePairs(pairs, context, output, result);
             result["pairs"] = output.value.size();
-            if (output.value.empty()) {
-                result["error"] = "no pair could be measured";
+            // Aucune paire mesurée : on continue (liste vide) seulement si manual-matches fournit des paires.
+            if (output.value.empty() && !allowsEmptyMatches()) {
+                result["error"] = NO_PAIR_MEASURED;
                 return false;
             }
             dataStore->replace(output.key, output.value);
