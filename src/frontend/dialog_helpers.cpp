@@ -7,12 +7,9 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
-<<<<<<< HEAD
 #include <QFile>
-=======
 #include <QDoubleSpinBox>
 #include <QFormLayout>
->>>>>>> f000aee63664e552de6ae5d3ffc50bf77e389151
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QImage>
@@ -197,7 +194,7 @@ private:
         const int textWidth = logicalWidth - 2 * margin;
 
         const QString episodeTitle = translate("POLYPTIK");
-        //Je désaprouve ce nom 
+        //Je désaprouve ce nom
         //Dikri Adam
         const QString subtitle = translate("CRÉDITS DU PROJET");
         const QString body = translate(
@@ -501,7 +498,7 @@ bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &
 
 void DialogHelpers::showCreditsDialog(QWidget *parent)
 {
-    
+
 
     QDialog dialog(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                            Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
