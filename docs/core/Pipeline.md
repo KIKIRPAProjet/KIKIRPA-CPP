@@ -114,6 +114,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 
 **Dans le dossier des checkpoints :**
 - Il y a un sous-dossier par step (`00_import/`, `01_phase-correlation/`…), avec les sorties du step et un `manifest.json` écrit en dernier (incluant `formatVersion` et `result`, restauré à la reprise).
+- À la reprise, après la restauration, chaque step sauté peut revérifier son `result` restauré avec ce que `buildPipeline` lui a donné hors paramètres (`StepClass::checkRestoredResult`, par défaut rien). Une erreur arrête le run sur ce step comme un échec (`getFailedStepIndex()`), sans le refaire ni toucher aux checkpoints. Exemple : `overlap-estimation`, dont une paire non mesurée n'est tolérée que si elle a une correction manuelle.
 - Un checkpoint est valide si le manifest est complet, pour le même step, avec les mêmes paramètres, la même empreinte des entrées externes et la même version de format (voir plus bas).
 - Dès qu'un step est invalide, lui et tous les suivants sont refaits.
 - `setScriptPath()` réécrit le script complet (`pipeline` + `run`) après chaque step, par exemple dans `<checkpoints>/run.json`.

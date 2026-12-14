@@ -23,7 +23,6 @@
 #include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "homepage.h"
-#include "left_toolbar.h"
 #include "logpanel.h"
 #include "menubar_manager.h"
 #include "project_serializer.h"
@@ -49,7 +48,6 @@
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QAction>
-#include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
@@ -192,6 +190,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
         connect(canvasView, &ArtworkCanvas::pairClicked, this, &MainWindow::selectPair);
+        connect(canvasView, &ArtworkCanvas::pairViewModeChanged, this, &MainWindow::refreshCurrentPairSelection);
         connect(canvasView, &ArtworkCanvas::importTilesRequested,
                 this, &MainWindow::chooseTilesDirectory);
     }
@@ -378,7 +377,7 @@ void MainWindow::setupProjectGridConnections()
     connect(projectGrid, &ProjectGrid::pyramidProgressChanged,
         this, [this](const QString& message, int percentage) {
             // Le pipeline garde la priorité sur la barre commune.
-            if (pipelineRunner->isRunning())
+            if (m_exportInProgress || pipelineRunner->isRunning())
                 return;
 
             updateProgress(message, percentage);
@@ -464,14 +463,16 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::progressAdvanced, this, [this](int percentage) {
         // Seul un calcul pilote la barre commune. Le chargement des résultats enregistrés ne change pas le libellé :
         // son pourcentage écraserait celui de la préparation des pyramides affichée à côté (ex. « prêts » à 0 %).
-        if (pipelineRunner->isRunning())
+        if (!m_exportInProgress && pipelineRunner->isRunning())
             workspaceUI->progressBar()->setValue(percentage);
     });
     connect(pipelineRunner, &PipelineRunnerClass::stepChanged,
-            this, [this](int stepNumber, const QString &stepName) {
+        this, [this](int stepNumber, const QString& stepName) {
+            if (!m_exportInProgress)
                 workspaceUI->currentStepLabel()->setText(stepName);
-                workspaceUI->setActiveStep(stepNumber);
-    });
+
+            workspaceUI->setActiveStep(stepNumber);
+        });
     connect(pipelineRunner, &PipelineRunnerClass::statusChanged,
             this, &MainWindow::updateStatus);
     connect(pipelineRunner, &PipelineRunnerClass::runSucceeded, this, [this]() {
@@ -518,12 +519,6 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::pausedStateChanged, this, [this](bool) {
         updateActiveUndoStack();
         refreshManualCorrectionState();
-    });
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
-            this, &MainWindow::showComparisonDialog);
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
-            this, [this](bool visible) {
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setComparisonVisible(visible);
     });
     connect(pipelineRunner, &PipelineRunnerClass::logMessageWithSeverity,
             workspaceUI, &WorkspaceUI::appendLog);
@@ -709,8 +704,9 @@ void MainWindow::setupMenuConnections()
         // Lecture des résultats enregistrés : rien à mettre en pause, seulement à attendre.
         runWhenPipelineIdle(tr("Chargement des résultats enregistrés…\nVeuillez patienter."), goHome);
     });
-    connect(menuBarManager, &MenuBarManager::quitRequested,
-            qApp, &QApplication::quit);
+    // Quitter passe par closeEvent, comme la croix de la fenêtre : demande d'enregistrement et arrêt propre du
+    // pipeline. QApplication::quit sortirait sans aucune de ces protections.
+    connect(menuBarManager, &MenuBarManager::quitRequested, this, &QWidget::close);
     connect(menuBarManager, &MenuBarManager::toggleSideBar, this, [this]() {
         setParametersVisible(!sideBarVisible);
     });
@@ -730,8 +726,6 @@ void MainWindow::setupMenuConnections()
 
     connect(menuBarManager, &MenuBarManager::runRequested,
             this, &MainWindow::requestRun);
-    connect(menuBarManager, &MenuBarManager::comparisonRequested,
-            pipelineRunner, &PipelineRunnerClass::showComparison);
     connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
     connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
             [this]() { setLogVisible(false); });
@@ -773,11 +767,6 @@ void MainWindow::setupPairAlignmentConnections()
         if (AlignmentTab *alignTab = right->alignmentTab()) {
             connect(alignTab, &AlignmentTab::pairSelectionRequested,
                     this, &MainWindow::selectPair);
-            connect(alignTab, &AlignmentTab::pairIsolationRequested, this, [this](int pairIndex) {
-                selectPair(pairIndex);
-                if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
-                    canvasView->setPairIsolated(true);
-            });
             connect(alignTab, &AlignmentTab::nextDubiousRequested,
                     this, &MainWindow::selectNextDubiousPair);
             connect(alignTab, &AlignmentTab::pairValidated,
@@ -804,6 +793,8 @@ void MainWindow::selectPair(int pairIndex)
     if (m_pairs.isEmpty())
         return;
     m_currentPairIndex = qBound(0, pairIndex, m_pairs.size() - 1);
+    if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+        canvasView->setPairIsolated(true);
     refreshCurrentPairSelection();
 
     if (currentMode == kModePair && workspaceUI->rightPanel()) {
@@ -1092,13 +1083,39 @@ void MainWindow::relaunchFromManualCorrections()
         startPipeline(1, true);
 }
 
+void MainWindow::refreshPairStatusAndBanner()
+{
+    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
+    auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas());
+    const bool hasSelectedPair = !m_pairs.isEmpty() && canvasView && canvasView->isSinglePairShown();
+
+    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
+        status->updatePairSummary(hasSelectedPair ? m_currentPairIndex + 1 : 0,
+                                  m_pairs.size(), dubiousCount, failedCount);
+    }
+
+    if (auto *overlayBtn = workspaceUI->workspace()->findChild<QWidget *>(QStringLiteral("pairOverlayButton"))) {
+        overlayBtn->setEnabled(hasSelectedPair);
+    }
+
+    if (currentMode == kModePair && !m_pairs.isEmpty()) {
+        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
+            if (hasSelectedPair) {
+                const auto &currentPair = m_pairs.at(m_currentPairIndex);
+                label->setText(tr("Vue Paire : %1 et %2 · zoom synchronisé · zone orange = recouvrement")
+                                   .arg(currentPair.tileA, currentPair.tileB));
+            } else {
+                label->setText(tr("Vue d'ensemble : cliquez sur une paire dans le tableau ou sur le canevas pour l'inspecter"));
+            }
+        }
+    }
+}
+
 void MainWindow::refreshCurrentPairSelection()
 {
     m_currentPairIndex = m_pairs.isEmpty() ? 0 : qBound(0, m_currentPairIndex, static_cast<int>(m_pairs.size()) - 1);
     const FrontendUtils::PairAlignmentInfo currentPair =
         m_pairs.isEmpty() ? FrontendUtils::PairAlignmentInfo() : m_pairs.at(m_currentPairIndex);
-
-    const auto [dubiousCount, failedCount] = pairIssueCounts(m_pairs);
 
     if (RightPanel *right = workspaceUI->rightPanel()) {
         if (AlignmentTab *alignTab = right->alignmentTab()) {
@@ -1110,16 +1127,7 @@ void MainWindow::refreshCurrentPairSelection()
         canvasView->setCurrentPair(currentPair);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
-    if (currentMode == kModePair && !m_pairs.isEmpty()) {
-        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
-            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
-                               .arg(currentPair.tileA, currentPair.tileB));
-        }
-    }
+    refreshPairStatusAndBanner();
 }
 
 void MainWindow::refreshEditedPairViews(int pairIndex)
@@ -1143,10 +1151,7 @@ void MainWindow::refreshEditedPairViews(int pairIndex)
         top->updateDubiousState(dubiousCount + failedCount);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
+    refreshPairStatusAndBanner();
     refreshManualCorrectionState();
 }
 
@@ -1188,17 +1193,7 @@ void MainWindow::refreshPairViews()
         top->updateDubiousState(dubiousCount + failedCount);
     }
 
-    if (WorkspaceStatusBar *status = workspaceUI->workspaceStatusBar()) {
-        status->updatePairSummary(m_pairs.isEmpty() ? 0 : m_currentPairIndex + 1, m_pairs.size(), dubiousCount, failedCount);
-    }
-
-    if (currentMode == kModePair && !m_pairs.isEmpty()) {
-        if (auto *label = workspaceUI->workspace()->findChild<QLabel *>(QStringLiteral("modeDescription"))) {
-            label->setText(tr("Vue Paire : %1 (gauche) et %2 (droite) · zoom synchronisé · zone orange = recouvrement")
-                               .arg(currentPair.tileA, currentPair.tileB));
-        }
-    }
-
+    refreshPairStatusAndBanner();
     refreshManualCorrectionState();
 }
 
@@ -1695,14 +1690,15 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
-        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques, 4 Vérification) : Tuiles -> Grille et Chaîne,
-        // Alignement -> Paire, Image finale -> Calques et Vérification. Projet et Ligne de couture n'ont pas de
-        // panneau de droite.
+        // Onglets par mode : Tuiles -> Grille et Chaîne, Alignement -> Paire et Affichage,
+        // Ligne de couture -> Affichage, Image finale -> Calques et Vérification.
         const auto isShown = [this](int index) {
             if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
             if (currentMode == kModePair)
-                return index == 2;
+                return index == 2 || index == workspaceUI->rightPanel()->canvasControlsTabIndex();
+            if (currentMode == kModeSeam)
+                return index == workspaceUI->rightPanel()->canvasControlsTabIndex();
             if (currentMode == kModeExport)
                 return index == 3 || index == 4;
             return false;
@@ -1738,34 +1734,25 @@ void MainWindow::setMode(int mode)
         workspaceUI->projectInfoPanel()->setVisible(currentMode == 0);
     if (workspaceUI->canvas())
         workspaceUI->canvas()->setVisible(currentMode != 0);
-    if (workspaceUI->leftToolbar())
-        workspaceUI->leftToolbar()->setVisible(currentMode == kModePair || currentMode == kModeExport);
     if (auto *canvasControls = workspaceUI->workspace()->findChild<QWidget *>(
                 QStringLiteral("canvasControls"))) {
         canvasControls->setVisible(currentMode != 0);
     }
     const bool isPairMode = (currentMode == kModePair);
-    if (auto *overviewBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("pairOverviewButton"))) {
-        overviewBtn->setVisible(isPairMode);
-    }
+    if (workspaceUI->rightPanel())
+        workspaceUI->rightPanel()->setCanvasControlsMode(currentMode);
     if (auto* overlayBtn = workspaceUI->workspace()->findChild<QWidget*>(
         QStringLiteral("pairOverlayButton"))) {
         overlayBtn->setVisible(isPairMode);
-    }
-    const bool isSeamMode = (currentMode == FrontendUtils::kModeSeam);
-    if (auto *provenanceBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("tileProvenanceButton"))) {
-        provenanceBtn->setVisible(isSeamMode);
-    }
-    if (auto *seamLineBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("seamLineToggleButton"))) {
-        seamLineBtn->setVisible(isSeamMode);
     }
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
     // Boutons d'export et de recadrage uniquement en mode Image finale (kModeExport)
     const bool isExportMode = (currentMode == kModeExport);
+    if (auto* cropBtn = workspaceUI->workspace()->findChild<QPushButton*>(
+        QStringLiteral("cropButton"))) {
+        cropBtn->setVisible(isExportMode);
+    }
     if (auto *applyCropBtn = workspaceUI->workspace()->findChild<QPushButton *>(
                 QStringLiteral("applyCropButton"))) {
         applyCropBtn->setVisible(isExportMode);
@@ -1777,18 +1764,6 @@ void MainWindow::setMode(int mode)
     if (auto *exportBtn = workspaceUI->workspace()->findChild<QPushButton *>(
                 QStringLiteral("exportImageButton"))) {
         exportBtn->setVisible(isExportMode);
-    }
-    // Outil de recadrage dans la barre latérale uniquement visible en mode Image finale (kModeExport)
-    if (workspaceUI && workspaceUI->leftToolbar()) {
-        workspaceUI->leftToolbar()->setToolVisible(LeftToolbar::kCropToolIndex, isExportMode);
-    }
-    // Si l'on quitte le mode Image finale alors que l'outil de recadrage était actif, on désactive l'outil
-    if (!isExportMode) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->activeTool() == LeftToolbar::kCropToolIndex) {
-                canvas->setActiveTool(-1);
-            }
-        }
     }
     if (currentMode == kModePair) {
         if (workspaceUI->rightPanel())
@@ -1843,6 +1818,7 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
                 masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
             else
                 masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
+            static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setReferenceOffset(projectGrid->state().referenceOffset);
         }
     }
 
@@ -2054,7 +2030,7 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectName + QStringLiteral(".kikproj")),
+            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".kikproj")),
             tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
     }
     if (path.isEmpty())
@@ -2152,6 +2128,11 @@ QString MainWindow::defaultExportDirectory() const
     if (!lastExportDirectory.isEmpty())
         return lastExportDirectory;
     return QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
+}
+
+QString MainWindow::projectFileStem() const
+{
+    return QString::fromStdString(IONs::safeFileStem(projectName.toStdString()));
 }
 
 FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
@@ -2271,7 +2252,7 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
         }
     }
 
-    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
     if (firstStep == 0) {
         QStringList stepNames;
         stepNames.reserve(static_cast<int>(steps.size()));
@@ -2297,9 +2278,26 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
         updateStatus(tr("Étape de relance invalide."));
         return;
     }
-    // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure.
-    if (firstStep > 1 && !DialogHelpers::confirmRunRestart(this, firstStep, steps)) {
-        return;
+    // Demande confirmation si l'opérateur relance le calcul à partir d'une étape ultérieure. La fenêtre laisse changer
+    // les options des étapes recalculées : elles sont enregistrées dans le projet (annulables) avant le lancement.
+    if (firstStep > 1) {
+        const FrontendNs::PipelineChoices currentChoices = projectGrid->state().pipelineChoices;
+        const std::optional<FrontendNs::PipelineChoices> restartChoices =
+            DialogHelpers::confirmRunRestart(this, firstStep, currentChoices);
+        if (!restartChoices)
+            return;
+        if (!(*restartChoices == currentChoices)) {
+            applyGridChange(tr("Modifier les méthodes de la chaîne"), [this, &restartChoices]() {
+                projectGrid->setPipelineChoices(*restartChoices);
+            }, false);
+            if (!(projectGrid->state().pipelineChoices == *restartChoices))
+                return;
+            steps = FrontendUtils::pipelineSteps(*restartChoices);
+            if (firstStep > static_cast<int>(steps.size())) {
+                updateStatus(tr("Étape de relance invalide."));
+                return;
+            }
+        }
     }
 
     if (pipelineRunner->isBusy()) {
@@ -2351,11 +2349,6 @@ void MainWindow::setRunScript(const QString &scriptJson)
     runPipelineChoices = projectGrid->state().pipelineChoices;
     runScript = nlohmann::json::parse(scriptJson.toStdString());
     pipelineRunner->setScriptJson(scriptJson);
-}
-
-void MainWindow::showComparisonDialog()
-{
-    DialogHelpers::showComparisonDialog(this, pipelineRunner);
 }
 
 void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)
@@ -2449,10 +2442,36 @@ void MainWindow::updateStatus(const QString &message)
     statusBar()->showMessage(message, 5000);
 }
 
-void MainWindow::updateProgress(const QString &stepName, int percentage)
+void MainWindow::updateProgress(
+    const QString& stepName,
+    int percentage)
 {
     workspaceUI->currentStepLabel()->setText(stepName);
-    workspaceUI->progressBar()->setValue(qBound(0, percentage, 100));
+
+    QProgressBar* bar = workspaceUI->progressBar();
+
+    QLabel* percentLabel = bar->parentWidget()->findChild<QLabel*>(
+        QStringLiteral("progressPercentLabel"));
+
+    // Une valeur négative indique une opération dont la durée
+    // ou le nombre d'éléments restants n'est pas connu.
+    if (percentage < 0 && m_exportInProgress) {
+        bar->setRange(0, 0);
+
+        if (percentLabel)
+            percentLabel->setText(QStringLiteral("…"));
+
+        return;
+    }
+
+    const int boundedPercentage = qBound(0, percentage, 100);
+
+    bar->setRange(0, 100);
+    bar->setValue(boundedPercentage);
+
+    if (percentLabel)
+        percentLabel->setText(
+            QStringLiteral("%1 %").arg(boundedPercentage));
 }
 
 
@@ -2495,17 +2514,25 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         return;
     }
     // Raccourci clavier (touche C) : active l'outil de recadrage uniquement en mode Image finale (kModeExport).
-    if (event->key() == Qt::Key_C && currentMode == kModeExport) {
-        if (workspaceUI && workspaceUI->leftToolbar()) {
-            workspaceUI->leftToolbar()->selectTool(LeftToolbar::kCropToolIndex);
+    if (event->key() == Qt::Key_C &&
+        event->modifiers() == Qt::NoModifier &&
+        currentMode == kModeExport &&
+        workspaceUI) {
+        if (auto* cropBtn =
+            workspaceUI->workspace()->findChild<QPushButton*>(
+                QStringLiteral("cropButton"))) {
+            cropBtn->setChecked(true);
             event->accept();
             return;
         }
     }
-    // Raccourci clavier (touches Entrée / Return) : valide le recadrage si une sélection existe.
-    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->hasActiveCropSelection()) {
+    // La sélection est exprimée dans le repère du mode Image finale.
+    if (currentMode == kModeExport &&
+        (event->key() == Qt::Key_Return ||
+            event->key() == Qt::Key_Enter)) {
+        if (auto* canvas = dynamic_cast<ArtworkCanvas*>(
+            workspaceUI ? workspaceUI->canvas() : nullptr)) {
+            if (canvas->canApplyCrop()) {
                 canvas->applyCrop();
                 updateStatus(tr("Recadrage validé et appliqué à l'image."));
                 event->accept();
@@ -2513,10 +2540,31 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             }
         }
     }
-    // Raccourci clavier (touche Échap) : annule la boîte de sélection de recadrage en cours.
+    // Échap quitte la saisie ou la paire sélectionnée en Alignement,
+// ou annule une sélection visible en Image finale.
     if (event->key() == Qt::Key_Escape) {
-        if (auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
-            if (canvas->hasActiveCropSelection()) {
+        if (auto* canvas = dynamic_cast<ArtworkCanvas*>(
+            workspaceUI ? workspaceUI->canvas() : nullptr)) {
+
+            if (currentMode == kModePair) {
+                if (canvas->isPickingPoints()) {
+                    emit canvas->pointPickingCancelled();
+                    canvas->stopPointPicking();
+                    event->accept();
+                    return;
+                }
+
+                if (canvas->isSinglePairShown()) {
+                    canvas->setPairOverlayMode(false);
+                    canvas->setPairIsolated(false);
+                    updateStatus(
+                        tr("Vue Alignement : toutes les tuiles et leurs paires."));
+                    event->accept();
+                    return;
+                }
+            }
+
+            if (currentMode == kModeExport && canvas->canApplyCrop()) {
                 canvas->cancelCropSelection();
                 updateStatus(tr("Sélection de recadrage annulée."));
                 event->accept();
@@ -2554,6 +2602,13 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
         if (reply != QMessageBox::Yes) {
             event->ignore();
+            return;
+        }
+
+        // Le calcul a pu se terminer, échouer ou passer en pause pendant la question : cancelRun() ne ferait alors
+        // rien et n'émettrait aucun signal, et l'attente ci-dessous ne finirait jamais.
+        if (!pipelineRunner->isRunning()) {
+            event->accept();
             return;
         }
 
@@ -2624,6 +2679,21 @@ void MainWindow::setupUndoConnections()
                             updateStatus(tr("Rétabli : %1").arg(description));
                         }));
                 });
+        connect(canvasView, &ArtworkCanvas::referenceOffsetEdited, this, [this, canvasView](QPointF after) {
+            const QPointF before = projectGrid->state().referenceOffset;
+            if (before == after)
+                return;
+            const auto apply = [this, canvasView](QPointF offset) {
+                projectGrid->setReferenceOffset(offset);
+                canvasView->setReferenceOffset(offset);
+                markProjectModified();
+            };
+            apply(after);
+            if (m_projectUndoStack)
+                m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                    tr("Déplacer la référence"), [apply, before]() { apply(before); },
+                    [apply, after]() { apply(after); }));
+        });
         connect(canvasView, &ArtworkCanvas::cropStateEdited, this,
                 [this, canvasView](const QString &description,
                                    const ArtworkCanvas::MosaicCropState &before,

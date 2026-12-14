@@ -2,6 +2,7 @@
 #include "frontendutils.h"
 
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -11,8 +12,15 @@
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <tiffio.h>
+
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -39,6 +47,79 @@ protected:
         ASSERT_TRUE(IONs::preparePyramidCache(
             source, IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory()), entry, errorMessage))
             << errorMessage;
+    }
+
+    void createTiffWithMissingPixelData(QString &path)
+    {
+        constexpr uint32_t IMAGE_WIDTH = 32;
+        constexpr uint32_t IMAGE_HEIGHT = 32;
+        const std::filesystem::path source = IONs::pathFromUtf8(
+            directory.filePath(QStringLiteral("truncated.tif")).toStdString());
+        path = QString::fromStdString(IONs::pathToUtf8(source));
+
+        using TiffHandle = std::unique_ptr<TIFF, decltype(&TIFFClose)>;
+        TiffHandle writer(IONs::openTiff(source, "w"), TIFFClose);
+        ASSERT_NE(writer, nullptr);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_IMAGEWIDTH, IMAGE_WIDTH), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_IMAGELENGTH, IMAGE_HEIGHT), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_SAMPLESPERPIXEL, 3), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_BITSPERSAMPLE, 8), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_COMPRESSION, COMPRESSION_NONE), 1);
+        ASSERT_EQ(TIFFSetField(writer.get(), TIFFTAG_ROWSPERSTRIP, IMAGE_HEIGHT), 1);
+        std::vector<uint8_t> row(IMAGE_WIDTH * 3, 42);
+        for (uint32_t y = 0; y < IMAGE_HEIGHT; ++y)
+            ASSERT_EQ(TIFFWriteScanline(writer.get(), row.data(), y, 0), 1);
+        writer.reset();
+
+        std::ifstream input(source, std::ios::binary);
+        ASSERT_TRUE(input.good());
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                   std::istreambuf_iterator<char>());
+        ASSERT_GE(bytes.size(), 8U);
+        const bool littleEndian = bytes[0] == 'I' && bytes[1] == 'I';
+        ASSERT_TRUE(littleEndian || (bytes[0] == 'M' && bytes[1] == 'M'));
+        const auto read16 = [&bytes, littleEndian](size_t offset) {
+            return littleEndian
+                ? static_cast<uint16_t>(bytes[offset] | (bytes[offset + 1] << 8))
+                : static_cast<uint16_t>((bytes[offset] << 8) | bytes[offset + 1]);
+        };
+        const auto read32 = [&bytes, littleEndian](size_t offset) {
+            uint32_t value = 0;
+            for (size_t byte = 0; byte < 4; ++byte) {
+                const size_t shift = littleEndian ? byte * 8 : (3 - byte) * 8;
+                value |= static_cast<uint32_t>(bytes[offset + byte]) << shift;
+            }
+            return value;
+        };
+        const uint32_t directoryOffset = read32(4);
+        ASSERT_LT(directoryOffset, bytes.size());
+        const uint16_t entryCount = read16(directoryOffset);
+        size_t stripOffsetsEntry = 0;
+        for (uint16_t index = 0; index < entryCount; ++index) {
+            const size_t entryOffset = directoryOffset + 2 + index * 12;
+            ASSERT_LE(entryOffset + 12, bytes.size());
+            if (read16(entryOffset) == TIFFTAG_STRIPOFFSETS) {
+                stripOffsetsEntry = entryOffset;
+                break;
+            }
+        }
+        ASSERT_NE(stripOffsetsEntry, 0U);
+        ASSERT_EQ(read16(stripOffsetsEntry + 2), TIFF_LONG);
+        ASSERT_EQ(read32(stripOffsetsEntry + 4), 1U);
+        const uint32_t invalidStripOffset = static_cast<uint32_t>(bytes.size() + 4096);
+        for (size_t byte = 0; byte < 4; ++byte) {
+            const size_t shift = littleEndian ? byte * 8 : (3 - byte) * 8;
+            bytes[stripOffsetsEntry + 8 + byte] =
+                static_cast<uint8_t>((invalidStripOffset >> shift) & 0xFF);
+        }
+        input.close();
+        std::ofstream output(source, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output.good());
+        output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(output.good());
     }
 
     QTemporaryDir directory;
@@ -286,6 +367,29 @@ TEST_F(ProjectGridValidationTest, EmptyCellPreventsValidation) {
     EXPECT_TRUE(grid.state().gridValidated);
 }
 
+TEST_F(ProjectGridTest, GridValidationChecksTiffHeaderWithoutDecodingPixels)
+{
+    QString path;
+    createTiffWithMissingPixelData(path);
+    ASSERT_TRUE(IONs::readImage(IONs::pathFromUtf8(path.toStdString()), 1).empty());
+    IONs::TileHeader header;
+    std::string headerError;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
+                    .readHeader(header, headerError))
+        << headerError;
+
+    ProjectGrid::State state;
+    state.gridRows = 1;
+    state.gridColumns = 1;
+    state.tilePaths = {path};
+    state.gridTiles = {GridTile{path, false}};
+    ProjectGrid grid;
+    grid.setState(state);
+    grid.validateGrid();
+
+    EXPECT_TRUE(grid.state().gridValidated);
+}
+
 TEST_F(ProjectGridTest, ShrinkingAndGrowingRestoresTilesForEveryCaptureOrder)
 {
     constexpr int CAPTURE_ORDER_COUNT = 6;
@@ -452,6 +556,37 @@ TEST_F(ProjectGridTest, GrowingGridKeepsEachTileInItsCell)
         EXPECT_EQ(grid.state().gridTiles.at(cell).path, initialState.gridTiles.at(cell).path);
     for (int cell = 6; cell < 9; ++cell)
         EXPECT_TRUE(grid.state().gridTiles.at(cell).path.isEmpty());
+}
+
+TEST_F(ProjectGridTest, ResizingGridRestoresNamedCoordinateOrder)
+{
+    ProjectGrid::State initialState;
+    initialState.gridRows = 2;
+    initialState.gridColumns = 5;
+    initialState.gridTiles.resize(initialState.gridRows * initialState.gridColumns);
+
+    int currentCell = 0;
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row) {
+            const QString path = QStringLiteral("tile_C%1_R%2.tif").arg(column).arg(row);
+            initialState.tilePaths.append(path);
+            initialState.gridTiles[currentCell++].path = path;
+        }
+    }
+
+    ProjectGrid grid;
+    grid.setState(initialState);
+    grid.setGridRows(3);
+    grid.setGridColumns(3);
+
+    ASSERT_EQ(grid.state().gridTiles.size(), 9);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const int cell = row * 3 + column;
+            EXPECT_EQ(grid.state().gridTiles.at(cell).path,
+                      QStringLiteral("tile_C%1_R%2.tif").arg(column).arg(row));
+        }
+    }
 }
 
 }

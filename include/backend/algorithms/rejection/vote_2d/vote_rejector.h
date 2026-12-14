@@ -27,7 +27,6 @@ public:
     bool filterMatches(Matches& matches, Alignment& out);
     bool filterPairMatches(PairMatches& pairMatches, Alignment& out);
     const std::string& getFailureReason() const { return failureReason; }
-    static Json toEqualizationJson(int tileIdA, int tileIdB, const Alignment& alignment);
 
 private:
     Json parameters = Json::object();

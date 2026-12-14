@@ -47,6 +47,11 @@ namespace StepNs {
             // Restaure le compte rendu d'un step sauté lors de la reprise du pipeline.
             void restoreResult(const Json& restoredResult) { result = restoredResult; }
 
+            // Revérifie le compte rendu restauré d'un step sauté à la reprise, avec l'état actuel du step (ce que
+            // buildPipeline lui a donné hors paramètres). Renvoie l'erreur qui arrête le pipeline comme un échec de ce
+            // step, vide si le checkpoint reste valable. Peut mettre à jour le compte rendu. Par défaut : rien à revoir.
+            virtual std::string checkRestoredResult() { return {}; }
+
             // Empreinte de ce que le step lit hors du pipeline (ex. fichiers sources : nom, taille, date). Enregistrée
             // dans le checkpoint : si elle change, le checkpoint est périmé. Par défaut nulle : seuls les paramètres comptent.
             virtual Json externalInputsFingerprint() const { return Json(); }

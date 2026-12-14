@@ -148,18 +148,4 @@ namespace IONs {
         return false;
     }
 
-    bool copyFileReplacing(const fs::path& sourcePath, const fs::path& destinationPath, std::string& errorMessage) {
-        std::error_code errorCode;
-        if (fs::equivalent(sourcePath, destinationPath, errorCode)) return true;
-        const fs::path temporaryPath = makeTemporaryPath(destinationPath);
-        fs::copy_file(sourcePath, temporaryPath, errorCode);
-        if (errorCode) {
-            errorMessage = "cannot copy '" + IONs::pathToUtf8(sourcePath) + "': " + errorCode.message();
-        } else if (replaceFile(temporaryPath, destinationPath, errorMessage)) {
-            return true;
-        }
-        fs::remove(temporaryPath, errorCode);   // échec déjà signalé : le temporaire ne doit pas rester
-        return false;
-    }
-
 }

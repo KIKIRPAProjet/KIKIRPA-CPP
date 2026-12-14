@@ -13,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QImageReader>
 #include <QDir>
+#include <QColor>
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPointingDevice>
@@ -497,6 +498,30 @@ TEST(ArtworkCanvasZoomTest, ZoomInGridAndOneToOnePixel) {
     const QRect displayedRect = canvas.mosaicDisplayedRect();
     EXPECT_EQ(displayedRect.width(), testMosaic.width());
     EXPECT_EQ(displayedRect.height(), testMosaic.height());
+}
+
+TEST(ArtworkCanvasZoomTest, ZoomPercentageIsNotDrawnOverTheCanvasImage) {
+    ArtworkCanvas canvas;
+    canvas.resize(800, 600);
+    canvas.setMode(FrontendUtils::kModeExport);
+
+    QImage mosaic(2000, 1500, QImage::Format_RGB32);
+    mosaic.fill(QColor(24, 28, 32));
+    canvas.setMosaicPreview(mosaic);
+    canvas.setZoom(200);
+    canvas.show();
+    QApplication::processEvents();
+
+    const QImage rendered = canvas.grab().toImage();
+    int brightPixels = 0;
+    for (int y = 570; y < 590; ++y) {
+        for (int x = 14; x < 174; ++x) {
+            const QColor pixel = rendered.pixelColor(x, y);
+            if (pixel.red() > 150 && pixel.green() > 150 && pixel.blue() > 150)
+                ++brightPixels;
+        }
+    }
+    EXPECT_EQ(brightPixels, 0);
 }
 
 TEST(ArtworkCanvasZoomTest, GridDragSwapsTilesAndBackgroundDragPans) {

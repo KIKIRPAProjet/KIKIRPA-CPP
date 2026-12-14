@@ -115,6 +115,15 @@ public:
     }
 };
 
+// Step de test dont le compte rendu restauré est revérifié à la reprise : `refus` non vide l'invalide.
+class StepCompteurReverifieClass : public StepCompteurClass {
+    const std::string& refus;
+public:
+    StepCompteurReverifieClass(const CompteurConfig& config, int& executions, const std::string& refus)
+        : StepCompteurClass(config, executions), refus(refus) {}
+    std::string checkRestoredResult() override { return refus; }
+};
+
 // Sérialisation du type de test "Compteur" : un entier dans <clé>.txt
 void declarerCompteur() {
     CheckpointNs::CheckpointClass::registerType(
@@ -697,6 +706,41 @@ TEST_F(Reprise, CheckpointFormatVersionInvalidatesOnlyTheChangedStep) {
     EXPECT_EQ(autreVersion.p.restoreCompletedCheckpoints(), 1U);
     EXPECT_TRUE(autreVersion.lancerEtCompter({0, 1}));
     EXPECT_EQ(autreVersion.y(), VALEUR_A + VALEUR_B);
+}
+
+// Un step sauté dont le compte rendu restauré ne tient plus (checkRestoredResult) arrête le run sur lui, sans être
+// refait ni perdre son checkpoint ; quand il tient de nouveau, la reprise repart de ce checkpoint.
+TEST_F(Reprise, RestoredResultRecheckStopsAtTheSkippedStep) {
+    declarerCompteur();
+    std::string refus;
+    int execA = 0;
+    int execB = 0;
+    PipelineNs::PipelineClass pipeline;
+    pipeline.addStep(std::make_unique<StepCompteurReverifieClass>(CompteurConfig{"a", VALEUR_A, "", "x"}, execA, refus));
+    pipeline.addStep(std::make_unique<StepCompteurClass>(CompteurConfig{"b", VALEUR_B, "x", "y"}, execB));
+    PipelineNs::RunState runState;
+    runState.checkpointDirectory = dossier.string();
+    pipeline.setRunState(runState);
+    const auto runFromB = [&pipeline]() {
+        PipelineNs::RunState state = pipeline.getRunState();
+        state.startFromStep = "b";
+        pipeline.setRunState(state);
+        return pipeline.run([](const std::string&) {});
+    };
+    ASSERT_TRUE(pipeline.run([](const std::string&) {}));
+
+    refus = "paire non reliée";
+    EXPECT_FALSE(runFromB());
+    EXPECT_EQ(pipeline.getFailedStepIndex(), 0U);
+    EXPECT_EQ(pipeline.getRunState().status, PipelineNs::RunStatus::Failed);
+    EXPECT_EQ(execA, 1);
+    EXPECT_EQ(execB, 1);
+    EXPECT_TRUE(fs::exists(dossier / "00_a" / "manifest.json"));
+
+    refus.clear();
+    EXPECT_TRUE(runFromB());
+    EXPECT_EQ(execA, 1);
+    EXPECT_EQ(execB, 2);
 }
 
 // Origine d'une paire (#327) : "manual" survit à l'aller-retour ; un checkpoint écrit avant #327, sans "source", se

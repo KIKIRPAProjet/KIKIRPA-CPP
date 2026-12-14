@@ -46,13 +46,13 @@ public slots:
 private:
     friend class UndoRedoTestFixture;
     friend class MainWindowPyramidWaitTest;
+    friend class MainWindowCloseTest;
     friend class WorkspaceUI;
     friend class GridTab;
     friend class AssemblyTab;
     friend class AlignmentTab;
     friend class MasksTab;
     friend class LogPanel;
-    friend class LeftToolbar;
     friend class RightPanel;
     friend class TopToolbars;
     friend class WorkspaceCenter;
@@ -94,6 +94,7 @@ private:
     void refreshPairViews();
     void refreshCurrentPairSelection();
     void refreshEditedPairViews(int pairIndex);
+    void refreshPairStatusAndBanner();
     void refreshManualCorrectionState();
     // Remplace les paires et les lignes de couture affichées par celles du dernier calcul (vides : tout est effacé).
     void applyPipelineResults(const PipelineResults &results);
@@ -239,7 +240,6 @@ private slots:
     void handleTilesImported(const QString &directory, int importedCount);
     void showGridMessage(const QString &title, const QString &message, bool warning);
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
-    void showComparisonDialog();
     // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
     void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
 
@@ -281,4 +281,7 @@ private:
     void closeProject();
     // Dossier proposé par la fenêtre d'export : le dernier choisi, sinon <travail>/<projet>.
     QString defaultExportDirectory() const;
+    // Nom du projet rendu sûr pour nommer un fichier (IONs::safeFileStem) : une cote comme « KIK/12345 » ne crée
+    // pas de sous-dossier et aucun caractère interdit par Windows ne passe. Le nom affiché, lui, reste inchangé.
+    QString projectFileStem() const;
 };

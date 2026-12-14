@@ -559,19 +559,19 @@ namespace IONs {
         output.release();
         if (!validateLevel(level, errorMessage)) return false;
 
-        TIFF* tiffFile = openTiffForReading(tiffPath, errorMessage);
-        if (tiffFile == nullptr) return false;
+        // Fermé aussi si la lecture lève (allocation) : l'appelant peut rattraper l'exception et continuer.
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(
+            openTiffForReading(tiffPath, errorMessage), TIFFClose);
+        if (!file) return false;
+        TIFF* tiffFile = file.get();
         recordFileLevelCount(tiffFile, fileLevelCount);
 
         ImageMetadata image;
-        if (!selectLevel(tiffFile, level, errorMessage) || !getImageMetadata(tiffFile, image, errorMessage)) {
-            TIFFClose(tiffFile);
+        if (!selectLevel(tiffFile, level, errorMessage) || !getImageMetadata(tiffFile, image, errorMessage))
             return false;
-        }
 
         const ReadRequest request{level, cv::Rect(0, 0, image.width, image.height)};
         const bool success = readOpenedRegion({tiffPath, tiffFile, request, output, errorMessage});
-        TIFFClose(tiffFile);
         if (!success) output.release();
         return success;
     }
@@ -767,13 +767,14 @@ namespace IONs {
         output.release();
         if (!validateLevel(level, errorMessage) || !validateRegion(region, errorMessage)) return false;
 
-        TIFF* tiffFile = openTiffForReading(tiffPath, errorMessage);
-        if (tiffFile == nullptr) return false;
-        recordFileLevelCount(tiffFile, fileLevelCount);
+        // Fermé aussi si la lecture lève (allocation) : l'appelant peut rattraper l'exception et continuer.
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(
+            openTiffForReading(tiffPath, errorMessage), TIFFClose);
+        if (!file) return false;
+        recordFileLevelCount(file.get(), fileLevelCount);
 
         const ReadRequest request{level, region};
-        const bool success = readOpenedRegion({tiffPath, tiffFile, request, output, errorMessage});
-        TIFFClose(tiffFile);
+        const bool success = readOpenedRegion({tiffPath, file.get(), request, output, errorMessage});
         if (!success) output.release();
         return success;
     }
