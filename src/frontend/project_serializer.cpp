@@ -27,6 +27,12 @@ constexpr quint32 MAX_GRID_TILE_COUNT = 400;
 constexpr quint32 MAX_CORRECTION_COUNT = 10000;
 constexpr quint32 MAX_CORRECTION_POINT_COUNT = 100000;
 
+quint64 maximumSerializedGridEntries(const ProjectGrid::State &gridState)
+{
+    return qMax(static_cast<quint64>(MAX_GRID_TILE_COUNT),
+                static_cast<quint64>(gridState.tilePaths.size()));
+}
+
 void writePipelineChoices(QDataStream &stream, const FrontendNs::PipelineChoices &choices)
 {
     stream << choices.estimateOverlap
@@ -190,7 +196,8 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
 
     quint32 gridTileCount = 0;
     stream >> gridTileCount;
-    if (stream.status() != QDataStream::Ok || gridTileCount > MAX_GRID_TILE_COUNT)
+    if (stream.status() != QDataStream::Ok ||
+        static_cast<quint64>(gridTileCount) > maximumSerializedGridEntries(loaded.gridState))
         return invalidData();
     loaded.gridState.gridTiles.reserve(static_cast<int>(gridTileCount));
     for (quint32 index = 0; index < gridTileCount; ++index) {
@@ -353,6 +360,11 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
 {
     if (mode < 0 || mode > LAST_PROJECT_MODE) {
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
+        return false;
+    }
+    if (static_cast<quint64>(gridState.gridTiles.size()) > maximumSerializedGridEntries(gridState)) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le nombre d'entrées de grille ne correspond pas aux tuiles enregistrées.");
         return false;
     }
     if (!assemblyReportJson.isEmpty()) {

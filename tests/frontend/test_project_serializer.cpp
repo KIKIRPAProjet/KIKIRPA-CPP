@@ -70,6 +70,66 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
 }
 
+TEST_F(ProjectSerializerTestClass, RoundTripsOverflowGridEntries) {
+    state.gridRows = 20;
+    state.gridColumns = 6;
+    for (int index = 0; index < 401; ++index) {
+        const QString path = directory.filePath(QStringLiteral("tuile-%1.tif").arg(index));
+        state.tilePaths.append(path);
+        state.gridTiles.append(GridTile{path, false});
+    }
+
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Test"),
+        QStringLiteral("Test_0000"), QString(), 0, state));
+
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.tilePaths.size(), 401);
+    EXPECT_EQ(loaded.gridState.gridTiles.size(), 401);
+    EXPECT_EQ(loaded.gridState.gridTiles.last().path, state.gridTiles.last().path);
+}
+
+TEST_F(ProjectSerializerTestClass, RefusesToSaveGridEntriesBeyondCellsAndTiles) {
+    for (int index = 0; index < 400; ++index)
+        state.tilePaths.append(directory.filePath(QStringLiteral("tuile-%1.tif").arg(index)));
+    for (int index = 0; index < 401; ++index)
+        state.gridTiles.append(GridTile{directory.filePath(QStringLiteral("tuile-%1.tif").arg(index)), false});
+
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Test"),
+        QStringLiteral("Test_0000"), QString(), 0, state, &error));
+    EXPECT_EQ(error, QStringLiteral("Le nombre d'entrées de grille ne correspond pas aux tuiles enregistrées."));
+    EXPECT_FALSE(QFile::exists(projectPath()));
+}
+
+TEST_F(ProjectSerializerTestClass, RejectsSerializedGridEntriesBeyondCellsAndTiles) {
+    QFile file(projectPath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << QByteArray("POLYPTIK_PROJECT") << quint32(1);
+    stream << QStringLiteral("Test") << QStringLiteral("Test_0000") << QString() << 0;
+    QStringList tilePaths;
+    for (int index = 0; index < 400; ++index)
+        tilePaths.append(directory.filePath(QStringLiteral("tuile-%1.tif").arg(index)));
+    stream << QString() << tilePaths;
+    stream << 20 << 20 << 0;
+    stream << 20 << 20 << true << 0.0;
+    stream << true << QString();
+    stream << quint32(401);
+    for (int index = 0; index < 401; ++index)
+        stream << QString() << false;
+    stream << true << QStringLiteral("phase-correlation")
+           << QStringLiteral("gain-and-field") << QStringLiteral("graphcut");
+    stream << quint32(0) << false;
+    file.close();
+
+    ProjectData loaded;
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+    EXPECT_EQ(error, QStringLiteral("Le contenu du projet Polyptik est invalide."));
+}
+
 TEST_F(ProjectSerializerTestClass, LoadsVersionOneProjectsWithDefaultNewChoices) {
     QFile file(projectPath());
     ASSERT_TRUE(file.open(QIODevice::WriteOnly));
