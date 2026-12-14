@@ -7,6 +7,7 @@
 #include "core/data/tile.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/unicode_path.h"
 #include "core/io/work_directory.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "core/step/data_store.h"
@@ -158,7 +159,7 @@ namespace {
         StepsNs::FusionStepClass step;
         step.importConfig({{"name", "fusion"},
                            {"parameters", Json::array({Json{{"valueType", "string"}, {"name", "cacheDirectory"},
-                                                            {"value", cacheDirectory.u8string()}}})}});
+                                                            {"value", IONs::pathToUtf8(cacheDirectory)}}})}});
         step.setDataStore(dataStore);
         return step;
     }
@@ -543,7 +544,7 @@ TEST(FusionStepTest, MosaicIsPublishedByExport) {
     StepNs::DataStoreClass dataStore;
     fillTwoTileStore(dataStore, temporaryDirectory.path / "tiles", smallScene());
     StepsNs::FusionStepClass fusion = makeFusionStep(temporaryDirectory.path / "fusion", dataStore);
-    StepsNs::ExportStepClass exportStep(StepsNs::ExportInput{(temporaryDirectory.path / "output").u8string()});
+    StepsNs::ExportStepClass exportStep(StepsNs::ExportInput{IONs::pathToUtf8(temporaryDirectory.path / "output")});
     exportStep.setDataStore(dataStore);
 
     ASSERT_TRUE(fusion.execute()) << fusion.getResult().dump();

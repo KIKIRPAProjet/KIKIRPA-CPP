@@ -37,6 +37,8 @@ WorkspaceStatusBar::WorkspaceStatusBar(MainWindow *mainWindow, QWidget *parent)
     m_progressBar->setFixedWidth(160);
 
     auto *progressPercentLabel = new QLabel(QStringLiteral("0 %"), m_mainWindow->statusBar());
+    progressPercentLabel->setObjectName(
+        QStringLiteral("progressPercentLabel"));
     progressPercentLabel->setMinimumWidth(36);
     progressPercentLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     connect(m_progressBar, &QProgressBar::valueChanged, progressPercentLabel,
@@ -70,9 +72,15 @@ void WorkspaceStatusBar::setLogOpenButtonVisible(bool visible)
 void WorkspaceStatusBar::updatePairSummary(int currentPairOneBased, int totalPairs, int dubiousCount, int failedCount)
 {
     if (m_pairViewLabel) {
-        m_pairViewLabel->setText(tr("Vue Paire · %1 / %2")
-                                     .arg(currentPairOneBased)
-                                     .arg(totalPairs));
+        if (currentPairOneBased > 0) {
+            m_pairViewLabel->setText(tr("Vue Paire · %1 / %2")
+                                         .arg(currentPairOneBased)
+                                         .arg(totalPairs));
+        } else if (totalPairs > 0) {
+            m_pairViewLabel->setText(tr("Vue d'ensemble · %1 paire(s)").arg(totalPairs));
+        } else {
+            m_pairViewLabel->setText(tr("Vue Paire · 0 / 0"));
+        }
     }
     if (m_dubiousSummaryLabel) {
         m_dubiousSummaryLabel->setText(

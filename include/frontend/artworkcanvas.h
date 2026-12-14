@@ -173,8 +173,6 @@ public:
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
                           std::function<void()> cellDeleteRequested = nullptr);
-    void toggleComparison() { comparison = !comparison; update(); }
-    void setComparisonVisible(bool visible) { comparison = visible; update(); }
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -224,8 +222,19 @@ public:
     void setPairIsolated(bool isolated);   // afficher uniquement les 2 tuiles de la paire courante
     bool isPairIsolated() const { return m_pairIsolated; }
     bool isPairOverlayMode() const { return pairOverlayMode; }
+    // Vrai quand le canevas n'affiche qu'une paire (isolée ou superposée) : c'est la paire sélectionnée. Faux en vue
+    // d'ensemble, où aucune paire n'est sélectionnée.
+    bool isSinglePairShown() const { return m_pairIsolated || pairOverlayMode; }
     void startPointPicking(const QVector<QPointF> &initialPointsA = {}, const QVector<QPointF> &initialPointsB = {});
     void undoLastPickedPoint();
+    // Retire la paire de points manuels à l'indice donné (sans toucher aux autres).
+    void removePickedPoint(int index);
+    // Vide tous les points manuels saisis pour repartir de zéro (annulable par Ctrl+Z).
+    void clearPickedPoints();
+    // Indice de la paire de points manuels sélectionnée (-1 si aucune).
+    int selectedPickedPointIndex() const { return m_selectedManualPairIndex; }
+    // Sélectionne une paire de points manuels (-1 pour désélectionner).
+    void selectPickedPoint(int index);
     void stopPointPicking();
     bool isPickingPoints() const { return m_pickingPoints; }
     PointPickingState pointPickingState() const;
@@ -235,11 +244,26 @@ public:
     bool hasPendingPointInA() const { return m_pendingPointInA.has_value(); }
     void setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair);
 
-    // Active un outil de dessin ou d'édition (par exemple l'outil de recadrage).
-    void setActiveTool(int tool) { m_activeTool = tool; update(); }
+    // Active ou désactive le tracé d'une sélection de recadrage.
+    void setCropToolActive(bool active)
+    {
+        if (m_cropToolActive == active)
+            return;
 
-    // Retourne l'outil actuellement sélectionné (-1 si aucun).
-    int activeTool() const { return m_activeTool; }
+        m_cropToolActive = active;
+
+        if (!active)
+            m_isCropping = false;
+
+        emit cropToolActiveChanged(active);
+        update();
+    }
+
+    // Indique si l'utilisateur peut tracer une zone de recadrage.
+    bool isCropToolActive() const
+    {
+        return m_cropToolActive;
+    }
 
     // Indique si un recadrage a été appliqué sur la mosaïque affichée.
     bool isCropped() const { return m_isCropped; }
@@ -247,6 +271,15 @@ public:
     // Indique si une zone de sélection de recadrage valide est activement tracée.
     bool hasActiveCropSelection() const {
         return m_cropSelectionRect.isValid() && m_cropSelectionRect.width() >= 15 && m_cropSelectionRect.height() >= 15;
+    }
+
+    // Une sélection ne peut être appliquée que lorsqu'elle est visible
+    // dans le mode Image finale.
+    bool canApplyCrop() const
+    {
+        return modeValue == FrontendUtils::kModeExport &&
+            m_cropToolActive &&
+            hasActiveCropSelection();
     }
 
     // Retourne le rectangle de recadrage normalisé entre 0.0 et 1.0 par rapport à l'image pleine résolution.
@@ -276,6 +309,7 @@ public:
         void pairClicked(int pairIndex);
         void pairViewModeChanged();
         void manualPointsChanged();
+        void selectedManualPointChanged(int index);
         void pointPickingStarted();
         void pointPickingStopped();
         void pointPickingCancelled();
@@ -283,6 +317,8 @@ public:
         void pointPickingEdited(const QString &description,
                                 const ArtworkCanvas::PointPickingState &before,
                                 const ArtworkCanvas::PointPickingState &after);
+        // Synchronise le bouton Recadrer avec l'état réel du canvas.
+        void cropToolActiveChanged(bool active);
         void cropStateEdited(const QString &description,
                              const ArtworkCanvas::MosaicCropState &before,
                              const ArtworkCanvas::MosaicCropState &after);
@@ -311,6 +347,7 @@ private:
     void drawSeamLines(QPainter &p, const QRectF &imageRect) const;
     // Mosaïque à sa taille réelle, avec ou sans le calque des coutures ; false s'il n'y a pas de mosaïque.
     bool drawMosaicPreview(QPainter &p, bool withSeams);
+    QRectF mosaicSourceDisplayRect(const QRectF& displayedRect) const;
     // Surcouches communes à la mosaïque fusionnée et aux calques, dans leur cadre d'affichage respectif.
     void drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize);
     void drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
@@ -329,6 +366,14 @@ private:
     void drawManualPickingOverlay(QPainter &p, const QRectF &rectA, double scaleA,
                                   const QRectF &rectB, double scaleB);
     bool handlePointPickingClick(const QPointF &scenePos);
+    // Teste si scenePos touche un point manuel A ou B ; renseigne pairIndex et isTileB.
+    bool hitTestManualPoint(const QPointF &scenePos, int &pairIndex, bool &isTileB) const;
+    // Indice de la paire dont la barre (segment A-B) passe sous scenePos, ou -1.
+    int hitTestManualLink(const QPointF &scenePos) const;
+    // Vrai si scenePos se trouve à l'intérieur de la tuile A ou de la tuile B affichées.
+    bool isOverPairTile(const QPointF &scenePos) const;
+    // Déplace uniquement le point A ou B en cours de glisser-déposer, borné à sa tuile.
+    void updateDraggedManualPoint(const QPointF &scenePos);
     void drawCenteredMessage(QPainter &p, const QString &message);
 
     bool hasActiveImages() const;
@@ -398,7 +443,6 @@ private:
     int selectedGridCell = 0;
     int dragStartCell = -1;
     int dragTargetCell = -1;
-    bool comparison = false;
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     QImage m_referenceImage;
@@ -435,6 +479,12 @@ private:
     QPointF m_hoverScenePos;
     QVector<QPointF> m_manualPointsA;
     QVector<QPointF> m_manualPointsB;
+    int m_selectedManualPairIndex = -1;
+    int m_hoveredManualPairIndex = -1;
+    bool m_draggingManualPoint = false;
+    int m_draggedPairIndex = -1;
+    bool m_draggedInTileB = false;
+    PointPickingState m_dragStateBefore;
     FrontendUtils::PairAlignmentInfo currentPair;
 
     QPointF m_panOffset;
@@ -475,7 +525,7 @@ private:
     int pairAt(const QPointF &scenePos) const;
     bool isPairOverviewShown() const;
     QPoint m_pressPos;   // pour distinguer un clic d'un glisser (déplacement de la vue)
-    int m_activeTool = -1;
+    bool m_cropToolActive = false;
     QImage m_originalMosaicPreview;
     bool m_isCropping = false;
     bool m_isCropped = false;

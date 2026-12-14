@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -74,6 +75,27 @@ std::vector<std::string> pipelineStepNames(const PipelineChoices &choices);
 // Choix lus dans un projet : une valeur inconnue (fichier modifié à la main, version plus récente) reprend sa valeur par
 // défaut, pour que le menu affiché et le script envoyé restent d'accord.
 PipelineChoices validatedChoices(const PipelineChoices &choices);
+
+// Options de l'onglet Chaîne. Chacune règle un seul step : celui qu'elle ajoute, remplace ou paramètre.
+// Matching règle aussi lightGlueMinConfidence (paramètre du step lightglue).
+enum class PipelineOption : std::uint8_t { Overlap, Matching, Intensity, Seam, Verification };
+
+inline constexpr std::array<PipelineOption, 5> ALL_PIPELINE_OPTIONS{
+    PipelineOption::Overlap, PipelineOption::Matching, PipelineOption::Intensity, PipelineOption::Seam,
+    PipelineOption::Verification};
+
+// Index (à partir de 0) dans pipelineStepNames(choices) du step réglé par l'option ; pour une option qui n'ajoute pas
+// son step avec ces choix (recouvrement « réglage de la grille », pas de vérification), la place où elle l'ajouterait.
+std::size_t pipelineOptionStepIndex(const PipelineChoices &choices, PipelineOption option);
+
+// Une relance à partir de firstStep (1-indexé) peut changer les options des steps recalculés, step de départ compris.
+// Celles des steps précédents restent figées : ces steps sont réutilisés depuis leur checkpoint, et le backend refuse
+// un checkpoint dont les paramètres ont changé.
+bool isPipelineOptionEditable(const PipelineChoices &choices, PipelineOption option, int firstStep);
+
+// Choix d'une relance à partir de firstStep : ceux de requested pour les options modifiables, ceux de current pour les
+// autres et pour les corrections manuelles. Les steps qui précèdent firstStep sont ainsi ceux de current.
+PipelineChoices restartChoices(const PipelineChoices &current, const PipelineChoices &requested, int firstStep);
 
 struct ProjectSetup {
   std::string projectName;
