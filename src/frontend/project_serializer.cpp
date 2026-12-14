@@ -313,11 +313,25 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
 
 QString ProjectSerializer::readCacheKey(const QString &path)
 {
-    ProjectData projectData;
-    if (!loadFromFile(path, &projectData) ||
-        !IONs::isValidCacheKey(projectData.cacheKey.toStdString()))
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
         return {};
-    return projectData.cacheKey;
+
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    QByteArray magic;
+    quint32 version = 0;
+    QString projectName;
+    QString cacheKey;
+    stream >> magic >> version;
+    if (stream.status() != QDataStream::Ok || magic != QByteArray(PROJECT_MAGIC) ||
+        version < MIN_SUPPORTED_PROJECT_FORMAT_VERSION || version > PROJECT_FORMAT_VERSION)
+        return {};
+
+    stream >> projectName >> cacheKey;
+    if (stream.status() != QDataStream::Ok || !IONs::isValidCacheKey(cacheKey.toStdString()))
+        return {};
+    return cacheKey;
 }
 
 bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)

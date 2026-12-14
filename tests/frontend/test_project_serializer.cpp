@@ -250,6 +250,7 @@ TEST_F(ProjectSerializerTestClass, RejectsMalformedEmbeddedScript) {
     QString error;
     EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
     EXPECT_FALSE(error.isEmpty());
+    EXPECT_EQ(ProjectSerializer::readCacheKey(projectPath()), QStringLiteral("Test_0000"));
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsLegacyProjectWithoutScriptOrMode) {
