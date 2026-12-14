@@ -502,18 +502,22 @@ TEST(PipelineErrorDialogTest, ShowsContinueWithNominalOverlapButtonAndWarningWhe
 
     QStringList observedLabels;
     bool watchdogTriggered = false;
+    bool stopLeftOfContinue = false;
     const DialogHelpers::PipelineErrorAction action = executeModalWithWatchdog(
         [&]() { return DialogHelpers::showPipelineErrorDialog(nullptr, info); },
         [&](QDialog* dialog) {
             observedLabels = collectLabelTexts(dialog);
-            QPushButton* continueButton =
-                findButtonByText(dialog, QStringLiteral("Continuer quand même (recouvrement nominal)"));
+            QPushButton* stopButton = findButtonByText(dialog, QStringLiteral("Arrêter l'assemblage"));
+            QPushButton* continueButton = findButtonByText(dialog, QStringLiteral("Continuer quand même"));
+            ASSERT_NE(stopButton, nullptr);
             ASSERT_NE(continueButton, nullptr);
+            stopLeftOfContinue = stopButton->geometry().left() < continueButton->geometry().left();
             continueButton->click();
         },
         watchdogTriggered);
 
     EXPECT_FALSE(watchdogTriggered);
+    EXPECT_TRUE(stopLeftOfContinue);
     EXPECT_EQ(action, DialogHelpers::PipelineErrorAction::ContinueWithNominalOverlap);
     EXPECT_TRUE(observedLabels.join(QLatin1Char('\n')).contains(info.continueWarning));
 }
@@ -560,12 +564,13 @@ TEST(PipelineErrorDialogTest, MainWindowAdaptsContinueWarningByMatchingMethodAnd
             },
             [&](QDialog* dialog) {
                 labelsText = collectLabelTexts(dialog).join(QLatin1Char('\n'));
-                QPushButton* continueButton =
-                    findButtonByText(dialog, QStringLiteral("Continuer quand même (recouvrement nominal)"));
+                QPushButton* continueButton = findButtonByText(dialog, QStringLiteral("Continuer quand même"));
                 hasContinueButton = continueButton != nullptr;
-                QPushButton* closeButton = findButtonByText(dialog, QStringLiteral("Fermer"));
-                ASSERT_NE(closeButton, nullptr);
-                closeButton->click();
+                QPushButton* dismissButton = findButtonByText(
+                    dialog,
+                    expectContinueButton ? QStringLiteral("Arrêter l'assemblage") : QStringLiteral("Fermer"));
+                ASSERT_NE(dismissButton, nullptr);
+                dismissButton->click();
             },
             watchdogTriggered);
         EXPECT_FALSE(watchdogTriggered);
