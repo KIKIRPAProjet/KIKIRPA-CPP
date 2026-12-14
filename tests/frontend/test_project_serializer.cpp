@@ -89,10 +89,30 @@ TEST_F(ProjectSerializerTestClass, RoundTripsOverflowGridEntries) {
     EXPECT_EQ(loaded.gridState.gridTiles.last().path, state.gridTiles.last().path);
 }
 
+TEST_F(ProjectSerializerTestClass, RoundTripsRetainedOverflowAfterClearingCell) {
+    for (int index = 0; index < 401; ++index) {
+        const QString path = directory.filePath(QStringLiteral("tuile-%1.tif").arg(index));
+        state.tilePaths.append(path);
+        state.gridTiles.append(GridTile{path, false});
+    }
+    state.tilePaths.removeFirst();
+    state.gridTiles[0] = GridTile{};
+
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Test"),
+        QStringLiteral("Test_0000"), QString(), 0, state));
+
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.tilePaths.size(), 400);
+    ASSERT_EQ(loaded.gridState.gridTiles.size(), 401);
+    EXPECT_TRUE(loaded.gridState.gridTiles.first().path.isEmpty());
+    EXPECT_EQ(loaded.gridState.gridTiles.last().path, state.gridTiles.last().path);
+}
+
 TEST_F(ProjectSerializerTestClass, RefusesToSaveGridEntriesBeyondCellsAndTiles) {
     for (int index = 0; index < 400; ++index)
         state.tilePaths.append(directory.filePath(QStringLiteral("tuile-%1.tif").arg(index)));
-    for (int index = 0; index < 401; ++index)
+    for (int index = 0; index < 801; ++index)
         state.gridTiles.append(GridTile{directory.filePath(QStringLiteral("tuile-%1.tif").arg(index)), false});
 
     QString error;
@@ -100,6 +120,50 @@ TEST_F(ProjectSerializerTestClass, RefusesToSaveGridEntriesBeyondCellsAndTiles) 
         QStringLiteral("Test_0000"), QString(), 0, state, &error));
     EXPECT_EQ(error, QStringLiteral("Le nombre d'entrées de grille ne correspond pas aux tuiles enregistrées."));
     EXPECT_FALSE(QFile::exists(projectPath()));
+}
+
+TEST_F(ProjectSerializerTestClass, PreservesProjectWhenCorrectionPointsExceedLimit) {
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Existing"),
+        QStringLiteral("Test_0000"), QString(), 0, state, nullptr, script()));
+    QFile existingFile(projectPath());
+    ASSERT_TRUE(existingFile.open(QIODevice::ReadOnly));
+    const QByteArray originalContents = existingFile.readAll();
+    existingFile.close();
+
+    const auto correctionWithExcessivePoints = [](bool excessiveA) {
+        FrontendNs::ManualCorrection correction;
+        correction.tileIdA = 0;
+        correction.tileIdB = 1;
+        if (excessiveA)
+            correction.pointsInA.resize(100001);
+        else
+            correction.pointsInB.resize(100001);
+        return correction;
+    };
+    const auto expectSaveRejected = [&](const ProjectGrid::State &gridState,
+                                        const ProjectResultsConfiguration &results) {
+        QString error;
+        EXPECT_FALSE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Changed"),
+            QStringLiteral("Test_0000"), QString(), 0, gridState, &error, script(), results));
+        EXPECT_EQ(error, QStringLiteral("Les corrections manuelles dépassent les limites autorisées."));
+
+        QFile savedFile(projectPath());
+        ASSERT_TRUE(savedFile.open(QIODevice::ReadOnly));
+        EXPECT_EQ(savedFile.readAll(), originalContents);
+    };
+
+    for (const bool excessiveA : {true, false}) {
+        ProjectGrid::State invalidGridState = state;
+        invalidGridState.pipelineChoices.manualCorrections = {
+            correctionWithExcessivePoints(excessiveA)};
+        expectSaveRejected(invalidGridState, {});
+
+        ProjectResultsConfiguration invalidResults;
+        invalidResults.script = script();
+        invalidResults.choices.manualCorrections = {
+            correctionWithExcessivePoints(excessiveA)};
+        expectSaveRejected(state, invalidResults);
+    }
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsSerializedGridEntriesBeyondCellsAndTiles) {
@@ -116,8 +180,8 @@ TEST_F(ProjectSerializerTestClass, RejectsSerializedGridEntriesBeyondCellsAndTil
     stream << 20 << 20 << 0;
     stream << 20 << 20 << true << 0.0;
     stream << true << QString();
-    stream << quint32(401);
-    for (int index = 0; index < 401; ++index)
+    stream << quint32(801);
+    for (int index = 0; index < 801; ++index)
         stream << QString() << false;
     stream << true << QStringLiteral("phase-correlation")
            << QStringLiteral("gain-and-field") << QStringLiteral("graphcut");
@@ -155,6 +219,31 @@ TEST_F(ProjectSerializerTestClass, LoadsVersionOneProjectsWithDefaultNewChoices)
     EXPECT_TRUE(loaded.backendScript.is_null());
     EXPECT_TRUE(loaded.resultsConfiguration.script.is_null());
     EXPECT_TRUE(loaded.assemblyReportJson.isEmpty());
+    EXPECT_EQ(loaded.gridState.referenceOffset, QPointF());
+}
+
+TEST_F(ProjectSerializerTestClass, LoadsVersionTwoProjectsWithDefaultReferenceOffset) {
+    QFile file(projectPath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << QByteArray("POLYPTIK_PROJECT") << quint32(2);
+    stream << QStringLiteral("Ancien") << QString() << QString() << 0;
+    stream << QString() << QStringList();
+    stream << 3 << 2 << 0;
+    stream << 20 << 20 << true << 0.0;
+    stream << true << QString();
+    stream << quint32(0);
+    stream << true << QStringLiteral("phase-correlation")
+           << QStringLiteral("gain-and-field") << QStringLiteral("graphcut")
+           << QStringLiteral("verification") << 0.73;
+    stream << quint32(0) << false;
+    stream << false << QString();
+    file.close();
+
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.referenceOffset, QPointF());
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsNonObjectEmbeddedScript) {
@@ -196,41 +285,58 @@ TEST_F(ProjectSerializerTestClass, RejectsTilePathCountExceedingRemainingFileDat
     EXPECT_EQ(error, QStringLiteral("Le contenu du projet Polyptik est invalide."));
 }
 
-TEST_F(ProjectSerializerTestClass, RejectsUnreasonablyLargeSerializedCounts) {
-    const auto rejectsCounts = [&](quint32 gridTileCount, quint32 correctionCount,
-                                   quint32 pointACount, quint32 pointBCount) {
+TEST_F(ProjectSerializerTestClass, ValidatesSerializedCountLimits) {
+    const auto loadProjectWithCounts = [&](quint32 gridTileCount, quint32 tilePathCount,
+                                           quint32 correctionCount, quint32 pointACount,
+                                           quint32 pointBCount, bool expectedToLoad) {
         QFile file(projectPath());
         ASSERT_TRUE(file.open(QIODevice::WriteOnly));
         QDataStream stream(&file);
         stream.setVersion(QDataStream::Qt_6_0);
         stream << QByteArray("POLYPTIK_PROJECT") << quint32(1);
         stream << QStringLiteral("Test") << QStringLiteral("Test_0000") << QString() << 0;
-        stream << QString() << QStringList();
+        stream << QString() << tilePathCount;
+        for (quint32 index = 0; index < tilePathCount; ++index)
+            stream << QStringLiteral("tuile-%1.tif").arg(index);
         stream << 3 << 2 << 0;
         stream << 20 << 20 << true << 0.0;
         stream << true << QString();
         stream << gridTileCount;
-        if (gridTileCount == 0) {
-            stream << QString() << QString() << QString() << QString();
-            stream << correctionCount;
-            if (correctionCount == 1) {
-                stream << 0 << 1 << pointACount;
-                if (pointACount == 0)
-                    stream << pointBCount;
-            }
+        for (quint32 index = 0; index < gridTileCount; ++index)
+            stream << QStringLiteral("tuile-%1.tif").arg(index) << false;
+        stream << true << QStringLiteral("phase-correlation")
+               << QStringLiteral("gain-and-field") << QStringLiteral("graphcut");
+        stream << correctionCount;
+        for (quint32 index = 0; index < correctionCount; ++index) {
+            stream << 0 << 1;
+            const quint32 aCount = index == 0 ? pointACount : 0;
+            const quint32 bCount = index == 0 ? pointBCount : 0;
+            stream << aCount;
+            for (quint32 pointIndex = 0; pointIndex < aCount; ++pointIndex)
+                stream << 0.0 << 0.0;
+            stream << bCount;
+            for (quint32 pointIndex = 0; pointIndex < bCount; ++pointIndex)
+                stream << 0.0 << 0.0;
         }
+        stream << false;
+        ASSERT_EQ(stream.status(), QDataStream::Ok);
         file.close();
 
         ProjectData loaded;
         QString error;
-        EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
-        EXPECT_FALSE(error.isEmpty());
+        EXPECT_EQ(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error), expectedToLoad);
+        if (!expectedToLoad)
+            EXPECT_EQ(error, QStringLiteral("Le contenu du projet Polyptik est invalide."));
     };
 
-    rejectsCounts(1000000000, 0, 0, 0);
-    rejectsCounts(0, 1000000000, 0, 0);
-    rejectsCounts(0, 1, 1000000000, 0);
-    rejectsCounts(0, 1, 0, 1000000000);
+    loadProjectWithCounts(400, 400, 0, 0, 0, true);
+    loadProjectWithCounts(801, 400, 0, 0, 0, false);
+    loadProjectWithCounts(0, 0, 10000, 0, 0, true);
+    loadProjectWithCounts(0, 0, 10001, 0, 0, false);
+    loadProjectWithCounts(0, 0, 1, 100000, 0, true);
+    loadProjectWithCounts(0, 0, 1, 100001, 0, false);
+    loadProjectWithCounts(0, 0, 1, 0, 100000, true);
+    loadProjectWithCounts(0, 0, 1, 0, 100001, false);
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsMalformedEmbeddedScript) {

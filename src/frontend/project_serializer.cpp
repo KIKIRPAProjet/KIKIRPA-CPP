@@ -20,7 +20,7 @@
 namespace {
 
 constexpr char PROJECT_MAGIC[] = "POLYPTIK_PROJECT";
-constexpr quint32 PROJECT_FORMAT_VERSION = 2;
+constexpr quint32 PROJECT_FORMAT_VERSION = 3;
 constexpr quint32 MIN_SUPPORTED_PROJECT_FORMAT_VERSION = 1;
 constexpr int LAST_PROJECT_MODE = 4;
 constexpr quint32 MAX_GRID_TILE_COUNT = 400;
@@ -29,9 +29,22 @@ constexpr quint32 MAX_CORRECTION_POINT_COUNT = 100000;
 
 quint64 maximumSerializedGridEntries(const ProjectGrid::State &gridState)
 {
+    // Cleared cells remain holes while overflow entries are retained.
     return qMax(static_cast<quint64>(MAX_GRID_TILE_COUNT),
-                static_cast<quint64>(gridState.tilePaths.size()));
+                static_cast<quint64>(gridState.tilePaths.size())) +
+           MAX_GRID_TILE_COUNT;
 }
+
+bool pipelineChoicesWithinSerializedLimits(const FrontendNs::PipelineChoices &choices)
+{
+    for (const FrontendNs::ManualCorrection &correction : choices.manualCorrections) {
+        if (static_cast<quint64>(correction.pointsInA.size()) > MAX_CORRECTION_POINT_COUNT ||
+            static_cast<quint64>(correction.pointsInB.size()) > MAX_CORRECTION_POINT_COUNT)
+            return false;
+    }
+    return true;
+}
+
 
 void writePipelineChoices(QDataStream &stream, const FrontendNs::PipelineChoices &choices)
 {
@@ -131,7 +144,8 @@ bool writeProjectData(QDataStream &stream, const QString &projectName,
     stream << gridState.gridRows << gridState.gridColumns << gridState.captureOrder;
     stream << gridState.horizontalOverlap << gridState.verticalOverlap;
     stream << gridState.overlapsLinked << gridState.uncertaintyMargin;
-    stream << gridState.automaticUncertainty << gridState.referenceImagePath;
+    stream << gridState.automaticUncertainty << gridState.referenceImagePath
+           << gridState.referenceOffset;
 
     stream << static_cast<quint32>(gridState.gridTiles.size());
     for (const GridTile &tile : gridState.gridTiles)
@@ -193,6 +207,8 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
     stream >> loaded.gridState.horizontalOverlap >> loaded.gridState.verticalOverlap;
     stream >> loaded.gridState.overlapsLinked >> loaded.gridState.uncertaintyMargin;
     stream >> loaded.gridState.automaticUncertainty >> loaded.gridState.referenceImagePath;
+    if (version >= 3)
+        stream >> loaded.gridState.referenceOffset;
 
     quint32 gridTileCount = 0;
     stream >> gridTileCount;
@@ -381,9 +397,44 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
             *errorMessage = QStringLiteral("Le nombre d'entrées de grille ne correspond pas aux tuiles enregistrées.");
         return false;
     }
+    if (!pipelineChoicesWithinSerializedLimits(gridState.pipelineChoices) ||
+        (resultsConfiguration.script.is_object() &&
+         !pipelineChoicesWithinSerializedLimits(resultsConfiguration.choices))) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral(
+                "Les corrections manuelles dépassent les limites autorisées.");
+        return false;
+    }
     if (!assemblyReportJson.isEmpty()) {
         const auto report =
             nlohmann::json::parse(assemblyReportJson.toUtf8().toStdString(), nullptr, false);
         if (report.is_discarded() || !report.is_object()) {
             if (errorMessage)
-                *errorMessage = QStringLiteral("Les données du rapport
+                *errorMessage = QStringLiteral("Les données du rapport d'assemblage sont invalides.");
+            return false;
+        }
+    }
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        if (errorMessage)
+            *errorMessage = file.errorString();
+        return false;
+    }
+
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    if (!writeProjectData(stream, projectName, cacheKey, lastExportDirectory,
+                          mode, gridState, backendScript, resultsConfiguration,
+                          assemblyReportJson)) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le projet Polyptik n'a pas pu être sérialisé.");
+        return false;
+    }
+    if (!file.commit()) {
+        if (errorMessage)
+            *errorMessage = file.errorString();
+        return false;
+    }
+    return true;
+}

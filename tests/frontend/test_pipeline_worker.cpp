@@ -2522,12 +2522,14 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     auto *individual = window.findChild<QSlider *>(QStringLiteral("layerOpacitySlider"));
     auto *selector = window.findChild<QComboBox *>(QStringLiteral("layerSelector"));
     auto *visible = window.findChild<QCheckBox *>(QStringLiteral("layerVisibilityCheck"));
+    auto *cropButton = window.findChild<QPushButton *>(QStringLiteral("cropButton"));
     ASSERT_NE(assembly, nullptr);
     ASSERT_NE(fused, nullptr);
     ASSERT_NE(global, nullptr);
     ASSERT_NE(individual, nullptr);
     ASSERT_NE(selector, nullptr);
     ASSERT_NE(visible, nullptr);
+    ASSERT_NE(cropButton, nullptr);
 
     ASSERT_TRUE(assembly->isEnabled());
     assembly->click();
@@ -2564,14 +2566,17 @@ TEST_F(PipelineWorkerTestClass, FinalImageKeepsSeamPairAndZoomedExportCrop) {
     EXPECT_NE(withSeams, withoutSeams);
     canvas->setSeamVisible(false);
     selectMode("mode3");   // Ligne de couture
+    EXPECT_FALSE(cropButton->isVisible());
     const QImage seamViewBeforeCrop = canvas->grab().toImage();
     EXPECT_NE(seamViewBeforeCrop, fusedWithoutSeams);
     selectMode("mode2");   // Alignement
     EXPECT_NE(canvas->grab().toImage(), fusedWithoutSeams);
     selectMode("mode4");   // Image finale
+    EXPECT_TRUE(cropButton->isVisible());
     EXPECT_EQ(canvas->mosaicPreview(), originalMosaic);
 
-    canvas->setCropToolActive(true);
+    cropButton->click();
+    ASSERT_TRUE(cropButton->isChecked());
     ASSERT_TRUE(canvas->isCropToolActive());
     canvas->setZoom(DOUBLE_ZOOM);
     const QPoint center(canvas->width() / 2, canvas->height() / 2);
