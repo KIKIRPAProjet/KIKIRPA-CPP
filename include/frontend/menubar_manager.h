@@ -34,7 +34,6 @@ signals:
     void zoomOutRequested();
     void fitToWindowRequested();
     void runRequested(int startStep);
-    void comparisonRequested();
     void aboutRequested();
     void creditsRequested();
 

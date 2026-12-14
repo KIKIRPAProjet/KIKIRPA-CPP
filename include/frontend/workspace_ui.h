@@ -22,7 +22,6 @@ class LogPanel;
 class GridTab;
 class WorkspaceStatusBar;
 class WorkspaceCenter;
-class LeftToolbar;
 class RightPanel;
 class TopToolbars;
 
@@ -51,7 +50,6 @@ public:
     RightPanel *rightPanel() const { return m_rightPanel; }
     WorkspaceCenter *centerArea() const { return m_centerArea; }
     TopToolbars *topToolbars() const { return m_topToolbars; }
-    LeftToolbar *leftToolbar() const { return m_leftToolbar; }
     WorkspaceStatusBar *workspaceStatusBar() const { return m_statusBar; }
     QWidget *gridTabPage() const;
     GridTab *gridtab() const;
@@ -83,7 +81,6 @@ private:
     LogPanel *m_logPanel = nullptr;
     WorkspaceStatusBar *m_statusBar = nullptr;
     WorkspaceCenter *m_centerArea = nullptr;
-    LeftToolbar *m_leftToolbar = nullptr;
     RightPanel *m_rightPanel = nullptr;
     TopToolbars *m_topToolbars = nullptr;
 };

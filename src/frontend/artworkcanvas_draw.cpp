@@ -86,6 +86,9 @@ const QColor POINT_COLOR(56, 189, 248);              // bleu ciel : points appar
 const QColor LINK_COLOR(56, 189, 248, 190);
 const QColor MANUAL_COLOR(78, 201, 120);             // vert : points placés à la main par l'opérateur
 const QColor MANUAL_PENDING_COLOR(251, 191, 36);     // ambre : point en attente de son correspondant dans B
+const QColor MANUAL_SELECTED_COLOR(250, 204, 21);    // jaune vif : paire manuelle sélectionnée
+constexpr qreal MANUAL_POINT_HIT_RADIUS_PX = 10.0;   // rayon de détection écran pour attraper un point manuel
+constexpr qreal MANUAL_LINK_HIT_TOLERANCE_PX = 6.0;  // distance écran maximale pour sélectionner la barre entre A et B
 const QColor BOUNDARY_COLOR(251, 113, 133);          // rose corail : couture, point rejeté, jonction en échec
 const QColor OVERLAP_COLOR(251, 191, 36, 200);       // ambre : bord de la zone de recouvrement
 const QColor OVERLAP_FILL(251, 191, 36, 22);
@@ -388,7 +391,12 @@ QString ArtworkCanvas::fileRevision(const QString &path) const
 // Teinte par tuile d'origine, seulement en Ligne de couture : le bouton n'existe pas dans les autres modes.
 void ArtworkCanvas::drawMosaicTiles(QPainter &p, const QRectF &imageRect, const QTransform &toScreen)
 {
-    if (!tileProvenanceVisible || m_resultTiles.isEmpty() ||
+    const bool showProvenance =
+    modeValue == FrontendUtils::kModeSeam
+        ? seamModeProvenanceVisible
+        : tileProvenanceVisible;
+
+    if (!showProvenance|| m_resultTiles.isEmpty() ||
         imageRect.isEmpty()) return;
     const QTransform world = p.worldTransform();
     const QRectF viewport(rect());
@@ -449,30 +457,62 @@ QRect ArtworkCanvas::contentRect() const
         return {};
     return {(width() - size.width()) / 2, (height() - size.height()) / 2, size.width(), size.height()};
 }
-
-bool ArtworkCanvas::drawMosaicPreview(QPainter &p, bool withSeams)
+// Position de la mosaïque complète dans le repère du recadrage.
+// Le même repère sert à l'aperçu, aux régions haute résolution
+// et aux superpositions.
+QRectF ArtworkCanvas::mosaicSourceDisplayRect(
+    const QRectF& displayedRect) const
 {
-    // Toujours la mosaïque entière, même recadrée en Image finale : les coutures sont dans son repère, et le
-    // recadrage ne concerne que l'export.
-    const QRectF imageRect(mosaicDisplayedRect());
-    if (imageRect.isEmpty())
+    if (modeValue != FrontendUtils::kModeExport || !m_isCropped)
+        return displayedRect;
+
+    if (m_cropNormalizedRect.isEmpty())
+        return displayedRect;
+
+    const qreal sourceWidth =
+        displayedRect.width() / m_cropNormalizedRect.width();
+
+    const qreal sourceHeight =
+        displayedRect.height() / m_cropNormalizedRect.height();
+
+    return QRectF(
+        displayedRect.left() - m_cropNormalizedRect.x() * sourceWidth,
+        displayedRect.top() - m_cropNormalizedRect.y() * sourceHeight,
+        sourceWidth,
+        sourceHeight);
+}
+bool ArtworkCanvas::drawMosaicPreview(QPainter& p, bool withSeams)
+{
+    const QRectF displayedRect(mosaicDisplayedRect());
+    if (displayedRect.isEmpty())
         return false;
+
+    const QRectF sourceRect = mosaicSourceDisplayRect(displayedRect);
 
     QImage preview = m_originalMosaicPreview;
     if (preview.isNull() && !m_mosaicFilePath.isEmpty()) {
-        const QString previewKey = QStringLiteral("mosaic_base|%1|%2").arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
-        if (const QImage *cached = m_imageCache.object(previewKey))
+        const QString previewKey = QStringLiteral("mosaic_base|%1|%2")
+            .arg(m_mosaicFilePath, fileRevision(m_mosaicFilePath));
+
+        if (const QImage* cached = m_imageCache.object(previewKey))
             preview = *cached;
         else if (!m_panning)
             requestPreview(m_mosaicFilePath, QSize(1200, 1200), previewKey);
     }
-    if (!preview.isNull())
-        p.drawImage(imageRect, preview);
-    if (!m_mosaicFilePath.isEmpty())
-        drawVisibleRegion(p, m_mosaicFilePath, imageRect, preview.width());
 
-    drawMosaicOverlays(p, imageRect, preview.size());
-    if (withSeams) drawSeamLines(p, imageRect);
+    p.save();
+    if (modeValue == FrontendUtils::kModeExport && m_isCropped)
+        p.setClipRect(displayedRect, Qt::IntersectClip);
+
+    if (!preview.isNull())
+        p.drawImage(sourceRect, preview);
+    if (!m_mosaicFilePath.isEmpty())
+        drawVisibleRegion(p, m_mosaicFilePath, sourceRect, preview.width());
+
+    drawMosaicOverlays(p, sourceRect, preview.size());
+    if (withSeams)
+        drawSeamLines(p, sourceRect);
+    p.restore();
     return true;
 }
 
@@ -640,11 +680,10 @@ void ArtworkCanvas::drawPairView(QPainter &p)
 void ArtworkCanvas::drawTilesOverview(QPainter &p)
 {
     const std::map<int, TilePlacement> placements = layoutTiles(m_resultTiles, contentRect());
-    const bool hasSelection = !m_allPairs.isEmpty();
     for (const ResultTile &tile : m_resultTiles) {
         drawPhoto(p, placements.at(tile.id).rect.toRect(), tile.imagePath);
-        const bool inSelectedPair = hasSelection && (tile.id == currentPair.tileIndexA || tile.id == currentPair.tileIndexB);
-        drawTileLabel(p, placements.at(tile.id).rect, tile.name, inSelectedPair);
+        // En vue d'ensemble, aucune paire n'est sélectionnée : tous les noms gardent le style normal.
+        drawTileLabel(p, placements.at(tile.id).rect, tile.name, false);
     }
     // Recouvrements d'abord, puis points et liens par-dessus, puis les jonctions des paires en échec.
     for (const int pass : {0, 1, 2}) {
@@ -699,8 +738,10 @@ void ArtworkCanvas::drawFocusedPair(QPainter &p)
     drawTileLabel(p, placementA.rect, currentPair.tileA, true);
     drawTileLabel(p, placementB.rect, currentPair.tileB, true);
     drawPairOverlap(p, currentPair, placementA, placementB, false);
-    drawPairPoints(p, currentPair, placementA, placementB, false, controlPointsVisible, alignmentErrorVisible,
-                   zoomPercent);
+    if (!m_pickingPoints) {
+        drawPairPoints(p, currentPair, placementA, placementB, false, controlPointsVisible, alignmentErrorVisible,
+                       zoomPercent);
+    }
     if (currentPair.totalMatches == 0 && alignmentErrorVisible)
         drawFailedJunction(p, placementA.rect, placementB.rect);
     if (m_pickingPoints)
@@ -716,8 +757,10 @@ void ArtworkCanvas::drawSuperposedPair(QPainter &p)
     drawPhoto(p, placementB.rect.toRect(), currentPair.imagePathB);
     p.setOpacity(1.0);
     drawPairOverlap(p, currentPair, placementA, placementB, true);
-    drawPairPoints(p, currentPair, placementA, placementB, true, controlPointsVisible, alignmentErrorVisible,
-                   zoomPercent);
+    if (!m_pickingPoints) {
+        drawPairPoints(p, currentPair, placementA, placementB, true, controlPointsVisible, alignmentErrorVisible,
+                       zoomPercent);
+    }
     drawTileLabel(p, placementA.rect | placementB.rect, currentPair.pairLabel(), true);
     if (m_pickingPoints)
         drawManualPickingOverlay(p, placementA.rect, placementA.scale, placementB.rect, placementB.scale);
@@ -728,35 +771,61 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
 {
     p.save();
     QPainterPath links;
+    QPainterPath hoveredLink;
+    QPainterPath selectedLink;
     const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
     for (int i = 0; i < count; ++i) {
         const QPointF pA = rectA.topLeft() + m_manualPointsA.at(i) * scaleA;
         const QPointF pB = rectB.topLeft() + m_manualPointsB.at(i) * scaleB;
-        links.moveTo(pA);
-        links.lineTo(pB);
+        QPainterPath &target = (i == m_selectedManualPairIndex)
+            ? selectedLink
+            : ((i == m_hoveredManualPairIndex) ? hoveredLink : links);
+        target.moveTo(pA);
+        target.lineTo(pB);
     }
     strokePath(p, links, MANUAL_COLOR, MANUAL_LINE_WIDTH);
+    if (!hoveredLink.isEmpty())
+        strokePath(p, hoveredLink, MANUAL_COLOR.lighter(120), MANUAL_LINE_WIDTH * 1.6);
+    if (!selectedLink.isEmpty())
+        strokePath(p, selectedLink, MANUAL_SELECTED_COLOR, MANUAL_LINE_WIDTH * 1.8);
 
     const qreal radius = scaledPointRadius(MANUAL_POINT_RADIUS, zoomPercent);
-    const qreal zoomScale = qMax(1.0, zoomPercent / 100.0);
-    QFont indexFont = p.font();
-    indexFont.setPointSizeF(qMax(2.0, 9.0 / zoomScale));
-    p.setFont(indexFont);
-    const QPointF labelOffset(4.0 / zoomScale, -3.0 / zoomScale);
 
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
+    // Numéros dessinés à l'écran, et non dans le repère zoomé : une police réduite à 9 / zoom points sous une
+    // transformation ×16 (et plus avec la densité de l'écran) faisait passer le texte par le moteur de polices
+    // avec une taille minuscule et une échelle énorme, ce qui pouvait faire planter le rendu quand on zoomait fort.
+    const QTransform toScreen = p.worldTransform();
+    QVector<std::pair<QPointF, QString>> labels;
     for (int i = 0; i < count; ++i) {
+        const bool isSelected = (i == m_selectedManualPairIndex);
+        const bool isHovered = (i == m_hoveredManualPairIndex);
         const QPointF pA = rectA.topLeft() + m_manualPointsA.at(i) * scaleA;
         const QPointF pB = rectB.topLeft() + m_manualPointsB.at(i) * scaleB;
         const QString indexText = QString::number(i + 1);
+        const QColor fillColor = isSelected ? MANUAL_SELECTED_COLOR : MANUAL_COLOR;
+        const qreal pointRadius = (isSelected || isHovered) ? radius * 1.35 : radius;
         for (const QPointF &pt : {pA, pB}) {
             p.setPen(ring);
-            p.setBrush(MANUAL_COLOR);
-            p.drawEllipse(pt, radius, radius);
-            p.setPen(MANUAL_COLOR);
-            p.drawText(pt + labelOffset, indexText);
+            p.setBrush(fillColor);
+            p.drawEllipse(pt, pointRadius, pointRadius);
+            labels.append({toScreen.map(pt), indexText});
         }
+    }
+    if (!labels.isEmpty()) {
+        p.save();
+        p.resetTransform();
+        QFont indexFont = p.font();
+        indexFont.setPointSizeF(9.0);
+        p.setFont(indexFont);
+        p.setPen(MANUAL_COLOR);
+        const QRectF screen(rect());
+        for (const auto &[screenPos, text] : labels) {
+            if (screen.adjusted(-20, -20, 20, 20).contains(screenPos))   // inutile de dessiner hors de la vue
+                p.drawText(screenPos + QPointF(6.0, -4.0), text);
+        }
+        p.restore();
     }
 
     if (m_pendingPointInA.has_value()) {
@@ -810,6 +879,111 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         return true;
     }
     return false;
+}
+
+bool ArtworkCanvas::hitTestManualPoint(const QPointF &scenePos, int &pairIndex, bool &isTileB) const
+{
+    if (!m_pickingPoints || !hasBackendData(currentPair))
+        return false;
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    const auto [placementA, placementB] = pairOverlayMode
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
+
+    // Tolérance convertie en repère scène pour rester constante en pixels écran quel que soit le zoom.
+    const qreal sceneTolerance = MANUAL_POINT_HIT_RADIUS_PX / qMax(qreal(0.01), zoomPercent / 100.0);
+    const qreal maxDistSq = sceneTolerance * sceneTolerance;
+    qreal bestDistSq = maxDistSq;
+    int bestIndex = -1;
+    bool bestIsB = false;
+
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    for (int i = 0; i < count; ++i) {
+        const QPointF pA = placementA.rect.topLeft() + m_manualPointsA.at(i) * placementA.scale;
+        const QPointF dA = scenePos - pA;
+        const qreal distASq = dA.x() * dA.x() + dA.y() * dA.y();
+        if (distASq <= bestDistSq) {
+            bestDistSq = distASq;
+            bestIndex = i;
+            bestIsB = false;
+        }
+        const QPointF pB = placementB.rect.topLeft() + m_manualPointsB.at(i) * placementB.scale;
+        const QPointF dB = scenePos - pB;
+        const qreal distBSq = dB.x() * dB.x() + dB.y() * dB.y();
+        if (distBSq <= bestDistSq) {
+            bestDistSq = distBSq;
+            bestIndex = i;
+            bestIsB = true;
+        }
+    }
+    if (bestIndex < 0)
+        return false;
+    pairIndex = bestIndex;
+    isTileB = bestIsB;
+    return true;
+}
+
+int ArtworkCanvas::hitTestManualLink(const QPointF &scenePos) const
+{
+    if (!m_pickingPoints || !hasBackendData(currentPair))
+        return -1;
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    const auto [placementA, placementB] = pairOverlayMode
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
+
+    // Tolérance convertie en repère scène pour rester constante en pixels écran quel que soit le zoom.
+    const qreal sceneTolerance = MANUAL_LINK_HIT_TOLERANCE_PX / qMax(qreal(0.01), zoomPercent / 100.0);
+    qreal bestDist = sceneTolerance;
+    int bestIndex = -1;
+
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    for (int i = 0; i < count; ++i) {
+        const QPointF pA = placementA.rect.topLeft() + m_manualPointsA.at(i) * placementA.scale;
+        const QPointF pB = placementB.rect.topLeft() + m_manualPointsB.at(i) * placementB.scale;
+        const qreal dist = distanceToSegment(scenePos, QLineF(pA, pB));
+        if (dist <= bestDist) {
+            bestDist = dist;
+            bestIndex = i;
+        }
+    }
+    return bestIndex;
+}
+
+bool ArtworkCanvas::isOverPairTile(const QPointF &scenePos) const
+{
+    if (!hasBackendData(currentPair))
+        return false;
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    const auto [placementA, placementB] = pairOverlayMode
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
+    return placementA.rect.contains(scenePos) || placementB.rect.contains(scenePos);
+}
+
+void ArtworkCanvas::updateDraggedManualPoint(const QPointF &scenePos)
+{
+    if (!m_draggingManualPoint || !hasBackendData(currentPair))
+        return;
+    const int count = static_cast<int>(qMin(m_manualPointsA.size(), m_manualPointsB.size()));
+    if (m_draggedPairIndex < 0 || m_draggedPairIndex >= count)
+        return;
+
+    const QRectF fitted = QRectF(rect()).adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
+    const auto [placementA, placementB] = pairOverlayMode
+        ? superposedPairPlacements(currentPair, contentRect())
+        : focusedPairPlacements(currentPair, fitted);
+
+    const auto clampToTile = [](const QPointF &point, const QSize &size) {
+        return QPointF(qBound(0.0, point.x(), static_cast<double>(size.width())),
+                       qBound(0.0, point.y(), static_cast<double>(size.height())));
+    };
+
+    if (m_draggedInTileB)
+        m_manualPointsB[m_draggedPairIndex] = clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB);
+    else
+        m_manualPointsA[m_draggedPairIndex] = clampToTile(placementA.unmap(scenePos), currentPair.tileSizeA);
+    update();
 }
 
 void ArtworkCanvas::drawEmptyState(QPainter &p)

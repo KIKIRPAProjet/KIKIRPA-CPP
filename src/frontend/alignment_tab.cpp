@@ -35,6 +35,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QListWidget>
 #include <QMap>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -54,6 +55,9 @@ constexpr int COLUMN_COUNT = 3;
 constexpr int PAIR_INDEX_ROLE = Qt::UserRole;
 constexpr int SORT_KEY_ROLE = Qt::UserRole + 1;
 constexpr int TABLE_MINIMUM_HEIGHT = 105;
+constexpr int PICKED_LIST_MAXIMUM_HEIGHT = 110;
+// Au-delà de ce seuil (SIFT / LightGlue denses), on n'importe pas les points auto pour éviter un écran illisible.
+constexpr int MAXIMUM_PRELOADED_AUTO_POINTS = 50;
 constexpr double MAXIMUM_OFFSET_PX = 100000.0;
 
 // Cellule triée sur une valeur (ordre des états, nombre, écart) plutôt que sur son texte.
@@ -245,20 +249,21 @@ void AlignmentTab::createTable(QVBoxLayout *layout)
         if (selected.isEmpty())
             return;
         const int pairIndex = m_table->item(selected.first()->row(), COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt();
-        if (pairIndex != m_currentPairIndex)
+        // En vue d'ensemble, m_currentPairIndex vaut encore l'ancien index : on émet quand même pour isoler la paire.
+        if (pairIndex != m_currentPairIndex || !hasActiveSelection())
             emit pairSelectionRequested(pairIndex);
-    });
-    connect(m_table, &QTableWidget::itemDoubleClicked, this, [this](QTableWidgetItem *item) {
-        if (!item)
-            return;
-        const int pairIndex = m_table->item(item->row(), COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt();
-        emit pairIsolationRequested(pairIndex);
     });
 }
 
 // Fiche de la paire choisie : état, explication, puis « Corriger… » et « Valider » (ou saisie de points).
 void AlignmentTab::createDetails(QVBoxLayout *layout)
 {
+    m_noSelectionLabel = FrontendUtils::mutedLabel(
+        tr("Cliquez sur une paire dans le tableau ou sur le canevas pour l'inspecter."), this);
+    m_noSelectionLabel->setWordWrap(true);
+    m_noSelectionLabel->setVisible(false);
+    layout->addWidget(m_noSelectionLabel);
+
     m_details = new QWidget(this);
     auto *detailsLayout = new QVBoxLayout(m_details);
     detailsLayout->setContentsMargins(0, 2, 0, 0);
@@ -295,16 +300,27 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     m_pickingHintLabel = FrontendUtils::mutedLabel(QString(), m_pickingBar);
     m_pickingHintLabel->setWordWrap(true);
     pickingLayout->addWidget(m_pickingHintLabel);
+
+    m_pickedPointsList = new QListWidget(m_pickingBar);
+    m_pickedPointsList->setObjectName(QStringLiteral("pickedPointsList"));
+    m_pickedPointsList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_pickedPointsList->setMaximumHeight(PICKED_LIST_MAXIMUM_HEIGHT);
+    m_pickedPointsList->setVisible(false);
+    pickingLayout->addWidget(m_pickedPointsList);
+
     auto *pickingButtons = new QHBoxLayout;
     pickingButtons->setContentsMargins(0, 0, 0, 0);
     m_finishPickingButton = FrontendUtils::makeButton(tr("Terminer"), m_pickingBar, true);
     m_finishPickingButton->setToolTip(tr("Terminer la saisie sur cette paire (les points placés sont déjà enregistrés)"));
     m_undoPointButton = FrontendUtils::makeButton(tr("Retirer"), m_pickingBar);
-    m_undoPointButton->setToolTip(tr("Retirer le dernier point placé (clic droit)"));
+    m_undoPointButton->setToolTip(tr("Retirer la paire de points sélectionnée (clic droit / Suppr)"));
+    m_clearPointsButton = FrontendUtils::makeButton(tr("Tout effacer"), m_pickingBar);
+    m_clearPointsButton->setToolTip(tr("Supprimer tous les points de cette paire pour repartir de zéro"));
     m_cancelPickingButton = FrontendUtils::makeButton(tr("Annuler"), m_pickingBar);
     m_cancelPickingButton->setToolTip(tr("Annuler les modifications faites sur cette paire et quitter la saisie"));
     pickingButtons->addWidget(m_finishPickingButton);
     pickingButtons->addWidget(m_undoPointButton);
+    pickingButtons->addWidget(m_clearPointsButton);
     pickingButtons->addWidget(m_cancelPickingButton);
     pickingLayout->addLayout(pickingButtons);
     m_pickingBar->setVisible(false);
@@ -314,9 +330,20 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
 
     connect(m_correctButton, &QPushButton::clicked, this, &AlignmentTab::startInteractiveCorrection);
     connect(m_validateButton, &QPushButton::clicked, this, [this]() { emit pairValidated(m_currentPairIndex); });
-    connect(m_undoPointButton, &QPushButton::clicked, this, [this]() {
+    connect(m_pickedPointsList, &QListWidget::currentRowChanged, this, [this](int row) {
         if (m_canvas)
-            m_canvas->undoLastPickedPoint();
+            m_canvas->selectPickedPoint(row);
+    });
+    connect(m_undoPointButton, &QPushButton::clicked, this, [this]() {
+        if (!m_canvas)
+            return;
+        const int selectedIndex = m_canvas->selectedPickedPointIndex();
+        if (selectedIndex >= 0)
+            m_canvas->removePickedPoint(selectedIndex);
+    });
+    connect(m_clearPointsButton, &QPushButton::clicked, this, [this]() {
+        if (m_canvas)
+            m_canvas->clearPickedPoints();
     });
     connect(m_finishPickingButton, &QPushButton::clicked, this, [this]() {
         if (m_modifiedDuringSession)
@@ -327,6 +354,18 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
     if (m_canvas) {
         connect(m_canvas, &ArtworkCanvas::manualPointsChanged, this, &AlignmentTab::refreshPickingUi);
+        connect(m_canvas, &ArtworkCanvas::selectedManualPointChanged, this, [this](int selectedIndex) {
+            if (m_pickedPointsList) {
+                const QSignalBlocker blocker(m_pickedPointsList);
+                m_pickedPointsList->setCurrentRow(selectedIndex);
+            }
+            if (m_undoPointButton && m_canvas && m_canvas->isPickingPoints()) {
+                m_undoPointButton->setText(selectedIndex >= 0
+                    ? tr("Retirer #%1").arg(selectedIndex + 1)
+                    : tr("Retirer"));
+                m_undoPointButton->setEnabled(selectedIndex >= 0);
+            }
+        });
         connect(m_canvas, &ArtworkCanvas::pointPickingCancelled, this, &AlignmentTab::cancelPointPickingByUser);
     }
 }
@@ -361,7 +400,7 @@ void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pai
 
     refreshSummaryLabels();
     rebuildTable();
-    m_details->setVisible(!m_pairs.isEmpty());
+    updateSelectionVisibility();
     if (m_pairs.isEmpty() && m_relaunchBar)
         m_relaunchBar->setVisible(false);
     if (!sameSelectedPair) {
@@ -432,10 +471,27 @@ void AlignmentTab::updateRowInPlace(const FrontendUtils::PairAlignmentInfo &pair
     }
 }
 
+bool AlignmentTab::hasActiveSelection() const
+{
+    // Sans canevas (tests unitaires isolés), une paire reste considérée sélectionnée dès que la liste n'est pas vide.
+    return !m_pairs.isEmpty() && (!m_canvas || m_canvas->isSinglePairShown());
+}
+
+void AlignmentTab::updateSelectionVisibility()
+{
+    const bool hasSelection = hasActiveSelection();
+    m_details->setVisible(hasSelection);
+    m_noSelectionLabel->setVisible(!m_pairs.isEmpty() && !hasSelection);
+}
+
 void AlignmentTab::selectCurrentRow()
 {
     const QSignalBlocker blocker(m_table);
     m_table->clearSelection();
+    if (!hasActiveSelection()) {
+        m_table->setCurrentItem(nullptr);
+        return;
+    }
     for (int row = 0; row < m_table->rowCount(); ++row) {
         if (m_table->item(row, COLUMN_PAIR)->data(PAIR_INDEX_ROLE).toInt() == m_currentPairIndex) {
             m_table->selectRow(row);
@@ -453,6 +509,7 @@ void AlignmentTab::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
     if (m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size())
         m_pairs[m_currentPairIndex] = pair;
     selectCurrentRow();
+    updateSelectionVisibility();
     updateDetails(pair);
 
     if (pairChanged && wasPicking) {
@@ -558,8 +615,20 @@ void AlignmentTab::startInteractiveCorrection()
             pointsInA.append(QPointF(storedA[i][0], storedA[i][1]));
             pointsInB.append(QPointF(storedB[i][0], storedB[i][1]));
         }
+    } else if (!pair.pointsInA.isEmpty() && pair.pointsInA.size() == pair.pointsInB.size()
+               && pair.pointsInA.size() <= MAXIMUM_PRELOADED_AUTO_POINTS) {
+        // Pré-charge les points automatiques existants pour permettre d'ajuster un point A/B ou d'en retirer un.
+        const bool hasInlierFlags = (pair.isInlier.size() == pair.pointsInA.size());
+        for (int i = 0; i < pair.pointsInA.size(); ++i) {
+            if (!hasInlierFlags || pair.isInlier.at(i)) {
+                pointsInA.append(pair.pointsInA.at(i));
+                pointsInB.append(pair.pointsInB.at(i));
+            }
+        }
     }
     m_modifiedDuringSession = false;
+    m_initialPointsInA = pointsInA;
+    m_initialPointsInB = pointsInB;
     m_syncedPointsInA = pointsInA;
     m_syncedPointsInB = pointsInB;
     m_actionsBar->setVisible(false);
@@ -592,29 +661,66 @@ void AlignmentTab::refreshPickingUi()
     if (pointsInA != m_syncedPointsInA || pointsInB != m_syncedPointsInB) {
         m_syncedPointsInA = pointsInA;
         m_syncedPointsInB = pointsInB;
-        m_modifiedDuringSession = true;
-        if (count > 0)
-            emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
-        else
-            emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, m_hadManualCorrectionBefore);
+        // Un retour (ex. Ctrl+Z) exactement sur les points automatiques pré-chargés restaure l'état automatique d'origine.
+        const bool restoredPreloadedAutoBaseline = !m_hadManualCorrectionBefore
+            && pointsInA == m_initialPointsInA && pointsInB == m_initialPointsInB;
+        if (restoredPreloadedAutoBaseline) {
+            m_modifiedDuringSession = false;
+            emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, false);
+        } else {
+            m_modifiedDuringSession = true;
+            if (count > 0)
+                emit manualPointsUpdated(m_currentPairIndex, pointsInA, pointsInB);
+            else
+                emit manualPointsCleared(m_currentPairIndex, m_editingBackupPair, m_hadManualCorrectionBefore);
+        }
     }
 
     if (pending) {
         m_pickingHintLabel->setText(
-            tr("%1 point(s) enregistré(s) : cliquez le même détail dans B (clic droit : retirer).").arg(count));
+            tr("%1 point(s) : cliquez le même détail dans B (clic droit : annuler le point en attente).").arg(count));
     } else if (count > 0) {
         m_pickingHintLabel->setText(
-            tr("%1 point(s) enregistré(s) : continuez, passez à une autre paire ou cliquez Terminer.").arg(count));
+            tr("%1 point(s) : glissez un point A ou B pour l'ajuster, clic droit ou Suppr pour le retirer. "
+               "Remplace la mesure automatique après « Appliquer et recalculer ».").arg(count));
     } else {
         m_pickingHintLabel->setText(
-            tr("Cliquez un détail dans A, puis le même dans B (enregistrement automatique)."));
+            tr("Cliquez un détail dans A puis le même dans B. "
+               "Ces points remplacent la mesure automatique après « Appliquer et recalculer »."));
     }
-    m_undoPointButton->setEnabled(pending || count > 0);
+    rebuildPickedPointsList(pointsInA, pointsInB);
+    const int selectedIndex = m_canvas->selectedPickedPointIndex();
+    m_undoPointButton->setText(selectedIndex >= 0
+        ? tr("Retirer #%1").arg(selectedIndex + 1)
+        : tr("Retirer"));
+    m_undoPointButton->setEnabled(selectedIndex >= 0);
+    if (m_clearPointsButton)
+        m_clearPointsButton->setEnabled(pending || count > 0);
+}
+
+void AlignmentTab::rebuildPickedPointsList(const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB)
+{
+    if (!m_pickedPointsList)
+        return;
+    const QSignalBlocker blocker(m_pickedPointsList);
+    m_pickedPointsList->clear();
+    const int count = static_cast<int>(qMin(pointsInA.size(), pointsInB.size()));
+    for (int i = 0; i < count; ++i) {
+        const double dx = pointsInA.at(i).x() - pointsInB.at(i).x();
+        const double dy = pointsInA.at(i).y() - pointsInB.at(i).y();
+        m_pickedPointsList->addItem(
+            tr("#%1  —  décalage (%2 ; %3 px)").arg(i + 1).arg(formatPixels(dx), formatPixels(dy)));
+    }
+    m_pickedPointsList->setVisible(count > 0);
+    if (m_canvas)
+        m_pickedPointsList->setCurrentRow(m_canvas->selectedPickedPointIndex());
 }
 
 void AlignmentTab::cancelPointPickingUi()
 {
     m_modifiedDuringSession = false;
+    m_initialPointsInA.clear();
+    m_initialPointsInB.clear();
     m_syncedPointsInA.clear();
     m_syncedPointsInB.clear();
     if (m_canvas)

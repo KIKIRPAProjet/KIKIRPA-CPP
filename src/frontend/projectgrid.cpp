@@ -16,6 +16,7 @@
 #include "projectgrid.h"
 
 #include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 #include "frontendutils.h"
 
@@ -64,6 +65,14 @@ std::optional<TileCoordinates> tileCoordinates(const QString &path)
     const int column = match.captured(1).toInt(&columnIsValid);
     const int row = match.captured(2).toInt(&rowIsValid);
     return columnIsValid && rowIsValid ? std::optional<TileCoordinates>{{column, row}} : std::nullopt;
+}
+
+bool hasReadableTileHeader(const QString &path)
+{
+    IONs::TileHeader header;
+    std::string errorMessage;
+    return IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
+        .readHeader(header, errorMessage);
 }
 
 // Exécutée dans le pool de threads, sans accès à ProjectGrid : une image à la fois, et arrêt entre deux images si la
@@ -337,7 +346,7 @@ ProjectGrid::ValidationResult ProjectGrid::checkAndMarkGridValidated()
         assignedPaths.insert(absolutePath);
         if (!QFileInfo::exists(tile.path))
             errors.append(tr("Fichier introuvable : %1").arg(tile.path));
-        else if (readPreviewImage(tile.path, QSize(32, 32)).isNull())
+        else if (!hasReadableTileHeader(tile.path))
             errors.append(tr("Image illisible : %1").arg(tile.path));
         if (!tile.empty)
             ++activeTiles;
@@ -425,50 +434,73 @@ void ProjectGrid::resizeGrid(int rows, int columns)
     const int newCellCount = rows * columns;
 
     QVector<GridTile> resizedTiles(newCellCount);
-    QVector<GridTile> overflowTiles;
-
-    // Chaque tuile garde sa ligne et sa colonne.
-    // Les tuiles qui ne rentrent plus sont mises de côté, dans l'ordre de capture.
-    for (const int oldCell : oldOrder) {
-        if (oldCell >= gridState.gridTiles.size())
+    QSet<int> coordinateCells;
+    bool canRestoreNamedCoordinates = true;
+    // Si chaque nom désigne une case valide, restaure ces coordonnées plutôt que l'ancien rangement linéaire.
+    for (const GridTile &tile : gridState.gridTiles) {
+        if (tile.path.isEmpty())
             continue;
-
-        const GridTile& tile = gridState.gridTiles.at(oldCell);
-        const int row = oldCell / gridState.gridColumns;
-        const int column = oldCell % gridState.gridColumns;
-        if (row < rows && column < columns) {
-            resizedTiles[row * columns + column] = tile;
-        }
-        else if (!tile.path.isEmpty()) {
-            overflowTiles.append(tile);
-        }
-    }
-
-    // Récupère aussi les tuiles déjà hors grille.
-    // Une case sans image ne doit pas devenir une entrée supplémentaire.
-    for (qsizetype index = oldCellCount;
-        index < gridState.gridTiles.size(); ++index) {
-        const GridTile& tile = gridState.gridTiles.at(index);
-        if (!tile.path.isEmpty())
-            overflowTiles.append(tile);
-    }
-
-    // Replace les tuiles en attente dans les cases disponibles,
-    // en suivant l'ordre de capture de la nouvelle grille.
-    qsizetype overflowIndex = 0;
-    for (const int cell : newOrder) {
-        if (overflowIndex >= overflowTiles.size())
+        const std::optional<TileCoordinates> coordinates = tileCoordinates(tile.path);
+        if (!coordinates || coordinates->row >= rows || coordinates->column >= columns) {
+            canRestoreNamedCoordinates = false;
             break;
-        if (!resizedTiles.at(cell).path.isEmpty())
-            continue;
-
-        resizedTiles[cell] = overflowTiles.at(overflowIndex);
-        ++overflowIndex;
+        }
+        const int cell = coordinates->row * columns + coordinates->column;
+        if (coordinateCells.contains(cell)) {
+            canRestoreNamedCoordinates = false;
+            break;
+        }
+        coordinateCells.insert(cell);
+        resizedTiles[cell] = tile;
     }
 
-    // Conserve uniquement les vraies tuiles qui ne rentrent toujours pas.
-    for (; overflowIndex < overflowTiles.size(); ++overflowIndex)
-        resizedTiles.append(overflowTiles.at(overflowIndex));
+    if (!canRestoreNamedCoordinates) {
+        resizedTiles = QVector<GridTile>(newCellCount);
+        QVector<GridTile> overflowTiles;
+
+        // Chaque tuile garde sa ligne et sa colonne.
+        // Les tuiles qui ne rentrent plus sont mises de côté, dans l'ordre de capture.
+        for (const int oldCell : oldOrder) {
+            if (oldCell >= gridState.gridTiles.size())
+                continue;
+
+            const GridTile& tile = gridState.gridTiles.at(oldCell);
+            const int row = oldCell / gridState.gridColumns;
+            const int column = oldCell % gridState.gridColumns;
+            if (row < rows && column < columns) {
+                resizedTiles[row * columns + column] = tile;
+            }
+            else if (!tile.path.isEmpty()) {
+                overflowTiles.append(tile);
+            }
+        }
+
+        // Récupère aussi les tuiles déjà hors grille.
+        // Une case sans image ne doit pas devenir une entrée supplémentaire.
+        for (qsizetype index = oldCellCount;
+            index < gridState.gridTiles.size(); ++index) {
+            const GridTile& tile = gridState.gridTiles.at(index);
+            if (!tile.path.isEmpty())
+                overflowTiles.append(tile);
+        }
+
+        // Replace les tuiles en attente dans les cases disponibles,
+        // en suivant l'ordre de capture de la nouvelle grille.
+        qsizetype overflowIndex = 0;
+        for (const int cell : newOrder) {
+            if (overflowIndex >= overflowTiles.size())
+                break;
+            if (!resizedTiles.at(cell).path.isEmpty())
+                continue;
+
+            resizedTiles[cell] = overflowTiles.at(overflowIndex);
+            ++overflowIndex;
+        }
+
+        // Conserve uniquement les vraies tuiles qui ne rentrent toujours pas.
+        for (; overflowIndex < overflowTiles.size(); ++overflowIndex)
+            resizedTiles.append(overflowTiles.at(overflowIndex));
+    }
 
     const int selectedRow = gridState.selectedGridCell / gridState.gridColumns;
     const int selectedColumn = gridState.selectedGridCell % gridState.gridColumns;

@@ -24,7 +24,6 @@
 #include "grid_tab.h"
 #include "workspace_status_bar.h"
 #include "workspace_center.h"
-#include "left_toolbar.h"
 #include "right_panel.h"
 #include "top_toolbars.h"
 
@@ -51,7 +50,6 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -69,7 +67,6 @@
 
 namespace {
 constexpr int kSplitterHandleWidth = 3;
-constexpr int kLeftToolbarWidth = 42;
 constexpr int kCenterWidth = 760;
 constexpr int kRightPanelWidth = 280;
 constexpr int kBodyHeight = 560;
@@ -196,37 +193,16 @@ void WorkspaceUI::createWorkspace()
     auto *body = new QSplitter(Qt::Horizontal);
     body->setHandleWidth(kSplitterHandleWidth);
     body->setChildrenCollapsible(false);
-
     m_centerArea = new WorkspaceCenter(m_mainWindow);
-    m_leftToolbar = new LeftToolbar;
-    m_leftToolbar->setVisible(false);
-    connect(m_leftToolbar, &LeftToolbar::toolSelected, this,
-            [this](int index, const QString &name) {
-        m_mainWindow->updateStatus(tr("Outil actif : %1").arg(name));
-        if (m_centerArea && m_centerArea->canvas()) {
-            m_centerArea->canvas()->setActiveTool(index);
-        }
-    });
-    m_rightPanel = new RightPanel(m_mainWindow, m_projectGrid, m_centerArea);
+    m_rightPanel = new RightPanel(
+        m_mainWindow, m_projectGrid, m_centerArea);
 
-    // La barre d'outils défile (molette) quand la hauteur manque, au lieu d'imposer la hauteur de ses 9 boutons à toute
-    // la partie haute : sinon le panneau du bas ne peut pas être agrandi au-delà, sur un petit écran.
-    auto *leftToolbarArea = new QScrollArea;
-    leftToolbarArea->setWidget(m_leftToolbar);
-    leftToolbarArea->setWidgetResizable(true);
-    leftToolbarArea->setFrameShape(QFrame::NoFrame);
-    leftToolbarArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    leftToolbarArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    leftToolbarArea->setFixedWidth(kLeftToolbarWidth);
-
-    body->addWidget(leftToolbarArea);
     body->addWidget(m_centerArea);
     body->addWidget(m_rightPanel);
 
-    body->setStretchFactor(0, 0);
-    body->setStretchFactor(1, 1);
-    body->setStretchFactor(2, 0);
-    body->setSizes({kLeftToolbarWidth, kCenterWidth, kRightPanelWidth});
+    body->setStretchFactor(0, 1);
+    body->setStretchFactor(1, 0);
+    body->setSizes({ kCenterWidth, kRightPanelWidth });
 
     m_logPanel = new LogPanel(m_mainWindow);
     m_logPanel->setVisible(false);

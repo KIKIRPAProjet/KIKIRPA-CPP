@@ -14,6 +14,7 @@ class MainWindow;
 class ArtworkCanvas;
 class QCheckBox;
 class QLabel;
+class QListWidget;
 class QPushButton;
 class QTableWidget;
 class QVBoxLayout;
@@ -40,7 +41,6 @@ public:
 
 signals:
     void pairSelectionRequested(int pairIndex);
-    void pairIsolationRequested(int pairIndex);
     void nextDubiousRequested();
     void pairValidated(int pairIndex);
     void manualOffsetApplied(int pairIndex, double dx, double dy);
@@ -60,10 +60,13 @@ private:
     void refreshSummaryLabels();
     void updateDetails(const FrontendUtils::PairAlignmentInfo &pair);
     void selectCurrentRow();
+    bool hasActiveSelection() const;
+    void updateSelectionVisibility();
     void startInteractiveCorrection();
     void cancelPointPickingByUser();
     void revertCurrentPickingSession();
     void refreshPickingUi();
+    void rebuildPickedPointsList(const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
     void showManualAdjustmentDialog();
     QString shortPairLabel(const FrontendUtils::PairAlignmentInfo &pair) const;
 
@@ -79,6 +82,7 @@ private:
     QPushButton *m_nextToCheckButton = nullptr;
     QTableWidget *m_table = nullptr;
 
+    QLabel *m_noSelectionLabel = nullptr;
     QWidget *m_details = nullptr;
     QLabel *m_pairTitleLabel = nullptr;
     QLabel *m_stateLabel = nullptr;
@@ -88,8 +92,10 @@ private:
     QWidget *m_actionsBar = nullptr;
     QWidget *m_pickingBar = nullptr;
     QLabel *m_pickingHintLabel = nullptr;
+    QListWidget *m_pickedPointsList = nullptr;
     QPushButton *m_finishPickingButton = nullptr;
     QPushButton *m_undoPointButton = nullptr;
+    QPushButton *m_clearPointsButton = nullptr;
     QPushButton *m_cancelPickingButton = nullptr;
     QWidget *m_relaunchBar = nullptr;
     QLabel *m_relaunchLabel = nullptr;
@@ -99,6 +105,8 @@ private:
     std::vector<FrontendNs::ManualCorrection> m_correctionsBeforeEditing;
     bool m_hadManualCorrectionBefore = false;
     bool m_modifiedDuringSession = false;
+    QVector<QPointF> m_initialPointsInA;
+    QVector<QPointF> m_initialPointsInB;
     QVector<QPointF> m_syncedPointsInA;
     QVector<QPointF> m_syncedPointsInB;
 };

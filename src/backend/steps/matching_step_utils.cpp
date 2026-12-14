@@ -277,23 +277,6 @@ namespace StepsNs {
         return image;
     }
 
-    cv::Mat readTileRegion(const DataNs::TileClass& tile, const cv::Rect& region, bool* usedDirectRead) {
-        if (usedDirectRead != nullptr) *usedDirectRead = false;
-        if (region.width <= 0 || region.height <= 0)
-            throw std::invalid_argument("cannot read an empty tile region");
-        cv::Mat pixels;
-        if (tryReadRegionDirect(tile, region, pixels)) {
-            validateImageFormat(pixels);
-            if (usedDirectRead != nullptr) *usedDirectRead = true;
-            return pixels;
-        }
-        const cv::Mat fullImage = readImage(tile);
-        const cv::Rect imageBounds(0, 0, fullImage.cols, fullImage.rows);
-        if ((region & imageBounds) != region)
-            throw std::out_of_range("requested tile region is outside the image");
-        return fullImage(region).clone();
-    }
-
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : tailles de A puis de B, ordre fixé par l'API des paires
     std::pair<cv::Rect, cv::Rect> computeMatchingAreas(cv::Size sizeA, cv::Size sizeB, const MatchingCrop& crop) {
         const auto [commonA, commonB] = OverlapEstimationNs::OverlapEstimatorClass::computeCommonAreas(
