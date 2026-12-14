@@ -2351,10 +2351,11 @@ TEST(RunRestartConfirmationTest, LetsTheOperatorChangeTheOptionsOfRecalculatedSt
 
     EXPECT_EQ(comboCount, 2);   // couture et vérification
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->seamStep, "dynamic-programming-dijkstra");
-    EXPECT_EQ(result->matchingStep, choices.matchingStep);
-    EXPECT_TRUE(result->estimateOverlap);
-    const auto newSteps = FrontendUtils::pipelineSteps(*result);
+    const FrontendNs::PipelineChoices restart = result.value_or(FrontendNs::PipelineChoices{});
+    EXPECT_EQ(restart.seamStep, "dynamic-programming-dijkstra");
+    EXPECT_EQ(restart.matchingStep, choices.matchingStep);
+    EXPECT_TRUE(restart.estimateOverlap);
+    const auto newSteps = FrontendUtils::pipelineSteps(restart);
     EXPECT_EQ(title, QStringLiteral("Relancer à partir de « %1 »")
                          .arg(newSteps[static_cast<std::size_t>(firstStep - 1)].displayName));
     ASSERT_FALSE(recalculated.isEmpty());
