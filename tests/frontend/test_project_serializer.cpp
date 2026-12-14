@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -52,6 +53,59 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.mode, 3);
     EXPECT_EQ(loaded.backendScript, script());
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
+}
+
+TEST_F(ProjectSerializerTestClass, RejectsUnreasonablyLargeSerializedCounts) {
+    const auto rejectsCounts = [&](quint32 gridTileCount, quint32 correctionCount,
+                                   quint32 pointACount, quint32 pointBCount) {
+        QFile file(projectPath());
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        QDataStream stream(&file);
+        stream.setVersion(QDataStream::Qt_6_0);
+        stream << QByteArray("POLYPTIK_PROJECT") << quint32(1);
+        stream << QStringLiteral("Test") << QStringLiteral("Test_0000") << QString() << 0;
+        stream << QString() << QStringList();
+        stream << 3 << 2 << 0;
+        stream << 20 << 20 << true << 0.0;
+        stream << true << QString();
+        stream << gridTileCount;
+        if (gridTileCount == 0) {
+            stream << QString() << QString() << QString() << QString();
+            stream << correctionCount;
+            if (correctionCount == 1) {
+                stream << 0 << 1 << pointACount;
+                if (pointACount == 0)
+                    stream << pointBCount;
+            }
+        }
+        file.close();
+
+        ProjectData loaded;
+        QString error;
+        EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+        EXPECT_FALSE(error.isEmpty());
+    };
+
+    rejectsCounts(1000000000, 0, 0, 0);
+    rejectsCounts(0, 1000000000, 0, 0);
+    rejectsCounts(0, 1, 1000000000, 0);
+    rejectsCounts(0, 1, 0, 1000000000);
+}
+
+TEST_F(ProjectSerializerTestClass, RejectsMalformedEmbeddedScript) {
+    const QByteArray scriptBytes = QByteArray::fromStdString(script().dump());
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Test"),
+        QStringLiteral("Test_0000"), QString(), 0, state, nullptr, script()));
+    QFile file(projectPath());
+    ASSERT_TRUE(file.open(QIODevice::ReadWrite));
+    ASSERT_TRUE(file.seek(file.size() - scriptBytes.size()));
+    ASSERT_EQ(file.write("X", 1), 1);
+    file.close();
+
+    ProjectData loaded;
+    QString error;
+    EXPECT_FALSE(ProjectSerializer::loadFromFile(projectPath(), &loaded, &error));
+    EXPECT_FALSE(error.isEmpty());
 }
 
 TEST_F(ProjectSerializerTestClass, RejectsLegacyProjectWithoutScriptOrMode) {

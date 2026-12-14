@@ -13,6 +13,7 @@
 #include <QFileInfo>
 #include <QSaveFile>
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -22,6 +23,9 @@ namespace {
 constexpr char PROJECT_MAGIC[] = "POLYPTIK_PROJECT";
 constexpr quint32 PROJECT_FORMAT_VERSION = 1;
 constexpr int LAST_PROJECT_MODE = 4;
+constexpr quint32 MAX_GRID_TILE_COUNT = 400;
+constexpr quint32 MAX_CORRECTION_COUNT = 10000;
+constexpr quint32 MAX_CORRECTION_POINT_COUNT = 100000;
 
 bool writeProjectData(QDataStream &stream, const QString &projectName,
                       const QString &cacheKey, const QString &lastExportDirectory,
@@ -88,10 +92,20 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
 
     quint32 gridTileCount = 0;
     stream >> gridTileCount;
+    if (stream.status() != QDataStream::Ok || gridTileCount > MAX_GRID_TILE_COUNT) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+        return false;
+    }
     loaded.gridState.gridTiles.reserve(static_cast<int>(gridTileCount));
     for (quint32 index = 0; index < gridTileCount; ++index) {
         GridTile tile;
         stream >> tile.path >> tile.empty;
+        if (stream.status() != QDataStream::Ok) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+            return false;
+        }
         loaded.gridState.gridTiles.append(tile);
     }
 
@@ -106,23 +120,52 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
 
     quint32 correctionCount = 0;
     stream >> correctionCount;
+    if (stream.status() != QDataStream::Ok || correctionCount > MAX_CORRECTION_COUNT) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+        return false;
+    }
     choices.manualCorrections.clear();
+    choices.manualCorrections.reserve(static_cast<std::size_t>(correctionCount));
     for (quint32 index = 0; index < correctionCount; ++index) {
         FrontendNs::ManualCorrection correction;
         quint32 aCount = 0;
         quint32 bCount = 0;
         stream >> correction.tileIdA >> correction.tileIdB >> aCount;
+        if (stream.status() != QDataStream::Ok ||
+            aCount > MAX_CORRECTION_POINT_COUNT) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+            return false;
+        }
+        correction.pointsInA.reserve(static_cast<std::size_t>(aCount));
         for (quint32 pointIndex = 0; pointIndex < aCount; ++pointIndex) {
             double x = 0.0;
             double y = 0.0;
             stream >> x >> y;
+            if (stream.status() != QDataStream::Ok) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+                return false;
+            }
             correction.pointsInA.push_back({x, y});
         }
         stream >> bCount;
+        if (stream.status() != QDataStream::Ok || bCount > MAX_CORRECTION_POINT_COUNT) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+            return false;
+        }
+        correction.pointsInB.reserve(static_cast<std::size_t>(bCount));
         for (quint32 pointIndex = 0; pointIndex < bCount; ++pointIndex) {
             double x = 0.0;
             double y = 0.0;
             stream >> x >> y;
+            if (stream.status() != QDataStream::Ok) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+                return false;
+            }
             correction.pointsInB.push_back({x, y});
         }
         choices.manualCorrections.push_back(std::move(correction));
@@ -133,10 +176,16 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
     if (hasBackendScript) {
         QByteArray script;
         stream >> script;
-        try {
-            loaded.backendScript = nlohmann::json::parse(script.toStdString());
-        } catch (...) {
-            loaded.backendScript = nullptr;
+        if (stream.status() != QDataStream::Ok) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
+            return false;
+        }
+        loaded.backendScript = nlohmann::json::parse(script.toStdString(), nullptr, false);
+        if (loaded.backendScript.is_discarded()) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
+            return false;
         }
     }
 

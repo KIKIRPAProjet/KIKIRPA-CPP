@@ -2,6 +2,7 @@
 #include "homepage.h"
 
 #include "core/io/unicode_path.h"
+#include "project_serializer.h"
 
 #include <gtest/gtest.h>
 
@@ -10,10 +11,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGridLayout>
-#include <QIODevice>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLabel>
 #include <QLayout>
 #include <QLayoutItem>
@@ -87,15 +84,11 @@ namespace {
                 const QString path = directory.filePath(relativePath);
                 if (!QDir().mkpath(QFileInfo(path).absolutePath()))
                     throw std::runtime_error("cannot create the test project directory");
-                writeJson(path, {{QStringLiteral("projectName"), name}, {QStringLiteral("tiles"), QJsonArray()}});
+                ProjectGrid::State state;
+                QString error;
+                if (!ProjectSerializer::saveToFile(path, name, QStringLiteral("cache"), QString(), 0, state, &error))
+                    throw std::runtime_error(error.toStdString());
                 return QFileInfo(path).canonicalFilePath();
-            }
-
-            static void writeJson(const QString& path, const QJsonObject& project) {
-                QFile file(path);
-                const auto bytes = QJsonDocument(project).toJson();
-                if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
-                    throw std::runtime_error("cannot write the test project");
             }
 
             static QStringList rememberedPaths() {
@@ -199,8 +192,9 @@ namespace {
     TEST_F(HomePageRecentProjectsTestClass, LegacyHistoryIsCanonicalizedFilteredAndBounded) {
         QStringList projects;
         for (int projectIndex = 0; projectIndex < HISTORY_TEST_COUNT; ++projectIndex)
-            projects.append(createProject(QStringLiteral("old_%1.projetpolyptik").arg(projectIndex)));
-        writeJson(projects.front(), {{QStringLiteral("project_name"), QStringLiteral("Ancien projet")}});
+            projects.append(createProject(QStringLiteral("old_%1.projetpolyptik").arg(projectIndex),
+                                          projectIndex == 0 ? QStringLiteral("Ancien projet")
+                                                            : QStringLiteral("Projet")));
         QStringList stored{QDir::current().relativeFilePath(projects.front()), projects.front(),
                            directory.path(), directory.filePath(QStringLiteral("absent.projetpolyptik"))};
         for (int projectIndex = 1; projectIndex < projects.size(); ++projectIndex)

@@ -20,10 +20,10 @@
 #include "homepage.h"
 
 #include "frontendutils.h"
+#include "project_serializer.h"
 
 #include <QDateTime>
 #include <QEvent>
-#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -31,9 +31,6 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLineEdit>
@@ -178,20 +175,13 @@ void HomePage::refreshRecentProjects()
     }
 
     for (const QString &path : recentPaths) {
-        QFile file(path);
         QString recentName = QFileInfo(path).completeBaseName();
         int recentTileCount = 0;
-        if (file.open(QIODevice::ReadOnly)) {
-            const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
-            if (document.isObject()) {
-                const QJsonObject project = document.object();
-                recentName = project.contains(QStringLiteral("projectName"))
-                                 ? project.value(QStringLiteral("projectName")).toString(recentName)
-                                 : project.value(QStringLiteral("project_name"))
-                                       .toString(recentName);
-                const QJsonArray paths = project.value(QStringLiteral("tiles")).toArray();
-                recentTileCount = paths.size();
-            }
+        ProjectData project;
+        if (ProjectSerializer::loadFromFile(path, &project)) {
+            if (!project.projectName.isEmpty())
+                recentName = project.projectName;
+            recentTileCount = project.gridState.tilePaths.size();
         }
 
         auto* card = FrontendUtils::makeButton(QString(), recentCardsLayout->parentWidget());

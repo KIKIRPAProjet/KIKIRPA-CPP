@@ -13,5 +13,5 @@ gtest_discover_tests(cli_tests PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_T
 add_test(NAME cli_default_frontend COMMAND $<TARGET_FILE:stitching>)
 set_tests_properties(cli_default_frontend PROPERTIES
     LABELS "unit"
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;KIKIRPA_FRONTEND_STARTUP_TEST=1;${KIKIRPA_TEST_ENVIRONMENT}"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;POLYPTIK_FRONTEND_STARTUP_TEST=1;${KIKIRPA_TEST_ENVIRONMENT}"
 )
