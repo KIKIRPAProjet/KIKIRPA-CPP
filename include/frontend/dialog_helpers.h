@@ -9,7 +9,6 @@
 #include <vector>
 
 class QImage;
-class PipelineRunnerClass;
 class QWidget;
 
 namespace DialogHelpers
@@ -17,7 +16,6 @@ namespace DialogHelpers
 void showReferenceComparisonDialog(QWidget *parent, const QString &referencePath,
                                    const QString &tilePath, const QImage &referenceImage,
                                    const QImage &tileImage);
-void showComparisonDialog(QWidget *parent, PipelineRunnerClass *pipelineRunner);
 // Confirme une relance à partir de firstStep (1-indexé) et laisse changer les options des étapes recalculées, étape de
 // départ comprise. Renvoie les choix à appliquer (ceux des étapes réutilisées inchangés), ou rien si l'opérateur annule.
 std::optional<FrontendNs::PipelineChoices> confirmRunRestart(QWidget *parent, int firstStep,

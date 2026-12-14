@@ -50,11 +50,6 @@ class PipelineRunnerClass : public QObject {
         // Demande l'arrêt après l'étape en cours, ou annule un pipeline déjà en pause.
         void cancelRun();
 
-        void showComparison();
-        void toggleComparison();
-        void keepComparisonA();
-        void keepComparisonB();
-
     signals:
         void runScheduled();
         void runDeferred();
@@ -68,8 +63,6 @@ class PipelineRunnerClass : public QObject {
         void runFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
         void runCancelled();
         void statusChanged(const QString& message);
-        void comparisonRequested();
-        void comparisonVisibilityChanged(bool visible);
         void logMessage(const QString& message);
         void logMessageWithSeverity(const QString& message, const QString& severity);
         void mosaicReady(const QImage& image);
@@ -103,7 +96,6 @@ class PipelineRunnerClass : public QObject {
         bool waitingForPyramids = false;
         bool loadingSavedResults = false;
         bool paused = false;
-        bool comparisonVisible = false;
         bool imageLayersInvalidated = false;
 
         struct PendingFailure {
