@@ -15,6 +15,7 @@ using Json = nlohmann::json;
 inline constexpr int MAX_GRID_DIMENSION = 20;
 inline constexpr int MAX_PYRAMID_LEVEL = 5;
 inline constexpr double DEFAULT_OVERLAP = 0.2;
+inline constexpr double DEFAULT_LIGHTGLUE_MIN_CONFIDENCE = 0.9;
 
 struct ProjectTile {
   std::filesystem::path path;
@@ -42,13 +43,18 @@ struct PipelineChoices {
   std::string matchingStep = "phase-correlation";  // "phase-correlation", "sift" ou "lightglue"
   std::string intensityMethod = "gain-and-field";  // paramètre method de intensity-correction ("gain" ou "gain-and-field")
   std::string seamStep = "graphcut";               // "graphcut" ou "dynamic-programming-dijkstra" (territoires pour la fusion)
+  // "final-verification" : contrôle qualité de la mosaïque après l'export ; vide (défaut) : pas de vérification.
+  std::string verificationStep;
   // Non vide : manual-matches est ajouté avant absolute-pos et remplace les points de ces paires.
   std::vector<ManualCorrection> manualCorrections;
+  // Seuil de confiance LightGlue dans [0, 1] (paramètre minConfidence du step lightglue).
+  double lightGlueMinConfidence = DEFAULT_LIGHTGLUE_MIN_CONFIDENCE;
 
   bool operator==(const PipelineChoices &other) const {
     return estimateOverlap == other.estimateOverlap && matchingStep == other.matchingStep &&
            intensityMethod == other.intensityMethod && seamStep == other.seamStep &&
-           manualCorrections == other.manualCorrections;
+           verificationStep == other.verificationStep && manualCorrections == other.manualCorrections &&
+           lightGlueMinConfidence == other.lightGlueMinConfidence;
   }
 };
 

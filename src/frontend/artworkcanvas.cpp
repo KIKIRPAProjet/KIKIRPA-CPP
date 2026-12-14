@@ -121,6 +121,9 @@ void ArtworkCanvas::hideEvent(QHideEvent* event)
 
 void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
 {
+    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
+    // l'aperçu tout juste lu.
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
         || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
         || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
@@ -234,6 +237,27 @@ void ArtworkCanvas::fitToWindow()
                                          static_cast<double>(target.height()) / content.height());
         zoomPercent = qBound(qreal(kMinZoomPercent), fitScale * 100.0, qreal(kMaxZoomPercent));
     }
+    emit zoomChanged(zoomPercent);
+    update();
+}
+
+void ArtworkCanvas::centerOnMosaicPoint(const QPointF &fullResPos, const QSize &mosaicFullSize,
+                                        qreal targetZoomPercent)
+{
+    const QRect displayed = mosaicDisplayedRect();
+    const QSize fullSize = !mosaicFullSize.isEmpty() ? mosaicFullSize : m_mosaicFullDimensions;
+    if (displayed.isEmpty() || fullSize.isEmpty())
+        return;
+
+    const QPointF scenePoint(
+        displayed.left() + (fullResPos.x() / fullSize.width()) * displayed.width(),
+        displayed.top() + (fullResPos.y() / fullSize.height()) * displayed.height());
+
+    zoomPercent = qBound(qreal(kMinZoomPercent), targetZoomPercent, qreal(kMaxZoomPercent));
+    const qreal scale = zoomPercent / 100.0;
+    const QPointF viewCenter(width() / 2.0, height() / 2.0);
+    m_panOffset = (viewCenter - scenePoint) * scale;
+
     emit zoomChanged(zoomPercent);
     update();
 }
@@ -866,6 +890,7 @@ void ArtworkCanvas::setSeamVisible(bool visible)
     if (seamVisible != visible) {
         seamVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -882,6 +907,7 @@ void ArtworkCanvas::setTileProvenanceVisible(bool visible)
     if (tileProvenanceVisible != visible) {
         tileProvenanceVisible = visible;
         update();
+        emit layerVisibilityChanged();
     }
 }
 
@@ -890,6 +916,58 @@ void ArtworkCanvas::setAlignmentErrorVisible(bool visible)
     if (alignmentErrorVisible != visible) {
         alignmentErrorVisible = visible;
         update();
+        emit layerVisibilityChanged();
+    }
+}
+
+bool ArtworkCanvas::hasBrightnessCorrection() const
+{
+    return std::any_of(imageLayers.cbegin(), imageLayers.cend(),
+                       [](const ImageLayer &layer) { return !layer.correctedImage.isNull(); });
+}
+
+void ArtworkCanvas::setReferenceVisible(bool visible)
+{
+    if (referenceVisible != visible) {
+        referenceVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setExcludedMaskVisible(bool visible)
+{
+    if (excludedMaskVisible != visible) {
+        excludedMaskVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setTileOutlinesVisible(bool visible)
+{
+    if (tileOutlinesVisible != visible) {
+        tileOutlinesVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setControlPointsVisible(bool visible)
+{
+    if (controlPointsVisible != visible) {
+        controlPointsVisible = visible;
+        update();
+        emit layerVisibilityChanged();
+    }
+}
+
+void ArtworkCanvas::setBrightnessCorrectionVisible(bool visible)
+{
+    if (brightnessCorrectionVisible != visible) {
+        brightnessCorrectionVisible = visible;
+        update();
+        emit layerVisibilityChanged();
     }
 }
 

@@ -73,6 +73,45 @@ namespace {
         return path;
     }
 
+    // Libère et joint toujours le bloqueur du pool avant de détruire le sémaphore, même sur échec d'un ASSERT_*.
+    struct ScopedPoolBlocker {
+        QThreadPool* pool = QThreadPool::globalInstance();
+        int previousMaximum = 0;
+        QSemaphore semaphore;
+        QFuture<void> blocker;
+        bool released = false;
+
+        ScopedPoolBlocker() : previousMaximum(pool->maxThreadCount()) {
+            pool->setMaxThreadCount(1);
+            blocker = QtConcurrent::run([this] { semaphore.acquire(); });
+        }
+        ScopedPoolBlocker(const ScopedPoolBlocker&) = delete;
+        ScopedPoolBlocker& operator=(const ScopedPoolBlocker&) = delete;
+
+        void release() {
+            if (released) return;
+            released = true;
+            semaphore.release();
+            blocker.waitForFinished();
+        }
+
+        ~ScopedPoolBlocker() {
+            release();
+            pool->setMaxThreadCount(previousMaximum);
+        }
+    };
+
+    struct ScopedProjectCache {
+        fs::path previousCache;
+        explicit ScopedProjectCache(const fs::path& cacheDirectory)
+            : previousCache(FrontendUtils::projectCacheDirectory()) {
+            FrontendUtils::setProjectCacheDirectory(cacheDirectory);
+        }
+        ScopedProjectCache(const ScopedProjectCache&) = delete;
+        ScopedProjectCache& operator=(const ScopedProjectCache&) = delete;
+        ~ScopedProjectCache() { FrontendUtils::setProjectCacheDirectory(previousCache); }
+    };
+
 }
 
 // « Libérer l'espace » annonce la place du cache du projet, sous-dossiers compris : pyramides, mosaïque intermédiaire
@@ -172,6 +211,49 @@ TEST(ProjectCacheTest, ACanceledPyramidTaskIsWatchedUntilItReallyEnds) {
     EXPECT_EQ(generationChanges, 4);
 
     pool->setMaxThreadCount(previousMaximum);
+}
+
+// Annuler une tâche encore en file dans le pool l'empêche de décoder la moindre image et reste idempotent.
+TEST(ProjectCacheTest, CancelBackgroundPyramidGenerationStopsQueuedTaskBeforeDecoding) {
+    const TestDirectory work("cancel_queued");
+    const fs::path photos = work.path / "photos";
+    const fs::path cache = work.path / "cache";
+    fs::create_directories(photos);
+    fs::create_directories(cache);
+    const fs::path tile = writeTile(photos, "tuile_1_1.tif");
+
+    const ScopedProjectCache cacheScope(cache);
+    ScopedPoolBlocker poolBlocker;
+
+    ProjectGrid grid;
+    int generationChanges = 0;
+    QStringList warningLogs;
+    QObject::connect(&grid, &ProjectGrid::pyramidGenerationChanged, &grid,
+                     [&generationChanges] { ++generationChanges; });
+    QObject::connect(&grid, &ProjectGrid::logRequested, &grid,
+                     [&warningLogs](const QString& message, const QString& level) {
+                         if (level == QStringLiteral("warning")) warningLogs.append(message);
+                     });
+
+    grid.createNewProject(toQString(photos), {toQString(tile)});
+    ASSERT_EQ(generationChanges, 1);
+    ASSERT_TRUE(grid.isGeneratingPyramids());
+
+    grid.cancelBackgroundPyramidGeneration();
+    grid.cancelBackgroundPyramidGeneration();   // idempotent (ex. runScheduled puis runStarted)
+
+    poolBlocker.release();
+    constexpr int WAIT_MILLISECONDS = 10000;
+    QDeadlineTimer deadline(WAIT_MILLISECONDS);
+    while (generationChanges < 2 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents);
+        QThread::msleep(1);
+    }
+
+    EXPECT_FALSE(grid.isGeneratingPyramids());
+    EXPECT_FALSE(fs::exists(IONs::pyramidCachePath(IONs::pyramidCacheDirectory(cache), tile)));
+    ASSERT_EQ(warningLogs.size(), 1);
+    EXPECT_TRUE(warningLogs.first().startsWith(QStringLiteral("Préparation des vignettes interrompue (0/1)")));
 }
 
 // À l'ouverture d'un projet avec une grille sauvegardée, lancer startBackgroundPyramidGeneration() après setState()

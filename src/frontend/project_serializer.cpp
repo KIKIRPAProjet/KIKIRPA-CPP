@@ -10,7 +10,6 @@
 
 #include <QDataStream>
 #include <QFile>
-#include <QFileInfo>
 #include <QSaveFile>
 
 #include <cstddef>
@@ -21,16 +20,104 @@
 namespace {
 
 constexpr char PROJECT_MAGIC[] = "POLYPTIK_PROJECT";
-constexpr quint32 PROJECT_FORMAT_VERSION = 1;
+constexpr quint32 PROJECT_FORMAT_VERSION = 2;
+constexpr quint32 MIN_SUPPORTED_PROJECT_FORMAT_VERSION = 1;
 constexpr int LAST_PROJECT_MODE = 4;
 constexpr quint32 MAX_GRID_TILE_COUNT = 400;
 constexpr quint32 MAX_CORRECTION_COUNT = 10000;
 constexpr quint32 MAX_CORRECTION_POINT_COUNT = 100000;
 
+void writePipelineChoices(QDataStream &stream, const FrontendNs::PipelineChoices &choices)
+{
+    stream << choices.estimateOverlap
+           << QString::fromStdString(choices.matchingStep)
+           << QString::fromStdString(choices.intensityMethod)
+           << QString::fromStdString(choices.seamStep)
+           << QString::fromStdString(choices.verificationStep)
+           << choices.lightGlueMinConfidence;
+
+    stream << static_cast<quint32>(choices.manualCorrections.size());
+    for (const FrontendNs::ManualCorrection &correction : choices.manualCorrections) {
+        stream << correction.tileIdA << correction.tileIdB;
+        stream << static_cast<quint32>(correction.pointsInA.size());
+        for (const auto &point : correction.pointsInA)
+            stream << point[0] << point[1];
+        stream << static_cast<quint32>(correction.pointsInB.size());
+        for (const auto &point : correction.pointsInB)
+            stream << point[0] << point[1];
+    }
+}
+
+bool readPipelineChoices(QDataStream &stream, FrontendNs::PipelineChoices &choices,
+                         bool hasExtendedChoices, QString *errorMessage)
+{
+    const auto invalidData = [errorMessage]() {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+        return false;
+    };
+
+    QString matchingStep;
+    QString intensityMethod;
+    QString seamStep;
+    stream >> choices.estimateOverlap >> matchingStep >> intensityMethod >> seamStep;
+    choices.matchingStep = matchingStep.toStdString();
+    choices.intensityMethod = intensityMethod.toStdString();
+    choices.seamStep = seamStep.toStdString();
+    if (hasExtendedChoices) {
+        QString verificationStep;
+        stream >> verificationStep >> choices.lightGlueMinConfidence;
+        choices.verificationStep = verificationStep.toStdString();
+    }
+
+    quint32 correctionCount = 0;
+    stream >> correctionCount;
+    if (stream.status() != QDataStream::Ok || correctionCount > MAX_CORRECTION_COUNT)
+        return invalidData();
+
+    choices.manualCorrections.clear();
+    choices.manualCorrections.reserve(static_cast<std::size_t>(correctionCount));
+    for (quint32 index = 0; index < correctionCount; ++index) {
+        FrontendNs::ManualCorrection correction;
+        quint32 aCount = 0;
+        quint32 bCount = 0;
+        stream >> correction.tileIdA >> correction.tileIdB >> aCount;
+        if (stream.status() != QDataStream::Ok || aCount > MAX_CORRECTION_POINT_COUNT)
+            return invalidData();
+
+        correction.pointsInA.reserve(static_cast<std::size_t>(aCount));
+        for (quint32 pointIndex = 0; pointIndex < aCount; ++pointIndex) {
+            double x = 0.0;
+            double y = 0.0;
+            stream >> x >> y;
+            if (stream.status() != QDataStream::Ok)
+                return invalidData();
+            correction.pointsInA.push_back({x, y});
+        }
+
+        stream >> bCount;
+        if (stream.status() != QDataStream::Ok || bCount > MAX_CORRECTION_POINT_COUNT)
+            return invalidData();
+        correction.pointsInB.reserve(static_cast<std::size_t>(bCount));
+        for (quint32 pointIndex = 0; pointIndex < bCount; ++pointIndex) {
+            double x = 0.0;
+            double y = 0.0;
+            stream >> x >> y;
+            if (stream.status() != QDataStream::Ok)
+                return invalidData();
+            correction.pointsInB.push_back({x, y});
+        }
+        choices.manualCorrections.push_back(std::move(correction));
+    }
+    return stream.status() == QDataStream::Ok;
+}
+
 bool writeProjectData(QDataStream &stream, const QString &projectName,
                       const QString &cacheKey, const QString &lastExportDirectory,
                       int mode, const ProjectGrid::State &gridState,
-                      const nlohmann::json &backendScript)
+                      const nlohmann::json &backendScript,
+                      const ProjectResultsConfiguration &resultsConfiguration,
+                      const QString &assemblyReportJson)
 {
     stream << QByteArray(PROJECT_MAGIC) << PROJECT_FORMAT_VERSION;
     stream << projectName << cacheKey << lastExportDirectory << mode;
@@ -44,27 +131,20 @@ bool writeProjectData(QDataStream &stream, const QString &projectName,
     for (const GridTile &tile : gridState.gridTiles)
         stream << tile.path << tile.empty;
 
-    const auto &choices = gridState.pipelineChoices;
-    stream << choices.estimateOverlap;
-    stream << QString::fromStdString(choices.matchingStep)
-           << QString::fromStdString(choices.intensityMethod)
-           << QString::fromStdString(choices.seamStep);
-
-    stream << static_cast<quint32>(choices.manualCorrections.size());
-    for (const FrontendNs::ManualCorrection &correction : choices.manualCorrections) {
-        stream << correction.tileIdA << correction.tileIdB;
-        stream << static_cast<quint32>(correction.pointsInA.size());
-        for (const auto &point : correction.pointsInA)
-            stream << point[0] << point[1];
-        stream << static_cast<quint32>(correction.pointsInB.size());
-        for (const auto &point : correction.pointsInB)
-            stream << point[0] << point[1];
-    }
+    writePipelineChoices(stream, gridState.pipelineChoices);
 
     const bool hasBackendScript = backendScript.is_object();
     stream << hasBackendScript;
     if (hasBackendScript)
         stream << QByteArray::fromStdString(backendScript.dump());
+
+    const bool hasResultsConfiguration = resultsConfiguration.script.is_object();
+    stream << hasResultsConfiguration;
+    if (hasResultsConfiguration) {
+        stream << QByteArray::fromStdString(resultsConfiguration.script.dump());
+        writePipelineChoices(stream, resultsConfiguration.choices);
+    }
+    stream << assemblyReportJson;
     return stream.status() == QDataStream::Ok;
 }
 
@@ -75,7 +155,7 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
     quint32 version = 0;
     stream >> magic >> version;
     if (stream.status() != QDataStream::Ok || magic != QByteArray(PROJECT_MAGIC) ||
-        version != PROJECT_FORMAT_VERSION) {
+        version < MIN_SUPPORTED_PROJECT_FORMAT_VERSION || version > PROJECT_FORMAT_VERSION) {
         if (errorMessage)
             *errorMessage = QStringLiteral("Ce fichier n'est pas un projet Polyptik valide.");
         return false;
@@ -109,67 +189,8 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
         loaded.gridState.gridTiles.append(tile);
     }
 
-    auto &choices = loaded.gridState.pipelineChoices;
-    QString matchingStep;
-    QString intensityMethod;
-    QString seamStep;
-    stream >> choices.estimateOverlap >> matchingStep >> intensityMethod >> seamStep;
-    choices.matchingStep = matchingStep.toStdString();
-    choices.intensityMethod = intensityMethod.toStdString();
-    choices.seamStep = seamStep.toStdString();
-
-    quint32 correctionCount = 0;
-    stream >> correctionCount;
-    if (stream.status() != QDataStream::Ok || correctionCount > MAX_CORRECTION_COUNT) {
-        if (errorMessage)
-            *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+    if (!readPipelineChoices(stream, loaded.gridState.pipelineChoices, version >= 2, errorMessage))
         return false;
-    }
-    choices.manualCorrections.clear();
-    choices.manualCorrections.reserve(static_cast<std::size_t>(correctionCount));
-    for (quint32 index = 0; index < correctionCount; ++index) {
-        FrontendNs::ManualCorrection correction;
-        quint32 aCount = 0;
-        quint32 bCount = 0;
-        stream >> correction.tileIdA >> correction.tileIdB >> aCount;
-        if (stream.status() != QDataStream::Ok ||
-            aCount > MAX_CORRECTION_POINT_COUNT) {
-            if (errorMessage)
-                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-            return false;
-        }
-        correction.pointsInA.reserve(static_cast<std::size_t>(aCount));
-        for (quint32 pointIndex = 0; pointIndex < aCount; ++pointIndex) {
-            double x = 0.0;
-            double y = 0.0;
-            stream >> x >> y;
-            if (stream.status() != QDataStream::Ok) {
-                if (errorMessage)
-                    *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-                return false;
-            }
-            correction.pointsInA.push_back({x, y});
-        }
-        stream >> bCount;
-        if (stream.status() != QDataStream::Ok || bCount > MAX_CORRECTION_POINT_COUNT) {
-            if (errorMessage)
-                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-            return false;
-        }
-        correction.pointsInB.reserve(static_cast<std::size_t>(bCount));
-        for (quint32 pointIndex = 0; pointIndex < bCount; ++pointIndex) {
-            double x = 0.0;
-            double y = 0.0;
-            stream >> x >> y;
-            if (stream.status() != QDataStream::Ok) {
-                if (errorMessage)
-                    *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
-                return false;
-            }
-            correction.pointsInB.push_back({x, y});
-        }
-        choices.manualCorrections.push_back(std::move(correction));
-    }
 
     bool hasBackendScript = false;
     stream >> hasBackendScript;
@@ -189,6 +210,48 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
         }
     }
 
+    if (version >= 2) {
+        bool hasResultsConfiguration = false;
+        stream >> hasResultsConfiguration;
+        if (hasResultsConfiguration) {
+            QByteArray script;
+            stream >> script;
+            if (stream.status() != QDataStream::Ok) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("La configuration des résultats enregistrée est invalide.");
+                return false;
+            }
+            loaded.resultsConfiguration.script =
+                nlohmann::json::parse(script.toStdString(), nullptr, false);
+            if (loaded.resultsConfiguration.script.is_discarded() ||
+                !loaded.resultsConfiguration.script.is_object()) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("La configuration des résultats enregistrée est invalide.");
+                return false;
+            }
+            if (!readPipelineChoices(stream, loaded.resultsConfiguration.choices, true, errorMessage))
+                return false;
+            loaded.resultsConfiguration.choices =
+                FrontendNs::validatedChoices(loaded.resultsConfiguration.choices);
+        }
+
+        stream >> loaded.assemblyReportJson;
+        if (stream.status() != QDataStream::Ok) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Le contenu du projet Polyptik est invalide.");
+            return false;
+        }
+        if (!loaded.assemblyReportJson.isEmpty()) {
+            const auto report = nlohmann::json::parse(
+                loaded.assemblyReportJson.toUtf8().toStdString(), nullptr, false);
+            if (report.is_discarded() || !report.is_object()) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("Le rapport d'assemblage enregistré est invalide.");
+                return false;
+            }
+        }
+    }
+
     if (stream.status() != QDataStream::Ok || mode < 0 || mode > LAST_PROJECT_MODE ||
         loaded.gridState.gridRows < 1 || loaded.gridState.gridRows > 20 ||
         loaded.gridState.gridColumns < 1 || loaded.gridState.gridColumns > 20) {
@@ -200,8 +263,8 @@ bool readProjectData(QDataStream &stream, ProjectData *projectData,
     loaded.mode = mode;
     loaded.gridState.selectedGridCell = 0;
     loaded.gridState.gridValidated = false;
-    loaded.gridState.tilePaths = loaded.gridState.tilePaths;
-    loaded.gridState.pipelineChoices = FrontendNs::validatedChoices(choices);
+    loaded.gridState.pipelineChoices =
+        FrontendNs::validatedChoices(loaded.gridState.pipelineChoices);
     *projectData = std::move(loaded);
     return true;
 }
@@ -229,6 +292,15 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     return readProjectData(stream, projectData, errorMessage);
 }
 
+QString ProjectSerializer::readCacheKey(const QString &path)
+{
+    ProjectData projectData;
+    if (!loadFromFile(path, &projectData) ||
+        !IONs::isValidCacheKey(projectData.cacheKey.toStdString()))
+        return {};
+    return projectData.cacheKey;
+}
+
 bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
 {
     const std::string key = projectData.cacheKey.toStdString();
@@ -236,23 +308,26 @@ bool ProjectSerializer::bindToProjectCache(ProjectData &projectData)
         projectData.cacheKey =
             QString::fromStdString(IONs::newProjectCacheKey(projectData.projectName.toStdString()));
         projectData.backendScript = nullptr;
+        projectData.resultsConfiguration = {};
         return true;
     }
-    if (!projectData.backendScript.is_object())
-        return false;
-    const auto run = projectData.backendScript.find("run");
-    const bool hasCheckpointDirectory = run != projectData.backendScript.end() && run->is_object() &&
-                                        run->contains("checkpointDirectory") &&
-                                        run->at("checkpointDirectory").is_string();
-    if (!hasCheckpointDirectory) {
-        projectData.backendScript = nullptr;
-        return false;
-    }
-    const std::string savedCheckpoints = run->at("checkpointDirectory").get<std::string>();
-    const std::filesystem::path expectedCheckpoints =
+
+    const auto expectedCheckpoints =
         (IONs::cacheDirectoryForKey(key) / "checkpoints").lexically_normal();
-    if (savedCheckpoints.empty() || IONs::pathFromUtf8(savedCheckpoints).lexically_normal() != expectedCheckpoints)
+    const auto usesProjectCache = [&expectedCheckpoints](const nlohmann::json &script) {
+        const auto run = script.find("run");
+        if (run == script.end() || !run->is_object())
+            return false;
+        const auto directory = run->find("checkpointDirectory");
+        if (directory == run->end() || !directory->is_string())
+            return false;
+        const auto &path = directory->get_ref<const std::string &>();
+        return !path.empty() && IONs::pathFromUtf8(path).lexically_normal() == expectedCheckpoints;
+    };
+    if (!usesProjectCache(projectData.backendScript))
         projectData.backendScript = nullptr;
+    if (!usesProjectCache(projectData.resultsConfiguration.script))
+        projectData.resultsConfiguration = {};
     return false;
 }
 
@@ -260,11 +335,22 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
                                    const QString &cacheKey, const QString &lastExportDirectory, int mode,
                                    const ProjectGrid::State &gridState,
                                    QString *errorMessage,
-                                   const nlohmann::json &backendScript)
+                                   const nlohmann::json &backendScript,
+                                   const ProjectResultsConfiguration &resultsConfiguration,
+                                   const QString &assemblyReportJson)
 {
     if (mode < 0 || mode > LAST_PROJECT_MODE) {
         if (errorMessage) *errorMessage = QStringLiteral("La page de travail est invalide.");
         return false;
+    }
+    if (!assemblyReportJson.isEmpty()) {
+        const auto report =
+            nlohmann::json::parse(assemblyReportJson.toUtf8().toStdString(), nullptr, false);
+        if (report.is_discarded() || !report.is_object()) {
+            if (errorMessage)
+                *errorMessage = QStringLiteral("Les données du rapport d'assemblage sont invalides.");
+            return false;
+        }
     }
 
     QSaveFile file(path);
@@ -277,7 +363,13 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     QDataStream stream(&file);
     stream.setVersion(QDataStream::Qt_6_0);
     if (!writeProjectData(stream, projectName, cacheKey, lastExportDirectory,
-                          mode, gridState, backendScript) || !file.commit()) {
+                          mode, gridState, backendScript, resultsConfiguration,
+                          assemblyReportJson)) {
+        if (errorMessage)
+            *errorMessage = QStringLiteral("Le projet Polyptik n'a pas pu être sérialisé.");
+        return false;
+    }
+    if (!file.commit()) {
         if (errorMessage)
             *errorMessage = file.errorString();
         return false;

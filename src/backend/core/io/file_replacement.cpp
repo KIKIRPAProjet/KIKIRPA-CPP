@@ -17,6 +17,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <stdio.h>    // renameat2 (glibc) ou renamex_np (macOS)
+#include <fcntl.h>    // AT_FDCWD
+#include <unistd.h>   // link, unlink
 #endif
 
 namespace IONs {
@@ -58,6 +63,89 @@ namespace IONs {
             if (attempt >= REPLACE_ATTEMPT_COUNT) return false;
             std::this_thread::sleep_for(REPLACE_RETRY_DELAY);
         }
+    }
+
+    namespace {
+
+        std::string alreadyExists(const fs::path& destinationPath) {
+            return "destination already exists: '" + IONs::pathToUtf8(destinationPath) + "'";
+        }
+
+#ifndef _WIN32
+        // Repli portable : un lien physique échoue si la destination existe. Le temporaire est retiré ensuite.
+        bool linkWithoutReplacing(const fs::path& temporaryPath, const fs::path& destinationPath,
+                                  std::string& errorMessage) {
+            if (::link(temporaryPath.c_str(), destinationPath.c_str()) == 0) {
+                ::unlink(temporaryPath.c_str());
+                return true;
+            }
+            const int error = errno;
+            errorMessage = error == EEXIST ? alreadyExists(destinationPath)
+                                           : "cannot publish '" + IONs::pathToUtf8(destinationPath) +
+                                                 "' without replacing: " + std::generic_category().message(error);
+            return false;
+        }
+
+        // Renommage natif sans remplacement, quand le système l'offre. Renvoie false si le volume ne le permet pas
+        // (le lien physique prend alors le relais) ; `handled` dit si l'appel a tranché.
+        bool nativeRenameWithoutReplacing(const fs::path& temporaryPath, const fs::path& destinationPath, bool& handled,
+                                          std::string& errorMessage) {
+            handled = false;
+#if defined(RENAME_NOREPLACE)
+            const int result = ::renameat2(AT_FDCWD, temporaryPath.c_str(), AT_FDCWD, destinationPath.c_str(),
+                                           RENAME_NOREPLACE);
+#elif defined(RENAME_EXCL)
+            const int result = ::renamex_np(temporaryPath.c_str(), destinationPath.c_str(), RENAME_EXCL);
+#else
+            const int result = -1;
+            errno = ENOTSUP;
+#endif
+            if (result == 0) {
+                handled = true;
+                return true;
+            }
+            if (errno == EEXIST) {
+                handled = true;
+                errorMessage = alreadyExists(destinationPath);
+            }
+            return false;
+        }
+#endif
+
+    }
+
+    bool renameWithoutReplacing(const fs::path& temporaryPath, const fs::path& destinationPath,
+                                std::string& errorMessage) {
+#ifdef _WIN32
+        // Sans MOVEFILE_REPLACE_EXISTING, MoveFileExW échoue si la destination existe : contrôle et renommage sont
+        // une seule opération.
+        if (MoveFileExW(temporaryPath.c_str(), destinationPath.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD error = GetLastError();
+        errorMessage = error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
+            ? alreadyExists(destinationPath)
+            : "cannot publish '" + IONs::pathToUtf8(destinationPath) + "': " +
+                  std::system_category().message(static_cast<int>(error));
+        return false;
+#else
+        bool handled = false;
+        if (nativeRenameWithoutReplacing(temporaryPath, destinationPath, handled, errorMessage)) return true;
+        if (handled) return false;
+        return linkWithoutReplacing(temporaryPath, destinationPath, errorMessage);
+#endif
+    }
+
+    bool copyFileWithoutReplacing(const fs::path& sourcePath,   // NOLINT(bugprone-easily-swappable-parameters)
+                                  const fs::path& destinationPath, std::string& errorMessage) {
+        const fs::path temporaryPath = makeTemporaryPath(destinationPath);
+        std::error_code errorCode;
+        fs::copy_file(sourcePath, temporaryPath, errorCode);
+        if (errorCode) {
+            errorMessage = "cannot copy '" + IONs::pathToUtf8(sourcePath) + "': " + errorCode.message();
+        } else if (renameWithoutReplacing(temporaryPath, destinationPath, errorMessage)) {
+            return true;
+        }
+        fs::remove(temporaryPath, errorCode);   // copie partielle ou publication refusée : rien ne doit rester
+        return false;
     }
 
     bool copyFileReplacing(const fs::path& sourcePath, const fs::path& destinationPath, std::string& errorMessage) {

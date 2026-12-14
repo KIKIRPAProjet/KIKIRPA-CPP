@@ -16,16 +16,21 @@
 //  gere l'export du projet et la creation du rapport
 // Code historique de la fenêtre d'export non encore découpé selon les seuils clang-tidy (CONVENTIONS.md §9).
 // NOLINTBEGIN
+#include "assembly_report.h"
 #include "mainwindow.h"
+#include "pipeline_runner.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
 #include "projectgrid.h"
 #include "workspace_ui.h"
 
+#include "core/io/psd_writer.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 #include "steps/export_step.h"
+#include "steps/fusion_step.h"
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
@@ -48,9 +53,111 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScopeGuard>
+#include <QRect>
 #include <QtConcurrentRun>
 #include <QVBoxLayout>
-#include <QFile>
+
+#include <filesystem>
+#include <limits>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace {
+
+    // Ordre de la liste des formats de la fenêtre d'export.
+    enum ExportFormatIndex { Tiff16Index = 0, Tiff8Index = 1, JpegIndex = 2, PsdIndex = 3, PsbIndex = 4 };
+
+    bool isPhotoshopIndex(int index) { return index == PsdIndex || index == PsbIndex; }
+
+    QString extensionForIndex(int index) {
+        switch (index) {
+            case JpegIndex: return QStringLiteral(".jpg");
+            case PsdIndex: return QStringLiteral(".psd");
+            case PsbIndex: return QStringLiteral(".psb");
+            default: return QStringLiteral(".tif");
+        }
+    }
+
+    // Un filtre par format, pour que le sélecteur propose l'extension du format choisi.
+    QString filterForIndex(int index) {
+        switch (index) {
+            case JpegIndex: return QObject::tr("Image JPEG (*.jpg *.jpeg);;Tous les fichiers (*.*)");
+            case PsdIndex: return QObject::tr("Document Photoshop (*.psd);;Tous les fichiers (*.*)");
+            case PsbIndex: return QObject::tr("Document Photoshop grand format (*.psb);;Tous les fichiers (*.*)");
+            default: return QObject::tr("Image TIFF (*.tif *.tiff);;Tous les fichiers (*.*)");
+        }
+    }
+
+    // Format désigné par l'extension d'un fichier choisi dans le sélecteur ; -1 si elle n'en désigne aucun. Un TIFF
+    // garde la profondeur déjà choisie (16 ou 8 bits).
+    int indexForSuffix(const QString &suffix, int currentIndex) {
+        const QString lower = suffix.toLower();
+        if (lower == QStringLiteral("jpg") || lower == QStringLiteral("jpeg")) return JpegIndex;
+        if (lower == QStringLiteral("psd")) return PsdIndex;
+        if (lower == QStringLiteral("psb")) return PsbIndex;
+        if (lower == QStringLiteral("tif") || lower == QStringLiteral("tiff"))
+            return currentIndex == Tiff8Index ? Tiff8Index : Tiff16Index;
+        return -1;
+    }
+
+    bool suffixMatchesIndex(const QString &suffix, int index) {
+        const int suffixIndex = indexForSuffix(suffix, index);
+        return suffixIndex == index;
+    }
+
+    // Tout ce dont le fil d'export a besoin, copié avant son départ : il ne touche à aucun widget.
+    struct ExportJob {
+        int formatIndex = Tiff16Index;
+        std::filesystem::path sourcePath;
+        std::filesystem::path destinationPath;
+        cv::Rect region;   // vide : image entière
+        IONs::PhotoshopExportRequest photoshop;
+        IONs::TiledTiffOptions tiffOptions;
+        std::filesystem::path maskPath;
+        std::filesystem::path previewPath;
+        bool includeAlpha = false;
+        bool includePyramid = true;
+    };
+
+    struct ExportJobResult {
+        QString error;
+        StepsNs::JpegExportGeometry jpegGeometry;
+    };
+
+    ExportJobResult runExportJob(const ExportJob &job) {
+        ExportJobResult result;
+        std::string error;
+        bool exported = false;
+        switch (job.formatIndex) {
+            case JpegIndex:
+                exported = StepsNs::exportTiffRegionToBaselineJpeg(job.sourcePath, job.region, job.destinationPath, error,
+                    StepsNs::JPEG_BASELINE_MAXIMUM_SIDE, true, &result.jpegGeometry);
+                break;
+            case Tiff8Index:
+                exported = StepsNs::exportTiffRegionToEightBitTiff(job.sourcePath, job.region, job.destinationPath, error);
+                break;
+            case PsdIndex:
+            case PsbIndex:
+                exported = IONs::writePhotoshopDocument(job.photoshop, error);
+                break;
+            default:
+                exported = IONs::createPyramidalTiledTiffFromTiff(
+                    job.sourcePath, job.maskPath, job.destinationPath, job.includeAlpha, job.includePyramid,
+                    job.tiffOptions, error, job.region);
+                if (exported && !job.previewPath.empty() && !StepsNs::exportTiffRegionToBaselineJpeg(
+                        job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
+                    std::error_code ignored;
+                    std::filesystem::remove(job.destinationPath, ignored);
+                    exported = false;
+                }
+        }
+        if (!exported) result.error = error.empty() ? QObject::tr("erreur inconnue") : QString::fromStdString(error);
+        return result;
+    }
+
+}
 
 void MainWindow::showExportDialog()
 {
@@ -83,39 +190,84 @@ void MainWindow::showExportDialog()
     layout.addLayout(imagePathLayout);
 
     auto *format = new QComboBox(&dialog);
-    format->addItems({tr("TIFF 16 bits"), tr("JPEG, perte de précision")});
-    constexpr int JPEG_FORMAT_INDEX = 1;
+    format->addItems({tr("TIFF 16 bits"), tr("TIFF 8 bits"), tr("JPEG, perte de précision"), tr("PSD 16 bits (Photoshop)"),
+                      tr("PSB 16 bits (Photoshop, grand format)")});
+
+    auto *pyramidCheck = new QCheckBox(tr("Créer une pyramide TIFF"), &dialog);
+    pyramidCheck->setChecked(true);
+    auto *alphaCheck = new QCheckBox(tr("Ajouter le masque comme canal alpha"), &dialog);
+    auto *previewCheck = new QCheckBox(tr("Créer un aperçu JPEG (max. 4 000 px)"), &dialog);
+    previewCheck->setChecked(true);
+    auto *compression = new QComboBox(&dialog);
+    compression->addItem(tr("Deflate"), QStringLiteral("deflate"));
+    compression->addItem(tr("LZW"), QStringLiteral("lzw"));
+    compression->addItem(tr("Aucune"), QStringLiteral("none"));
+    compression->addItem(tr("ZSTD"), QStringLiteral("zstd"));
+    layout.addWidget(pyramidCheck);
+    layout.addWidget(alphaCheck);
+    layout.addWidget(previewCheck);
+    layout.addWidget(new QLabel(tr("Compression TIFF"), &dialog));
+    layout.addWidget(compression);
 
     connect(browseButton, &QPushButton::clicked, &dialog, [this, &dialog, imagePathEdit, format]() {
-        const QString filter = format->currentIndex() == JPEG_FORMAT_INDEX
-            ? tr("Image JPEG (*.jpg *.jpeg);;Tous les fichiers (*.*)")
-            : tr("Image TIFF (*.tif *.tiff);;Tous les fichiers (*.*)");
         const QString path = QFileDialog::getSaveFileName(
             &dialog,
             tr("Choisir l'emplacement de l'image finale"),
             imagePathEdit->text(),
-            filter);
-        if (!path.isEmpty()) {
-            imagePathEdit->setText(path);
-        }
+            filterForIndex(format->currentIndex()));
+        if (path.isEmpty()) return;
+        imagePathEdit->setText(path);
+        // Une extension d'un autre format choisie dans le sélecteur change le format : chemin et format restent d'accord.
+        const int chosenIndex = indexForSuffix(QFileInfo(path).suffix(), format->currentIndex());
+        if (chosenIndex >= 0) format->setCurrentIndex(chosenIndex);
     });
 
     connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
             [imagePathEdit](int index) {
         QString path = imagePathEdit->text().trimmed();
         if (path.isEmpty()) return;
-        const QString targetExt = (index == JPEG_FORMAT_INDEX) ? QStringLiteral(".jpg") : QStringLiteral(".tif");
         const QFileInfo info(path);
+        if (suffixMatchesIndex(info.suffix(), index)) return;   // .tiff, .jpeg : déjà juste
         if (!info.suffix().isEmpty()) {
             path.chop(info.suffix().size() + 1);
         }
-        imagePathEdit->setText(path + targetExt);
+        imagePathEdit->setText(path + extensionForIndex(index));
     });
+    connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
+            [pyramidCheck, alphaCheck, previewCheck, compression](int index) {
+        const bool tiff = index == Tiff16Index;
+        pyramidCheck->setEnabled(tiff);
+        alphaCheck->setEnabled(tiff);
+        previewCheck->setEnabled(tiff);
+        compression->setEnabled(tiff);
+    });
+
+    auto *splitLayers = new QCheckBox(tr("Un calque par tuile (suivant les lignes de couture)"), &dialog);
+    splitLayers->setChecked(true);
+    splitLayers->setEnabled(false);
+    connect(format, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), &dialog,
+            [splitLayers](int index) { splitLayers->setEnabled(isPhotoshopIndex(index)); });
+
+    // Au-delà de 4 Go (issue 297), PSB est présélectionné : c'est le format attendu pour les très grandes mosaïques.
+    QString sizeHint;
+    {
+        IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(mosaicFilePath.toStdString()));
+        int mosaicWidth = 0;
+        int mosaicHeight = 0;
+        std::string readError;
+        if (reader.getLevelDimensions(0, mosaicWidth, mosaicHeight, readError) &&
+            StepsNs::shouldExportAsPsb(cv::Size(mosaicWidth, mosaicHeight))) {
+            format->setCurrentIndex(PsbIndex);
+            sizeHint = tr("La mosaïque dépasse 4 Go : le format PSB est recommandé.");
+        }
+    }
 
     auto *report = new QCheckBox(tr("Générer le rapport d'assemblage (HTML)"), &dialog);
     report->setChecked(true);
     layout.addWidget(new QLabel(tr("Format de sortie"), &dialog));
     layout.addWidget(format);
+    if (!sizeHint.isEmpty()) layout.addWidget(FrontendUtils::mutedLabel(sizeHint, &dialog));
+    layout.addWidget(splitLayers);
     layout.addWidget(new QLabel(tr("Profil ICC des tuiles conservé"), &dialog));
     layout.addWidget(report);
     layout.addWidget(FrontendUtils::mutedLabel(
@@ -128,8 +280,9 @@ void MainWindow::showExportDialog()
     layout.addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, report, imagePathEdit]() {
-        const bool isJpeg = format->currentIndex() == JPEG_FORMAT_INDEX;
+    connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog, format, splitLayers, report, imagePathEdit,
+             pyramidCheck, alphaCheck, previewCheck, compression]() {
+        const int formatIndex = format->currentIndex();
         const QString chosenPath = imagePathEdit->text().trimmed();
         if (chosenPath.isEmpty()) {
             QMessageBox::warning(&dialog, tr("Champ requis"),
@@ -143,23 +296,25 @@ void MainWindow::showExportDialog()
             return;
         }
 
+        if (m_exportInProgress || (pipelineRunner->isRunning() && !pipelineRunner->isWaitingForPyramids())) {
+            QMessageBox::information(&dialog, tr("Export indisponible"),
+                tr("Attendez la fin du calcul ou de l’export en cours."));
+            return;
+        }
+
         QString destination = chosenPath;
         if (QFileInfo(destination).suffix().isEmpty()) {
-            destination += isJpeg ? QStringLiteral(".jpg") : QStringLiteral(".tif");
+            destination += extensionForIndex(formatIndex);
         }
 
         const QFileInfo requestedFile(destination);
         const QString extension = requestedFile.suffix();
-        const bool validExtension = isJpeg
-            ? (extension.compare(QStringLiteral("jpg"), Qt::CaseInsensitive) == 0 ||
-               extension.compare(QStringLiteral("jpeg"), Qt::CaseInsensitive) == 0)
-            : (extension.compare(QStringLiteral("tif"), Qt::CaseInsensitive) == 0 ||
-               extension.compare(QStringLiteral("tiff"), Qt::CaseInsensitive) == 0);
-
-        if (!validExtension) {
+        if (!suffixMatchesIndex(extension, formatIndex)) {
             QMessageBox::warning(&dialog, tr("Format non pris en charge"),
-                isJpeg
+                formatIndex == JpegIndex
                     ? tr("Cet export produit un JPEG. Choisissez une extension .jpg ou .jpeg.")
+                    : formatIndex == PsdIndex ? tr("Cet export produit un PSD. Choisissez une extension .psd.")
+                    : formatIndex == PsbIndex ? tr("Cet export produit un PSB. Choisissez une extension .psb.")
                     : tr("Cet export produit un TIFF. Choisissez une extension .tif ou .tiff."));
             return;
         }
@@ -172,15 +327,39 @@ void MainWindow::showExportDialog()
             return;
         }
 
-        destination = requestedFile.absoluteFilePath();
+        // Le cache d'un projet est vidé par « Libérer l'espace » et à la suppression du projet : une image exportée
+        // là disparaîtrait avec lui.
+        const QString canonicalDirectory = QFileInfo(destinationDirectory.absolutePath()).canonicalFilePath();
+        for (std::filesystem::path folder = IONs::pathFromUtf8(canonicalDirectory.toStdString());
+             folder.has_relative_path(); folder = folder.parent_path()) {
+            if (IONs::isProjectCacheDirectory(folder)) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Ce dossier fait partie du cache de calcul, qui peut être vidé à tout moment. "
+                       "Choisissez un autre dossier."));
+                return;
+            }
+        }
 
-        int counter = 1;
-        while (QFileInfo::exists(destination)) {
-            const QString numberedName =
-                requestedFile.completeBaseName() +
-                QStringLiteral(" (%1).").arg(counter) + extension;
-            destination = destinationDirectory.filePath(numberedName);
+        const bool includePreview = formatIndex == Tiff16Index && previewCheck->isChecked();
+        const auto previewPathFor = [&destinationDirectory](const QString& imagePath) {
+            const QFileInfo imageFile(imagePath);
+            return destinationDirectory.filePath(imageFile.completeBaseName() + QStringLiteral("_preview.jpg"));
+        };
+        const auto destinationIsOccupied = [&includePreview](const QString& imagePath) {
+            return StepsNs::isExportPathOccupied(IONs::pathFromUtf8(imagePath.toStdString()), includePreview);
+        };
+        int counter = 0;
+        const QString baseDestination = requestedFile.absoluteFilePath();
+        destination = baseDestination;
+        while (destinationIsOccupied(destination)) {
+            if (counter == std::numeric_limits<int>::max()) {
+                QMessageBox::warning(&dialog, tr("Export impossible"),
+                    tr("Aucun nom de fichier libre n'est disponible."));
+                return;
+            }
             ++counter;
+            destination = destinationDirectory.filePath(
+                requestedFile.completeBaseName() + QStringLiteral(" (%1).").arg(counter) + extension);
         }
 
         auto *canvas = dynamic_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr);
@@ -207,54 +386,84 @@ void MainWindow::showExportDialog()
             cropRegion = cv::Rect(cropX, cropY, cropWidth, cropHeight);
         }
 
-        if (isJpeg) {
-            const auto sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
-            const auto destinationPath = IONs::pathFromUtf8(destination.toStdString());
-            dialog.setEnabled(false);
-            QFutureWatcher<QString> watcher;
-            QEventLoop loop(&dialog);
-            connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
-            connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
-            watcher.setFuture(QtConcurrent::run([sourcePath, cropRegion, destinationPath]() {
-                std::string writeError;
-                if (StepsNs::exportTiffRegionToBaselineJpeg(sourcePath, cropRegion, destinationPath, writeError))
-                    return QString();
-                return writeError.empty() ? QStringLiteral("erreur inconnue")
-                                          : QString::fromStdString(writeError);
-            }));
-            loop.exec();
-            if (!watcher.isFinished()) {
-                watcher.waitForFinished();
-                return;
+        ExportJob job;
+        job.formatIndex = formatIndex;
+        job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
+        job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
+        job.region = cropRegion;
+        const QString assemblyReportJson =
+            FrontendNs::matchAssemblyReport(m_assemblyReportJson, mosaicFilePath) == FrontendNs::AssemblyReportMatch::Match
+                ? m_assemblyReportJson : QString();
+        if (isPhotoshopIndex(formatIndex)) {
+            IONs::PhotoshopExportRequest &request = job.photoshop;
+            request.sourceTiffPath = job.sourcePath;
+            request.destinationPath = job.destinationPath;
+            request.isLargeDocument = formatIndex == PsbIndex;
+            request.splitLayers = splitLayers->isChecked();
+            request.replaceExisting = false;   // le nom vient d'être choisi libre : ne rien écraser d'apparu entre-temps
+            if (cropRegion.empty()) {
+                int fullWidth = 0;
+                int fullHeight = 0;
+                std::string readError;
+                if (!IONs::PyramidalTiffReaderClass(job.sourcePath).getLevelDimensions(0, fullWidth, fullHeight, readError)) {
+                    QMessageBox::warning(&dialog, tr("Export impossible"),
+                        tr("Impossible de lire les dimensions de la mosaïque source : %1")
+                            .arg(QString::fromStdString(readError)));
+                    return;
+                }
+                request.region = cv::Rect(0, 0, fullWidth, fullHeight);
+            } else {
+                request.region = cropRegion;
             }
-            dialog.setEnabled(true);
-            const QString errorText = watcher.result();
-            if (!errorText.isEmpty()) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le JPEG : %1").arg(errorText));
-                return;
+            if (request.splitLayers) {
+                // Les identifiants sont ceux des tuiles du calcul (TileClass::getId()), ceux que `fusion` a écrits
+                // dans la carte de provenance ; le nom est celui du fichier source, comme dans le step d'export.
+                const QVector<ResultTile> tiles = canvas ? canvas->resultTiles() : QVector<ResultTile>();
+                if (tiles.isEmpty()) {
+                    QMessageBox::warning(&dialog, tr("Export impossible"),
+                        tr("Les tuiles du dernier calcul ne sont pas disponibles. Relancez le calcul, ou décochez "
+                           "« Un calque par tuile »."));
+                    return;
+                }
+                for (const ResultTile &tile : tiles) {
+                    request.layers.push_back(
+                        {tile.id, IONs::pathToUtf8(IONs::pathFromUtf8(tile.imagePath.toStdString()).filename())});
+                }
+                const DataNs::Mosaic cachePaths = StepsNs::mosaicCachePaths(job.sourcePath.parent_path());
+                request.provenanceTiffPath = cachePaths.provenancePath;
+                request.maskTiffPath = cachePaths.maskPath;
             }
-        } else if (isCropped) {
+        } else if (formatIndex == Tiff16Index) {
+            const QString compressionName = compression->currentData().toString();
+            if (compressionName == QStringLiteral("none")) job.tiffOptions.compression = IONs::TiffCompression::None;
+            else if (compressionName == QStringLiteral("lzw")) job.tiffOptions.compression = IONs::TiffCompression::Lzw;
+            else if (compressionName == QStringLiteral("zstd")) job.tiffOptions.compression = IONs::TiffCompression::Zstd;
+            job.tiffOptions.replaceExisting = false;
+            job.maskPath = StepsNs::mosaicCachePaths(job.sourcePath.parent_path()).maskPath;
+            job.includeAlpha = alphaCheck->isChecked();
+            job.includePyramid = pyramidCheck->isChecked();
+            if (includePreview) job.previewPath = IONs::pathFromUtf8(previewPathFor(destination).toStdString());
+        }
 
-            // Recopie bloc par bloc (IONs::copyRegionToTiledTiff) : lire la zone recadrée d'un seul coup
-            // demanderait des dizaines de Go sur une grande mosaïque, alors qu'un bloc suffit. Le fichier
-            // produit a le même format que l'export non recadré, qui est une simple copie.
-            std::string writeError;
-            if (!IONs::copyRegionToTiledTiff(IONs::pathFromUtf8(mosaicFilePath.toStdString()), cropRegion,
-                                             IONs::pathFromUtf8(destination.toStdString()), writeError)) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible d'enregistrer le TIFF recadré : %1")
-                        .arg(QString::fromStdString(writeError)));
-                return;
-            }
-        } else {
-            QFile sourceFile(mosaicFilePath);
-            if (!sourceFile.copy(destination)) {
-                QMessageBox::warning(&dialog, tr("Export impossible"),
-                    tr("Impossible de copier le TIFF : %1")
-                        .arg(sourceFile.errorString()));
-                return;
-            }
+        // Tous les formats sont écrits hors du fil de l'interface : un PSB ou un JPEG de plusieurs Go prend des
+        // minutes, pendant lesquelles la fenêtre doit continuer à se redessiner. La boîte reste désactivée (pas de
+        // second export lancé par un double clic) jusqu'à la fin.
+        dialog.setEnabled(false);
+        const ExportJobResult exportResult = [this, &job, &dialog]() {
+            setExportInProgress(true);
+            const auto releaseExport = qScopeGuard([this]() { setExportInProgress(false); });
+            QFutureWatcher<ExportJobResult> watcher;
+            QEventLoop loop(&dialog);
+            connect(&watcher, &QFutureWatcher<ExportJobResult>::finished, &loop, &QEventLoop::quit);
+            watcher.setFuture(QtConcurrent::run([job = std::move(job)]() { return runExportJob(job); }));
+            if (!watcher.isFinished()) loop.exec();
+            return watcher.result();
+        }();
+        dialog.setEnabled(true);
+        if (!exportResult.error.isEmpty()) {
+            QMessageBox::warning(&dialog, tr("Export impossible"),
+                tr("Impossible d'enregistrer l'image : %1").arg(exportResult.error));
+            return;
         }
 
         // Retenu pour le prochain export de ce projet ; le cache et le calcul n'en dépendent pas.
@@ -269,16 +478,27 @@ void MainWindow::showExportDialog()
                 defaultPath, tr("Rapport HTML (*.html)"));
             if (!path.isEmpty()) {
                 QSaveFile file(path);
-                const QString html = QStringLiteral(
-                    "<!doctype html><meta charset=\"utf-8\"><title>Rapport Polyptik</title>"
-                    "<h1>Rapport d'assemblage : %1</h1><p>Généré le %2.</p><p>Format demandé : %3</p>"
-                    "<p>Fichier image : %4</p><p>Tuiles référencées : %5</p><p>Les mesures présentées sont celles de la maquette.</p>")
-                    .arg(projectName.toHtmlEscaped(),
-                         QDateTime::currentDateTime().toString(Qt::ISODate).toHtmlEscaped(),
-                         format->currentText().toHtmlEscaped(),
-                         fileInfo.fileName().toHtmlEscaped())
-                    .arg(projectGrid ? projectGrid->state().tilePaths.size() : 0);
-                if (!file.open(QIODevice::WriteOnly) || file.write(html.toUtf8()) < 0 || !file.commit()) {
+                FrontendNs::AssemblyReportExport reportExport;
+                reportExport.projectName = projectName;
+                reportExport.imageFile = fileInfo.absoluteFilePath();
+                reportExport.format = format->currentText();
+                reportExport.crop = QRect(cropRegion.x, cropRegion.y, cropRegion.width, cropRegion.height);
+                if (!exportResult.jpegGeometry.writtenSize.empty()) {
+                    reportExport.writtenSize = QSize(exportResult.jpegGeometry.writtenSize.width,
+                                                      exportResult.jpegGeometry.writtenSize.height);
+                    reportExport.exportScale = exportResult.jpegGeometry.scale;
+                }
+                reportExport.tiffMetadata =
+                    FrontendNs::readReportTiffMetadata(fileInfo.absoluteFilePath());
+
+                const QString html = FrontendNs::buildAssemblyReportHtml(
+                    assemblyReportJson, reportExport);
+
+                const QByteArray reportBytes = html.toUtf8();
+
+                if (!file.open(QIODevice::WriteOnly) ||
+                    file.write(reportBytes) != reportBytes.size() ||
+                    !file.commit()) {
                     QMessageBox::warning(&dialog, tr("Export impossible"),
                         tr("Le rapport n'a pas pu être enregistré."));
                     return;
@@ -286,8 +506,7 @@ void MainWindow::showExportDialog()
             }
         }
 
-        updateStatus((isJpeg ? tr("JPEG exporté : %1") : tr("TIFF exporté : %1"))
-                         .arg(fileInfo.absoluteFilePath()));
+        updateStatus(tr("%1 exporté : %2").arg(format->currentText(), fileInfo.absoluteFilePath()));
         dialog.accept();
     });
     dialog.exec();

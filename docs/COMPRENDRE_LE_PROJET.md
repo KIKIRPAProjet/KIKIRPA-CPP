@@ -15,7 +15,7 @@ Ce guide est **la page à lire en premier**. Il explique comment les pièces du 
 | un algorithme précis | [algorithms/](algorithms/) |
 | retrouver un ancien nom de fichier ou de classe | [MIGRATION_REORGANISATION.md](MIGRATION_REORGANISATION.md) |
 
-> L'état décrit ici est celui de `main` au **18/11/2026** (`08bd177`, après #150). Pour savoir qui travaille sur quoi, voir les issues et les pull requests sur GitHub.
+> L'état décrit ici est celui de `main` au **12/12/2026**. Pour savoir qui travaille sur quoi, voir les issues et les pull requests sur GitHub.
 
 ---
 
@@ -28,16 +28,17 @@ Le travail est découpé en **étapes**, exécutées dans l'ordre :
 | # | Étape | Question à laquelle elle répond | Step sur main |
 |---|---|---|---|
 | 1 | Import | Quelles tuiles, où dans la grille ? | ✅ `import` |
-| 2 | Recouvrement | De combien les tuiles se chevauchent-elles vraiment ? | ✅ `overlap-estimation` ; mais aucun step ne lit encore sa sortie : les steps d'appariement refont cette passe en interne |
+| 2 | Recouvrement | De combien les tuiles se chevauchent-elles vraiment ? | ✅ `overlap-estimation` (utilisé par `phase-correlation`, `sift` et `lightglue` quand il précède) |
 | 3 | Appariement | De combien B est-elle décalée par rapport à A, pour chaque paire de voisines ? | ✅ `phase-correlation`, `sift`, `lightglue` (un seul au choix) |
-| 4 | Rejet des aberrants | Quels points appariés sont faux ? | ✅ `vote-2d` (facultatif) |
+| 4 | Rejet des aberrants | Quels points appariés sont faux ? | ✅ `vote-2d` (facultatif) et `manual-matches` (saisie manuelle) |
 | 5 | Positionnement global | Où placer chaque tuile pour respecter au mieux tous les décalages ? | ✅ `absolute-pos` |
-| 6 | Intensité | Quelle tuile est plus claire ou plus sombre que ses voisines ? | ✅ `intensity-correction` (calcule les gains, ne les applique pas) |
+| 6 | Intensité | Quelle tuile est plus claire ou plus sombre que ses voisines ? | ✅ `intensity-correction` (calcule les gains et le champ) |
 | 7 | Seamline | Où passe la couture entre deux tuiles ? | ✅ `graphcut` ou `dynamic-programming-dijkstra` (un seul au choix : les deux produisent `territories`) |
-| 8 | Assemblage | Fabriquer l'image finale | ✅ `fusion` (bloc par bloc, sans fondu) |
-| 9 | Export | Écrire le fichier final | ✅ `export` |
+| 8 | Assemblage | Fabriquer l'image finale | ✅ `fusion` (bloc par bloc, avec égalisation d'intensité et profil ICC) |
+| 9 | Vérification | L'image finale a-t-elle des trous, des coutures visibles, des tuiles mal placées ? Ses métadonnées correspondent-elles à la référence ? | ✅ `final-verification` (« Contrôle qualité » dans l'onglet Chaîne) |
+| 10 | Export | Écrire le fichier final | ✅ `export` (TIFF 16/8 bits, JPEG, PSD ou PSB) |
 
-**Sur `main`, le pipeline va des tuiles jusqu'à l'image finale** : `fusion` écrit la mosaïque sur disque bloc par bloc, `export` la publie (§5). Elle n'a pas encore été produite sur une vraie œuvre.
+**Sur `main`, le pipeline va des tuiles jusqu'à l'image finale** : `fusion` écrit la mosaïque sur disque bloc par bloc, `export` la publie (§5).
 
 ---
 
@@ -107,7 +108,7 @@ Les chemins relatifs se lisent depuis le dossier du script : ici, les images son
           { "valueType": "string", "name": "format", "value": "img_C(\\d+)_R(\\d+)\\.tif" }
         ] },
       { "name": "phase-correlation",
-        "parameters": [ { "valueType": "int", "name": "niveau", "value": 2 } ] },
+        "parameters": [ { "valueType": "int", "name": "level", "value": 2 } ] },
       { "name": "absolute-pos" },
       { "name": "intensity-correction" },
       { "name": "graphcut",
@@ -132,7 +133,7 @@ Une ligne par step, avec son compte rendu (`getResult()`) :
 
 ```
 Step 1/7 OK {"tiles":6}
-Step 2/7 OK {"confidence":[...],"failures":[],"niveau":2,"pairs":7}
+Step 2/7 OK {"confidence":[...],"failures":[],"level":2,"pairs":7}
 Step 3/7 OK {"failures":[],"pairs":7,"positions":6}
 ...
 ```
@@ -174,45 +175,46 @@ Relancer le même script avec `--resume` reprend où le run s'était arrêté, e
                     ┌───────────────────────────────────────┐         │                   │
                     │ phase-correlation  OU  sift  OU  lightglue │    │                   │
                     └───────────────────────────────────────┘         │                   │
-                                                   │ matches          │                   │
-                                                   ▼                  │                   │
-                                             ┌───────────┐            │                   │
-                                             │  vote-2d  │            │                   │
-                                             └───────────┘            │                   │
-                                                   │ matches          │                   │
-                              ┌────────────────────┼──────────────────┘                   │
-                              ▼                    ▼                                      │
-                     ┌──────────────┐    ┌──────────────────────┐                         │
-                     │ absolute-pos │    │ intensity-correction │──► intensityCorrection  │
-                     └──────────────┘    └──────────────────────┘                         │
-                              │ positions (+ pairResiduals)                               │
-                              ▼                                                           │
-                         ┌──────────┐◄───────────────────────────────────────────────────┘
-                         │ graphcut │──► territories
-                         └──────────┘        │
-                                             ▼     (+ tiles, positions, intensityCorrection)
-                                        ┌────────┐             ┌────────┐
-                                        │ fusion │──► mosaic ──►│ export │──► mosaic.tif
-                                        └────────┘             └────────┘
+                                                   │ matches          │
+                                                   ▼                  │
+                                             ┌───────────┐            │
+                                             │  vote-2d  │            │
+                                             └───────────┘            │
+                                                   │ matches          │
+                                                   ▼                  │
+                                          ┌──────────────┐            │
+                                          │ absolute-pos │            │
+                                          └──────────────┘            │
+                                                   │ positions        │
+                                      ┌────────────┴────────────┐     │
+                                      ▼                         ▼     │
+                         ┌──────────────────────┐         ┌──────────┐│
+                         │ intensity-correction │         │ graphcut │◄┘
+                         └──────────────────────┘         └──────────┘
+                                      │ intensityCorrection     │ territories
+                                      ▼                         ▼
+                                 ┌────────────────────────────────────┐
+                                 │               fusion               │──► mosaic ──► export
+                                 └────────────────────────────────────┘
 ```
 
 Non dessinés : `dynamic-programming-dijkstra`, l'autre méthode de couture, se met à la place de `graphcut`. Il lit `tiles`, `positions` et `intensityCorrection`, et produit `territories` (lus par `fusion`) et `seamlines` (le tracé de chaque couture) depuis #137. `overlap-estimation` lit `tiles` et produit `overlapEstimates` : le recouvrement réel de chaque paire, mesuré au pixel près. C'est la première passe de `phase-correlation`, `sift` et `lightglue` : placé avant eux, il leur donne leur point de départ ; sans lui, chacun la fait lui-même.
 | Step | Paramètres principaux | Entrées | Sortie | Fiche |
 |---|---|---|---|---|
-| `import` | `path`, `tiles` (liste des tuiles), `format`, `columns` | — | `tiles` : `Tiles` | [ImportStep.md](steps/ImportStep.md) |
+| `import` | `path`, `tiles` (liste des tuiles), `format`, `columns`, `cacheDirectory`, `cacheMaxAgeDays`, `effectiveBitDepth`, `maximumWorkers`, `memoryBudgetMiB` | — | `tiles` : `Tiles` | [ImportStep.md](steps/ImportStep.md) |
 | `overlap-estimation` | `overlap`, `verticalOverlap`, `overlapCalibration`, réglages de la corrélation (marge automatique de 10 %) | `tiles` | `overlapEstimates` : `OverlapEstimates` | [OverlapEstimationStep.md](steps/OverlapEstimationStep.md) |
-| `phase-correlation` | `overlap`, `verticalOverlap`, `overlapCalibration`, `niveau` (0–3), réglages de la corrélation | `tiles` | `matches` : `PairMatches` | [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md) |
-| `sift` | `overlap`, `verticalOverlap`, `railMargin`, `maxFeatures`, `loweRatio`, `minMatches`… | `tiles` | `matches` : `PairMatches` | [SiftStep.md](steps/SiftStep.md) |
-| `lightglue` | `modelPath`, `minMatches`, `overlap`, `verticalOverlap`, `railMargin` | `tiles` | `matches` : `PairMatches` | [LightGlueStep.md](steps/LightGlueStep.md) |
-| `vote-2d` | `seuil`, `case`, `minMatches`, `minInliers` | `matches` | `matches` : `PairMatches` | [Vote2DStep.md](steps/Vote2DStep.md) |
+| `phase-correlation` | `overlap`, `verticalOverlap`, `overlapCalibration`, `level` (0–3), réglages de la corrélation | `tiles` (+ `overlapEstimates` si présente) | `matches` : `PairMatches` | [PhaseCorrelationStep.md](steps/PhaseCorrelationStep.md) |
+| `sift` | `overlap`, `verticalOverlap`, `railMargin`, `maxFeatures`, `loweRatio`, `minMatches`… | `tiles` (+ `overlapEstimates` si présente) | `matches` : `PairMatches` | [SiftStep.md](steps/SiftStep.md) |
+| `lightglue` | `modelPath`, `minMatches`, `overlap`, `verticalOverlap`, `railMargin`, `minConfidence` | `tiles` (+ `overlapEstimates` si présente) | `matches` : `PairMatches` | [LightGlueStep.md](steps/LightGlueStep.md) |
+| `vote-2d` | `seuil`, `case`, `minMatches`, `minInliers`, `maxSecondPeakRatio`, `overlapMargin` | `matches` | `matches` : `PairMatches` | [Vote2DStep.md](steps/Vote2DStep.md) |
 | `manual-matches` | `corrections` (points saisis à la main, vide par défaut ; une paire écartée est ajoutée) ; après `vote-2d` | `tiles`, `matches` | `matches` : `PairMatches` | [ManualMatchesStep.md](steps/ManualMatchesStep.md) |
-| `absolute-pos` | `referenceTileId` | `tiles`, `matches` | `positions` : `Positions`, `pairResiduals` : `PairResiduals` | [AbsolutePosStep.md](steps/AbsolutePosStep.md) |
-| `intensity-correction` | `method`, seuils, itérations | `tiles`, `matches` | `intensityCorrection` : `IntensityCorrection` | [IntensityCorrectionStep.md](steps/IntensityCorrectionStep.md) |
-| `graphcut` | `scale` (0,25 par défaut depuis #150) | `tiles`, `positions` | `territories` : `Territories` | [GraphCutStep.md](steps/GraphCutStep.md) |
-| `final-verification` | `inputImagePath`, `outputImagePath` | — (chemins de fichiers) | `verificationReport` : `VerificationReport` | [FinalVerificationStep.md](steps/FinalVerificationStep.md) |
+| `absolute-pos` | `referenceTileId`, `overlap`, `verticalOverlap`, `huberIterations`, `huberThreshold`, `rejectionThreshold` | `tiles`, `matches` | `positions` : `Positions`, `pairResiduals` : `PairResiduals` | [AbsolutePosStep.md](steps/AbsolutePosStep.md) |
+| `intensity-correction` | `method`, seuils, itérations | `tiles`, `matches`, `positions` | `intensityCorrection` : `IntensityCorrection` | [IntensityCorrectionStep.md](steps/IntensityCorrectionStep.md) |
+| `graphcut` | `scale` (0,25 par défaut) | `tiles`, `positions` | `territories` : `Territories` | [GraphCutStep.md](steps/GraphCutStep.md) |
+| `final-verification` | `inputImagePath`, `outputImagePath` | `mosaic`, `exportedImage`, `tiles`, `positions`, `pairResiduals` s'ils sont présents | `verificationReport` : `VerificationReport` | [FinalVerificationStep.md](steps/FinalVerificationStep.md) |
 | `dynamic-programming-dijkstra` | `method`, `costFunction`, `corridorRadius` | `tiles`, `positions`, `intensityCorrection` | `territories` : `Territories`, `seamlines` : `Seamlines` | [dp-dijkstrat.md](steps/dp-dijkstrat.md) |
-| `fusion` | `outputDirectory` | `tiles`, `positions`, `territories` (+ `intensityCorrection` si présente) | `mosaic` : `Mosaic` | [FusionStep.md](steps/FusionStep.md) |
-| `export` | `outputDirectory` | `mosaic` | aucun DataStore ; publie `mosaic.tif` | [ExportStep.md](steps/ExportStep.md) |
+| `fusion` | `cacheDirectory` | `tiles`, `positions`, `territories` (+ `intensityCorrection` si présente) | `mosaic` : `Mosaic` | [FusionStep.md](steps/FusionStep.md) |
+| `export` | `outputDirectory`, `format`, `filename`, `splitLayers`, `removeMosaicCache` | `mosaic` (+ `tiles` pour les calques PSD/PSB) | `exportedImage` : `ExportedImage` ; publie `.tif`, `.jpg`, `.psd` ou `.psb` (numéroté sans écraser ; PSB par défaut au-delà de 4 Gio) | [ExportStep.md](steps/ExportStep.md) |
 
 Chaque step a aussi un compte rendu, `getResult()` : compteurs, `failures` (paires ignorées, avec la raison) et `error` en cas d'échec. Il est affiché dans la console, mais il n'est pas une sortie du pipeline.
 `final-verification` publie son rapport complet dans `getResult()` et dans le DataStore; il compare les métadonnées, pas les pixels.
@@ -232,8 +234,11 @@ Une fiche par tuile, **sans pixels**. Les pixels restent dans les fichiers. C'es
 
 ```json
 [ { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
+
     "tiff": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
-    "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2 } ]
+    "width": 9000, "height": 7000, "type": 18, "observedMaximum": 65535.0, "effectiveBitDepth": 16,
+    "left": -1, "right": 1, "top": -1, "bottom": 2 } ]
+
 ```
 
 - `id` = rang de la tuile dans l'ordre ligne par ligne, puis colonne par colonne. **C'est le seul identifiant de tuile du pipeline** : `tileIdA` / `tileIdB` des paires, `tileId` des positions, etc.
@@ -246,7 +251,7 @@ C++ : `DataNs::TileList` = `std::vector<std::shared_ptr<DataNs::TileClass>>` (`c
 Une entrée par paire de voisines, de A vers sa voisine de droite ou du dessous B.
 
 ```json
-[ { "tileIdA": 0, "tileIdB": 1, "direction": "right",
+[ { "tileIdA": 0, "tileIdB": 1, "direction": "right", "source": "automatic",
     "pointsInA": [ [8100.0, 512.0], [8230.5, 3010.0] ],
     "pointsInB": [ [ 101.2, 530.1], [ 231.6, 3028.0] ],
     "confidenceScores": [0.98, 0.95],
@@ -289,7 +294,7 @@ C++ : `std::vector<DataNs::PairResidual>`.
 #### `IntensityCorrection` (clé `intensityCorrection`) : la luminosité de chaque tuile
 
 ```json
-{ "tileGains": [1.04, 0.97, 1.0, 0.99], "fieldStrength": -0.12, "isolatedTileIndices": [] }
+{ "tileGains": [1.04, 0.97, 1.0, 0.99], "fieldStrength": -0.12, "isolatedTileIndices": [], "disconnectedComponents": [] }
 ```
 
 - `tileGains[i]` est la luminosité relative de la i-ème tuile de `tiles`. Pour la corriger, on **divise** ses pixels par le gain, et aussi par `exp(fieldStrength · r²)`, l'assombrissement vers les bords.
@@ -300,7 +305,7 @@ C++ : `DataNs::IntensityCorrection` (`core/data/algorithm_types.h`).
 #### `Territories` (clé `territories`) : quelle tuile fournit quels pixels
 
 ```json
-[ { "tileIndex": 0, "polygons": [ [ [0, 0], [8650, 0], [8641, 6800], [0, 6800] ] ], "holes": [ [] ] } ]
+[ { "tileIndex": 0, "polygons": [ [ [0, 0], [8650, 0], [8641, 6800], [0, 6800] ] ], "holes": [ [] ], "artworkMask": "territories_0_artwork.png" } ]
 ```
 
 - `tileIndex` est la place de la tuile dans `tiles`.
@@ -322,7 +327,7 @@ C++ : `DataNs::VerificationReport` (`core/data/verification_report.h`).
 ```
 
 - Une entrée par paire de voisines, de A vers sa voisine de droite ou du dessous B.
-- `points` : le chemin de la couture, pixel par pixel, en pleine résolution et dans le repère d'`absolute-pos` (avant le décalage vers (0, 0) appliqué aux territoires).
+- `points` : le chemin de la couture, pixel par pixel, en pleine résolution et dans le repère entier normalisé de la mosaïque (`computeMosaicCorners`, origine en `(0, 0)`), comme les territoires.
 - Produit par `dynamic-programming-dijkstra`, en plus de `territories` ; aucun step ne le lit. `graphcut` ne produit pas de `seamlines` : ses coutures sont les bords des territoires.
 
 C++ : `DataNs::Seamlines` = `std::vector<DataNs::Seamline>` (`core/data/algorithm_types.h`).
@@ -348,9 +353,11 @@ C++ : `DataNs::Mosaic` (`core/data/algorithm_types.h`). `DataNs::CompositeBlock`
 
 ```json
 { "step": "import",
+  "formatVersion": 0,
   "parameters": [ { "valueType": "string", "name": "path", "value": "D:/oeuvre/tuiles" }, … ],
-  "inputs": [ ["t_C00_R00.tif", 145000000, 133456789012345678], … ],
+  "inputs": { "importMetadataVersion": 1, "files": [ ["t_C00_R00.tif", 145000000, 133456789012345678, true], … ] },
   "outputs": [ { "key": "tiles", "dataType": "Tiles" } ],
+  "result": { "tiles": 6 },
   "complete": true }
 ```
 
@@ -416,18 +423,17 @@ Une tuile en 16 bits couleur occupe 6 octets par pixel : une tuile de 100 millio
 - **Une fiche de tuile ne contient aucun pixel** (`TileClass`). Les pixels restent sur disque.
 - **Une ou deux tuiles en mémoire à la fois**, jamais toutes : `import`, `intensity-correction` et `graphcut` respectent cette règle.
 - **Le TIFF pyramidal** : à l'import, chaque image est réécrite en blocs de 512 × 512 pixels, à 4 résolutions (1, 1/2, 1/4, 1/8). `IONs::PyramidalTiffReaderClass::readRegion` permet de lire **un rectangle à un niveau donné**, sans charger le reste ([core/PyramidalTiff.md](core/PyramidalTiff.md)).
-- **Travailler en résolution réduite** quand c'est possible : `niveau` de `phase-correlation`, réduction 1/8 de `intensity-correction`, `scale` de `graphcut`.
+- **Travailler en résolution réduite** quand c'est possible : `level` de `phase-correlation`, réduction 1/8 de `intensity-correction`, `scale` de `graphcut`.
 
 ### À quoi sert `MemoryScopeClass`
 
 `MemoryNs::MemoryScopeClass` (`core/memory/memory_scope.h`) **ne gère pas la mémoire : il la mesure.** Placé dans un bloc de code, il relève la mémoire du processus (avant, pic, après) et l'écrit dans le compte rendu du step. Il sert à vérifier les règles ci-dessus sur de vraies œuvres.
 
-### Ce qui ne respecte pas encore ces règles
+### Points d'attention sur la mémoire
 
-- **Seul `fusion` lit le TIFF pyramidal** (`readRegion`, une région par bloc). Les autres steps relisent l'image source entière (`cv::imread`), puis la réduisent si besoin.
-- `sift` et `lightglue` gardent deux images pleine résolution en mémoire.
-- `graphcut` alloue une image de la taille de la mosaïque entière (la carte de provenance, 1 octet par pixel). `dynamic-programming-dijkstra`, lui, attribue les pixels bloc par bloc (#137).
-- `MemoryScopeClass` n'est utilisé par aucun step.
+- **`phase-correlation`, `sift`, `intensity-correction` et `dynamic-programming-dijkstra`** passent par `TilePixelReaderClass` / `IONs::readTileLevel` (le cache pyramidal réduit ou la lecture par régions au niveau 0).
+- **`graphcut`** relit encore les images sources complètes pour son prétraitement (`ImagePretreatmentClass::readSmallFloat`), et alloue une carte de provenance de la taille de la mosaïque (1 octet/pixel) ; `dynamic-programming-dijkstra` attribue les pixels bloc par bloc.
+- `MemoryScopeClass` n'est pas encore activé dans les steps.
 
 ---
 
@@ -440,19 +446,19 @@ Une tuile en 16 bits couleur occupe 6 octets par pixel : une tuile de 100 millio
 | SIFT (`SiftNs`) | apparier des points remarquables | détecte des points caractéristiques dans les deux bandes, compare leurs descripteurs, garde les paires nettes (test de Lowe) ; translation = médiane | ✅ step `sift` | fiche du step : [SiftStep.md](steps/SiftStep.md) |
 | LightGlue (`LightGlueNs`) | apparier des points par réseau de neurones | un modèle ONNX détecte et apparie les points ; on garde les paires de score ≥ 0,9 ; translation = médiane | ✅ step `lightglue` | fiche du step : [LightGlueStep.md](steps/LightGlueStep.md) |
 | Vote 2D (`RejectionNs::VoteRejectorClass`) | éliminer les faux appariements | chaque paire de points vote pour une translation dans une grille ; on garde la case la plus votée, puis on affine par médianes successives | ✅ step `vote-2d` | [Vote2D.md](algorithms/rejection/vote_2d/Vote2D.md), [Vote2DStep.md](steps/Vote2DStep.md) |
-| Solveur de positions (`PositioningNs::solveRelativePositions`) | placer toutes les tuiles d'un coup | chaque paire donne une équation `position B − position A = translation` ; moindres carrés sur toutes les équations (SVD) | ✅ step `absolute-pos` | [AbsolutePosStep.md](steps/AbsolutePosStep.md) |
-| Égalisation de luminosité (`BrightnessEqualizationNs`) | égaliser la luminosité entre tuiles | compare les pixels des recouvrements sur des images réduites ; moindres carrés robustes pour trouver un gain par tuile et un champ d'éclairage commun | ✅ step `intensity-correction` (estimation seulement) | [BrightnessEqualization.md](algorithms/brightness_equalization/BrightnessEqualization.md) |
+| Solveur de positions (`PositioningNs::solveRelativePositions`) | placer toutes les tuiles d'un coup | chaque paire donne une équation `position B − position A = translation` ; moindres carrés pondérés par la confiance de chaque paire, rendus robustes (Huber), les paires contradictoires étant retirées ; une tuile sans paire est posée sur la grille nominale | ✅ step `absolute-pos` | [AbsolutePosStep.md](steps/AbsolutePosStep.md) |
+| Égalisation de luminosité (`BrightnessEqualizationNs`) | égaliser la luminosité entre tuiles | compare les pixels des recouvrements réduits à 1/8 (après masquage de saturation) ; moindres carrés robustes par composante pour trouver un gain par tuile et un champ d'éclairage commun | ✅ step `intensity-correction` (appliqué par `fusion` et `dynamic-programming-dijkstra`) | [BrightnessEqualization.md](algorithms/brightness_equalization/BrightnessEqualization.md) |
 | Graph cut (`GraphCutNs`) | couture entre les tuiles | la coupe de graphe d'OpenCV cherche la frontière où les deux tuiles se ressemblent le plus, paire par paire ; on en tire les territoires | ✅ step `graphcut` | [GraphCutStep.md](steps/GraphCutStep.md) |
-| DP / Dijkstra (`DynamicProgrammingDijkstraNs`) | couture, autre méthode | carte de coût sur le recouvrement (gradients, différences de couleur), puis chemin de coût minimal : programmation dynamique, Dijkstra, ou DP puis Dijkstra dans un couloir | ✅ step `dynamic-programming-dijkstra`, qui en tire les territoires lus par `fusion` (#137) ; ⚠️ coutures calculées paire par paire, sans le réseau global des jonctions (`junctions.h`, porté mais appelé par aucun step) ; algorithme testé dans `tests/seamline/` | [dp-dijkstrat.md](steps/dp-dijkstrat.md) (step) |
+| DP / Dijkstra (`DynamicProgrammingDijkstraNs`) | couture, autre méthode | carte de coût sur le recouvrement (gradients, différences de couleur), puis chemin de coût minimal avec réseau global des jonctions 2×2 (`junctions.h`) : programmation dynamique, Dijkstra, ou DP puis Dijkstra dans un couloir | ✅ step `dynamic-programming-dijkstra`, qui produit `seamlines` et `territories` (lus par `fusion`) ; algorithme testé dans `tests/seamline/` | [dp-dijkstrat.md](steps/dp-dijkstrat.md) (step) |
 | Ancien positionneur (`PositioningNs::computeTilePositions`) | ancienne chaîne complète SIFT → vote → moindres carrés | — | ⚠️ code mort : appelé par aucun step ni aucun test | — |
 
 ---
 
 ## 8. Compilation et CI
 
-- **Compiler** : [BUILD.md](BUILD.md). Toutes les dépendances sont obligatoires : OpenCV avec `dnn`, libtiff, Qt 6, GoogleTest, nlohmann_json, ONNX Runtime. Les deux dernières sont téléchargées automatiquement par CMake.
+- **Compiler** : [BUILD.md](BUILD.md). Dépendances obligatoires : OpenCV 4 avec `dnn`, libtiff, libjpeg, Qt 6 (`Widgets`, `Concurrent`, `Gui` et plugin `qtimageformats`), nlohmann_json (téléchargé par CMake s'il manque), ONNX Runtime (NuGet sous Windows, `-DONNXRUNTIME_ROOT` sous Linux/macOS) et GoogleTest (sauf avec `-DBUILD_TESTING=OFF`).
 - **Cibles** : `kikirpa_backend` (bibliothèque : moteur, steps, algorithmes), `kikirpa_frontend` (bibliothèque Qt), `stitching` (l'exécutable : interface graphique sans argument, pipeline avec `--pipeline`) et les exécutables de tests.
-- **Tests** : `ctest --preset <preset>`. Ce sont uniquement des tests GoogleTest, rangés par dossier dans `tests/`.
+- **Tests** : `ctest --preset <preset>` (~694 tests GoogleTest + CTest, rangés par dossier dans `tests/`). Dans `tests/frontend/`, les 15 cibles exécutables portent toutes un label (`14` en `unit` et `test_frontend_pipeline_worker` en `integration`).
 
 La CI tourne sur chaque push et chaque PR (`.github/workflows/ci.yml`) :
 
@@ -462,7 +468,7 @@ La CI tourne sur chaque push et chaque PR (`.github/workflows/ci.yml`) :
 | Build and test (Windows) | compilation et tests sous Windows avec MSVC (preset `windows-aqt`) |
 | clang-tidy | règles de style et de qualité, **seulement sur les fichiers C++ modifiés** par une PR. Sur un push vers `main`, il n'y a rien à comparer : le job passe sans rien analyser |
 
-Les tests sont lancés avec `-L "unit|integration"` : dans `tests/frontend/`, trois cibles portent `unit` et tournent en CI (`project_serializer`, `pipeline_results`, `image_conversion`) ; les trois autres n'ont pas de label et restent hors CI (`project_setup`, `pipeline_worker`, `preview_benchmark`), soit 28 tests à lancer en local. `release.yml` produit les archives Linux et Windows quand on pousse un tag `v*`. Il n'y a pas encore de devcontainer (GitHub Codespaces).
+Les tests sont lancés avec `-L "unit|integration"` : les 15 cibles exécutables de `tests/frontend/` portent toutes un label (`14` en `unit` et `test_frontend_pipeline_worker` en `integration`) et tournent donc en CI. `release.yml` produit les archives Linux et Windows quand on pousse un tag `v*`. Il n'y a pas encore de devcontainer (GitHub Codespaces).
 
 ---
 
@@ -470,21 +476,16 @@ Les tests sont lancés avec `-L "unit|integration"` : dans `tests/frontend/`, tr
 
 ### Ce qu'il y a sur main
 
-Depuis les PR #91, #104, #109, #114 et #131 (09 au 11/11), l'interface est sur `main` : 26 fichiers dans `src/frontend/`, compilés dans `kikirpa_frontend`, et ouverts par `stitching` lancé sans argument. On y trouve :
-- la page d'accueil et l'assistant « nouveau projet » (`ProjectSetupModelClass`, qui produit déjà le script du pipeline avec `createBackendScript`) ;
-- la grille du projet, les onglets (grille, alignement, masques, assemblage), le panneau de journal, le dessin de l'œuvre avec ou sans seamline.
+L'interface est compilée dans `kikirpa_frontend` (`30` fichiers `.cpp` dans `src/frontend/`), et ouverte par `stitching` lancé sans argument. On y trouve :
+- la page d'accueil (`HomePage`, projets récents avec suppression, ouverture/reprise `.projetpolyptik`) et le modèle de projet (`ProjectSetupModelClass`, qui produit le script du pipeline avec `createBackendScript`) ;
+- la grille du projet, les 4 onglets du panneau droit (**Grille, Chaîne, Paire, Calques**), le panneau de journal, le canevas interactif (zoom, contours des tuiles, superposition de calques, seamlines) et le mode export (TIFF 16/8 bits et JPEG).
 
 Fichier par fichier : [CARTE_ARCHITECTURE.md §4](CARTE_ARCHITECTURE.md#frontend--interface-graphique).
 
-**Depuis #132 (17/11), l'interface lance le vrai calcul** : `PipelineRunnerClass` crée un thread de travail, où `PipelineWorkerClass` construit le pipeline depuis le script de l'assistant (jusqu'à `fusion` et `export`) et l'exécute, avec pause, arrêt et reprise depuis `<checkpoints>/run.json`, comme la ligne de commande.
+**L'interface pilote le vrai calcul** : `PipelineRunnerClass` crée un thread de travail, où `PipelineWorkerClass` construit le pipeline depuis le script (jusqu'à `fusion` et `export`) et l'exécute, avec pause, arrêt, reprise depuis `<checkpoints>/run.json`, relance depuis une étape choisie et rendu d'aperçu à partir de `mosaic_image.tif` (via le plugin `qtimageformats` obligatoire).
 
 Limites connues :
-- l'aperçu est dessiné à partir des positions et des images sources lues par `QImage`, pas à partir de la mosaïque produite ; sans lecteur TIFF dans Qt, il peut rester vide ;
-- certains boutons ne font encore rien (par exemple la comparaison A/B de l'onglet d'assemblage).
-
-### Ce qui est en cours
-
-- Plusieurs PR complètent l'interface : état sauvegardé (#124), zoom (#125), contours des tuiles (#107), superposition (#128, fusionnée par erreur puis annulée par #253), ouverture d'un projet et reprise (#105), rapport d'exécution (#115).
+- certains boutons secondaires restent à compléter (par exemple la comparaison A/B de l'onglet d'assemblage).
 
 ### Comment le brancher au backend
 
@@ -494,16 +495,18 @@ Tout ce qu'il faut existe déjà côté backend :
 |---|---|
 | construire le pipeline à partir des choix de l'utilisateur | `FrontendNs::pipelineToJson`, puis `PipelineNs::buildPipeline` (les erreurs de configuration arrivent en `std::invalid_argument`, à afficher) |
 | connaître les steps et leurs paramètres pour les proposer | `PipelineNs::getRegisteredStepNames()`, puis `createStep(nom)->getConfigJson()` |
-| lancer sans geler la fenêtre | `pipeline.run(logger)` dans un thread de travail (`QtConcurrent::run`) |
+| lancer sans geler la fenêtre | `PipelineRunnerClass` et `PipelineWorkerClass`, qui exécutent `pipeline.run(logger)` dans un thread de travail |
 | afficher le journal | le `logger` reçoit chaque message (`Step 2/7 OK …`). Il est appelé **depuis le thread de travail** : passer par un signal Qt en connexion différée pour mettre à jour l'interface |
-| mettre en pause | `pipeline.requestPause()`, sans risque depuis le thread de l'interface. La pause est prise entre deux steps |
-| reprendre ou refaire à partir d'un step | `RunState` : `checkpointDirectory`, `startFromStep`, `skipCompletedSteps` |
+| mettre en pause | `pipeline.requestPause()`, sans risque depuis le thread de l'interface. La pause est prise entre deux steps et l'état est sauvegardé |
+| reprendre | relancer le pipeline en réutilisant les checkpoints; les steps déjà terminés sont ignorés |
+| annuler l'exécution | `PipelineRunnerClass::cancelRun()` demande un arrêt propre après l'étape courante; contrairement à la pause, l'interface ne propose pas de reprise depuis cet état |
+| repartir d'un step | `RunState` : `checkpointDirectory`, `startFromStep`, `skipCompletedSteps` |
 | afficher l'avancement et l'état sauvegardé | `run.json` (`status`, `completedSteps`), réécrit après chaque step |
 | afficher les résultats | **après** la fin de `run()`, `pipeline.getDataStore()`, ou à tout moment les `<clé>.json` des checkpoints. Le DataStore n'est pas protégé contre les accès concurrents : ne pas le lire pendant le run |
 | dessiner la vraie seamline | les polygones de `territories` : leurs bords sont les coutures |
 | dessiner le placement des tuiles | `positions` et les dimensions de chaque tuile (`tiles`) |
 
-C'est ce que fait #132 (`src/frontend/pipeline_worker.cpp`). La reprise y suit la ligne de commande : `setScriptPath(<checkpoints>/run.json)` avant `run()`, puis relire `completedSteps` dans ce fichier pour reprendre (voir `prepareRunState` dans `src/main.cpp`).
+C'est ce que fait #132 (`src/frontend/pipeline_worker.cpp`). La reprise y suit la ligne de commande : `setScriptPath(<checkpoints>/run.json)` avant `run()`, puis relire `completedSteps` dans ce fichier pour reprendre (voir `prepareRunState` dans `src/main.cpp`). La pause est donc la voie à utiliser pour interrompre un assemblage et le reprendre depuis l'interface ensuite.
 
 ---
 
@@ -511,19 +514,15 @@ C'est ce que fait #132 (`src/frontend/pipeline_worker.cpp`). La reprise y suit l
 
 À faire, sur une base connue :
 
-- **Fusion et Export** : tester la chaîne de bout en bout sur une mosaïque réelle du KIKIRPA (§5) ; fondu le long des coutures, si besoin.
-- **L'aperçu de l'interface** (§9) : le lire dans `mosaic_image.tif` (ou dans le TIFF pyramidal, à un niveau réduit) plutôt que dans les images sources.
-- **L'export** : choisir le nom du fichier, refuser d'écraser une mosaïque existante, produire un aperçu JPEG réduit.
+- **Fusion** : fondu progressif (feathering / multiband) le long des coutures, si besoin.
 - **La reprise** : refaire un step dont un fichier de sortie a disparu, au lieu d'échouer à chaque relance ; ne laisser sortir de `run()` aucune exception levée par un checkpoint.
-- **Les jonctions de `dynamic-programming-dijkstra`** : dans le coin commun à quatre tuiles, l'attribution des pixels dépend de l'ordre des tuiles (#137). Brancher le réseau global déjà porté (`chooseAllJunctions`, `solveGlobalNetwork` dans `junctions.h`), pour que les quatre coutures d'un coin se rejoignent en un même point.
-- **Lire le TIFF pyramidal** (`readRegion`) dans les steps, au lieu des images source entières (§6).
-- **Une tuile isolée** (sans aucun appariement) fait échouer tout le run dans `absolute-pos` : la placer à sa position de grille et le signaler.
+- **Lire le TIFF pyramidal par régions** dans `graphcut` (`ImagePretreatmentClass`), qui relit encore les sources complètes (§6).
 
 À chercher ou à décider :
 
 - **Les rotations** : le pipeline suppose des tuiles seulement translatées.
 - **Le calage local** : corriger des déformations à l'intérieur des tuiles, au-delà d'une translation globale.
-- **Le format et l'organisation de l'export** : TIFF pyramidal, profil ICC (perdu aujourd'hui), résolution…
+- **Le format et l'organisation de l'export** : export en TIFF pyramidal (le profil ICC est déjà conservé en TIFF 16/8 bits et JPEG, tandis que la résolution physique TIFF n'est conservée qu'en TIFF 16 bits).
 - **Le comportement sur de vraies œuvres** : temps, mémoire mesurée avec `MemoryScopeClass`, qualité des coutures.
 
 ---

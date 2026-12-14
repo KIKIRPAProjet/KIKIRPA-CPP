@@ -1,14 +1,22 @@
 // src/backend/algorithms/stitching/phase_correlation/algorithm.cpp
 #include "algorithms/stitching/phase_correlation/algorithm.h"
 
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "algorithms/stitching/phase_correlation/preparation.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
+#include <vector>
 
 namespace PhaseCorrelationNs {
 
@@ -16,12 +24,13 @@ namespace PhaseCorrelationNs {
 
         constexpr double PI = 3.14159265358979323846;
         constexpr double EPSILON = 1e-12;                   // évite la division par 0 dans le spectre croisé
-        constexpr int PEAK_RADIUS = 10;                     // px : voisinage du pic exclu pour chercher le second
+        constexpr int PEAK_RADIUS = 10;                     // px : voisinage du pic exclu pour chercher le second (au plus)
         constexpr double CORNER_QUALITY = 0.01;             // goodFeaturesToTrack : fraction du meilleur coin
         constexpr int CANDIDATES_PER_POINT = 3;             // candidats testés pour chaque point demandé
         constexpr double MINIMUM_VALID_PATCH_FRACTION = 0.5;   // part minimale de pixels non vides dans un patch
         constexpr double UPSAMPLED_GRID_EXTENT = 1.5;       // px : côté de la grille suréchantillonnée autour du pic entier
         constexpr double NO_MARGIN = std::numeric_limits<double>::infinity();   // pic cherché partout
+        constexpr uchar MASK_ON = 255;                      // pixel retenu dans un masque 8 bits OpenCV
 
         // Indice frequencyIndex ramené dans ]-sampleCount/2, sampleCount/2] (décalage signé, comme
         // np.fft.fftfreq(n) · n).
@@ -36,6 +45,7 @@ namespace PhaseCorrelationNs {
         }
 
         // Spectre d'une image : vides remplis, moyenne retirée, fenêtre de Hann, DFT complexe.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'image, puis la fenêtre qui lui est appliquée
         cv::Mat computeSpectrum(const cv::Mat& image, const cv::Mat& hannWindow) {
             const cv::Mat filledImage = PreparationClass::fillEmptyPixels(image);
             cv::Mat spectrum;
@@ -43,38 +53,53 @@ namespace PhaseCorrelationNs {
             return spectrum;
         }
 
+        // Plus grande taille rapide pour la DFT (produit de 2, 3 et 5) au plus égale à `size`.
+        int largestFastDftSize(int size) {
+            int fastSize = size;
+            while (fastSize > 1 && cv::getOptimalDFTSize(fastSize) != fastSize) --fastSize;   // quelques pas au plus
+            return fastSize;
+        }
+
         // spectrumA · conj(spectrumB) / |spectrumA · conj(spectrumB)| : seule la phase (donc la position) est conservée.
         cv::Mat normalizeCrossSpectrum(const cv::Mat& spectrumA, const cv::Mat& spectrumB) {
             cv::Mat crossSpectrum;
             cv::mulSpectrums(spectrumA, spectrumB, crossSpectrum, 0, /*conjB=*/true);
             for (int row = 0; row < crossSpectrum.rows; ++row) {
-                auto* rowValues = crossSpectrum.ptr<cv::Vec2d>(row);
+                auto* rowValues = crossSpectrum.ptr<cv::Vec2f>(row);
                 for (int column = 0; column < crossSpectrum.cols; ++column)
-                    rowValues[column] /= std::hypot(rowValues[column][0], rowValues[column][1]) + EPSILON;
+                    rowValues[column] /= static_cast<float>(std::hypot(rowValues[column][0], rowValues[column][1]) + EPSILON);
             }
             return crossSpectrum;
         }
 
-        // Spectre croisé normalisé de deux images de même taille, fenêtre de Hann appliquée.
+        // Spectre croisé normalisé de deux images de même taille (float32), fenêtre de Hann appliquée. Les deux images
+        // sont d'abord recadrées à la plus grande taille rapide pour la DFT, en gardant leur coin haut-gauche : le
+        // décalage entre elles et l'origine des positions ne changent pas.
         cv::Mat computeCrossSpectrum(const cv::Mat& imageA, const cv::Mat& imageB) {
+            // Une taille dont un facteur premier est grand (findContentRectangle peut en donner) rend la DFT très lente.
+            // On recadre au lieu de compléter par des zéros : une bande de zéros n'a pas de contenu, et elle a fait
+            // accepter une paire fausse dans l'étude de confiance. On perd au plus quelques % de chaque côté.
+            const cv::Rect fastArea(0, 0, largestFastDftSize(imageA.cols), largestFastDftSize(imageA.rows));
             // Fenêtre de Hann : sans elle, les bords de l'image créent un faux pic en (0, 0)
             cv::Mat hannWindow;
-            cv::createHanningWindow(hannWindow, imageA.size(), CV_64F);
-            return normalizeCrossSpectrum(computeSpectrum(imageA, hannWindow), computeSpectrum(imageB, hannWindow));
+            cv::createHanningWindow(hannWindow, fastArea.size(), CV_32F);
+            return normalizeCrossSpectrum(computeSpectrum(imageA(fastArea), hannWindow),
+                                          computeSpectrum(imageB(fastArea), hannWindow));
         }
 
         // exp(-2π²σ²(u² + v²)) : multiplier le spectre par ce filtre floute la surface (σ = smoothingSigma px).
         // Deux canaux identiques, pour multiplier directement un spectre complexe.
         cv::Mat buildGaussianFilter(cv::Size size, double smoothingSigma) {
-            cv::Mat gaussianFilter(size, CV_64FC2);
+            cv::Mat gaussianFilter(size, CV_32FC2);
             const double exponentFactor = -2 * PI * PI * smoothingSigma * smoothingSigma;
             for (int row = 0; row < size.height; ++row) {
-                auto* rowValues = gaussianFilter.ptr<cv::Vec2d>(row);
+                auto* rowValues = gaussianFilter.ptr<cv::Vec2f>(row);
                 const double frequencyY = frequencyOf(row, size.height);
                 for (int column = 0; column < size.width; ++column) {
                     const double frequencyX = frequencyOf(column, size.width);
-                    const double attenuation = std::exp(exponentFactor * (frequencyY * frequencyY + frequencyX * frequencyX));
-                    rowValues[column] = cv::Vec2d(attenuation, attenuation);
+                    const auto attenuation =
+                        static_cast<float>(std::exp(exponentFactor * (frequencyY * frequencyY + frequencyX * frequencyX)));
+                    rowValues[column] = cv::Vec2f(attenuation, attenuation);
                 }
             }
             return gaussianFilter;
@@ -106,7 +131,7 @@ namespace PhaseCorrelationNs {
                 auto* rowValues = allowedMask.ptr<uchar>(row);
                 const bool isRowInMargin = std::abs(signedShift(row, size.height)) <= searchMargin;
                 for (int column = 0; column < size.width; ++column)
-                    rowValues[column] = isRowInMargin && std::abs(signedShift(column, size.width)) <= searchMargin ? 255 : 0;
+                    rowValues[column] = isRowInMargin && std::abs(signedShift(column, size.width)) <= searchMargin ? MASK_ON : 0;
             }
             return allowedMask;
         }
@@ -120,62 +145,90 @@ namespace PhaseCorrelationNs {
 
         // Noyau complexe (gridSize × sampleCount) : exp(2iπ · k · s_j / n), k fréquence signée, s_j = gridStart + j · step.
         // Multiplier un spectre par ce noyau évalue sa transformée inverse aux décalages s_j le long d'un axe.
+        // NOLINTNEXTLINE(bugprone-easily-swappable-parameters) : l'axe (sampleCount), puis la grille (début, pas, taille)
         cv::Mat buildDftKernel(int sampleCount, double gridStart, double gridStep, int gridSize) {
             // Fréquences signées : pour un décalage non entier, c'est l'interpolation de Fourier (la même que np.fft)
-            cv::Mat kernel(gridSize, sampleCount, CV_64FC2);
+            cv::Mat kernel(gridSize, sampleCount, CV_32FC2);
             for (int gridIndex = 0; gridIndex < gridSize; ++gridIndex) {
-                auto* rowValues = kernel.ptr<cv::Vec2d>(gridIndex);
+                auto* rowValues = kernel.ptr<cv::Vec2f>(gridIndex);
                 const double shift = gridStart + gridIndex * gridStep;
                 for (int frequencyIndex = 0; frequencyIndex < sampleCount; ++frequencyIndex) {
                     const double angle = 2 * PI * signedShift(frequencyIndex, sampleCount) * shift / sampleCount;
-                    rowValues[frequencyIndex] = cv::Vec2d(std::cos(angle), std::sin(angle));
+                    rowValues[frequencyIndex] = cv::Vec2f(static_cast<float>(std::cos(angle)), static_cast<float>(std::sin(angle)));
                 }
             }
             return kernel;
         }
 
-        // Décalage (dx, dy) sous-pixel du maximum de la surface brute, cherché à ±UPSAMPLED_GRID_EXTENT/2 px autour du
-        // pic entier par DFT suréchantillonnée du spectre croisé (Guizar-Sicairos 2008), au pas de 1/upsamplingFactor px.
-        cv::Point2d refinePeak(const cv::Mat& crossSpectrum, cv::Point2d integerPeak, int upsamplingFactor) {
+        // Sommet de la parabole passant par les valeurs (gauche, centre, droite) aux abscisses -1, 0 et 1 : dans
+        // [-0,5 ; 0,5] quand le centre est le plus haut ; 0 si la parabole n'a pas de maximum.
+        double parabolaVertex(const cv::Vec3d& values) {
+            const double curvature = values[0] - 2 * values[1] + values[2];
+            return curvature < 0 ? (values[0] - values[2]) / (2 * curvature) : 0.0;
+        }
+
+        // Partie réelle de la transformée inverse du spectre croisé, évaluée sur la grille gridSize × gridSize de pas
+        // gridStep qui commence en gridStart (dx, dy), au facteur 1/N près.
+        cv::Mat evaluateUpsampledGrid(const cv::Mat& crossSpectrum, cv::Point2d gridStart, double gridStep, int gridSize) {
             // Suréchantillonner toute la surface (zéro-padding ×facteur) serait hors de portée sur des bandes de plusieurs
             // milliers de px. On évalue exactement la transformée inverse sur une petite grille autour du pic entier, par
             // deux produits matriciels : grille = Ky · croisé · Kxᵀ, coût proportionnel à (taille de la grille) × pixels.
-            const int gridSize = static_cast<int>(std::ceil(UPSAMPLED_GRID_EXTENT * upsamplingFactor));
-            const double gridStep = 1.0 / upsamplingFactor;
-            const double gridStartX = integerPeak.x - (gridSize / 2) * gridStep;
-            const double gridStartY = integerPeak.y - (gridSize / 2) * gridStep;
-
             cv::Mat rowProducts, grid;
-            cv::gemm(buildDftKernel(crossSpectrum.rows, gridStartY, gridStep, gridSize), crossSpectrum, 1.0, cv::noArray(), 0.0,
+            cv::gemm(buildDftKernel(crossSpectrum.rows, gridStart.y, gridStep, gridSize), crossSpectrum, 1.0, cv::noArray(), 0.0,
                      rowProducts);
-            cv::gemm(rowProducts, buildDftKernel(crossSpectrum.cols, gridStartX, gridStep, gridSize).t(), 1.0, cv::noArray(), 0.0,
+            cv::gemm(rowProducts, buildDftKernel(crossSpectrum.cols, gridStart.x, gridStep, gridSize).t(), 1.0, cv::noArray(), 0.0,
                      grid);
-
-            // Le facteur 1/N de la transformée inverse ne change pas la position du maximum
             cv::Mat realGrid;
             cv::extractChannel(grid, realGrid, 0);
+            return realGrid;
+        }
+
+        // Décalage (dx, dy) sous-pixel du maximum de la surface brute, cherché à ±UPSAMPLED_GRID_EXTENT/2 px autour du
+        // pic entier par DFT suréchantillonnée du spectre croisé (Guizar-Sicairos 2008), au pas de 1/upsamplingFactor px,
+        // puis entre deux pas par une parabole.
+        cv::Point2d refinePeak(const cv::Mat& crossSpectrum, cv::Point2d integerPeak, int upsamplingFactor) {
+            const int gridSize = static_cast<int>(std::ceil(UPSAMPLED_GRID_EXTENT * upsamplingFactor));
+            const double gridStep = 1.0 / upsamplingFactor;
+            const int halfGridSize = gridSize / 2;   // division entière voulue : le pic entier est un point de la grille
+            const double gridStartX = integerPeak.x - halfGridSize * gridStep;
+            const double gridStartY = integerPeak.y - halfGridSize * gridStep;
+
+            // Le facteur 1/N de la transformée inverse ne change pas la position du maximum
+            const cv::Mat realGrid = evaluateUpsampledGrid(crossSpectrum, {gridStartX, gridStartY}, gridStep, gridSize);
             cv::Point bestPixel;
             cv::minMaxLoc(realGrid, nullptr, nullptr, nullptr, &bestPixel);
-            return {gridStartX + bestPixel.x * gridStep, gridStartY + bestPixel.y * gridStep};
+            // Entre deux points de la grille : parabole sur le meilleur point et ses deux voisins, sur chaque axe
+            // (sauf au bord de la grille). Au pas de 1/10 px, le sommet du pic est assez lisse pour qu'elle approche
+            // la précision d'une grille au 1/100 px, pour un coût négligeable.
+            cv::Point2d vertex(0, 0);
+            const auto gridValue = [&realGrid](cv::Point point) { return static_cast<double>(realGrid.at<float>(point)); };
+            if (bestPixel.x > 0 && bestPixel.x < realGrid.cols - 1)
+                vertex.x = parabolaVertex({gridValue(bestPixel - cv::Point(1, 0)), gridValue(bestPixel),
+                                           gridValue(bestPixel + cv::Point(1, 0))});
+            if (bestPixel.y > 0 && bestPixel.y < realGrid.rows - 1)
+                vertex.y = parabolaVertex({gridValue(bestPixel - cv::Point(0, 1)), gridValue(bestPixel),
+                                           gridValue(bestPixel + cv::Point(0, 1))});
+            return {gridStartX + (bestPixel.x + vertex.x) * gridStep, gridStartY + (bestPixel.y + vertex.y) * gridStep};
         }
 
         // Translation (shiftY, shiftX) telle que a(y, x) ≈ b(y - shiftY, x - shiftX), pour deux images de même taille.
         // Le pic est cherché parmi les décalages |dx|, |dy| ≤ searchMargin (NO_MARGIN : partout), précision
         // 1/upsamplingFactor px (upsamplingFactor = 1 : pic entier de la surface lissée, sans raffinement).
+        // NOLINTNEXTLINE(readability-function-size,bugprone-easily-swappable-parameters) : les images, puis les réglages
         Correlation correlatePhase(const cv::Mat& imageA, const cv::Mat& imageB, double smoothingSigma, double searchMargin,
                                    int upsamplingFactor) {
             const cv::Mat crossSpectrum = computeCrossSpectrum(imageA, imageB);
-            const cv::Mat rawSurface = inverseRealPart(crossSpectrum);
             const cv::Mat smoothedSurface = computeSmoothedSurface(crossSpectrum, smoothingSigma);
+            const cv::Size surfaceSize = smoothedSurface.size();   // taille de la DFT, au moins celle des images
 
             // Le pic entier est cherché sur la surface lissée : il est plus large mais reste symétrique autour du vrai
             // décalage. Sur la surface brute, quand le pic est faible, le pixel le plus haut est parfois un grain
             // de bruit voisin (erreur de 1 à 2 px).
             // Seulement dans la marge du rail : un pic plus haut au-delà ne peut pas être le bon (motif répétitif,
             // fond uni), le rail ne peut pas s'être trompé d'autant.
-            const cv::Mat allowedMask = buildAllowedMask(imageA.size(), searchMargin);
+            const cv::Mat allowedMask = buildAllowedMask(surfaceSize, searchMargin);
             const cv::Point peakPixel = locatePeak(smoothedSurface, allowedMask);
-            const cv::Point2d integerShift(signedShift(peakPixel.x, imageA.cols), signedShift(peakPixel.y, imageA.rows));
+            const cv::Point2d integerShift(signedShift(peakPixel.x, surfaceSize.width), signedShift(peakPixel.y, surfaceSize.height));
 
             // La fraction de pixel est calculée sur le spectre brut : le lissage déplace légèrement le sommet du pic,
             // et une parabole sur trois valeurs entières est tirée vers l'entier le plus proche.
@@ -183,32 +236,37 @@ namespace PhaseCorrelationNs {
             // parfois un grain de bruit voisin.
             const cv::Point2d shift = upsamplingFactor > 1 ? refinePeak(crossSpectrum, integerShift, upsamplingFactor)
                                                            : integerShift;
-            return Correlation{shift.y, shift.x, rawSurface.at<double>(peakPixel), smoothedSurface, allowedMask};
+            return Correlation{shift.y, shift.x, peakPixel, smoothedSurface, allowedMask};
         }
 
-        // Hauteur du meilleur pic / celle du second (hors d'un carré de ±peakRadius px autour du premier),
-        // tous deux cherchés dans la zone autorisée de la corrélation.
-        double computePeakRatio(const Correlation& correlation, int peakRadius) {
+        // Hauteur du pic `peakPixel` de la surface / celle du second, cherché parmi les décalages |dx|, |dy| ≤
+        // ambiguityMargin (NO_MARGIN : partout), hors d'un carré de ±PEAK_RADIUS px autour du premier.
+        // Paramètres : la zone de recherche (surface, marge), puis le pic, puis le lissage de la surface.
+        // Le carré est réduit à ±ambiguityMargin/2 pour laisser une zone où chercher ; vide si ce rayon est plus petit
+        // que smoothingSigma : le « second pic » serait le flanc du premier, élargi par le lissage, et le test n'aurait
+        // pas de sens (il rejetterait des mesures justes).
+        std::optional<double> computePeakRatio(const cv::Mat& surface, double ambiguityMargin, cv::Point peakPixel,
+                                               double smoothingSigma) {
             // Proche de 1 : deux positions se valent, la mesure est ambiguë. Nettement au-dessus de 1 : pic franc.
-            const cv::Mat& surface = correlation.surface;
+            const double radius = std::min(static_cast<double>(PEAK_RADIUS), std::floor(ambiguityMargin / 2));   // NO_MARGIN : PEAK_RADIUS
+            if (radius < std::max(1.0, smoothingSigma)) return std::nullopt;
+            const auto peakRadius = static_cast<int>(radius);
             const int height = surface.rows, width = surface.cols;
-            double peakHeight;
-            cv::Point peakPixel;
-            cv::minMaxLoc(surface, nullptr, &peakHeight, nullptr, &peakPixel, correlation.allowedMask);
+            const float peakHeight = surface.at<float>(peakPixel);
 
             // Le second pic est cherché lui aussi dans la marge : un pic hors marge ne rend pas la mesure ambiguë,
             // puisqu'il ne peut pas être le bon.
             cv::Mat maskedSurface = surface.clone();
-            if (!correlation.allowedMask.empty())
-                maskedSurface.setTo(-std::numeric_limits<double>::infinity(), ~correlation.allowedMask);
+            const cv::Mat ambiguityMask = buildAllowedMask(surface.size(), ambiguityMargin);
+            if (!ambiguityMask.empty()) maskedSurface.setTo(-std::numeric_limits<double>::infinity(), ~ambiguityMask);
 
             // La surface est périodique : un pic collé à un bord déborde de l'autre côté.
             // Même voisinage que le Python (pic ramené au centre, carré tronqué aux bords), en indices modulo.
             const int centerY = height / 2, centerX = width / 2;
             for (int offsetY = std::max(-peakRadius, -centerY); offsetY <= std::min(peakRadius, height - 1 - centerY); ++offsetY)
                 for (int offsetX = std::max(-peakRadius, -centerX); offsetX <= std::min(peakRadius, width - 1 - centerX); ++offsetX)
-                    maskedSurface.at<double>((peakPixel.y + offsetY + height) % height, (peakPixel.x + offsetX + width) % width) =
-                        -std::numeric_limits<double>::infinity();
+                    maskedSurface.at<float>((peakPixel.y + offsetY + height) % height, (peakPixel.x + offsetX + width) % width) =
+                        -std::numeric_limits<float>::infinity();
 
             double secondPeakHeight;
             cv::minMaxLoc(maskedSurface, nullptr, &secondPeakHeight);
@@ -266,7 +324,9 @@ namespace PhaseCorrelationNs {
             if (std::abs(localTranslation.x - globalMeasurement.translationX) > parameters.maximumLocalDeviation ||
                 std::abs(localTranslation.y - globalMeasurement.translationY) > parameters.maximumLocalDeviation)
                 return std::nullopt;
-            if (computePeakRatio(localCorrelation, PEAK_RADIUS) < parameters.minimumPeakRatio) return std::nullopt;
+            const auto peakRatio = computePeakRatio(localCorrelation.surface, NO_MARGIN, localCorrelation.peakPixel,
+                                                    parameters.localSmoothingSigma);
+            if (peakRatio && *peakRatio < parameters.minimumPeakRatio) return std::nullopt;
 
             // Confiance mesurée sur le patch de B recalé au pixel près
             const cv::Rect shiftedPatchRectangle = patchRectangle - cv::Point(static_cast<int>(std::lround(localCorrelation.shiftX)),
@@ -280,9 +340,11 @@ namespace PhaseCorrelationNs {
     std::optional<Measurement> AlgorithmClass::measureGlobalTranslation(const Strips& strips, const Parameters& parameters) {
         const Correlation correlation = correlatePhase(strips.stripA, strips.stripB, parameters.smoothingSigma, strips.searchMargin,
                                                        parameters.upsamplingFactor);
-        const double peakRatio = computePeakRatio(correlation, PEAK_RADIUS);
-        if (peakRatio < parameters.minimumPeakRatio) return std::nullopt;   // deux positions se valent : mesure ambiguë
-        return Measurement{strips.origin.x + correlation.shiftX, strips.origin.y + correlation.shiftY, peakRatio};
+        const auto peakRatio = computePeakRatio(correlation.surface, strips.ambiguityMargin, correlation.peakPixel,
+                                                parameters.smoothingSigma);
+        if (peakRatio && *peakRatio < parameters.minimumPeakRatio) return std::nullopt;   // deux positions se valent : ambiguë
+        return Measurement{strips.origin.x + correlation.shiftX, strips.origin.y + correlation.shiftY,
+                           peakRatio.value_or(std::numeric_limits<double>::infinity()), !peakRatio};
     }
 
     std::optional<Measurement> AlgorithmClass::refineGlobalTranslation(const Strips& commonArea, const Parameters& parameters) {
@@ -291,15 +353,19 @@ namespace PhaseCorrelationNs {
         // Pic entier sur le bord de la marge : le vrai maximum est sans doute au-delà, la première passe s'est trompée
         // de plus que la marge. Mieux vaut échouer que renvoyer une translation tronquée au bord. Le test porte sur
         // le pic entier : le raffinement peut ramener un pic de bord jusqu'à 0,75 px vers l'intérieur.
-        const cv::Point peakPixel = locatePeak(correlation.surface, correlation.allowedMask);
+        const cv::Point peakPixel = correlation.peakPixel;
         const int marginBorder = static_cast<int>(std::floor(commonArea.searchMargin));
         if (std::abs(signedShift(peakPixel.x, correlation.surface.cols)) >= marginBorder ||
             std::abs(signedShift(peakPixel.y, correlation.surface.rows)) >= marginBorder)
             return std::nullopt;
-        // Le second pic n'est pas contrôlé : la marge (quelques px) est plus petite que le voisinage exclu autour
-        // du pic, le test passerait toujours. L'ambiguïté a été contrôlée par la première passe.
+        // Second pic : cherché dans la marge du rail autour de la position de la première passe, et non dans les ±4 px
+        // de la recherche (ce ne serait que le flanc du pic). La position a pu être mesurée par overlap-estimation, avec
+        // d'autres réglages : ce contrôle applique ceux de l'appelant, sur la zone commune réelle. Le rapport est
+        // seulement mesuré ici : c'est l'appelant qui le compare à minimumPeakRatio, pour expliquer un refus.
+        const auto peakRatio = computePeakRatio(correlation.surface, commonArea.ambiguityMargin, peakPixel,
+                                                parameters.smoothingSigma);
         return Measurement{commonArea.origin.x + correlation.shiftX, commonArea.origin.y + correlation.shiftY,
-                           std::numeric_limits<double>::quiet_NaN()};
+                           peakRatio.value_or(std::numeric_limits<double>::infinity()), !peakRatio};
     }
 
     Diagnostic AlgorithmClass::diagnoseGlobalTranslation(const Strips& strips, const Parameters& parameters) {
@@ -312,11 +378,13 @@ namespace PhaseCorrelationNs {
         const cv::Point2d unconstrainedPeak(signedShift(peakPixel.x, smoothedSurface.cols),
                                             signedShift(peakPixel.y, smoothedSurface.rows));
 
+        // Appelée seulement après un refus sur le rapport : le test a donc pu être fait (valeur par défaut jamais prise)
+        const double sigma = parameters.smoothingSigma;
         Diagnostic diagnostic;
-        diagnostic.peakRatioInMargin = computePeakRatio(Correlation{0, 0, 0, smoothedSurface, marginMask}, PEAK_RADIUS);
+        diagnostic.peakRatioInMargin =
+            computePeakRatio(smoothedSurface, strips.ambiguityMargin, locatePeak(smoothedSurface, marginMask), sigma).value_or(0.0);
         diagnostic.unconstrainedPeak = unconstrainedPeak;
-        diagnostic.unconstrainedPeakRatio = computePeakRatio(
-            Correlation{unconstrainedPeak.y, unconstrainedPeak.x, 0, smoothedSurface, cv::Mat()}, PEAK_RADIUS);
+        diagnostic.unconstrainedPeakRatio = computePeakRatio(smoothedSurface, NO_MARGIN, peakPixel, sigma).value_or(0.0);
         diagnostic.isOutsideMargin = std::max(std::abs(unconstrainedPeak.x), std::abs(unconstrainedPeak.y)) > strips.searchMargin;
         return diagnostic;
     }

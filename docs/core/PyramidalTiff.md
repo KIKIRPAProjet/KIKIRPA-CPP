@@ -64,17 +64,23 @@ invalidés par leur version de format et réécrits au prochain import.
 
 ## Créer un TIFF pyramidal
 
-La fonction `IONs::createPyramidalTiledTiff` reçoit l'image source, le chemin de sortie et
-une chaîne qui reçoit le détail de l'erreur :
+La fonction `IONs::createPyramidalTiledTiff` reçoit l'image source (en RGB/RGBA), le chemin de sortie,
+une chaîne qui reçoit le détail de l'erreur et, en option, `PyramidalTiffOptions` (`iccProfile` et `levelCount` ≤ `DataNs::LEVEL_COUNT`) :
 
 ```cpp
 #include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/unicode_path.h"
 
-#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <string>
 
-cv::Mat image = cv::imread("images/input.tif", cv::IMREAD_UNCHANGED);
+cv::Mat image = IONs::readImage("images/input.tif", cv::IMREAD_UNCHANGED);
+if (image.channels() == 3) {
+    cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
+} else if (image.channels() == 4) {
+    cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
+}
 std::string errorMessage;
 
 const bool success = IONs::createPyramidalTiledTiff(
@@ -87,13 +93,14 @@ if (!success) {
 }
 ```
 
-Le dossier parent est créé s'il n'existe pas. En cas d'échec, le fichier TIFF incomplet est
-fermé puis supprimé. La fonction renvoie `false` si l'image est vide, si son format n'est pas
-accepté ou si une opération sur le fichier échoue.
+Le dossier parent est créé s'il n'existe pas. L'écriture passe par un fichier temporaire puis
+un remplacement atomique (`IONs::replaceFile`) : en cas d'échec, le fichier temporaire est supprimé
+et une destination déjà présente reste intacte. La fonction renvoie `false` si l'image est vide,
+si son format ou `levelCount` n'est pas accepté, ou si une opération sur le fichier échoue.
 
 ## Lire une région
 
-`IONs::PyramidalTiffReaderClass` est construit avec le chemin d'un TIFF pyramidal. `readRegion` reçoit :
+`IONs::PyramidalTiffReaderClass` est construit avec le chemin d'un TIFF pyramidal. `readRegion` reçoit (avec un 5e paramètre optionnel `int* fileLevelCount = nullptr`) :
 
 | Paramètre      | Rôle                                                   |
 | -------------- | ------------------------------------------------------ |
@@ -208,6 +215,13 @@ Cette fonction ne valide pas le contenu de l'image et ne sélectionne pas un niv
 particulier de la pyramide. Elle renvoie `false` uniquement si le TIFF ne peut pas être
 ouvert ; dans ce cas, `errorMessage` décrit l'erreur.
 
+La classe expose aussi :
+- `readLevel(level, output, errorMessage, fileLevelCount = nullptr)` : lit un niveau entier ;
+- `getLevelDimensions(level, width, height, errorMessage, fileLevelCount = nullptr)` et `readPyramidDimensions(dimensions, errorMessage)` : dimensions sans décoder les pixels ;
+- `getLevelCount()` : nombre de niveaux présents dans le fichier ;
+- `readViewport(origin, viewportSize, zoomPercent, PyramidViewportRegion& output, errorMessage)` : lecture d'une fenêtre d'affichage au niveau adapté au zoom ;
+- `readHeader(TileHeader& header, errorMessage)` : lecture rapide des tags d'en-tête (`width`, `height`, `type`, `orientation`, etc.).
+
 ## Erreurs courantes
 
 `readRegion` renvoie `false` dans les cas suivants :
@@ -215,8 +229,7 @@ ouvert ; dans ce cas, `errorMessage` décrit l'erreur.
 - le niveau demandé est négatif ou n'existe pas ;
 - le fichier ne peut pas être ouvert ;
 - la région a une taille invalide ou sort du niveau ;
-- le niveau n'est pas un TIFF tuilé compatible ;
-- les métadonnées ou une tuile ne peuvent pas être lues ;
+- les métadonnées ou une tuile/bande ne peuvent pas être lues ;
 - le format de l'image n'est pas supporté.
 
 Dans tous ces cas, `errorMessage` contient une description en anglais, conformément aux
@@ -227,12 +240,14 @@ optionnelles absentes ne provoquent pas d'échec.
 
 ## Utilisation dans un pipeline
 
-L'import crée normalement un TIFF pyramidal pour chaque image source et conserve son chemin
-dans `TileClass::getTiff()`. Un step qui possède une tuile peut ensuite créer un reader avec
-ce chemin et demander uniquement la région utile :
+L'import crée un cache pyramidal (`TileClass::getTiff()`) qui omet le niveau 0 lorsque la source
+sait déjà servir ses régions directement (`levelZeroInSource` = `true`, l'IFD 0 du cache vaut alors
+le niveau 1). Un step ne doit donc **pas** ouvrir `tile.getTiff()` directement avec `PyramidalTiffReaderClass`,
+sous peine de lire la demi-résolution à la place du niveau 0 ; il passe par `IONs::TilePixelReaderClass`
+(ou `IONs::readTileLevel` pour un niveau entier, [TilePixelReader.md](TilePixelReader.md)) :
 
 ```cpp
-IONs::PyramidalTiffReaderClass reader(tile.getTiff());
+const IONs::TilePixelReaderClass reader(tile.getSource(), tile.getTiff());
 cv::Mat region;
 std::string errorMessage;
 
@@ -241,5 +256,5 @@ if (!reader.readRegion(level, requestedRegion, region, errorMessage)) {
 }
 ```
 
-Les pixels ne sont pas stockés dans `TileClass`. Le TIFF pyramidal doit donc rester disponible
+Les pixels ne sont pas stockés dans `TileClass`. Le fichier source et le cache pyramidal doivent donc rester disponibles
 pendant l'exécution du pipeline et lors d'une reprise à partir d'un checkpoint.

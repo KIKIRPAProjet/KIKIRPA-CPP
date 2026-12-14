@@ -1,28 +1,31 @@
 // src/backend/algorithms/seamline/graph_cut/image_pretreatment.cpp
 #include "algorithms/seamline/graph_cut/image_pretreatment.h"
 
-#include <opencv2/imgcodecs.hpp>
-#include <opencv2/imgproc.hpp>
-#include <opencv2/core/types.hpp> // Pour cv::Size, cv::Point
-#include <opencv2/core/mat.hpp>   // Pour cv::Mat, cv::UMat
-#include <opencv2/core.hpp>
-#include <opencv2/core/fast_math.hpp>     // Pour cvRound, cvFloor
-#include <opencv2/core/hal/interface.h>   // Pour CV_8U, CV_16UC3, CV_32FC3...
-#include <opencv2/core/saturate.hpp>      // Pour cv::saturate_cast
-#include <tiffio.h>
-#include <tiff.h>
+#include "algorithms/brightness_equalization/output.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/mosaic_corners.h"
+#include "core/data/tile.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
-#include <cstddef>
-#include <cstdio>
-#include <string>
-#include <regex>
-#include <vector>
-#include <memory>
-#include <cstdint>
-#include <utility>
 
+#include <opencv2/core.hpp>
+#include <opencv2/core/fast_math.hpp>     // Pour cvFloor
+#include <opencv2/core/hal/interface.h>   // Pour CV_8U, CV_16UC3, CV_32FC3...
+#include <opencv2/core/mat.hpp>           // Pour cv::Mat, cv::UMat
+#include <opencv2/core/saturate.hpp>      // Pour cv::saturate_cast
+#include <opencv2/core/types.hpp>         // Pour cv::Size, cv::Point
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <tiff.h>
+#include <tiffio.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <regex>
+#include <string>
+#include <vector>
 
 namespace GraphCutNs {
 
@@ -35,14 +38,12 @@ namespace GraphCutNs {
 
     namespace {
 
-        // Uniformise une image en BGR à trois canaux, en conservant la profondeur.
-        // La transparence est supprimée, les niveaux de gris sont dupliqués sur trois canaux.
-        // Pour les images à deux canaux, seul le premier est conservé.
-        cv::Mat toThreeChannels(const cv::Mat& rawImage) {
+        // Uniformise une image à trois canaux, en conservant la profondeur.
+        cv::Mat toThreeChannels(const cv::Mat& rawImage, bool isRgb) {
             if (rawImage.channels() == 4) {
-                cv::Mat bgr;
-                cv::cvtColor(rawImage, bgr, cv::COLOR_BGRA2BGR);
-                return bgr;
+                cv::Mat threeChannels;
+                cv::cvtColor(rawImage, threeChannels, isRgb ? cv::COLOR_RGBA2RGB : cv::COLOR_BGRA2BGR);
+                return threeChannels;
             }
             cv::Mat singleChannel = rawImage;
             if (rawImage.channels() == 2) {
@@ -51,9 +52,9 @@ namespace GraphCutNs {
                 singleChannel = channels[0];
             }
             if (singleChannel.channels() == 1) {
-                cv::Mat bgr;
-                cv::cvtColor(singleChannel, bgr, cv::COLOR_GRAY2BGR);
-                return bgr;
+                cv::Mat threeChannels;
+                cv::cvtColor(singleChannel, threeChannels, isRgb ? cv::COLOR_GRAY2RGB : cv::COLOR_GRAY2BGR);
+                return threeChannels;
             }
             return singleChannel;
         }
@@ -73,6 +74,41 @@ namespace GraphCutNs {
             return image16Bit;
         }
 
+        // Choisit le plus haut niveau de pyramide dont l'échelle (1 / 2^level) couvre au moins `scale`.
+        int choosePyramidLevel(double scale) {
+            int level = 0;
+            while (level + 1 < DataNs::LEVEL_COUNT &&
+                   (1.0 / static_cast<double>(1 << (level + 1))) >= scale) {
+                ++level;
+            }
+            return level;
+        }
+
+        // Applique gain et champ d'éclairage sur une image RGB 3 canaux puis la met en 16 bits non signés.
+        cv::Mat applyCorrection16Bit(const cv::Mat& rgbImage, double gain, double fieldStrength) {
+            const bool hasCorrection = gain != 1.0 || fieldStrength != 0.0;
+            if (!hasCorrection)
+                return toUnsigned16Bit(rgbImage);
+            if (rgbImage.depth() == CV_8U || rgbImage.depth() == CV_16U)
+                return BrightnessEqualizationNs::OutputClass::correctTile(rgbImage, gain, fieldStrength);
+            return BrightnessEqualizationNs::OutputClass::correctTile(toUnsigned16Bit(rgbImage), gain, fieldStrength);
+        }
+
+        // Réduit en INTER_AREA si la taille du niveau lu diffère de la taille réduite cible.
+        cv::Mat resizeSmallArea(const cv::Mat& image, const SmallTileRequest& request, int level) {
+            if (!request.expectedSmallSize.empty()) {
+                if (image.size() == request.expectedSmallSize) return image;
+                cv::Mat resized;
+                cv::resize(image, resized, request.expectedSmallSize, 0.0, 0.0, cv::INTER_AREA);
+                return resized;
+            }
+            const double remainingScale = request.scale * static_cast<double>(1 << level);
+            if (remainingScale >= 1.0) return image;
+            cv::Mat resized;
+            cv::resize(image, resized, cv::Size(), remainingScale, remainingScale, cv::INTER_AREA);
+            return resized;
+        }
+
     }
 
     // Charge une image et la convertit en BGR à trois canaux, en entiers non signés sur 16 bits.
@@ -81,33 +117,23 @@ namespace GraphCutNs {
     cv::Mat ImagePretreatmentClass::read16Bit(const std::string& path) {
         cv::Mat rawImage = IONs::readImage(IONs::pathFromUtf8(path), cv::IMREAD_UNCHANGED);
         if (rawImage.empty()) return rawImage;
-        return toUnsigned16Bit(toThreeChannels(rawImage));
+        return toUnsigned16Bit(toThreeChannels(rawImage, false));
     }
 
-    // Prépare une image réduite à trois canaux flottants pour le calcul de la ligne de raccord.
-    // Le facteur fourni doit respecter : 0 < scale <= 1.
-    //
-    // Fichier 16 bits : la réduction est faite dès la lecture, puis l'image pleine résolution est libérée avant toute
-    // autre conversion (canaux, flottant), qui ne portent plus que sur l'image réduite. Ces opérations s'appliquent canal
-    // par canal : le résultat est strictement identique à celui d'une conversion faite avant la réduction.
-    // Autres profondeurs (8 bits, 16 bits signé, flottant) : la conversion en 16 bits non signé est faite AVANT la
-    // réduction, comme à l'origine. Réduire d'abord en 8 bits arrondirait les valeurs interpolées à l'entier et décalerait
-    // légèrement les coûts, donc, mesuré sur des tuiles de test, des pixels de la mosaïque changeraient de tuile.
-    cv::Mat ImagePretreatmentClass::readSmallFloat(const std::string& path, double scale) {
-        cv::Mat image = IONs::readImage(IONs::pathFromUtf8(path), cv::IMREAD_UNCHANGED);
+    // Lit le niveau de pyramide adapté à l'échelle via readTileLevel, applique la correction d'intensité
+    // puis réduit le reste avec INTER_AREA en trois canaux flottants [0, 255].
+    cv::Mat ImagePretreatmentClass::readSmallTile(const SmallTileRequest& request) {
+        if (request.scale <= 0.0 || request.scale > 1.0) return {};
+        const int level = choosePyramidLevel(request.scale);
+        cv::Mat image = IONs::readTileLevel(IONs::pathFromUtf8(request.sourcePath),
+                                            IONs::pathFromUtf8(request.pyramidPath), level);
         if (image.empty()) return image;
 
-        if (image.depth() != CV_16U)
-            image = toUnsigned16Bit(toThreeChannels(image));   // l'image d'origine est libérée à l'affectation
-
-        if (scale < 1.0) {
-            cv::Mat smallImage;
-            cv::resize(image, smallImage, cv::Size(), scale, scale, cv::INTER_LINEAR);
-            image = std::move(smallImage);   // l'image pleine résolution n'a plus de référence : mémoire libérée ici
-        }
+        image = applyCorrection16Bit(toThreeChannels(image, true), request.gain, request.fieldStrength);
+        image = resizeSmallArea(image, request, level);
 
         cv::Mat floatImage;
-        toUnsigned16Bit(toThreeChannels(image)).convertTo(floatImage, CV_32FC3, SCALE_16BIT_TO_FLOAT);
+        image.convertTo(floatImage, CV_32FC3, SCALE_16BIT_TO_FLOAT);
         return floatImage;
     }
 

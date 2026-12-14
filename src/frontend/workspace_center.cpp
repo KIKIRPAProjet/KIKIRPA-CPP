@@ -201,6 +201,12 @@ void WorkspaceCenter::createCanvasAndControls()
             ? tr("Lignes de couture affichées.")
             : tr("Lignes de couture masquées."));
     });
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, [provenanceBtn, seamLineBtn, this]() {
+        const QSignalBlocker provenanceBlocker(provenanceBtn);
+        const QSignalBlocker seamBlocker(seamLineBtn);
+        provenanceBtn->setChecked(m_canvas->isTileProvenanceVisible());
+        seamLineBtn->setChecked(m_canvas->isSeamModeLineVisible());
+    });
     connect(applyCropButton, &QPushButton::clicked, this, [this]() {
         if (m_canvas->hasActiveCropSelection()) {
             m_canvas->applyCrop();

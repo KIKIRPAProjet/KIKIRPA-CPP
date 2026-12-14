@@ -3,18 +3,22 @@
 
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
+#include "core/data/exported_image.h"
 #include "core/data/tile.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -97,7 +101,8 @@ namespace CheckpointNs {
                                     {"row", tile->getGridRow()}, {"column", tile->getGridColumn()}, {"tiff", tile->getTiff().u8string()},
                                     {"width", fullResolutionLevel.width}, {"height", fullResolutionLevel.height}, {"type", tile->getType()},
                                     {"left", neighbourId(tile->getLeft())}, {"right", neighbourId(tile->getRight())},
-                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())}});
+                                    {"top", neighbourId(tile->getTop())}, {"bottom", neighbourId(tile->getBottom())},{"observedMaximum", tile->getObservedMaximum()},
+                                    {"effectiveBitDepth", tile->getEffectiveBitDepth()}});
             }
             writeJson(directory, key, tilesJson);
         }
@@ -116,6 +121,9 @@ namespace CheckpointNs {
                                                                     tiffPath, tileJson.at("width").get<int>(), tileJson.at("height").get<int>(),
                                                                     tileJson.at("type").get<int>()));
                 tiles.back()->setGridPosition(tileJson.at("row").get<int>(), tileJson.at("column").get<int>());
+                tiles.back()->setIntensityMetadata(
+                    tileJson.value("observedMaximum", -1.0),
+                    tileJson.value("effectiveBitDepth", 0));
                 tileById[tiles.back()->getId()] = tiles.back().get();
             }
             // Deuxième passe : identifiant JSON -> pointeur vers la tuile (-1 ou inconnu -> pas de voisine).
@@ -131,7 +139,8 @@ namespace CheckpointNs {
         }
 
         // Sauvegarde du type "PairMatches" (std::vector<PairMatches>), une entrée par paire : identifiants des tuiles, direction,
-        // points appariés (pointsInA[i] <-> pointsInB[i]), scores de confiance et translation estimée.
+        // points appariés (pointsInA[i] <-> pointsInB[i]), scores de confiance, translation estimée et origine
+        // ("source" : "automatic" ou "manual").
         void savePairMatches(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             Json pairsJson = Json::array();
             for (const DataNs::PairMatches& pair : dataStore.get<std::vector<DataNs::PairMatches>>(key)) {
@@ -140,12 +149,15 @@ namespace CheckpointNs {
                 for (const auto& matchPoint : pair.featureMatches.pointsInB) pointsInBJson.push_back(point(matchPoint));
                 pairsJson.push_back({{"tileIdA", pair.tileIdA}, {"tileIdB", pair.tileIdB}, {"direction", directionName(pair.direction)},
                                     {"pointsInA", pointsInAJson}, {"pointsInB", pointsInBJson}, {"confidenceScores", pair.featureMatches.confidenceScores},
-                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY}});
+                                    {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY},
+                                    {"confidence", pair.confidence},
+                                    {"source", pair.source == DataNs::MatchSource::Manual ? "manual" : "automatic"}});
             }
             writeJson(directory, key, pairsJson);
         }
 
-        // Chargement du type "PairMatches" : relit les champs écrits par savePairMatches.
+        // Chargement du type "PairMatches" : relit les champs écrits par savePairMatches. Un checkpoint écrit avant #327 n'a
+        // pas de "source" : la paire est automatique.
         void loadPairMatches(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             std::vector<DataNs::PairMatches> pairs;
             for (const Json& pairJson : readJson(directory, key)) {
@@ -158,6 +170,10 @@ namespace CheckpointNs {
                 pair.featureMatches.confidenceScores = pairJson.at("confidenceScores").get<std::vector<float>>();
                 pair.featureMatches.translationX = pairJson.at("translationX").get<float>();
                 pair.featureMatches.translationY = pairJson.at("translationY").get<float>();
+                pair.confidence = pairJson.value("confidence", 1.0f);
+                const std::string source = pairJson.value("source", std::string("automatic"));
+                if (source != "automatic" && source != "manual") throw std::runtime_error("unknown pair source '" + source + "'");
+                pair.source = source == "manual" ? DataNs::MatchSource::Manual : DataNs::MatchSource::Automatic;
                 pairs.push_back(std::move(pair));
             }
             dataStore.replace(key, std::move(pairs));
@@ -208,6 +224,25 @@ namespace CheckpointNs {
             dataStore.replace(key, std::move(seamlines));
         }
 
+        std::string saveArtworkMask(const DataNs::TileTerritory& territory, const fs::path& directory,
+                                    const std::string& key) {
+            if (territory.artworkMask.empty()) return {};
+            const std::string name = key + "_" + std::to_string(territory.tileIndex) + "_artwork.png";
+            if (!IONs::writeImage(directory / name, territory.artworkMask))
+                throw std::runtime_error("cannot save artwork mask: " + name);
+            return name;
+        }
+
+        cv::Mat loadArtworkMask(const Json& territoryJson, const fs::path& directory) {
+            const auto name = territoryJson.value("artworkMask", std::string{});
+            if (name.empty()) return {};
+            const auto path = IONs::pathFromUtf8(name);
+            if (path.has_parent_path() || path.is_absolute()) throw std::runtime_error("invalid artwork mask path");
+            cv::Mat mask = IONs::readImage(directory / path, cv::IMREAD_UNCHANGED);
+            if (mask.empty() || mask.type() != CV_8UC1) throw std::runtime_error("invalid artwork mask: " + name);
+            return mask;
+        }
+
         // Sauvegarde du type "Territories" (std::vector<TileTerritory>), une entrée par tuile : { tileIndex, polygons, holes }.
         // polygons est une liste de lignes brisées ; holes[i] liste les trous du polygone i (même indexation que TileTerritory).
         void saveTerritories(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
@@ -220,7 +255,8 @@ namespace CheckpointNs {
                     for (const auto& hole : polygonHoles) polygonHolesJson.push_back(polyline(hole));
                     holesJson.push_back(polygonHolesJson);
                 }
-                territoriesJson.push_back({{"tileIndex", territory.tileIndex}, {"polygons", polygonsJson}, {"holes", holesJson}});
+                territoriesJson.push_back({{"tileIndex", territory.tileIndex}, {"polygons", polygonsJson}, {"holes", holesJson},
+                                           {"artworkMask", saveArtworkMask(territory, directory, key)}});
             }
             writeJson(directory, key, territoriesJson);
         }
@@ -231,6 +267,7 @@ namespace CheckpointNs {
             for (const Json& territoryJson : readJson(directory, key)) {
                 DataNs::TileTerritory territory;
                 territory.tileIndex = territoryJson.at("tileIndex").get<int>();
+                territory.artworkMask = loadArtworkMask(territoryJson, directory);
                 for (const Json& polygonJson : territoryJson.at("polygons")) territory.polygons.push_back(readPolyline(polygonJson));
                 for (const Json& polygonHolesJson : territoryJson.at("holes")) {
                     std::vector<std::vector<cv::Point>> polygonHoles;
@@ -268,7 +305,10 @@ namespace CheckpointNs {
                 entry.estimate.translationBInA = {entryJson.at("translationX").get<double>(),
                                                   entryJson.at("translationY").get<double>()};
                 entry.estimate.overlapFraction = entryJson.at("overlapFraction").get<float>();
-                entry.estimate.peakRatio = entryJson.at("peakRatio").get<double>();
+                // Rapport infini (test du second pic non fait) : nlohmann::json l'écrit null
+                const Json& peakRatio = entryJson.at("peakRatio");
+                entry.estimate.peakRatio =
+                    peakRatio.is_null() ? std::numeric_limits<double>::infinity() : peakRatio.get<double>();
                 const auto& areaA = entryJson.at("commonAreaInA");
                 entry.commonAreaInA = {areaA.at(0).get<int>(), areaA.at(1).get<int>(),
                                        areaA.at(2).get<int>(), areaA.at(3).get<int>()};
@@ -280,11 +320,13 @@ namespace CheckpointNs {
             dataStore.replace(key, std::move(estimates));
         }
 
-        // Sauvegarde du type "IntensityCorrection" : { tileGains, fieldStrength, isolatedTileIndices }.
+        // Sauvegarde du type "IntensityCorrection" : { tileGains, fieldStrength, isolatedTileIndices,
+        // disconnectedComponents }.
         void saveIntensityCorrection(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             const auto& correction = dataStore.get<DataNs::IntensityCorrection>(key);
             writeJson(directory, key, { {"tileGains", correction.tileGains}, {"fieldStrength", correction.fieldStrength},
-                                       {"isolatedTileIndices", correction.isolatedTileIndices} });
+                                       {"isolatedTileIndices", correction.isolatedTileIndices},
+                                       {"disconnectedComponents", correction.disconnectedComponents} });
         }
 
         // Chargement du type "IntensityCorrection" : relit les champs écrits par saveIntensityCorrection.
@@ -294,6 +336,8 @@ namespace CheckpointNs {
             correction.tileGains = correctionJson.at("tileGains").get<std::vector<double>>();
             correction.fieldStrength = correctionJson.at("fieldStrength").get<double>();
             correction.isolatedTileIndices = correctionJson.at("isolatedTileIndices").get<std::vector<int>>();
+            if (correctionJson.contains("disconnectedComponents"))
+                correction.disconnectedComponents = correctionJson.at("disconnectedComponents").get<std::vector<std::vector<int>>>();
             dataStore.replace(key, std::move(correction));
         }
 
@@ -318,6 +362,21 @@ namespace CheckpointNs {
             mosaic.canvasSize = {mosaicJson.at("canvasSize").at(0).get<int>(), mosaicJson.at("canvasSize").at(1).get<int>()};
             dataStore.replace(key, std::move(mosaic));
         }
+
+        // Sauvegarde du type "ExportedImage" : { path, format }. Le fichier lui-même reste où l'export l'a écrit ;
+        // l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
+        void saveExportedImage(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
+            const auto& exported = dataStore.get<DataNs::ExportedImage>(key);
+            writeJson(directory, key, {{"path", IONs::pathToUtf8(exported.path)}, {"format", exported.format}});
+        }
+
+        void loadExportedImage(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
+            const Json exportedJson = readJson(directory, key);
+            DataNs::ExportedImage exported;
+            exported.path = IONs::pathFromUtf8(exportedJson.at("path").get<std::string>());
+            exported.format = exportedJson.at("format").get<std::string>();
+            dataStore.replace(key, std::move(exported));
+        }
     }
 
     // Un type de donnée du pipeline -> sa paire (sauvegarde, chargement).
@@ -331,6 +390,7 @@ namespace CheckpointNs {
             {"OverlapEstimates", {saveOverlapEstimates, loadOverlapEstimates}},
             {"IntensityCorrection", {saveIntensityCorrection, loadIntensityCorrection}},
             {"Mosaic", {saveMosaic, loadMosaic}},
+            {"ExportedImage", {saveExportedImage, loadExportedImage}},
         };
     }
 

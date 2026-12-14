@@ -8,7 +8,10 @@
 
 namespace PhaseCorrelationNs {
 
-    // Étape 2 : calculs sur des images déjà préparées (gris float64, NaN = vide).
+    // Étape 2 : calculs sur des images déjà préparées (gris float32, NaN = vide).
+    // Contrôle du second pic (rapport pic / second pic, dans strips.ambiguityMargin) : le voisinage exclu autour du pic
+    // fait PEAK_RADIUS = 10 px, réduit à la moitié de la marge ; s'il devient plus petit que smoothingSigma, le test
+    // n'est pas fait (Measurement::ambiguityTestSkipped, rapport infini).
     class AlgorithmClass {
 
         public:
@@ -16,9 +19,9 @@ namespace PhaseCorrelationNs {
             static std::optional<Measurement> measureGlobalTranslation(const Strips& strips, const Parameters& parameters);
 
             // Deuxième passe : translation globale au 1/parameters.upsamplingFactor px sur la zone commune réelle
-            // (PreparationClass::extractCommonArea). Pas de contrôle du second pic (fait par la première passe). Vide si
-            // le pic entier est sur le bord de la marge : la translation de la première passe était fausse de plus que
-            // la marge.
+            // (PreparationClass::extractCommonArea). Vide si le pic entier est sur le bord de la marge : la translation
+            // de la première passe était fausse de plus que la marge. Le rapport pic / second pic est mesuré dans la
+            // marge du rail (Measurement::peakRatio) ; c'est l'appelant qui le compare à parameters.minimumPeakRatio.
             static std::optional<Measurement> refineGlobalTranslation(const Strips& commonArea, const Parameters& parameters);
 
             // À appeler quand measureGlobalTranslation a échoué : meilleur pic cherché sur toute la surface (sans la

@@ -6,11 +6,13 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/data/pair_residual.h"
+#include "core/data/quality_report.h"
 #include "core/data/tile.h"
 
 #include <nlohmann/json_fwd.hpp>
 
 #include <QMetaType>
+#include <QImage>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QRectF>
@@ -47,6 +49,13 @@ struct PipelineResults {
     QVector<ResultTile> tiles;
     QVector<FrontendUtils::PairAlignmentInfo> pairs;   // paires appariées, puis paires en échec
     SeamLines seams;   // vide sans couture
+    bool hasVerification = false;   // le step final-verification a publié un rapport pendant ce calcul
+    QSize mosaicCanvasSize;         // taille pleine résolution de la mosaïque, pour centrer la vue sur une zone
+    DataNs::QualityReport verificationQuality;
+    QImage excludedMaskOverlay;   // zones sans pixel source valide, à la taille de l'aperçu final
+    // Historique du calcul terminé, destiné au rapport et à la sauvegarde.
+    // Vide pour les résultats intermédiaires ou si la collecte échoue.
+    QString assemblyReportJson;
 };
 Q_DECLARE_METATYPE(PipelineResults)
 
@@ -68,6 +77,10 @@ namespace FrontendNs {
     // phase-correlation : fiable, ambigu, non vérifié, rejeté), sinon des points eux-mêmes. Une paire corrigée par
     // manual-matches (`correctedPairs`) est « validée ». L'erreur affichée est
     // l'écart de la paire après positionnement (`pairResiduals` d'absolute-pos), 0 s'il n'est pas calculé.
+    // Résultat d'absolute-pos : une paire retirée (`rejectedPairs`) ou une correction manuelle contredite
+    // (`manualPairsInConflict`) est « à vérifier », avec son écart. Une paire qui touche une tuile posée sur la grille
+    // nominale (`isolatedTiles`) est à vérifier, ou reste en échec, avec la raison ; une paire de grille d'une telle
+    // tuile qui n'apparaît nulle part est ajoutée en échec, pour pouvoir être corrigée à la main.
     QVector<FrontendUtils::PairAlignmentInfo> buildPairInfos(const DataNs::TileList &tiles,
                                                              const std::vector<DataNs::PairMatches> &matches,
                                                              const std::vector<nlohmann::json> &stepResults,

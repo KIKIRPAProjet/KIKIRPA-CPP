@@ -20,6 +20,10 @@ namespace PipelineNs {
     struct StepProgress;
 }
 
+namespace StepNs {
+    class DataStoreClass;
+}
+
 // Exécuteur asynchrone du pipeline backend, destiné à vivre dans un QThread dédié.
 class PipelineWorkerClass : public QObject {
     Q_OBJECT
@@ -39,7 +43,7 @@ class PipelineWorkerClass : public QObject {
         // Lecture seule des checkpoints, sans lancement du pipeline ni réécriture de run.json.
         void loadSavedResults(const QString& scriptJsonText);
         void requestPause();
-        // Demande l'arrêt d'urgence du pipeline en cours.
+        // Demande l'arrêt du pipeline à la fin de l'étape courante.
         void requestCancel();
 
     signals:
@@ -50,7 +54,7 @@ class PipelineWorkerClass : public QObject {
         void stepProgressChanged(int stepIndex, const QString& label, int percentage);
         void progressChanged(int percentage);
         void logMessageReceived(const QString& message, const QString& severity);
-        void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName);
+        void pipelinePaused(int lastCompletedStepIndex, const QString& lastCompletedStepName, bool restartPending);
         void pipelineFinished(bool success, const QString& errorMessage, const QImage& previewImage);
         // Émis lorsqu'une étape ou l'initialisation échoue (hors pause et annulation).
         void pipelineFailed(int stepNumber, const QString& stepTechnicalName, const QString& explanation);
@@ -80,8 +84,15 @@ class PipelineWorkerClass : public QObject {
         QImage generatePreviewImage();
         // Paires et lignes de couture du DataStore ; previewSize vide : pas de calque de couture.
         PipelineResults collectResults(const QSize& previewSize);
+        // Rapport de vérification et taille du canevas, indépendants des fichiers de la mosaïque.
+        static void attachVerification(PipelineResults& results, const StepNs::DataStoreClass& dataStore);
+        // Calque du masque d'exclusion ; un échec n'empêche pas d'afficher le reste.
+        void attachExcludedMaskOverlay(PipelineResults& results, const StepNs::DataStoreClass& dataStore,
+                                       const QSize& previewSize);
         std::size_t restoreResults();
         void publishRestoredResults();
+        // Capture les paramètres et transformations du calcul terminé.
+        QString collectAssemblyReport();
 
         std::unique_ptr<PipelineNs::PipelineClass> pipeline;
         mutable QMutex pipelineMutex;
