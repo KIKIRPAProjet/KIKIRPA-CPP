@@ -300,6 +300,123 @@ TEST_F(ProjectGridTest, RemovingTileWithCompactionShiftsRemainingTilesAndShrinks
     EXPECT_EQ(grid.state().tilePaths.size(), 2);
 }
 
+TEST_F(ProjectGridTest, RemovingMiddleAndLastTileWithCompaction)
+{
+    ASSERT_TRUE(directory.isValid());
+    QStringList paths;
+    for (int i = 0; i < 4; ++i) {
+        const QString p = directory.filePath(QStringLiteral("tile_ml_%1.tif").arg(i));
+        QImage img(4, 4, QImage::Format_RGB888);
+        img.fill(Qt::white);
+        ASSERT_TRUE(img.save(p, "TIFF"));
+        paths.append(QFileInfo(p).absoluteFilePath());
+    }
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 2;
+    state.gridColumns = 2;
+    state.tilePaths = paths;
+    state.gridTiles.resize(4);
+    for (int i = 0; i < 4; ++i)
+        state.gridTiles[i].path = paths.at(i);
+    grid.setState(state);
+
+    // Suppression au milieu (case 1) : décale 2 -> 1, 3 -> 2, case 3 vide
+    grid.setSelectedGridCell(1);
+    grid.removeSelectedTile(true);
+    EXPECT_EQ(grid.state().gridRows, 2);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(0));
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+    EXPECT_EQ(grid.state().gridTiles.at(2).path, paths.at(3));
+    EXPECT_TRUE(grid.state().gridTiles.at(3).path.isEmpty());
+
+    // Suppression de la dernière tuile restante (case 2) : la 2e ligne devient vide et est supprimée
+    grid.setSelectedGridCell(2);
+    grid.removeSelectedTile(true);
+    EXPECT_EQ(grid.state().gridRows, 1);
+    EXPECT_EQ(grid.state().gridTiles.size(), 2);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(0));
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+}
+
+TEST_F(ProjectGridTest, RemovingTileWithCompactionRespectsSerpentineOrder)
+{
+    ASSERT_TRUE(directory.isValid());
+    QStringList paths;
+    for (int i = 0; i < 4; ++i) {
+        const QString p = directory.filePath(QStringLiteral("tile_s_%1.tif").arg(i));
+        QImage img(4, 4, QImage::Format_RGB888);
+        img.fill(Qt::white);
+        ASSERT_TRUE(img.save(p, "TIFF"));
+        paths.append(QFileInfo(p).absoluteFilePath());
+    }
+
+    // Grille 2x2 en serpentin horizontal (captureOrder = 3) : ordre [0, 1, 3, 2]
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 2;
+    state.gridColumns = 2;
+    state.captureOrder = 3;
+    state.tilePaths = paths;
+    state.gridTiles.resize(4);
+    state.gridTiles[0].path = paths.at(0);
+    state.gridTiles[1].path = paths.at(1);
+    state.gridTiles[3].path = paths.at(2);
+    state.gridTiles[2].path = paths.at(3);
+    grid.setState(state);
+
+    // Suppression de la case 1 (2e du serpentin) : 3 -> 1, 2 -> 3, 2 vide
+    grid.setSelectedGridCell(1);
+    grid.removeSelectedTile(true);
+
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(0));
+    EXPECT_EQ(grid.state().gridTiles.at(1).path, paths.at(2));
+    EXPECT_EQ(grid.state().gridTiles.at(3).path, paths.at(3));
+    EXPECT_TRUE(grid.state().gridTiles.at(2).path.isEmpty());
+}
+
+TEST_F(ProjectGridTest, RemovingTileWithCompactionPreservesPriorEmptyCells)
+{
+    ASSERT_TRUE(directory.isValid());
+    QStringList paths;
+    for (int i = 0; i < 6; ++i) {
+        const QString p = directory.filePath(QStringLiteral("tile_e_%1.tif").arg(i));
+        QImage img(4, 4, QImage::Format_RGB888);
+        img.fill(Qt::white);
+        ASSERT_TRUE(img.save(p, "TIFF"));
+        paths.append(QFileInfo(p).absoluteFilePath());
+    }
+
+    ProjectGrid grid;
+    ProjectGrid::State state;
+    state.gridRows = 3;
+    state.gridColumns = 2;
+    state.tilePaths = paths;
+    state.gridTiles.resize(6);
+    for (int i = 0; i < 6; ++i)
+        state.gridTiles[i].path = paths.at(i);
+    grid.setState(state);
+
+    // Deux cases volontairement laissées vides (1 et 3)
+    grid.setSelectedGridCell(1);
+    grid.removeSelectedTile(false);
+    grid.setSelectedGridCell(3);
+    grid.removeSelectedTile(false);
+
+    // Suppression avec décalage de la case 4 : les cases 1 et 3 doivent rester vides
+    grid.setSelectedGridCell(4);
+    grid.removeSelectedTile(true);
+
+    EXPECT_EQ(grid.state().gridRows, 3);
+    EXPECT_EQ(grid.state().gridTiles.at(0).path, paths.at(0));
+    EXPECT_TRUE(grid.state().gridTiles.at(1).path.isEmpty());
+    EXPECT_EQ(grid.state().gridTiles.at(2).path, paths.at(2));
+    EXPECT_TRUE(grid.state().gridTiles.at(3).path.isEmpty());
+    EXPECT_EQ(grid.state().gridTiles.at(4).path, paths.at(5));
+    EXPECT_TRUE(grid.state().gridTiles.at(5).path.isEmpty());
+}
+
 // La référence ne sert qu'à la comparaison : l'importer après un calcul ne doit pas effacer la mosaïque (#288).
 TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
 {

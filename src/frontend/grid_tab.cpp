@@ -455,13 +455,19 @@ void GridTab::setupConnections()
                                           [this, path]() { m_projectGrid->addTileToSelectedCell(path); });
     });
     // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
-    connect(m_removeTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
-        if (QMessageBox::question(this, tr("Supprimer la tuile"),
-                                  tr("Retirer la tuile de la case sélectionnée ?")) == QMessageBox::Yes
+        auto removeTile = [this, keepsCorrections](bool compact) {
+        if (!m_removeTileButton->isEnabled())
+            return;
+        const QString question = compact
+            ? tr("Retirer la tuile et décaler les suivantes ?")
+            : tr("Retirer la tuile de la case sélectionnée (en laissant la case vide) ?");
+        if (QMessageBox::question(this, tr("Supprimer la tuile"), question) == QMessageBox::Yes
                 && keepsCorrections(tr("Supprimer la tuile")))
             m_mainWindow->applyGridChange(tr("Retirer la tuile"),
-                                          [this]() { m_projectGrid->removeSelectedTile(true); });
-    });
+                                          [this, compact]() { m_projectGrid->removeSelectedTile(compact); });
+    };
+    // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
+    connect(m_removeTileButton, &QPushButton::clicked, this, [removeTile]() { removeTile(true); });
     connect(m_importReferenceButton, &QPushButton::clicked, this,
             [this]() { m_mainWindow->chooseReferenceImage(); });
     connect(m_compareReferenceButton, &QPushButton::clicked,
@@ -489,8 +495,8 @@ void GridTab::setupConnections()
             m_mainWindow->applyGridChange(tr("Permuter deux tuiles"),
                                           [this, first, second]() { m_projectGrid->swapGridTiles(first, second); });
         },
-        [this](int) { if (m_addTileButton->isEnabled()) m_addTileButton->click(); },     // double-clic sur une case
-        [this]() { if (m_removeTileButton->isEnabled()) m_removeTileButton->click(); }); // touche Suppr
+        [this](int) { if (m_addTileButton->isEnabled()) m_addTileButton->click(); }, // double-clic sur une case
+        [removeTile](bool compact) { removeTile(compact); });                         // touche Suppr et clic droit
 }
 
 /**

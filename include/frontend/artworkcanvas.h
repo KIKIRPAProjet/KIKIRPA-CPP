@@ -167,10 +167,10 @@ public:
     void setFusedMosaicVisible(bool visible) { fusedMosaicVisible = visible; update(); }
     void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
                       int selectedCell);
-    void setGridCallbacks(std::function<void(int)> selectionChanged,
+        void setGridCallbacks(std::function<void(int)> selectionChanged,
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
-                          std::function<void()> cellDeleteRequested = nullptr);
+                          std::function<void(bool)> cellDeleteRequested = nullptr);
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -437,7 +437,7 @@ private:
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
     std::function<void(int)> cellDoubleClickedCallback;
-    std::function<void()> cellDeleteRequestedCallback;
+    std::function<void(bool)> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;

@@ -304,7 +304,7 @@ void ArtworkCanvas::setGridState(int rows, int columns,
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
                                      std::function<void(int, int)> cellsSwapped,
                                      std::function<void(int)> cellDoubleClicked,
-                                     std::function<void()> cellDeleteRequested)
+                                     std::function<void(bool)> cellDeleteRequested)
 {
     selectionChangedCallback = std::move(selectionChanged);
     cellsSwappedCallback = std::move(cellsSwapped);
@@ -818,7 +818,7 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
     if (modeValue == GRID_MODE && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
             && cellDeleteRequestedCallback) {
-        cellDeleteRequestedCallback();
+        cellDeleteRequestedCallback(true);
         event->accept();
         return;
     }
@@ -905,9 +905,13 @@ void ArtworkCanvas::contextMenuEvent(QContextMenuEvent *event)
     update();
 
     QMenu menu(this);
-    QAction *deleteAction = menu.addAction(tr("Supprimer la tuile"));
-    if (menu.exec(event->globalPos()) == deleteAction)
-        cellDeleteRequestedCallback();
+    QAction *compactAction = menu.addAction(tr("Supprimer et décaler les suivantes"));
+    QAction *leaveEmptyAction = menu.addAction(tr("Retirer de la case (laisser vide)"));
+    QAction *chosen = menu.exec(event->globalPos());
+    if (chosen == compactAction)
+        cellDeleteRequestedCallback(true);
+    else if (chosen == leaveEmptyAction)
+        cellDeleteRequestedCallback(false);
     event->accept();
 }
 

@@ -709,19 +709,47 @@ void ProjectGrid::removeSelectedTile(bool compact)
         forgetUnusedTilePath(gridState, removed.path);
 
     if (compact) {
-        QVector<GridTile> compacted;
-        compacted.reserve(gridState.gridTiles.size());
-        for (const GridTile &tile : std::as_const(gridState.gridTiles)) {
-            if (!tile.path.isEmpty() || tile.empty)
-                compacted.append(tile);
-        }
         const int cols = qMax(1, gridState.gridColumns);
-        const int neededRows = compacted.isEmpty()
-            ? gridState.gridRows
-            : qBound(1, (static_cast<int>(compacted.size()) + cols - 1) / cols, 20);
-        gridState.gridRows = qMin(gridState.gridRows, neededRows);
-        compacted.resize(qMax(gridState.gridRows * cols, static_cast<int>(compacted.size())));
-        gridState.gridTiles = std::move(compacted);
+        const int cellCount = gridState.gridRows * cols;
+        if (gridState.gridTiles.size() < cellCount)
+            gridState.gridTiles.resize(cellCount);
+
+        const QVector<int> order = captureOrderCells(gridState.gridRows, cols, gridState.captureOrder);
+        const int orderPos = order.indexOf(cell);
+        if (orderPos >= 0) {
+            for (int i = orderPos; i + 1 < order.size(); ++i)
+                gridState.gridTiles[order.at(i)] = gridState.gridTiles.at(order.at(i + 1));
+
+            const int lastCell = order.last();
+            if (gridState.gridTiles.size() > cellCount) {
+                gridState.gridTiles[lastCell] = gridState.gridTiles.at(cellCount);
+                gridState.gridTiles.removeAt(cellCount);
+            } else {
+                gridState.gridTiles[lastCell] = GridTile{};
+            }
+        }
+
+        if (gridState.gridTiles.size() == cellCount) {
+            int newRows = gridState.gridRows;
+            while (newRows > 1) {
+                bool rowEmpty = true;
+                const int rowStart = (newRows - 1) * cols;
+                for (int c = 0; c < cols; ++c) {
+                    const GridTile &t = gridState.gridTiles.at(rowStart + c);
+                    if (!t.path.isEmpty() || t.empty) {
+                        rowEmpty = false;
+                        break;
+                    }
+                }
+                if (!rowEmpty)
+                    break;
+                --newRows;
+            }
+            if (newRows < gridState.gridRows) {
+                gridState.gridRows = newRows;
+                gridState.gridTiles.resize(newRows * cols);
+            }
+        }
         gridState.selectedGridCell = qBound(0, gridState.selectedGridCell, qMax(0, gridState.gridRows * cols - 1));
     }
 
