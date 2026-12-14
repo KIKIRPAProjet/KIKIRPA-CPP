@@ -10,7 +10,7 @@ namespace IONs {
     // des originaux, qui peuvent être sur un disque en lecture seule ou dans des archives).
     //
     //   <Documents>/Polyptik/
-    //   ├── <projet>/              dossier proposé pour enregistrer le .polyptik et pour exporter (interface)
+    //   ├── <projet>/              dossier proposé pour enregistrer le .projPolyptik et pour exporter (interface)
     //   └── .cache/
     //       ├── <nom>_<id>/        tout ce que le calcul d'un projet produit : pyramids/, mosaic/, checkpoints/,
     //       │                      script ; reconstructible, vidé par « Libérer l'espace »
@@ -28,7 +28,7 @@ namespace IONs {
     std::filesystem::path workDirectory();
 
     // <travail>/.cache/<cacheKey>. Lève std::invalid_argument si la clé n'est pas valide (isValidCacheKey) : une
-    // clé lue dans un .polyptik ne doit jamais désigner autre chose qu'un sous-dossier direct du cache.
+    // clé lue dans un .projPolyptik ne doit jamais désigner autre chose qu'un sous-dossier direct du cache.
     std::filesystem::path cacheDirectoryForKey(const std::string& cacheKey);
 
     // Une clé de cache est un seul nom de dossier, déjà sûr : non vide, sans séparateur ni caractère interdit, ni
@@ -43,7 +43,7 @@ namespace IONs {
     // <travail>/.cache/_default : cache des steps dont le paramètre cacheDirectory est vide.
     std::filesystem::path defaultCacheDirectory();
 
-    // <travail>/<nom du projet rendu sûr> : dossier proposé pour le .polyptik et les exports d'un projet.
+    // <travail>/<nom du projet rendu sûr> : dossier proposé pour le .projPolyptik et les exports d'un projet.
     std::filesystem::path projectDirectory(const std::string& projectName);
 
     // Nom utilisable comme nom de dossier ou de fichier sur tous les systèmes : les caractères interdits par Windows

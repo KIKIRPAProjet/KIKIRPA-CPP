@@ -1579,7 +1579,7 @@ void MainWindow::deleteRecentProject(const QString &path)
                                     && QFileInfo(projectPath).canonicalFilePath() == deletedPath;
     // Projet ouvert : sa clé active, que le fichier n'a pas forcément (projet ancien ouvert, puis non enregistré).
     const QString deletedCacheKey = deletesOpenProject ? cacheKey : ProjectSerializer::readCacheKey(path);
-    // Un .polyptik copié garde la clé de l'original : son cache est alors celui du projet ouvert.
+    // Un .projPolyptik copié garde la clé de l'original : son cache est alors celui du projet ouvert.
     const bool usesOpenCache = deletesOpenProject || (!deletedCacheKey.isEmpty() && deletedCacheKey == cacheKey);
     if (usesOpenCache && pipelineRunner->isBusy()) {
         QMessageBox::warning(this, tr("Suppression impossible"),
@@ -2030,8 +2030,8 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".polyptik")),
-            tr("Projet Polyptik (*.polyptik);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".projPolyptik")),
+            tr("Projet Polyptik (*.projPolyptik);;JSON (*.json)"));
     }
     if (path.isEmpty())
         return false;

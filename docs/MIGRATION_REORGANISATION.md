@@ -628,7 +628,7 @@ Seul le nom affiché du logiciel change : il reste destiné au KIK-IRPA, dont le
 
 | Avant | Après |
 |---|---|
-| fichier de projet `.kikproj` | `.polyptik` ; un ancien `.kikproj` ne s'ouvre plus que par « Tous les fichiers (*) » ou en le renommant |
+| fichier de projet `.kikproj` | `.projPolyptik` ; un ancien `.kikproj` ne s'ouvre plus que par « Tous les fichiers (*) » ou en le renommant |
 | titre « KIK-IRPA Assemblage », filtre « Projet KIK-IRPA », rapport « Rapport d’assemblage KIK-IRPA » | « Polyptik », « Projet Polyptik », « Rapport d’assemblage Polyptik » |
 | dossier de travail `<Documents>/KIK-IRPA Assemblage` (`IONs::WORK_DIRECTORY_NAME`) | `<Documents>/Polyptik` ; l'ancien dossier n'est ni lu ni déplacé |
 | réglages Qt (organisation `KIK-IRPA`, application `Assemblage` / `KIK-IRPA Assemblage`) | `Polyptik` / `Polyptik` : la liste des projets récents repart vide |

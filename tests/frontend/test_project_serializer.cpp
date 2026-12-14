@@ -23,7 +23,7 @@ protected:
     QTemporaryDir directory;
     ProjectGrid::State state;
 
-    QString projectPath() const { return directory.filePath(QStringLiteral("étude.polyptik")); }
+    QString projectPath() const { return directory.filePath(QStringLiteral("étude.projPolyptik")); }
 
     nlohmann::json script() const {
         return {{"pipeline", {{"steps", {{{"name", "import"}}}}}},
@@ -147,7 +147,7 @@ TEST_F(ProjectSerializerTestClass, ReadsOnlyAValidCacheKey) {
     }
     writeJson(projectPath(), {{"projectName", "Ancien"}});
     EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty());
-    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.polyptik"))).isEmpty());
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.projPolyptik"))).isEmpty());
 }
 
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {

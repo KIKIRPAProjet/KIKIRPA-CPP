@@ -129,7 +129,7 @@ TEST(WorkDirectoryTest, FillsOnlyMissingOrEmptyCacheDirectories) {
             << step.at("name");
 }
 
-// Un .polyptik modifié ne doit jamais faire viser autre chose qu'un sous-dossier direct du cache.
+// Un .projPolyptik modifié ne doit jamais faire viser autre chose qu'un sous-dossier direct du cache.
 TEST(WorkDirectoryTest, OnlySingleSafeFolderNamesAreValidCacheKeys) {
     EXPECT_TRUE(IONs::isValidCacheKey("Philadelphia_3f9a2c1b"));
     EXPECT_TRUE(IONs::isValidCacheKey("Œuvre été_0a1b2c3d"));

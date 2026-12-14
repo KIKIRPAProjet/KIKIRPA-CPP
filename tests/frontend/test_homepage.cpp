@@ -111,8 +111,8 @@ namespace {
     };
 
     TEST_F(HomePageRecentProjectsTestClass, RepeatedAndRelativePathsMoveOneEntryToTheFront) {
-        const QString first = createProject(QStringLiteral("first.polyptik"));
-        const QString second = createProject(QStringLiteral("second.polyptik"));
+        const QString first = createProject(QStringLiteral("first.projPolyptik"));
+        const QString second = createProject(QStringLiteral("second.projPolyptik"));
         const QString relativeFirst = QDir::current().relativeFilePath(first);
         HomePage page;
         page.rememberRecentProject(first);
@@ -124,8 +124,8 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, PageRecreationPreservesThePersistedOrder) {
-        const QString first = createProject(QStringLiteral("first.polyptik"));
-        const QString second = createProject(QStringLiteral("second.polyptik"));
+        const QString first = createProject(QStringLiteral("first.projPolyptik"));
+        const QString second = createProject(QStringLiteral("second.projPolyptik"));
         {
             HomePage page;
             page.rememberRecentProject(first);
@@ -143,8 +143,8 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, HomonymsKeepTheirOwnPathsAndClickTargets) {
-        const QString first = createProject(QStringLiteral("first/saved.polyptik"), QStringLiteral("Saved"));
-        const QString second = createProject(QStringLiteral("second/saved.polyptik"), QStringLiteral("Saved"));
+        const QString first = createProject(QStringLiteral("first/saved.projPolyptik"), QStringLiteral("Saved"));
+        const QString second = createProject(QStringLiteral("second/saved.projPolyptik"), QStringLiteral("Saved"));
         HomePage page;
         page.rememberRecentProject(first);
         page.rememberRecentProject(second);
@@ -169,7 +169,7 @@ namespace {
     // L'accueil ne supprime rien lui-même : il confirme, puis passe la demande à la fenêtre principale
     // (test_project_deletion.cpp). Le bouton ne doit pas non plus ouvrir le projet de sa carte.
     TEST_F(HomePageRecentProjectsTestClass, DeleteButtonRequestsDeletionOnlyAfterConfirmation) {
-        const QString projectPath = createProject(QStringLiteral("project.polyptik"), QStringLiteral("Retable"));
+        const QString projectPath = createProject(QStringLiteral("project.projPolyptik"), QStringLiteral("Retable"));
         HomePage page;
         page.rememberRecentProject(projectPath);
         const auto cards = recentCards(page);
@@ -209,7 +209,7 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, DeleteConfirmationWarnsThatTheOpenProjectWillBeClosed) {
-        const QString projectPath = createProject(QStringLiteral("open.polyptik"), QStringLiteral("Ouvert"));
+        const QString projectPath = createProject(QStringLiteral("open.projPolyptik"), QStringLiteral("Ouvert"));
         HomePage page;
         page.rememberRecentProject(projectPath);
         // Chemin relatif : l'accueil compare les chemins canoniques, comme la liste des récents.
@@ -225,8 +225,8 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, ForgetRecentProjectRemovesOnlyThatEntry) {
-        const QString first = createProject(QStringLiteral("first.polyptik"));
-        const QString second = createProject(QStringLiteral("second.polyptik"));
+        const QString first = createProject(QStringLiteral("first.projPolyptik"));
+        const QString second = createProject(QStringLiteral("second.projPolyptik"));
         HomePage page;
         page.rememberRecentProject(first);
         page.rememberRecentProject(second);
@@ -238,7 +238,7 @@ namespace {
 
     TEST_F(HomePageRecentProjectsTestClass, UnicodeNameAndPathSurvivePageRecreation) {
         const QString name = QStringLiteral("Œuvre de l’été — 作品");
-        const QString path = createProject(QStringLiteral("œuvre_作品/été_測試.polyptik"), name);
+        const QString path = createProject(QStringLiteral("œuvre_作品/été_測試.projPolyptik"), name);
         {
             HomePage page;
             page.rememberRecentProject(path);
@@ -257,13 +257,13 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, MissingAndMovedFilesDoNotRemoveOtherProjects) {
-        const QString kept = createProject(QStringLiteral("kept.polyptik"));
-        const QString removed = createProject(QStringLiteral("removed.polyptik"));
-        const QString moved = createProject(QStringLiteral("moved.polyptik"));
+        const QString kept = createProject(QStringLiteral("kept.projPolyptik"));
+        const QString removed = createProject(QStringLiteral("removed.projPolyptik"));
+        const QString moved = createProject(QStringLiteral("moved.projPolyptik"));
         HomePage page;
         for (const QString& path : QStringList{kept, removed, moved}) page.rememberRecentProject(path);
         ASSERT_TRUE(QFile::remove(removed));
-        const QString destination = directory.filePath(QStringLiteral("renamed.polyptik"));
+        const QString destination = directory.filePath(QStringLiteral("renamed.projPolyptik"));
         ASSERT_TRUE(QFile::rename(moved, destination));
         page.setCurrentProjectInfo(false, {}, {}, 0);
         EXPECT_EQ(rememberedPaths(), QStringList{kept});
@@ -276,10 +276,10 @@ namespace {
     TEST_F(HomePageRecentProjectsTestClass, LegacyHistoryIsCanonicalizedFilteredAndBounded) {
         QStringList projects;
         for (int projectIndex = 0; projectIndex < HISTORY_TEST_COUNT; ++projectIndex)
-            projects.append(createProject(QStringLiteral("old_%1.polyptik").arg(projectIndex)));
+            projects.append(createProject(QStringLiteral("old_%1.projPolyptik").arg(projectIndex)));
         writeJson(projects.front(), {{QStringLiteral("project_name"), QStringLiteral("Ancien projet")}});
         QStringList stored{QDir::current().relativeFilePath(projects.front()), projects.front(),
-                           directory.path(), directory.filePath(QStringLiteral("absent.polyptik"))};
+                           directory.path(), directory.filePath(QStringLiteral("absent.projPolyptik"))};
         for (int projectIndex = 1; projectIndex < projects.size(); ++projectIndex)
             stored.append(projects.at(projectIndex));
         auto settings = recentSettings();
@@ -296,7 +296,7 @@ namespace {
         QStringList projects;
         HomePage page;
         for (int projectIndex = 0; projectIndex < HISTORY_TEST_COUNT; ++projectIndex) {
-            const QString path = createProject(QStringLiteral("project_%1.polyptik").arg(projectIndex));
+            const QString path = createProject(QStringLiteral("project_%1.projPolyptik").arg(projectIndex));
             projects.prepend(path);
             page.rememberRecentProject(path);
         }
@@ -309,8 +309,8 @@ namespace {
     }
 
     TEST_F(HomePageRecentProjectsTestClass, SymlinkAndTargetShareOneRecentEntry) {
-        const QString target = createProject(QStringLiteral("target.polyptik"));
-        const QString alias = directory.filePath(QStringLiteral("alias.polyptik"));
+        const QString target = createProject(QStringLiteral("target.projPolyptik"));
+        const QString alias = directory.filePath(QStringLiteral("alias.projPolyptik"));
         std::error_code error;
         std::filesystem::create_symlink(IONs::pathFromUtf8(target.toStdString()),
                                         IONs::pathFromUtf8(alias.toStdString()), error);

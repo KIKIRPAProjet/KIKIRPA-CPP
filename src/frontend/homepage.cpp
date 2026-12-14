@@ -306,7 +306,7 @@ void HomePage::createProject()
 void HomePage::openProject()
 {
     const QString path = QFileDialog::getOpenFileName(this, tr("Ouvrir un projet"),
-        QString(), tr("Projet Polyptik (*.polyptik *.json);;Tous les fichiers (*)"));
+        QString(), tr("Projet Polyptik (*.projPolyptik *.json);;Tous les fichiers (*)"));
     if (!path.isEmpty())
         loadProjectFromPath(path);
 }

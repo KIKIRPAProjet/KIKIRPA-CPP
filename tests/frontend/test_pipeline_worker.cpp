@@ -331,7 +331,7 @@ namespace {
             }
 
             ProjectData saveAndReopen(const Json& script) {
-                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.polyptik"));
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.projPolyptik"));
                 ProjectGrid::State grid;
                 grid.gridRows = 1;
                 grid.gridColumns = 2;
@@ -346,7 +346,7 @@ namespace {
                 return project;
             }
 
-            // Ouvre saved.polyptik par le bouton openButton du dialogue (« Ouvrir » par défaut), puis attend la fin du
+            // Ouvre saved.projPolyptik par le bouton openButton du dialogue (« Ouvrir » par défaut), puis attend la fin du
             // chargement des résultats. Délai écoulé : le dialogue encore ouvert est refusé, pour que le test échoue au
             // lieu de bloquer.
             bool openSavedProject(MainWindow& window, bool& complete, bool& resumeButtonVisible,
@@ -376,7 +376,7 @@ namespace {
                     }
                 });
                 chooseOpen.start(1);
-                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.polyptik"));
+                const QString path = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.projPolyptik"));
                 if (!QMetaObject::invokeMethod(&window, "applyLoadedProject", Qt::QueuedConnection, Q_ARG(QString, path)))
                     return false;
                 QTimer::singleShot(ASYNC_WAIT_TIMEOUT_MS, &loop, [&]() {
@@ -387,7 +387,7 @@ namespace {
                 return loaded;
             }
 
-            // Rouvre saved.polyptik, clique sur « Tout lancer » et appelle onStep à chaque étape du calcul en cours.
+            // Rouvre saved.projPolyptik, clique sur « Tout lancer » et appelle onStep à chaque étape du calcul en cours.
             bool runReopenedProject(MainWindow& window, const std::function<void(int)>& onStep) const {
                 bool complete = false;
                 bool resumeButtonVisible = false;
@@ -433,7 +433,7 @@ namespace {
                 return succeeded && unexpectedModals.isEmpty();
             }
 
-            // Calcul complet de saved.polyptik, puis une correction cohérente avec le décalage des tuiles, ajoutée après
+            // Calcul complet de saved.projPolyptik, puis une correction cohérente avec le décalage des tuiles, ajoutée après
             // ce calcul et enregistrée avec le projet : les résultats du cache ne l'appliquent pas encore.
             bool runThenSavePendingCorrection(MainWindow& window, FrontendNs::ManualCorrection& correction) const {
                 if (!runReopenedProject(window, [](int) {})) return false;
@@ -1026,7 +1026,7 @@ TEST_F(PipelineWorkerTestClass, SavingWhileResultsLoadKeepsTheirConfiguration) {
 
     ProjectData saved;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(
-        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.polyptik")), &saved));
+        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.projPolyptik")), &saved));
     EXPECT_TRUE(saved.resultsConfiguration.script.is_object());
     EXPECT_TRUE(saved.resultsConfiguration.choices.manualCorrections.empty());
     EXPECT_EQ(saved.gridState.pipelineChoices.manualCorrections,
@@ -1069,7 +1069,7 @@ TEST_F(PipelineWorkerTestClass, GridChangedWhileResultsLoadDropsTheirConfigurati
     emit menu->saveProjectRequested();
     ProjectData saved;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(
-        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.polyptik")), &saved));
+        QString::fromStdString(IONs::pathToUtf8(rootDirectory / "saved.projPolyptik")), &saved));
     EXPECT_TRUE(saved.resultsConfiguration.script.is_null());
 }
 
@@ -1711,7 +1711,7 @@ TEST_F(PipelineWorkerTestClass, PauseAfterStepAndResumeToCompletion) {
     EXPECT_FALSE(fs::exists(outputDirectory / "mosaic.tif"));
 
     // Sauvegarde puis relecture avec de nouveaux objets : même chemin que fermeture et réouverture.
-    const QString projectPath = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "resume.polyptik"));
+    const QString projectPath = QString::fromStdString(IONs::pathToUtf8(rootDirectory / "resume.projPolyptik"));
     ProjectGrid::State grid;
     grid.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDirectory));
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath, QStringLiteral("Reprise"), QStringLiteral("Reprise_0000"),

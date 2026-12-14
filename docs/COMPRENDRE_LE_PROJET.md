@@ -474,7 +474,7 @@ Les tests sont lancés avec `-L "unit|integration"` : les 15 cibles exécutables
 ### Ce qu'il y a sur main
 
 L'interface est compilée dans `kikirpa_frontend` (`30` fichiers `.cpp` dans `src/frontend/`), et ouverte par `stitching` lancé sans argument. On y trouve :
-- la page d'accueil (`HomePage`, projets récents avec suppression, ouverture/reprise `.polyptik`) et le modèle de projet (`ProjectSetupModelClass`, qui produit le script du pipeline avec `createBackendScript`) ;
+- la page d'accueil (`HomePage`, projets récents avec suppression, ouverture/reprise `.projPolyptik`) et le modèle de projet (`ProjectSetupModelClass`, qui produit le script du pipeline avec `createBackendScript`) ;
 - la grille du projet, les 4 onglets du panneau droit (**Grille, Chaîne, Paire, Calques**), le panneau de journal, le canevas interactif (zoom, contours des tuiles, superposition de calques, seamlines) et le mode export (TIFF 16/8 bits et JPEG).
 
 Fichier par fichier : [CARTE_ARCHITECTURE.md §4](CARTE_ARCHITECTURE.md#frontend--interface-graphique).
