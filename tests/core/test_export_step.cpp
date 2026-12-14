@@ -131,14 +131,14 @@ namespace {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
                                                                {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}}})}};
+                                                               {"value", IONs::pathToUtf8(directory)}}})}};
         step.importConfig(config);
     }
 
     void configureOutput(StepsNs::ExportStepClass& step, const FsNs::path& directory, const std::string& filename) {
         Json parameters = Json::array({Json{{"valueType", "string"},
                                             {"name", "outputDirectory"},
-                                            {"value", directory.u8string()}}});
+                                            {"value", IONs::pathToUtf8(directory)}}});
         if (!filename.empty()) {
             parameters.push_back(Json{{"valueType", "string"},
                                       {"name", "filename"},
@@ -159,7 +159,7 @@ namespace {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
                                                                {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}},
+                                                               {"value", IONs::pathToUtf8(directory)}},
                                                           Json{{"valueType", "bool"},
                                                                {"name", "removeMosaicCache"},
                                                                {"value", remove}}})}};
@@ -171,7 +171,7 @@ namespace {
                                          const std::string& compression) {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}},
+                                                               {"value", IONs::pathToUtf8(directory)}},
                                                           Json{{"valueType", "bool"}, {"name", "pyramid"},
                                                                {"value", pyramid}},
                                                           Json{{"valueType", "bool"}, {"name", "alpha"},
@@ -559,7 +559,7 @@ namespace {
         const Json config = {{"name", "export"},
                              {"parameters", Json::array({Json{{"valueType", "string"},
                                                                {"name", "outputDirectory"},
-                                                               {"value", directory.u8string()}},
+                                                               {"value", IONs::pathToUtf8(directory)}},
                                                           Json{{"valueType", "string"},
                                                                {"name", "filename"},
                                                                {"value", filename}},
@@ -856,7 +856,7 @@ namespace {
     constexpr int PSB_ROWS_ABOVE = 10923;   // 65536 x 10923 x 6 octets > 4 Gio
 
     void configureParameters(StepsNs::ExportStepClass& step, const FsNs::path& directory, const Json& parameters) {
-        Json all = Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"}, {"value", directory.u8string()}}});
+        Json all = Json::array({Json{{"valueType", "string"}, {"name", "outputDirectory"}, {"value", IONs::pathToUtf8(directory)}}});
         for (const Json& parameter : parameters) all.push_back(parameter);
         step.importConfig(Json{{"name", "export"}, {"parameters", all}});
     }
@@ -929,7 +929,7 @@ namespace {
         configureParameters(step, fixture.outputDirectory, parameters);
         step.setDataStore(fixture.dataStore);
         EXPECT_TRUE(step.execute()) << step.getResult().dump();
-        return step.getOutput().imagePath.filename().u8string();
+        return IONs::pathToUtf8(step.getOutput().imagePath.filename());
     }
 
 }

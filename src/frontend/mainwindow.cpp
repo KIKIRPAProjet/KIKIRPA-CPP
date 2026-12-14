@@ -519,12 +519,6 @@ void MainWindow::setupPipelineConnections()
         updateActiveUndoStack();
         refreshManualCorrectionState();
     });
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonRequested,
-            this, &MainWindow::showComparisonDialog);
-    connect(pipelineRunner, &PipelineRunnerClass::comparisonVisibilityChanged,
-            this, [this](bool visible) {
-        static_cast<ArtworkCanvas *>(workspaceUI->canvas())->setComparisonVisible(visible);
-    });
     connect(pipelineRunner, &PipelineRunnerClass::logMessageWithSeverity,
             workspaceUI, &WorkspaceUI::appendLog);
     connect(pipelineRunner, &PipelineRunnerClass::intermediatePreviewReady,
@@ -730,8 +724,6 @@ void MainWindow::setupMenuConnections()
 
     connect(menuBarManager, &MenuBarManager::runRequested,
             this, &MainWindow::requestRun);
-    connect(menuBarManager, &MenuBarManager::comparisonRequested,
-            pipelineRunner, &PipelineRunnerClass::showComparison);
     connect(menuBarManager, &MenuBarManager::toggleLog, this, &MainWindow::setLogVisible);
     connect(workspaceUI->logPanel(), &LogPanel::minimizeRequested, this,
             [this]() { setLogVisible(false); });
@@ -1695,14 +1687,15 @@ void MainWindow::setMode(int mode)
     currentMode = qBound(0, mode, static_cast<int>(FrontendUtils::MODE_NAMES.size()) - 1);
     workspaceUI->pages()->setCurrentWidget(workspaceUI->workspace());
     if (QTabWidget *tabs = workspaceUI->rightTabs()) {
-        // Onglets par mode (0 Grille, 1 Chaîne, 2 Paire, 3 Calques, 4 Vérification) : Tuiles -> Grille et Chaîne,
-        // Alignement -> Paire, Image finale -> Calques et Vérification. Projet et Ligne de couture n'ont pas de
-        // panneau de droite.
+        // Onglets par mode : Tuiles -> Grille et Chaîne, Alignement -> Paire et Affichage,
+        // Ligne de couture -> Affichage, Image finale -> Calques et Vérification.
         const auto isShown = [this](int index) {
             if (currentMode == kModeGrid)
                 return index == 0 || index == 1;
             if (currentMode == kModePair)
-                return index == 2;
+                return index == 2 || index == workspaceUI->rightPanel()->canvasControlsTabIndex();
+            if (currentMode == kModeSeam)
+                return index == workspaceUI->rightPanel()->canvasControlsTabIndex();
             if (currentMode == kModeExport)
                 return index == 3 || index == 4;
             return false;
@@ -1745,22 +1738,11 @@ void MainWindow::setMode(int mode)
         canvasControls->setVisible(currentMode != 0);
     }
     const bool isPairMode = (currentMode == kModePair);
-    if (auto *overviewBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("pairOverviewButton"))) {
-        overviewBtn->setVisible(isPairMode);
-    }
+    if (workspaceUI->rightPanel())
+        workspaceUI->rightPanel()->setCanvasControlsMode(currentMode);
     if (auto* overlayBtn = workspaceUI->workspace()->findChild<QWidget*>(
         QStringLiteral("pairOverlayButton"))) {
         overlayBtn->setVisible(isPairMode);
-    }
-    const bool isSeamMode = (currentMode == FrontendUtils::kModeSeam);
-    if (auto *provenanceBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("tileProvenanceButton"))) {
-        provenanceBtn->setVisible(isSeamMode);
-    }
-    if (auto *seamLineBtn = workspaceUI->workspace()->findChild<QWidget *>(
-            QStringLiteral("seamLineToggleButton"))) {
-        seamLineBtn->setVisible(isSeamMode);
     }
     if (!isPairMode && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
         workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
@@ -2351,11 +2333,6 @@ void MainWindow::setRunScript(const QString &scriptJson)
     runPipelineChoices = projectGrid->state().pipelineChoices;
     runScript = nlohmann::json::parse(scriptJson.toStdString());
     pipelineRunner->setScriptJson(scriptJson);
-}
-
-void MainWindow::showComparisonDialog()
-{
-    DialogHelpers::showComparisonDialog(this, pipelineRunner);
 }
 
 void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation)

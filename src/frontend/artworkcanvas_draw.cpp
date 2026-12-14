@@ -744,14 +744,14 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
     strokePath(p, links, MANUAL_COLOR, MANUAL_LINE_WIDTH);
 
     const qreal radius = scaledPointRadius(MANUAL_POINT_RADIUS, zoomPercent);
-    const qreal zoomScale = qMax(1.0, zoomPercent / 100.0);
-    QFont indexFont = p.font();
-    indexFont.setPointSizeF(qMax(2.0, 9.0 / zoomScale));
-    p.setFont(indexFont);
-    const QPointF labelOffset(4.0 / zoomScale, -3.0 / zoomScale);
 
     QPen ring(POINT_RING, LINE_WIDTH);
     ring.setCosmetic(true);
+    // Numéros dessinés à l'écran, et non dans le repère zoomé : une police réduite à 9 / zoom points sous une
+    // transformation ×16 (et plus avec la densité de l'écran) faisait passer le texte par le moteur de polices
+    // avec une taille minuscule et une échelle énorme, ce qui pouvait faire planter le rendu quand on zoomait fort.
+    const QTransform toScreen = p.worldTransform();
+    QVector<std::pair<QPointF, QString>> labels;
     for (int i = 0; i < count; ++i) {
         const QPointF pA = rectA.topLeft() + m_manualPointsA.at(i) * scaleA;
         const QPointF pB = rectB.topLeft() + m_manualPointsB.at(i) * scaleB;
@@ -760,9 +760,22 @@ void ArtworkCanvas::drawManualPickingOverlay(QPainter &p, const QRectF &rectA, d
             p.setPen(ring);
             p.setBrush(MANUAL_COLOR);
             p.drawEllipse(pt, radius, radius);
-            p.setPen(MANUAL_COLOR);
-            p.drawText(pt + labelOffset, indexText);
+            labels.append({toScreen.map(pt), indexText});
         }
+    }
+    if (!labels.isEmpty()) {
+        p.save();
+        p.resetTransform();
+        QFont indexFont = p.font();
+        indexFont.setPointSizeF(9.0);
+        p.setFont(indexFont);
+        p.setPen(MANUAL_COLOR);
+        const QRectF screen(rect());
+        for (const auto &[screenPos, text] : labels) {
+            if (screen.adjusted(-20, -20, 20, 20).contains(screenPos))   // inutile de dessiner hors de la vue
+                p.drawText(screenPos + QPointF(6.0, -4.0), text);
+        }
+        p.restore();
     }
 
     if (m_pendingPointInA.has_value()) {

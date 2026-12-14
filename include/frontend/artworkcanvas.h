@@ -170,8 +170,6 @@ public:
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
                           std::function<void()> cellDeleteRequested = nullptr);
-    void toggleComparison() { comparison = !comparison; update(); }
-    void setComparisonVisible(bool visible) { comparison = visible; update(); }
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -396,7 +394,6 @@ private:
     int selectedGridCell = 0;
     int dragStartCell = -1;
     int dragTargetCell = -1;
-    bool comparison = false;
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     QImage m_referenceImage;
