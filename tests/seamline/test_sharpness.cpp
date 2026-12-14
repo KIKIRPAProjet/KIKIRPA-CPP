@@ -2,9 +2,14 @@
 
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <cmath>
+
+// Test fixtures intentionally use compact constants and simple parameter groups.
+// NOLINTBEGIN(readability-magic-numbers,bugprone-easily-swappable-parameters)
 
 namespace {
 
@@ -88,3 +93,5 @@ TEST(SeamlineSharpness, DenoisesBeforeEstimatingSharpness) {
     EXPECT_GT(cv::mean(SeamlineSharpnessNs::computeSharpnessAdvantage(
                           infraredDetail16, infraredNoise)).val[0], 0.0);
 }
+
+// NOLINTEND(readability-magic-numbers,bugprone-easily-swappable-parameters)
