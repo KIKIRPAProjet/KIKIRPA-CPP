@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -59,8 +60,13 @@ bool readResumeData(const QJsonObject &project, ProjectData &loaded, QString *er
         if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est invalide.");
         return false;
     }
-    loaded.backendScript = nlohmann::json::parse(
-        QJsonDocument(script.toObject()).toJson().toStdString());
+    try {
+        loaded.backendScript = nlohmann::json::parse(
+            QJsonDocument(script.toObject()).toJson().toStdString());
+    } catch (const std::exception &) {
+        if (errorMessage) *errorMessage = QStringLiteral("Le script backend enregistré est corrompu.");
+        return false;
+    }
     return true;
 }
 
@@ -196,8 +202,13 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     const auto resultsScript = results.value(QStringLiteral("script"));
     const auto resultsChoices = results.value(QStringLiteral("pipeline"));
     if (resultsScript.isObject() && resultsChoices.isObject()) {
-        loadedProject.resultsConfiguration.script = nlohmann::json::parse(
-            QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        try {
+            loadedProject.resultsConfiguration.script = nlohmann::json::parse(
+                QJsonDocument(resultsScript.toObject()).toJson().toStdString());
+        } catch (const std::exception &) {
+            if (errorMessage) *errorMessage = QStringLiteral("La configuration des résultats enregistrée est corrompue.");
+            return false;
+        }
         loadedProject.resultsConfiguration.choices = pipelineChoicesFromJson(resultsChoices.toObject());
     }
 
@@ -210,11 +221,13 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         1, valueFor(QStringLiteral("gridColumns"), QStringLiteral("grid_columns")).toInt(2), 20);
     gridState.captureOrder = qBound(
         0, valueFor(QStringLiteral("captureOrder"), QStringLiteral("capture_order")).toInt(0), 5);
+    gridState.customTileOrder =
+        valueFor(QStringLiteral("customTileOrder"), QStringLiteral("custom_tile_order")).toBool(false);
     gridState.horizontalOverlap = qBound(
-        0, valueFor(QStringLiteral("horizontalOverlap"),
+        1, valueFor(QStringLiteral("horizontalOverlap"),
                     QStringLiteral("horizontal_overlap")).toInt(20), 90);
     gridState.verticalOverlap = qBound(
-        0, valueFor(QStringLiteral("verticalOverlap"),
+        1, valueFor(QStringLiteral("verticalOverlap"),
                     QStringLiteral("vertical_overlap")).toInt(20), 90);
     gridState.overlapsLinked =
         valueFor(QStringLiteral("overlapsLinked"), QStringLiteral("overlaps_linked")).toBool(true);
@@ -228,6 +241,9 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
                  QStringLiteral("automatic_uncertainty")).toBool(true);
     gridState.referenceImagePath =
         valueFor(QStringLiteral("referenceImage"), QStringLiteral("reference_image")).toString();
+    const QJsonObject offset = project.value(QStringLiteral("referenceOffset")).toObject();
+    gridState.referenceOffset = QPointF(offset.value(QStringLiteral("x")).toDouble(),
+                                       offset.value(QStringLiteral("y")).toDouble());
     gridState.pipelineChoices = pipelineChoicesFromJson(project.value(QStringLiteral("pipeline")).toObject());
     for (const QJsonValue &tile : project.value(QStringLiteral("tiles")).toArray())
         gridState.tilePaths.append(tile.toString());
@@ -334,12 +350,17 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     project.insert(QStringLiteral("gridRows"), gridState.gridRows);
     project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
     project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);
+    project.insert(QStringLiteral("customTileOrder"), gridState.customTileOrder);
     project.insert(QStringLiteral("horizontalOverlap"), gridState.horizontalOverlap);
     project.insert(QStringLiteral("verticalOverlap"), gridState.verticalOverlap);
     project.insert(QStringLiteral("overlapsLinked"), gridState.overlapsLinked);
     project.insert(QStringLiteral("uncertaintyMargin"), gridState.uncertaintyMargin);
     project.insert(QStringLiteral("automaticUncertainty"), gridState.automaticUncertainty);
     project.insert(QStringLiteral("referenceImage"), gridState.referenceImagePath);
+    if (!gridState.referenceOffset.isNull())
+        project.insert(QStringLiteral("referenceOffset"),
+                       QJsonObject{{QStringLiteral("x"), gridState.referenceOffset.x()},
+                                   {QStringLiteral("y"), gridState.referenceOffset.y()}});
     project.insert(QStringLiteral("pipeline"), pipelineChoicesToJson(gridState.pipelineChoices));
     if (backendScript.is_object())
         project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(

@@ -23,7 +23,7 @@ protected:
     QTemporaryDir directory;
     ProjectGrid::State state;
 
-    QString projectPath() const { return directory.filePath(QStringLiteral("étude.kikproj")); }
+    QString projectPath() const { return directory.filePath(QStringLiteral("étude.projPolyptik")); }
 
     nlohmann::json script() const {
         return {{"pipeline", {{"steps", {{{"name", "import"}}}}}},
@@ -59,12 +59,21 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
 }
 
+TEST_F(ProjectSerializerTestClass, RoundTripsCustomTileOrder) {
+    state.customTileOrder = true;
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Grille"), {}, {}, 0, state));
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_TRUE(loaded.gridState.customTileOrder);
+}
+
 TEST_F(ProjectSerializerTestClass, LoadsLegacyProjectWithoutScriptOrMode) {
     writeJson(projectPath(), {{"project_name", "Ancien projet"}, {"grid_rows", 3}});
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
     EXPECT_EQ(loaded.projectName, QStringLiteral("Ancien projet"));
     EXPECT_EQ(loaded.mode, 0);
+    EXPECT_FALSE(loaded.gridState.customTileOrder);
     EXPECT_TRUE(loaded.backendScript.is_null());
     EXPECT_FALSE(ProjectSerializer::summarize(loaded).canResume);
 }
@@ -147,7 +156,7 @@ TEST_F(ProjectSerializerTestClass, ReadsOnlyAValidCacheKey) {
     }
     writeJson(projectPath(), {{"projectName", "Ancien"}});
     EXPECT_TRUE(ProjectSerializer::readCacheKey(projectPath()).isEmpty());
-    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.kikproj"))).isEmpty());
+    EXPECT_TRUE(ProjectSerializer::readCacheKey(directory.filePath(QStringLiteral("absent.projPolyptik"))).isEmpty());
 }
 
 TEST_F(ProjectSerializerTestClass, ReportsMalformedRunState) {
@@ -418,4 +427,14 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
                                       QStringLiteral(R"({"schemaVersion":999})")}) {
         EXPECT_EQ(FrontendNs::matchAssemblyReport(unverified, path), FrontendNs::AssemblyReportMatch::Unverified);
     }
+}
+
+TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {
+    state.referenceImagePath = QStringLiteral("reference.png");
+    state.referenceOffset = QPointF(10.5, -7.25);
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
+        QStringLiteral("Étude_3f9a2c1b"), {}, 3, state));
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.referenceOffset, state.referenceOffset);
 }

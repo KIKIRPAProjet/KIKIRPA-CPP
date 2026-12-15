@@ -18,6 +18,7 @@
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/memory/import_memory.h"
 #include "frontendutils.h"
 
 #include <QDir>
@@ -31,10 +32,19 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -67,33 +77,337 @@ std::optional<TileCoordinates> tileCoordinates(const QString &path)
     return columnIsValid && rowIsValid ? std::optional<TileCoordinates>{{column, row}} : std::nullopt;
 }
 
-bool hasReadableTileHeader(const QString &path)
+// Partage un budget unique de travailleurs entre les générations actives (y compris les tâches annulées qui
+// terminent encore leur image courante) afin qu'un nouvel import ne double pas le parallélisme planifié.
+class PyramidWorkerBudget
 {
-    IONs::TileHeader header;
-    std::string errorMessage;
-    return IONs::PyramidalTiffReaderClass(IONs::pathFromUtf8(path.toStdString()))
-        .readHeader(header, errorMessage);
+public:
+    class Lease
+    {
+    public:
+        Lease() = default;
+        Lease(PyramidWorkerBudget *owner, std::size_t workerLimit)
+            : budget(owner), limit(workerLimit) {}
+        Lease(const Lease &) = delete;
+        Lease &operator=(const Lease &) = delete;
+        Lease(Lease &&other) noexcept
+            : budget(std::exchange(other.budget, nullptr)), limit(other.limit) {}
+        Lease &operator=(Lease &&other) noexcept
+        {
+            if (this != &other) {
+                release();
+                budget = std::exchange(other.budget, nullptr);
+                limit = other.limit;
+            }
+            return *this;
+        }
+        ~Lease() { release(); }
+
+        explicit operator bool() const noexcept { return budget != nullptr; }
+
+    private:
+        void release()
+        {
+            if (budget != nullptr) {
+                budget->release(limit);
+                budget = nullptr;
+            }
+        }
+
+        PyramidWorkerBudget *budget = nullptr;
+        std::size_t limit = 1;
+    };
+
+    template <typename StopPredicate>
+    Lease acquire(std::size_t maxConcurrent, const StopPredicate &isStopped)
+    {
+        constexpr int CANCEL_POLL_INTERVAL_MS = 20;
+        const std::size_t requestedLimit = std::max<std::size_t>(1, maxConcurrent);
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            if (isStopped())
+                return {};
+            std::size_t effectiveLimit = requestedLimit;
+            for (const std::size_t activeLimit : activeLimits)
+                effectiveLimit = std::min(effectiveLimit, activeLimit);
+            if (activeLimits.size() < effectiveLimit) {
+                activeLimits.push_back(requestedLimit);
+                return Lease(this, requestedLimit);
+            }
+            // Attente bornée : l'annulation Qt (QPromise::isCanceled) ne notifie pas cette condition_variable.
+            cv.wait_for(lock, std::chrono::milliseconds(CANCEL_POLL_INTERVAL_MS));
+        }
+    }
+
+private:
+    void release(std::size_t workerLimit)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto it = std::find(activeLimits.begin(), activeLimits.end(), workerLimit);
+            if (it != activeLimits.end())
+                activeLimits.erase(it);
+        }
+        cv.notify_all();
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::size_t> activeLimits;
+};
+
+PyramidWorkerBudget &sharedPyramidWorkerBudget()
+{
+    static PyramidWorkerBudget budget;
+    return budget;
 }
 
-// Exécutée dans le pool de threads, sans accès à ProjectGrid : une image à la fois, et arrêt entre deux images si la
-// tâche est annulée. Chaque résultat est remis au thread de l'interface par le QFutureWatcher.
+template <typename StopPredicate>
+std::optional<std::size_t> chooseBackgroundPyramidWorkers(
+    const QVector<PyramidTask> &tasks,
+    const StopPredicate &isStopped)
+{
+    if (isStopped())
+        return std::nullopt;
+    if (tasks.size() <= 1)
+        return 1;
+    std::uint64_t largestTaskBytes = 0;
+    for (const PyramidTask &task : tasks) {
+        if (isStopped())
+            return std::nullopt;
+        IONs::TileHeader header;
+        std::string ignoredError;
+        if (!IONs::PyramidalTiffReaderClass(task.source).readHeader(header, ignoredError))
+            continue;
+        try {
+            const std::uint64_t estimated = MemoryNs::estimatePyramidMemory(header.width, header.height, header.type);
+            largestTaskBytes = std::max(largestTaskBytes, estimated);
+        } catch (...) {
+            // Un en-tête atypique sera signalé par preparePyramidCache.
+            continue;
+        }
+    }
+    if (isStopped())
+        return std::nullopt;
+    if (largestTaskBytes == 0)
+        return 1;
+    MemoryNs::ImportMemoryLimits limits;
+    const unsigned int cores = std::thread::hardware_concurrency();
+    // Garde un cœur libre pour maintenir la fluidité de l'interface Qt pendant l'import.
+    limits.maximumWorkers = cores > 2U ? static_cast<int>(cores - 1U) : 1;
+    return std::max<std::size_t>(
+        1,
+        MemoryNs::chooseImportWorkerCount(
+            largestTaskBytes, static_cast<std::size_t>(tasks.size()), limits, MemoryNs::availableMemoryBytes())
+            .workerCount);
+}
+
+// Exécutée dans le pool de threads, sans accès à ProjectGrid : file de tâches multi-thread bornée par la RAM
+// disponible, avec arrêt coopératif si la tâche est annulée. Chaque résultat est remis au thread UI via QPromise.
 void generatePyramids(QPromise<PyramidGenerationResult> &promise, const QVector<PyramidTask> &tasks)
 {
-    for (const PyramidTask &task : tasks) {
-        if (promise.isCanceled())
-            return;
+    std::atomic<bool> stopRequested{false};
+    const auto isStopped = [&promise, &stopRequested]() {
+        return promise.isCanceled() || stopRequested.load(std::memory_order_relaxed);
+    };
+    const auto runTask = [&isStopped](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
+        if (isStopped())
+            return std::nullopt;
         IONs::PyramidCacheEntry entry;
         std::string errorMessage;
         PyramidGenerationResult result;
         result.fileName = QString::fromStdString(IONs::pathToUtf8(task.source.filename()));
-        const IONs::PyramidPreparationRequest request{
-            task.source, task.cacheDirectory, [&promise] { return promise.isCanceled(); }};
+        const IONs::PyramidPreparationRequest request{task.source, task.cacheDirectory, isStopped};
         if (!IONs::preparePyramidCache(request, entry, errorMessage)) {
-            if (promise.isCanceled())
-                return;
+            if (isStopped())
+                return std::nullopt;
             result.errorMessage = QString::fromStdString(errorMessage);
         }
-        promise.addResult(result);
+        return result;
+    };
+    const auto executeTaskSafely = [&isStopped, &runTask](const PyramidTask &task) -> std::optional<PyramidGenerationResult> {
+        const auto makeFailure = [&task](const QString &message) {
+            PyramidGenerationResult failure;
+            try {
+                failure.fileName = QString::fromStdString(IONs::pathToUtf8(task.source.filename()));
+            } catch (...) {
+                failure.fileName = QStringLiteral("tuile");
+            }
+            failure.errorMessage = message;
+            return failure;
+        };
+        try {
+            return runTask(task);
+        } catch (const std::exception &exception) {
+            if (isStopped())
+                return std::nullopt;
+            const QString msg = QString::fromUtf8(exception.what());
+            return makeFailure(msg.isEmpty() ? ProjectGrid::tr("Erreur interne lors de la préparation.") : msg);
+        } catch (...) {
+            if (isStopped())
+                return std::nullopt;
+            return makeFailure(ProjectGrid::tr("Erreur inconnue lors de la préparation."));
+        }
+    };
+
+    const std::optional<std::size_t> plannedWorkers = chooseBackgroundPyramidWorkers(tasks, isStopped);
+    if (!plannedWorkers || isStopped())
+        return;
+    const std::size_t workerCount = *plannedWorkers;
+    if (workerCount <= 1) {
+        for (const PyramidTask &task : tasks) {
+            const PyramidWorkerBudget::Lease lease = sharedPyramidWorkerBudget().acquire(1, isStopped);
+            if (!lease)
+                return;
+            auto result = executeTaskSafely(task);
+            if (!result)
+                return;
+            promise.addResult(std::move(*result));
+        }
+        return;
+    }
+
+    struct WorkerJoinGuard {
+        std::vector<std::thread> &threads;
+        std::atomic<bool> &stop;
+
+        ~WorkerJoinGuard()
+        {
+            stop.store(true, std::memory_order_relaxed);
+            for (std::thread &worker : threads) {
+                if (worker.joinable())
+                    worker.join();
+            }
+        }
+    };
+
+    std::atomic<qsizetype> nextIndex{0};
+    std::mutex promiseMutex;
+    std::exception_ptr publishException;
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    WorkerJoinGuard joinGuard{workers, stopRequested};
+
+    QString launchError;
+    for (std::size_t worker = 0; worker < workerCount; ++worker) {
+        try {
+            workers.emplace_back([&]() {
+                while (!isStopped()) {
+                    const PyramidWorkerBudget::Lease lease =
+                        sharedPyramidWorkerBudget().acquire(workerCount, isStopped);
+                    if (!lease)
+                        break;
+                    const qsizetype index = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= tasks.size())
+                        break;
+                    auto result = executeTaskSafely(tasks.at(index));
+                    if (!result)
+                        break;
+                    std::lock_guard<std::mutex> lock(promiseMutex);
+                    try {
+                        if (!isStopped())
+                            promise.addResult(std::move(*result));
+                    } catch (...) {
+                        stopRequested.store(true, std::memory_order_relaxed);
+                        if (!publishException)
+                            publishException = std::current_exception();
+                        break;
+                    }
+                }
+            });
+        } catch (const std::exception &exception) {
+            launchError = QString::fromUtf8(exception.what());
+            if (launchError.isEmpty())
+                launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
+            break;
+        } catch (...) {
+            launchError = ProjectGrid::tr("Impossible de démarrer un fil de préparation.");
+            break;
+        }
+    }
+
+    // Si aucun fil n'a pu être démarré, repli séquentiel sur le fil courant ; sinon les fils démarrés vident la file.
+    if (workers.empty() && !launchError.isEmpty()) {
+        if (!isStopped()) {
+            for (const PyramidTask &task : tasks) {
+                const PyramidWorkerBudget::Lease lease = sharedPyramidWorkerBudget().acquire(1, isStopped);
+                if (!lease)
+                    return;
+                auto result = executeTaskSafely(task);
+                if (!result)
+                    return;
+                promise.addResult(std::move(*result));
+            }
+            return;
+        }
+        if (!promise.isCanceled()) {
+            PyramidGenerationResult failure;
+            failure.fileName = QStringLiteral("worker");
+            failure.errorMessage = launchError;
+            promise.addResult(std::move(failure));
+        }
+        return;
+    }
+
+    for (std::thread &worker : workers) {
+        if (worker.joinable())
+            worker.join();
+    }
+    if (publishException)
+        std::rethrow_exception(publishException);
+}
+
+// Contrôle strict d'en-tête TIFF par le lecteur backend (8/16 bits, formats pris en charge par ImportStep).
+bool hasReadableTileHeader(const QString &path)
+{
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        return false;
+    const std::filesystem::path filePath = IONs::pathFromUtf8(path.toStdString());
+    IONs::TileHeader header;
+    std::string headerError;
+    return IONs::PyramidalTiffReaderClass(filePath).readHeader(header, headerError)
+        && header.width > 0 && header.height > 0;
+}
+
+bool isReadableImageFile(const QString &path)
+{
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        return false;
+    return !readPreviewImage(path, QSize(32, 32)).isNull();
+}
+
+QSet<QString> activeTileSources(const ProjectGrid::State &state)
+{
+    QSet<QString> sources;
+    const int rows = qBound(1, state.gridRows, 20);
+    const int columns = qBound(1, state.gridColumns, 20);
+    const int activeCellLimit = qMin(rows * columns,
+                                     static_cast<int>(state.gridTiles.size()));
+    for (int index = 0; index < activeCellLimit; ++index) {
+        const GridTile &tile = state.gridTiles.at(index);
+        if (!tile.path.isEmpty() && !tile.empty)
+            sources.insert(QFileInfo(tile.path).absoluteFilePath());
+    }
+    return sources;
+}
+
+bool hasMissingPyramidCache(const ProjectGrid::State &state)
+{
+    const std::filesystem::path cacheDirectory = IONs::pyramidCacheDirectory(FrontendUtils::projectCacheDirectory());
+    const QSet<QString> sources = activeTileSources(state);
+    for (const QString &path : sources) {
+        const std::filesystem::path source = IONs::pathFromUtf8(path.toStdString());
+        if (!IONs::isPyramidCacheValid(source, IONs::pyramidCachePath(cacheDirectory, source)))
+            return true;
+    }
+    return false;
+}
+
+void waitForFutureIgnoringExceptions(QFutureWatcher<PyramidGenerationResult> &watcher)
+{
+    try {
+        watcher.waitForFinished();
+    } catch (...) {   // NOLINT(bugprone-empty-catch) : l'erreur éventuelle est journalisée une seule fois ailleurs.
     }
 }
 
@@ -112,6 +426,9 @@ ProjectGrid::ProjectGrid(QObject *parent)
 ProjectGrid::~ProjectGrid()
 {
     pyramidWatcher.cancel();
+    for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers)) {
+        retired->cancel();
+    }
 }
 
 const ProjectGrid::State &ProjectGrid::state() const
@@ -119,18 +436,26 @@ const ProjectGrid::State &ProjectGrid::state() const
     return gridState;
 }
 
-void ProjectGrid::setState(const State &state)
+void ProjectGrid::setState(const State &state, bool scheduleMissingPyramids)
 {
-    gridState = state;
-    gridState.gridRows = qBound(1, gridState.gridRows, 20);
-    gridState.gridColumns = qBound(1, gridState.gridColumns, 20);
-    gridState.captureOrder = qBound(0, gridState.captureOrder, 5);
-    gridState.selectedGridCell = qBound(0, gridState.selectedGridCell,
-                                      gridState.gridRows * gridState.gridColumns - 1);
-    while (gridState.gridTiles.size() < gridState.gridRows * gridState.gridColumns)
-        gridState.gridTiles.append(GridTile{});
+    State normalized = state;
+    normalized.gridRows = qBound(1, normalized.gridRows, 20);
+    normalized.gridColumns = qBound(1, normalized.gridColumns, 20);
+    normalized.captureOrder = qBound(0, normalized.captureOrder, 5);
+    normalized.selectedGridCell = qBound(0, normalized.selectedGridCell,
+                                         normalized.gridRows * normalized.gridColumns - 1);
+    while (normalized.gridTiles.size() < normalized.gridRows * normalized.gridColumns)
+        normalized.gridTiles.append(GridTile{});
+
+    const bool sourcesChanged = (normalized.tilePaths != gridState.tilePaths)
+        || (activeTileSources(normalized) != activeTileSources(gridState));
+    if (sourcesChanged)
+        cancelBackgroundPyramidGeneration();
+    gridState = std::move(normalized);
     emit gridUpdated();
     emit gridChanged();
+    if (sourcesChanged && scheduleMissingPyramids && hasMissingPyramidCache(gridState))
+        startBackgroundPyramidGeneration();
 }
 
 void ProjectGrid::createNewProject(const QString &tileDirectory, const QStringList &tilePaths)
@@ -280,7 +605,7 @@ void ProjectGrid::importReferenceImage(const QString &path)
 {
     if (path.isEmpty())
         return;
-    if (readPreviewImage(path, QSize(600, 500)).isNull()) {
+    if (!isReadableImageFile(path)) {
         emit messageRequested(tr("Image illisible"),
             tr("L'image de référence ne peut pas être ouverte."), true);
         return;
@@ -289,6 +614,7 @@ void ProjectGrid::importReferenceImage(const QString &path)
     // La référence sert à la comparaison : son import ne modifie
     // ni la validation de la grille ni les résultats du pipeline.
     gridState.referenceImagePath = QFileInfo(path).absoluteFilePath();
+    gridState.referenceOffset = {};
     emit referenceImageLoaded(gridState.referenceImagePath);
     emit statusRequested(tr("Image de référence importée : %1").arg(QFileInfo(path).fileName()));
 }
@@ -397,6 +723,7 @@ void ProjectGrid::swapGridTiles(int first, int second)
     std::swap(gridState.gridTiles[first], gridState.gridTiles[second]);
     gridState.selectedGridCell = second;
     gridState.gridValidated = false;
+    gridState.customTileOrder = true;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
     emit gridChanged();
@@ -404,8 +731,11 @@ void ProjectGrid::swapGridTiles(int first, int second)
 
 void ProjectGrid::setSelectedGridCell(int cell)
 {
-    gridState.selectedGridCell = qBound(0, cell, gridState.gridRows * gridState.gridColumns - 1);
-    emit gridUpdated();
+    const int bounded = qBound(0, cell, gridState.gridRows * gridState.gridColumns - 1);
+    if (gridState.selectedGridCell == bounded)
+        return;
+    gridState.selectedGridCell = bounded;
+    emit selectionUpdated();
 }
 
 void ProjectGrid::setGridRows(int rows)
@@ -435,7 +765,7 @@ void ProjectGrid::resizeGrid(int rows, int columns)
 
     QVector<GridTile> resizedTiles(newCellCount);
     QSet<int> coordinateCells;
-    bool canRestoreNamedCoordinates = true;
+    bool canRestoreNamedCoordinates = !gridState.customTileOrder;
     // Si chaque nom désigne une case valide, restaure ces coordonnées plutôt que l'ancien rangement linéaire.
     for (const GridTile &tile : gridState.gridTiles) {
         if (tile.path.isEmpty())
@@ -533,7 +863,7 @@ void ProjectGrid::setCaptureOrder(int order)
 
 void ProjectGrid::setHorizontalOverlap(int overlap)
 {
-    const int bounded = qBound(0, overlap, 90);
+    const int bounded = qBound(1, overlap, 90);
     if (bounded == gridState.horizontalOverlap
         && (!gridState.overlapsLinked || gridState.verticalOverlap == bounded))
         return;
@@ -547,7 +877,7 @@ void ProjectGrid::setHorizontalOverlap(int overlap)
 
 void ProjectGrid::setVerticalOverlap(int overlap)
 {
-    const int bounded = qBound(0, overlap, 90);
+    const int bounded = qBound(1, overlap, 90);
     if (bounded == gridState.verticalOverlap
         && (!gridState.overlapsLinked || gridState.horizontalOverlap == bounded))
         return;
@@ -691,7 +1021,7 @@ void ProjectGrid::addTileToSelectedCell(const QString &path)
         : tr("Tuile remplacée dans la case sélectionnée : %1").arg(tileInfo.fileName()));
 }
 
-void ProjectGrid::removeSelectedTile()
+void ProjectGrid::removeSelectedTile(bool compact)
 {
     const int cell = gridState.selectedGridCell;
     if (cell < 0 || cell >= gridState.gridTiles.size()) {
@@ -707,11 +1037,58 @@ void ProjectGrid::removeSelectedTile()
     gridState.gridTiles[cell] = GridTile{};
     if (!removed.path.isEmpty())
         forgetUnusedTilePath(gridState, removed.path);
+
+    if (compact) {
+        const int cols = qMax(1, gridState.gridColumns);
+        const int cellCount = gridState.gridRows * cols;
+        if (gridState.gridTiles.size() < cellCount)
+            gridState.gridTiles.resize(cellCount);
+
+        const QVector<int> order = captureOrderCells(gridState.gridRows, cols, gridState.captureOrder);
+        const int orderPos = order.indexOf(cell);
+        if (orderPos >= 0) {
+            for (int i = orderPos; i + 1 < order.size(); ++i)
+                gridState.gridTiles[order.at(i)] = gridState.gridTiles.at(order.at(i + 1));
+
+            const int lastCell = order.last();
+            if (gridState.gridTiles.size() > cellCount) {
+                gridState.gridTiles[lastCell] = gridState.gridTiles.at(cellCount);
+                gridState.gridTiles.removeAt(cellCount);
+            } else {
+                gridState.gridTiles[lastCell] = GridTile{};
+            }
+        }
+
+        if (gridState.gridTiles.size() == cellCount) {
+            int newRows = gridState.gridRows;
+            while (newRows > 1) {
+                bool rowEmpty = true;
+                const int rowStart = (newRows - 1) * cols;
+                for (int c = 0; c < cols; ++c) {
+                    const GridTile &t = gridState.gridTiles.at(rowStart + c);
+                    if (!t.path.isEmpty() || t.empty) {
+                        rowEmpty = false;
+                        break;
+                    }
+                }
+                if (!rowEmpty)
+                    break;
+                --newRows;
+            }
+            if (newRows < gridState.gridRows) {
+                gridState.gridRows = newRows;
+                gridState.gridTiles.resize(newRows * cols);
+            }
+        }
+        gridState.selectedGridCell = qBound(0, gridState.selectedGridCell, qMax(0, gridState.gridRows * cols - 1));
+        gridState.customTileOrder = true;
+    }
+
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();
     emit gridUpdated();
     emit gridChanged();
-    emit statusRequested(tr("Tuile retirée de la case sélectionnée."));
+    emit statusRequested(tr("Tuile retirée de la grille."));
 }
 
 void ProjectGrid::reportPyramidProgress(const QString& message)
@@ -838,7 +1215,7 @@ void ProjectGrid::stopBackgroundPyramidGeneration()
     // pyramidCancelRequested reste faux : ce n'est pas le calcul qui prend le relais, rien à annoncer au journal.
     if (pyramidTaskStarted && !pyramidWatcher.isFinished()) {
         pyramidWatcher.cancel();
-        pyramidWatcher.waitForFinished();
+        waitForFutureIgnoringExceptions(pyramidWatcher);
     }
     waitForCancelledPyramidTasks();
 }
@@ -848,11 +1225,11 @@ void ProjectGrid::waitForCancelledPyramidTasks()
     // Leur signal finished arrive plus tard par la boucle d'événements et les retire de la liste ; isGeneratingPyramids
     // les voit déjà finies.
     for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers))
-        retired->waitForFinished();
+        waitForFutureIgnoringExceptions(*retired);
     // Annulée mais pas écartée : un projet sans pyramide à préparer laisse l'ancienne tâche dans pyramidWatcher.
     // Une préparation active (non annulée) continue.
     if (pyramidTaskStarted && pyramidWatcher.isCanceled())
-        pyramidWatcher.waitForFinished();
+        waitForFutureIgnoringExceptions(pyramidWatcher);
 }
 
 // Une pyramide prête (ou en échec) : la grille se redessine avec elle, ou l'erreur part dans le Journal.
@@ -895,10 +1272,27 @@ void ProjectGrid::handlePyramidGenerationFinished()
     emit pyramidGenerationChanged();
     const int processed = pyramidSuccesses + pyramidFailures;
     if (pyramidWatcher.isCanceled()) {
-        if (pyramidCancelRequested)
+        if (pyramidCancelRequested) {
             emit logRequested(tr("Préparation des vignettes interrompue (%1/%2) : le calcul prépare les pyramides restantes.")
                                 .arg(processed).arg(pyramidTotal),
                                 QStringLiteral("warning"));
+            return;
+        }
+        try {
+            pyramidWatcher.future().waitForFinished();
+        } catch (const std::exception &exception) {
+            const QString msg = QString::fromUtf8(exception.what());
+            const QString errorMessage = msg.isEmpty()
+                ? tr("Erreur interne lors de la préparation des vignettes.")
+                : msg;
+            reportPyramidProgress(errorMessage);
+            emit logRequested(tr("Préparation des vignettes interrompue : %1").arg(errorMessage),
+                              QStringLiteral("error"));
+        } catch (...) {
+            const QString errorMessage = tr("Erreur inconnue lors de la préparation des vignettes.");
+            reportPyramidProgress(errorMessage);
+            emit logRequested(errorMessage, QStringLiteral("error"));
+        }
         return;
     }
     const bool hasFailures = pyramidFailures > 0;

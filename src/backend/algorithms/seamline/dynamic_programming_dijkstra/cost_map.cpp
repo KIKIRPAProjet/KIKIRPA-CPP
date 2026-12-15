@@ -7,15 +7,18 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace DynamicProgrammingDijkstraNs {
@@ -112,7 +115,7 @@ namespace DynamicProgrammingDijkstraNs {
                 throw std::invalid_argument("colorNorm must be 'manhattan' or 'euclidian'.");
             if (!isOneOf(parameters.treatment, {"sigmoid", "linear", "squared", "caped"}))
                 throw std::invalid_argument("treatment must be sigmoid, linear, squared or caped");
-            CV_Assert((overlapA.channels() == 1 || overlapA.channels() == 3) &&
+            CV_Assert((overlapA.channels() == 1 || overlapA.channels() == 3 || overlapA.channels() == 4) &&
                       overlapA.channels() == overlapB.channels() && overlapA.size() == overlapB.size());
         }
 
@@ -204,17 +207,23 @@ namespace DynamicProgrammingDijkstraNs {
             return combined.mul(computeTextureFactor(overlaps, terms.gradientNoise));
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Applique le traitement sigmoïde parallèle ou carré/borné.
         cv::Mat applyTreatment(const cv::Mat& combined, const CostMapParameters& parameters,
                                bool isNoiseNormalization) {
             if (parameters.treatment == "sigmoid" && isNoiseNormalization) {
-                cv::Mat exponentialInput, exponential;
-                cv::subtract(combined, cv::Scalar::all(SIGMOID_CENTER), exponentialInput);
-                cv::multiply(exponentialInput, cv::Scalar::all(SIGMOID_SLOPE), exponentialInput);
-                cv::exp(exponentialInput, exponential);
-                cv::Mat denominator = cv::Mat::ones(exponential.size(), CV_32F);
-                cv::add(denominator, exponential, denominator);
-                cv::Mat treated;
-                cv::divide(cv::Mat::ones(exponential.size(), CV_32F), denominator, treated);
+                cv::Mat treated(combined.size(), CV_32F);
+                const float slope = static_cast<float>(SIGMOID_SLOPE);
+                const float center = static_cast<float>(SIGMOID_CENTER);
+                const int width = combined.cols;
+                cv::parallel_for_(cv::Range(0, combined.rows), [&](const cv::Range& range) {
+                    for (int row = range.start; row < range.end; ++row) {
+                        const auto* src = combined.ptr<float>(row);
+                        auto* dst = treated.ptr<float>(row);
+                        for (int col = 0; col < width; ++col) {
+                            dst[col] = 1.0F / (1.0F + std::exp(slope * (src[col] - center)));
+                        }
+                    }
+                });
                 return treated;
             }
             if (parameters.treatment == "squared") return combined.mul(combined);
@@ -222,21 +231,28 @@ namespace DynamicProgrammingDijkstraNs {
             return combined;
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Précalcule le rappel au centre 1D puis l'ajoute en parallèle.
         void applyCenterRecall(cv::Mat& treated, const CostMapParameters& parameters) {
             if (!parameters.recall) return;
             const int width = treated.cols;
             const double halfWidth = std::max((width - 1) / 2.0, 1.0);
-            cv::Mat recallRow(1, width, CV_32F);
+            std::vector<float> recallRow(static_cast<std::size_t>(width));
             for (int column = 0; column < width; ++column) {
                 const double distanceToCenter = std::abs(column - (width - 1) / 2.0) / halfWidth;
                 const double excess = std::max(
                     (distanceToCenter - RECALL_HALF_WIDTH) / RECALL_HALF_WIDTH, 0.0);
-                recallRow.at<float>(0, column) = static_cast<float>(excess * excess);
+                recallRow[static_cast<std::size_t>(column)] =
+                    static_cast<float>(excess * excess * parameters.recallWeight);
             }
-            cv::Mat recallPenalty;
-            cv::repeat(recallRow, treated.rows, 1).convertTo(
-                recallPenalty, CV_32F, parameters.recallWeight);
-            cv::add(treated, recallPenalty, treated);
+            const float* recallData = recallRow.data();
+            cv::parallel_for_(cv::Range(0, treated.rows), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    auto* dst = treated.ptr<float>(row);
+                    for (int column = 0; column < width; ++column) {
+                        dst[column] += recallData[column];
+                    }
+                }
+            });
         }
 
     }
@@ -271,7 +287,8 @@ namespace DynamicProgrammingDijkstraNs {
 
     cv::Mat normalizeByPercentile(const cv::Mat& image, double percentileRank) {
         const double ceiling = computePercentile(toVector(image), percentileRank);
-        // Comme en Python : si ceiling vaut 0, la division produit des NaN.
+        if (!std::isfinite(ceiling) || ceiling <= 0.0)
+            return cv::Mat::zeros(image.size(), image.type());
         cv::Mat clipped = cv::max(image, 0.0);
         clipped = cv::min(clipped, ceiling);
         return clipped / ceiling;
@@ -296,24 +313,31 @@ namespace DynamicProgrammingDijkstraNs {
 
     // Mémoire : chaque matrice intermédiaire vit dans un bloc { } ou est libérée par release()
     // dès sa dernière utilisation. Les calculs et leur ordre sont ceux de la version d'origine.
+    // NOLINTNEXTLINE(readability-function-size) -- Pipeline séquentiel avec libération explicite des matrices intermédiaires.
     CostMaps computeCostMaps(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters) {
         validateCostMapInputs(overlapA, overlapB, parameters);
+        cv::Mat effectiveA = overlapA;
+        cv::Mat effectiveB = overlapB;
+        if (overlapA.channels() == 4) {
+            cv::cvtColor(overlapA, effectiveA, cv::COLOR_RGBA2RGB);
+            cv::cvtColor(overlapB, effectiveB, cv::COLOR_RGBA2RGB);
+        }
         const bool isNoiseNormalization = (parameters.normalization == "noise");
-        const int channelCount = overlapA.channels();
+        const int channelCount = effectiveA.channels();
         const double noiseFloor =
-            std::max(usefulMaximum(overlapA), usefulMaximum(overlapB)) / BYTE_PIXEL_MAX;
+            std::max(usefulMaximum(effectiveA), usefulMaximum(effectiveB)) / BYTE_PIXEL_MAX;
         cv::Mat colorDifference;
-        overlapA.convertTo(colorDifference, CV_MAKETYPE(CV_32F, channelCount));
+        effectiveA.convertTo(colorDifference, CV_MAKETYPE(CV_32F, channelCount));
         {
             cv::Mat floatOverlapB;
-            overlapB.convertTo(floatOverlapB, CV_MAKETYPE(CV_32F, channelCount));
+            effectiveB.convertTo(floatOverlapB, CV_MAKETYPE(CV_32F, channelCount));
             colorDifference -= floatOverlapB;
         }   // floatOverlapB libéré
 
         const bool isManhattanNorm = (parameters.colorNorm == "manhattan");
         DifferenceTerms terms = computeDifferenceTerms(
             colorDifference, isNoiseNormalization, isManhattanNorm, noiseFloor);
-        const OverlapPair overlaps{overlapA, overlapB};
+        const OverlapPair overlaps{effectiveA, effectiveB};
         cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
         cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
@@ -323,7 +347,11 @@ namespace DynamicProgrammingDijkstraNs {
         CostMaps maps;
         maps.colorTerm = terms.color;
         maps.gradientTerm = terms.gradient;
-        treated.convertTo(maps.treated, CV_32F);
+        if (treated.type() == CV_32F) {
+            maps.treated = std::move(treated);
+        } else {
+            treated.convertTo(maps.treated, CV_32F);
+        }
         return maps;
     }
 

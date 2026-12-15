@@ -7,6 +7,7 @@
 #include "mainwindow.h"
 
 #include <QtCore/QString>
+#include <QtCore/QThreadPool>
 #include <QtCore/qtimer.h>
 #include <QtGui/QIcon>
 #include <QtGui/QImageReader>
@@ -55,7 +56,7 @@ namespace {
         "\n"
         "Relative paths in the script are read from the script's directory.\n"
         "Steps whose cacheDirectory is not given write their cache (pyramids, intermediate mosaic) in\n"
-        "<Documents>/KIK-IRPA Assemblage/.cache/<script name>_<id>, never next to the images.\n"
+        "<Documents>/Polyptik/.cache/<script name>_<id>, never next to the images.\n"
         "--resume continues the previous run of the script from its last completed step; it needs\n"
         "run.checkpointDirectory in the script. Without --resume, every step is run again.\n"
         "\n"
@@ -280,16 +281,22 @@ namespace {
         QApplication application(argumentCount, arguments); // NOLINT(misc-include-cleaner)
         // Les images haute résolution (TIFF d'art KIK-IRPA) dépassent facilement la limite par défaut de 256 Mo.
         QImageReader::setAllocationLimit(0); // NOLINT(misc-include-cleaner)
-        QApplication::setApplicationName(QStringLiteral("KIK-IRPA Assemblage")); // NOLINT(misc-include-cleaner)
-        QApplication::setOrganizationName(QStringLiteral("KIK-IRPA")); // NOLINT(misc-include-cleaner)
+        QApplication::setApplicationName(QStringLiteral("Polyptik")); // NOLINT(misc-include-cleaner)
+        QApplication::setOrganizationName(QStringLiteral("Polyptik")); // NOLINT(misc-include-cleaner)
         // Icône de toutes les fenêtres (barre de titre, barre des tâches, Alt+Tab) ; resources/resources.qrc.
         QApplication::setWindowIcon(QIcon(QStringLiteral(":/logo/logo.png"))); // NOLINT(misc-include-cleaner)
 
-        MainWindow window;
-        window.show();
-        // Test de démarrage (tests/cli) : la fenêtre s'ouvre puis l'application se ferme aussitôt.
-        if (std::getenv("KIKIRPA_FRONTEND_STARTUP_TEST") != nullptr) QTimer::singleShot(0, &application, &QApplication::quit);
-        return QApplication::exec();
+        int exitCode = EXIT_SUCCESS;
+        {
+            MainWindow window;
+            window.show();
+            // Test de démarrage (tests/cli) : la fenêtre s'ouvre puis l'application se ferme aussitôt.
+            if (std::getenv("KIKIRPA_FRONTEND_STARTUP_TEST") != nullptr) QTimer::singleShot(0, &application, &QApplication::quit);
+            exitCode = QApplication::exec();
+        }
+        // window (et donc ProjectGrid) est détruit avant l'attente pour annuler les tâches de pyramides en cours.
+        QThreadPool::globalInstance()->waitForDone();
+        return exitCode;
     }
 
 }

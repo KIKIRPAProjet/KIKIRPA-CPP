@@ -2,17 +2,20 @@
 #include "core/io/pyramidal_tiff_writer.h"
 
 #include "core/data/tile.h"
-#include "core/io/unicode_path.h"
 #include "core/io/file_replacement.h"
+#include "core/io/tiff_deflate_codec.h"
+#include "core/io/unicode_path.h"
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 #include <tiff.h>
 #include <tiffio.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -30,6 +33,7 @@ namespace IONs {
         constexpr int BITS_PER_BYTE = 8;
         // Chaque niveau est le précédent réduit de moitié, en largeur comme en hauteur.
         constexpr double REDUCTION_FACTOR = 0.5;
+        constexpr int FAST_DEFLATE_QUALITY = 1;
 
         // Formats gérés : 8 ou 16 bits par canal ; 1 canal (gris), 3 (RGB) ou 4 (RGBA).
         bool isSupportedLevel(const cv::Mat& levelImage) {
@@ -61,6 +65,7 @@ namespace IONs {
                 errorMessage = "cannot configure TIFF directory";
                 return false;
             }
+            TIFFSetField(tiffFile, TIFFTAG_ZIPQUALITY, FAST_DEFLATE_QUALITY);
             return true;
         }
 
@@ -109,7 +114,6 @@ namespace IONs {
         // Copie dans le buffer le bloc dont le coin haut-gauche est `origin` (noir au-delà de l'image), puis l'écrit.
         bool writeTile(LevelWriteContext& context, cv::Point origin) {
             const cv::Mat& levelImage = context.levelImage;
-            context.tileBuffer.setTo(cv::Scalar::all(0));
             // Zone à copier : un bloc entier, ou moins sur les bords droit et bas de l'image.
             const cv::Rect sourceRect{
                 origin.x,
@@ -117,6 +121,10 @@ namespace IONs {
                 std::min(static_cast<int>(TILE_SIZE), levelImage.cols - origin.x),
                 std::min(static_cast<int>(TILE_SIZE), levelImage.rows - origin.y)
             };
+            if (sourceRect.width < static_cast<int>(TILE_SIZE) ||
+                sourceRect.height < static_cast<int>(TILE_SIZE)) {
+                context.tileBuffer.setTo(cv::Scalar::all(0));
+            }
             levelImage(sourceRect).copyTo(context.tileBuffer(cv::Rect{0, 0, sourceRect.width, sourceRect.height}));
 
             // TIFF numérote les blocs d'un niveau ligne par ligne ; on lui demande le numéro du bloc contenant ce pixel.
@@ -137,16 +145,76 @@ namespace IONs {
             return true;
         }
 
-        // Écrit le niveau en blocs de TILE_SIZE x TILE_SIZE, puis clôt le répertoire TIFF.
+        // Écrit le niveau en blocs de TILE_SIZE x TILE_SIZE, en parallélisant la compression DEFLATE sur les cœurs CPU.
+        // NOLINTNEXTLINE(readability-function-size) -- Compression parallèle par lots de 32 tuiles avec repli libtiff.
         bool writeLevel(TIFF* tiffFile, const cv::Mat& levelImage, std::string& errorMessage) {
+            const int tileSide = static_cast<int>(TILE_SIZE);
+            std::vector<cv::Point> tileOrigins;
+            for (int pixelY = 0; pixelY < levelImage.rows; pixelY += tileSide) {
+                for (int pixelX = 0; pixelX < levelImage.cols; pixelX += tileSide) {
+                    tileOrigins.emplace_back(pixelX, pixelY);
+                }
+            }
+
+            if (hasParallelDeflateCodec() && tileOrigins.size() > 1 && TIFFIsByteSwapped(tiffFile) == 0) {
+                constexpr std::size_t BATCH_SIZE = 32;
+                std::vector<std::vector<std::uint8_t>> encoded(BATCH_SIZE);
+                std::vector<std::uint8_t> ok(BATCH_SIZE, 0);
+                for (std::size_t start = 0; start < tileOrigins.size(); start += BATCH_SIZE) {
+                    const std::size_t count = std::min(BATCH_SIZE, tileOrigins.size() - start);
+                    std::fill(ok.begin(), ok.begin() + static_cast<std::ptrdiff_t>(count), 0);
+                    cv::parallel_for_(cv::Range(0, static_cast<int>(count)), [&](const cv::Range& range) {
+                        cv::Mat localBuffer(tileSide, tileSide, levelImage.type());
+                        for (int k = range.start; k < range.end; ++k) {
+                            const cv::Point origin = tileOrigins[start + static_cast<std::size_t>(k)];
+                            const cv::Rect srcRect(origin.x, origin.y,
+                                                   std::min(tileSide, levelImage.cols - origin.x),
+                                                   std::min(tileSide, levelImage.rows - origin.y));
+                            if (srcRect.width < tileSide || srcRect.height < tileSide)
+                                localBuffer.setTo(cv::Scalar::all(0));
+                            levelImage(srcRect).copyTo(localBuffer(cv::Rect(0, 0, srcRect.width, srcRect.height)));
+                            if (encodeDeflateTileWithPredictor(localBuffer, FAST_DEFLATE_QUALITY,
+                                                               encoded[static_cast<std::size_t>(k)])) {
+                                ok[static_cast<std::size_t>(k)] = 1;
+                            }
+                        }
+                    });
+                    for (std::size_t k = 0; k < count; ++k) {
+                        const cv::Point origin = tileOrigins[start + k];
+                        if (ok[k] != 0) {
+                            const ttile_t tileIndex = TIFFComputeTile(
+                                tiffFile, static_cast<uint32_t>(origin.x), static_cast<uint32_t>(origin.y), 0, 0);
+                            if (TIFFWriteRawTile(tiffFile, tileIndex, encoded[k].data(),
+                                                 static_cast<tmsize_t>(encoded[k].size())) == -1) {
+                                errorMessage = "cannot write raw TIFF tile";
+                                return false;
+                            }
+                        } else {
+                            LevelWriteContext fallback{
+                                tiffFile, levelImage,
+                                cv::Mat::zeros(tileSide, tileSide, levelImage.type())};
+                            if (!writeTile(fallback, origin)) {
+                                errorMessage = "cannot write TIFF tile";
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if (!TIFFWriteDirectory(tiffFile)) {
+                    errorMessage = "cannot finalize TIFF directory";
+                    return false;
+                }
+                return true;
+            }
+
             LevelWriteContext context{
                 tiffFile,
                 levelImage,
-                cv::Mat::zeros(static_cast<int>(TILE_SIZE), static_cast<int>(TILE_SIZE), levelImage.type())
+                cv::Mat::zeros(tileSide, tileSide, levelImage.type())
             };
 
             // Parcours en grille : de haut en bas, par pas d'un bloc.
-            for (int pixelY = 0; pixelY < levelImage.rows; pixelY += static_cast<int>(TILE_SIZE)) {
+            for (int pixelY = 0; pixelY < levelImage.rows; pixelY += tileSide) {
                 if (!writeTileRow(context, pixelY, errorMessage)) return false;
             }
 

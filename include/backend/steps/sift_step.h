@@ -3,6 +3,7 @@
 
 #include "core/data/algorithm_types.h"
 #include "core/step/step.h"
+#include "steps/manual_pairs_aware.h"
 
 
 #include <nlohmann/json_fwd.hpp>
@@ -39,9 +40,12 @@ namespace StepsNs {
 
     // Mesure les voisines droite/bas sur leurs zones communes. Une paire en échec est ignorée ;
     // execute() renvoie false si aucune ne réussit ou si la configuration est invalide.
-    class SiftStepClass : public StepNs::StepClass {
+    class SiftStepClass : public StepNs::StepClass, public ManualPairsAwareClass {
 
         public:
+            // À la reprise : une liste vide n'est gardée que si manual-matches fournit encore des paires.
+            std::string checkRestoredResult() override { return recheckEmptyMatches(result); }
+
             explicit SiftStepClass(const SiftInput& input = {});
             bool execute() override;
             const SiftOutput& getOutput() const { return output; }

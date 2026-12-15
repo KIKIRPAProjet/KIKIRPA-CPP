@@ -65,6 +65,12 @@ target_link_libraries(test_frontend_mainwindow_resume PRIVATE kikirpa_frontend G
 target_compile_features(test_frontend_mainwindow_resume PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_mainwindow_resume PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
+add_executable(test_frontend_mainwindow_close test_mainwindow_close.cpp)
+kikirpa_copy_onnxruntime_dlls(test_frontend_mainwindow_close)
+target_link_libraries(test_frontend_mainwindow_close PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_mainwindow_close PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_mainwindow_close PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
 add_executable(test_frontend_pipeline_error_alert test_pipeline_error_alert.cpp)
 kikirpa_copy_onnxruntime_dlls(test_frontend_pipeline_error_alert)
 target_link_libraries(test_frontend_pipeline_error_alert PRIVATE kikirpa_frontend GTest::gtest)

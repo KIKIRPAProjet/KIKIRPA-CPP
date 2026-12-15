@@ -284,7 +284,9 @@ namespace LightGlueNs {
                 throw std::runtime_error("LightGlue: both strips must have the same size after preprocessing in batch mode.");
             }
 
-            std::vector<float> batchData(blobA.ptr<float>(), blobA.ptr<float>() + blobA.total());
+            std::vector<float> batchData;
+            batchData.reserve(blobA.total() + blobB.total());
+            batchData.insert(batchData.end(), blobA.ptr<float>(), blobA.ptr<float>() + blobA.total());
             batchData.insert(batchData.end(), blobB.ptr<float>(), blobB.ptr<float>() + blobB.total());
             const std::array<int64_t, 4> batchShape = {2, blobA.size[1], blobA.size[2], blobA.size[3]};
             const auto memoryInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -465,13 +467,18 @@ namespace LightGlueNs {
             });
         }
 
+        // ONNX Runtime n'autorise qu'un seul Ort::Env actif par processus : on le partage entre toutes les sessions.
+        Ort::Env& sharedOnnxEnvironment() {
+            static Ort::Env environment{ORT_LOGGING_LEVEL_WARNING, "LightGlue"};
+            return environment;
+        }
+
     }
 
     struct LightGlueMatcherClass::SessionState {
         Json parameters;
         float minConfidence = DEFAULT_MINIMUM_CONFIDENCE_SCORE;
         // Permet de ne pas recharger le modèle à chaque paire d'images
-        Ort::Env onnxEnvironment{ORT_LOGGING_LEVEL_WARNING, "LightGlue"};
         std::unique_ptr<Ort::Session> session;
     };
 
@@ -497,7 +504,7 @@ namespace LightGlueNs {
         // La session est gardée dans le pointeur intelligent, pour la méthode match() : sa mémoire est libérée
         // automatiquement quand l'objet LightGlueMatcherClass est détruit.
         const Ort::SessionOptions sessionOptions = createSessionOptions(configuredPath);
-        state->session = std::make_unique<Ort::Session>(state->onnxEnvironment, modelPath.c_str(), sessionOptions);
+        state->session = std::make_unique<Ort::Session>(sharedOnnxEnvironment(), modelPath.c_str(), sessionOptions);
     }
 
     bool LightGlueMatcherClass::match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& context,

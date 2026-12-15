@@ -5,12 +5,14 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/exported_image.h"
 #include "core/data/tile.h"
+#include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgcodecs.hpp>
 
@@ -23,6 +25,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -33,11 +36,35 @@ namespace CheckpointNs {
 
     namespace {
 
+        // Supprime le temporaire en sortie de portée (y compris sur exception) tant que le remplacement n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
+            }
+        };
+
         // Écrit `value` dans <directory>/<key>.json : une sortie du DataStoreClass = un fichier, nommé d'après sa clé.
+        // Écriture en flux direct dans un temporaire puis remplacement atomique (évite un dump() géant en RAM et les
+        // fichiers tronqués).
         void writeJson(const fs::path& directory, const std::string& key, const Json& value) {
-            std::ofstream output(directory / (key + ".json"), std::ios::binary);
-            output << value.dump();
-            if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(directory / (key + ".json")));
+            const fs::path targetPath = directory / (key + ".json");
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(targetPath)};
+            {
+                std::ofstream output(temporaryFile.path, std::ios::binary);
+                output << value;
+                output.close();
+                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath));
+            }
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryFile.path, targetPath, replaceError))
+                throw std::runtime_error("cannot write " + IONs::pathToUtf8(targetPath) + ": " + replaceError);
+            temporaryFile.committed = true;
         }
 
         // Lit <directory>/<key>.json. Lève std::runtime_error s'il est absent.
@@ -148,7 +175,7 @@ namespace CheckpointNs {
                 for (const auto& matchPoint : pair.featureMatches.pointsInA) pointsInAJson.push_back(point(matchPoint));
                 for (const auto& matchPoint : pair.featureMatches.pointsInB) pointsInBJson.push_back(point(matchPoint));
                 pairsJson.push_back({{"tileIdA", pair.tileIdA}, {"tileIdB", pair.tileIdB}, {"direction", directionName(pair.direction)},
-                                    {"pointsInA", pointsInAJson}, {"pointsInB", pointsInBJson}, {"confidenceScores", pair.featureMatches.confidenceScores},
+                                    {"pointsInA", std::move(pointsInAJson)}, {"pointsInB", std::move(pointsInBJson)}, {"confidenceScores", pair.featureMatches.confidenceScores},
                                     {"translationX", pair.featureMatches.translationX}, {"translationY", pair.featureMatches.translationY},
                                     {"confidence", pair.confidence},
                                     {"source", pair.source == DataNs::MatchSource::Manual ? "manual" : "automatic"}});
@@ -205,7 +232,7 @@ namespace CheckpointNs {
                 Json pointsJson = Json::array();
                 for (const cv::Point2d& seamPoint : seamline.points) pointsJson.push_back(point(seamPoint));
                 seamlinesJson.push_back({{"tileIdA", seamline.tileIdA}, {"tileIdB", seamline.tileIdB},
-                                         {"direction", directionName(seamline.direction)}, {"points", pointsJson}});
+                                         {"direction", directionName(seamline.direction)}, {"points", std::move(pointsJson)}});
             }
             writeJson(directory, key, seamlinesJson);
         }
@@ -253,9 +280,9 @@ namespace CheckpointNs {
                 for (const auto& polygonHoles : territory.holes) {
                     Json polygonHolesJson = Json::array();
                     for (const auto& hole : polygonHoles) polygonHolesJson.push_back(polyline(hole));
-                    holesJson.push_back(polygonHolesJson);
+                    holesJson.push_back(std::move(polygonHolesJson));
                 }
-                territoriesJson.push_back({{"tileIndex", territory.tileIndex}, {"polygons", polygonsJson}, {"holes", holesJson},
+                territoriesJson.push_back({{"tileIndex", territory.tileIndex}, {"polygons", std::move(polygonsJson)}, {"holes", std::move(holesJson)},
                                            {"artworkMask", saveArtworkMask(territory, directory, key)}});
             }
             writeJson(directory, key, territoriesJson);
@@ -363,11 +390,14 @@ namespace CheckpointNs {
             dataStore.replace(key, std::move(mosaic));
         }
 
-        // Sauvegarde du type "ExportedImage" : { path, format }. Le fichier lui-même reste où l'export l'a écrit ;
-        // l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
+        // Sauvegarde du type "ExportedImage" : { path, format, sourceFingerprint }. Le fichier lui-même reste où l'export
+        // l'a écrit ; l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
         void saveExportedImage(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             const auto& exported = dataStore.get<DataNs::ExportedImage>(key);
-            writeJson(directory, key, {{"path", IONs::pathToUtf8(exported.path)}, {"format", exported.format}});
+            writeJson(directory, key,
+                      {{"path", IONs::pathToUtf8(exported.path)},
+                       {"format", exported.format},
+                       {"sourceFingerprint", exported.sourceFingerprint}});
         }
 
         void loadExportedImage(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
@@ -375,6 +405,7 @@ namespace CheckpointNs {
             DataNs::ExportedImage exported;
             exported.path = IONs::pathFromUtf8(exportedJson.at("path").get<std::string>());
             exported.format = exportedJson.at("format").get<std::string>();
+            exported.sourceFingerprint = exportedJson.value("sourceFingerprint", std::string{});
             dataStore.replace(key, std::move(exported));
         }
     }

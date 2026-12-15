@@ -19,6 +19,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -97,6 +98,9 @@ namespace StepsNs {
             DP::JunctionSet junctions;
             std::map<std::pair<int, int>, cv::Rect> junctionOverlaps;
             std::map<std::string, std::string> junctionErrors;
+            // Cache borné (512 Mio) des cartes de coût par arête entre les jonctions et resolveAllPairs.
+            std::unordered_map<std::string, cv::Mat> cachedPairCosts;
+            std::size_t cachedPairCostBytes = 0;
         };
 
         struct SeamlineOutput {
@@ -187,14 +191,22 @@ namespace StepsNs {
         bool validateOverlapRegions(PairWork& work, const PairReadContext& context) {
             const int depth = context.regionA.depth();
             if (context.regionA.type() != context.regionB.type() ||
-                (context.regionA.channels() != 1 && context.regionA.channels() != 3) ||
+                (context.regionA.channels() != 1 && context.regionA.channels() != 3 && context.regionA.channels() != 4) ||
                 (depth != CV_8U && depth != CV_16U && depth != CV_32F)) {
-                work.error = "neighbouring tiles must have matching grayscale or three-channel image types";
+                work.error = "neighbouring tiles must have matching grayscale, RGB, or RGBA image types";
                 return false;
             }
             return true;
         }
 
+        cv::Mat stripAlphaIfNeeded(const cv::Mat& region) {
+            if (region.channels() != 4) return region;
+            cv::Mat rgb;
+            cv::cvtColor(region, rgb, cv::COLOR_RGBA2RGB);
+            return rgb;
+        }
+
+        // NOLINTNEXTLINE(readability-function-size) -- Correction d'intensité et calcul de carte de coût avec gestion d'erreur.
         bool computeCorrectedCost(const DynamicProgrammingDijkstraData& inputs,
                                   PairWork& work, const PairReadContext& context, cv::Mat& cost) {
             try {
@@ -206,11 +218,13 @@ namespace StepsNs {
                     context.areaB.tl(),
                     cv::Size(work.pair.tileB.getLevel(0).width, work.pair.tileB.getLevel(0).height)
                 };
+                const cv::Mat inputA = stripAlphaIfNeeded(context.regionA);
+                const cv::Mat inputB = stripAlphaIfNeeded(context.regionB);
                 cv::Mat correctedA = BrightnessEqualizationNs::OutputClass::correctRegion(
-                    context.regionA, placementA, inputs.correction.tileGains[work.pair.indexA],
+                    inputA, placementA, inputs.correction.tileGains[work.pair.indexA],
                     inputs.correction.fieldStrength);
                 cv::Mat correctedB = BrightnessEqualizationNs::OutputClass::correctRegion(
-                    context.regionB, placementB, inputs.correction.tileGains[work.pair.indexB],
+                    inputB, placementB, inputs.correction.tileGains[work.pair.indexB],
                     inputs.correction.fieldStrength);
                 cv::Mat solverA, solverB;
                 if (work.pair.direction == DataNs::Direction::Bottom) {
@@ -420,13 +434,28 @@ namespace StepsNs {
             return cv::Mat(solverSize, CV_32F, cv::Scalar(0));
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Charge ou calcule les 4 cartes de coût d'une jonction avec cache borné.
         bool populateJunctionCosts(const DynamicProgrammingDijkstraData& inputs, SeamlineWork& work,
                                    const std::array<std::string, 4>& keys, DP::SeamGrid& junctionGrid) {
+            constexpr std::size_t MAX_PAIR_COST_CACHE_BYTES = 512ULL * 1024ULL * 1024ULL;
             for (const std::string& key : keys) {
                 PairWork* pair = findPairByEdgeKey(work, key);
                 if (pair == nullptr) return false;
                 cv::Mat cost;
-                if (pair->error.empty()) computePairCost(inputs, work, *pair, cost);
+                const auto cached = work.cachedPairCosts.find(key);
+                if (cached != work.cachedPairCosts.end()) {
+                    cost = cached->second;
+                } else {
+                    if (pair->error.empty()) computePairCost(inputs, work, *pair, cost);
+                    if (!cost.empty()) {
+                        const std::size_t costBytes = cost.total() * cost.elemSize();
+                        if (costBytes <= MAX_PAIR_COST_CACHE_BYTES &&
+                            work.cachedPairCostBytes + costBytes <= MAX_PAIR_COST_CACHE_BYTES) {
+                            work.cachedPairCosts[key] = cost;
+                            work.cachedPairCostBytes += costBytes;
+                        }
+                    }
+                }
                 if (cost.empty()) cost = fallbackCost(*pair);
                 const DP::EdgeCost& metadata = work.grid.edges.at(key);
                 junctionGrid.edges[key] = {
@@ -482,8 +511,18 @@ namespace StepsNs {
             }
             for (const auto& [row, column] : candidates)
                 chooseJunctionAt(inputs, work, row, column);
+            // Libère les cartes de coût en cache des paires en échec avant le passage sur le chemin de repli.
+            for (const auto& entry : work.junctionErrors) {
+                const auto cached = work.cachedPairCosts.find(entry.first);
+                if (cached == work.cachedPairCosts.end()) continue;
+                const std::size_t costBytes = cached->second.total() * cached->second.elemSize();
+                work.cachedPairCostBytes =
+                    work.cachedPairCostBytes > costBytes ? work.cachedPairCostBytes - costBytes : 0;
+                work.cachedPairCosts.erase(cached);
+            }
         }
 
+        // NOLINTNEXTLINE(readability-function-size) -- Résolution de couture avec réutilisation du cache de coût de jonction.
         std::vector<cv::Point> resolvePairPath(const DynamicProgrammingDijkstraData& inputs,
                                                SeamlineWork& seamlineWork, PairWork& pairWork) {
             if (pairWork.error.empty()) {
@@ -493,7 +532,18 @@ namespace StepsNs {
             }
 
             cv::Mat cost;
-            if (pairWork.error.empty()) computePairCost(inputs, seamlineWork, pairWork, cost);
+            if (pairWork.error.empty()) {
+                const auto cached = seamlineWork.cachedPairCosts.find(pairWork.edgeKey);
+                if (cached != seamlineWork.cachedPairCosts.end()) {
+                    cost = std::move(cached->second);
+                    const std::size_t costBytes = cost.total() * cost.elemSize();
+                    seamlineWork.cachedPairCostBytes =
+                        seamlineWork.cachedPairCostBytes > costBytes ? seamlineWork.cachedPairCostBytes - costBytes : 0;
+                    seamlineWork.cachedPairCosts.erase(cached);
+                } else {
+                    computePairCost(inputs, seamlineWork, pairWork, cost);
+                }
+            }
             if (cost.empty()) cost = fallbackCost(pairWork);
 
             DP::Endpoints endpoints;

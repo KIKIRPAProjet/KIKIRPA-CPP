@@ -35,6 +35,8 @@ public:
     // canRelaunch faux (calcul en cours ou en pause) : le bouton reste visible mais grisé, une relance serait refusée.
     void setManualCorrectionState(int correctionCount, bool hasUnappliedChanges, bool canRelaunch = true);
     void cancelPointPickingUi();
+    // Enregistre la session de saisie dans l'historique projet avant de la quitter (changement de paire/mode, relance…).
+    void commitPointPickingIfNeeded(bool forceCommit = false);
     void resumeInteractiveCorrection(const QVector<QPointF> &pointsInA,
                                      const QVector<QPointF> &pointsInB,
                                      const std::optional<QPointF> &pendingPointInA);

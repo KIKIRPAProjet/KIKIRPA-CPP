@@ -33,8 +33,10 @@
 #include <QEventLoop>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPointF>
 #include <QPushButton>
 #include <QSpinBox>
@@ -132,7 +134,21 @@ protected:
     QString assemblyReport() const { return m_window->m_assemblyReportJson; }
     void setAssemblyReport(const QString &report) { m_window->m_assemblyReportJson = report; }
     bool hasFinalMosaic() const { return m_window->hasFinalMosaic; }
+    int validResultStepCount() const { return m_window->validResultStepCount; }
+    void setValidResultStepCount(int count) { m_window->validResultStepCount = count; }
+    void renameProject(const QString &name) { m_window->renameProject(name); }
     bool resultsNeedRecalculation() const { return m_window->resultsNeedRecalculation; }
+    int currentMode() const { return m_window->currentMode; }
+    const QString &mosaicFilePath() const { return m_window->mosaicFilePath; }
+    const QString &exportedMosaicFilePath() const { return m_window->exportedMosaicFilePath; }
+    const QString &exportedMosaicAssemblyId() const { return m_window->m_exportedMosaicAssemblyId; }
+    void setCachedMosaicState(const QString &mosaicPath, const QString &exportedPath, const QString &assemblyId)
+    {
+        m_window->mosaicFilePath = mosaicPath;
+        m_window->exportedMosaicFilePath = exportedPath;
+        m_window->m_exportedMosaicAssemblyId = assemblyId;
+    }
+    void triggerProjectCacheCleared() { m_window->handleProjectCacheCleared(); }
     // Comme après un calcul réussi : les résultats affichés viennent des choix actuels.
     void recordResultsConfiguration()
     {
@@ -311,6 +327,25 @@ TEST_F(UndoRedoTestFixture, TileRemovalAndSwapUndoRedo)
     triggerRedo();
     EXPECT_EQ(grid()->state().gridTiles.at(0).path, path1);
     EXPECT_EQ(grid()->state().gridTiles.at(1).path, path0);
+}
+
+TEST_F(UndoRedoTestFixture, CompactTileRemovalRestoresDimensionsAndPositionsOnUndoRedo)
+{
+    setMode(FrontendUtils::kModeGrid);
+    const ProjectGrid::State initial = grid()->state();
+    ASSERT_GE(initial.gridTiles.size(), 2);
+
+    grid()->setSelectedGridCell(0);
+    applyGridChange(QStringLiteral("Retirer et décaler"), [this]() { grid()->removeSelectedTile(true); });
+    EXPECT_EQ(grid()->state().gridTiles.at(0).path, initial.gridTiles.at(1).path);
+
+    triggerUndo();
+    EXPECT_EQ(grid()->state().gridRows, initial.gridRows);
+    EXPECT_EQ(grid()->state().gridColumns, initial.gridColumns);
+    EXPECT_EQ(grid()->state().gridTiles, initial.gridTiles);
+
+    triggerRedo();
+    EXPECT_EQ(grid()->state().gridTiles.at(0).path, initial.gridTiles.at(1).path);
 }
 
 TEST_F(UndoRedoTestFixture, RestoresExcludedMaskWhenUndoingTileSwap)
@@ -639,6 +674,80 @@ TEST_F(UndoRedoTestFixture, ManualPointPickingAndPairValidationUndoRedo)
     ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
 }
 
+TEST_F(UndoRedoTestFixture, ReferenceDragZoomAndResetUndoRedo)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    QImage mosaic(120, 120, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    QPainter(&mosaic).fillRect(27, 57, 6, 6, Qt::green);
+    QImage reference(mosaic.size(), QImage::Format_ARGB32);
+    reference.fill(Qt::transparent);
+    QPainter(&reference).fillRect(57, 57, 6, 6, Qt::red);
+    canvas()->setMosaicPreview(mosaic);
+    canvas()->setReferenceImage(reference);
+    canvas()->setReferenceVisible(true);
+    canvas()->setZoom(200);
+
+    auto *move = masksTab()->findChild<QCheckBox *>(QStringLiteral("moveReferenceCheck"));
+    auto *reset = masksTab()->findChild<QPushButton *>(QStringLiteral("resetReferenceButton"));
+    ASSERT_NE(move, nullptr);
+    ASSERT_NE(reset, nullptr);
+    const QPoint center(canvas()->width() / 2, canvas()->height() / 2);
+    const auto drag = [&](Qt::MouseButton button, QPoint delta, bool releaseButton = true) {
+        const QPoint end = center + delta;
+        QMouseEvent press(QEvent::MouseButtonPress, center, center, button, button, Qt::NoModifier);
+        QMouseEvent motion(QEvent::MouseMove, end, end, Qt::NoButton, button, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, end, end, button, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas(), &press);
+        QApplication::sendEvent(canvas(), &motion);
+        if (releaseButton)
+            QApplication::sendEvent(canvas(), &release);
+    };
+    const auto checkMarkers = [&](QPoint red, QPoint green) {
+        QImage frame(canvas()->size(), QImage::Format_RGB32);
+        canvas()->render(&frame);
+        EXPECT_GT(frame.pixelColor(center + red).red(), 80);
+        EXPECT_GT(frame.pixelColor(center + green).green(), 200);
+        if (!red.isNull())
+            EXPECT_EQ(frame.pixelColor(center).red(), 0);
+    };
+
+    checkMarkers({}, {-60, 0});
+    move->click();
+    drag(Qt::LeftButton, {20, 0});
+    EXPECT_EQ(grid()->state().referenceOffset, QPointF(10, 0));
+    checkMarkers({20, 0}, {-60, 0});
+    drag(Qt::MiddleButton, {0, 30});
+    drag(Qt::LeftButton, {0, -20});
+    checkMarkers({20, 10}, {-60, 30});
+    canvas()->fitToWindow();
+    canvas()->setZoom(100);
+    checkMarkers({10, -10}, {-30, 0});
+    drag(Qt::LeftButton, {15, 0});
+    checkMarkers({25, -10}, {-30, 0});
+
+    // Un changement de vue interrompt le geste sans valider le déplacement en cours.
+    drag(Qt::LeftButton, {10, 0}, false);
+    checkMarkers({35, -10}, {-30, 0});
+    canvas()->setMode(FrontendUtils::kModeSeam);
+    canvas()->setMode(FrontendUtils::kModeExport);
+    canvas()->setZoom(100);
+    checkMarkers({25, -10}, {-30, 0});
+    reset->click();
+    checkMarkers({}, {-30, 0});
+    EXPECT_TRUE(grid()->state().referenceOffset.isNull());
+    triggerUndo();
+    checkMarkers({25, -10}, {-30, 0});
+    triggerRedo();
+    checkMarkers({}, {-30, 0});
+    move->click();
+    drag(Qt::LeftButton, {0, 20});
+    checkMarkers({0, 20}, {-30, 20});
+}
+
 TEST_F(UndoRedoTestFixture, PreloadedAutoPointsUndoRestoresAutomaticPair)
 {
     setupSampleResults();
@@ -853,7 +962,8 @@ TEST_F(UndoRedoTestFixture, HiddenSelectionCannotBeApplied)
     EXPECT_EQ(cropSelectionRect(), selection);
 }
 
-TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
+// Les cases de visibilité des calques sont de simples bascules d'affichage et ne polluent pas la pile Ctrl+Z.
+TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesDoNotPolluteUndoStack)
 {
     QCheckBox *seamCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("seamLinesCheck"));
     QCheckBox *alignCheck = alignmentTab()->findChild<QCheckBox *>(QStringLiteral("alignmentErrorCheck"));
@@ -864,6 +974,7 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
     EXPECT_FALSE(seamCheck->isChecked());
     EXPECT_TRUE(canvas()->isAlignmentErrorVisible());
     EXPECT_TRUE(alignCheck->isChecked());
+    ASSERT_EQ(projectUndoStack()->count(), 0);
 
     seamCheck->setChecked(true);
     alignCheck->setChecked(false);
@@ -871,18 +982,128 @@ TEST_F(UndoRedoTestFixture, LayerVisibilityCheckboxesUndoRedo)
 
     EXPECT_TRUE(canvas()->isSeamVisible());
     EXPECT_FALSE(canvas()->isAlignmentErrorVisible());
+    EXPECT_EQ(projectUndoStack()->count(), 0);
+    EXPECT_FALSE(m_window->undoAction()->isEnabled());
+}
+
+// U1 : quitter la saisie de points en changeant de mode (sans cliquer Terminer) doit enregistrer la correction
+// dans la pile Ctrl+Z afin qu'elle reste annulable.
+TEST_F(UndoRedoTestFixture, LeavingPointPickingWithoutFinishCommitsUndoCommand)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModePair);
+
+    QPushButton *correctBtn = nullptr;
+    for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
+        if (btn->text() == QObject::tr("Corriger…")) {
+            correctBtn = btn;
+            break;
+        }
+    }
+    ASSERT_NE(correctBtn, nullptr);
+    correctBtn->click();
+    QApplication::processEvents();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+
+    const ArtworkCanvas::PointPickingState s0 = canvas()->pointPickingState();
+    ArtworkCanvas::PointPickingState s1;
+    s1.pointsInA = {QPointF(15.0, 22.0)};
+    s1.pointsInB = {QPointF(10.0, 20.0)};
+    canvas()->setPointPickingState(s1);
+    emit canvas()->pointPickingEdited(QStringLiteral("Placer une paire"), s0, s1);
+    QApplication::processEvents();
+    ASSERT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+
+    // Quitter vers le mode Tuiles sans cliquer Terminer : la commande doit être poussée sur m_projectUndoStack.
+    setMode(FrontendUtils::kModeGrid);
+    QApplication::processEvents();
+    EXPECT_FALSE(canvas()->isPickingPoints());
+    EXPECT_EQ(activeUndoStack(), projectUndoStack());
+    ASSERT_TRUE(m_window->undoAction()->isEnabled());
 
     triggerUndo();
-    EXPECT_TRUE(canvas()->isAlignmentErrorVisible());
-    EXPECT_TRUE(alignCheck->isChecked());
+    EXPECT_TRUE(grid()->state().pipelineChoices.manualCorrections.empty());
+    triggerRedo();
+    EXPECT_EQ(grid()->state().pipelineChoices.manualCorrections.size(), 1U);
+}
+
+// U3 : plusieurs incréments consécutifs sur la même spinbox fusionnent en une seule action Ctrl+Z.
+TEST_F(UndoRedoTestFixture, RepeatedSpinBoxIncrementsMergeIntoOneUndoStep)
+{
+    setMode(FrontendUtils::kModeGrid);
+    const auto spins = gridTab()->findChildren<QSpinBox *>();
+    ASSERT_GE(spins.size(), 4);
+    QSpinBox *horizSpin = spins.at(2);
+    const int initial = grid()->state().horizontalOverlap;
+
+    horizSpin->setValue(initial + 1);
+    horizSpin->setValue(initial + 2);
+    horizSpin->setValue(initial + 3);
+    QApplication::processEvents();
+    EXPECT_EQ(grid()->state().horizontalOverlap, initial + 3);
+    EXPECT_EQ(projectUndoStack()->count(), 1);
 
     triggerUndo();
-    EXPECT_FALSE(canvas()->isSeamVisible());
-    EXPECT_FALSE(seamCheck->isChecked());
+    EXPECT_EQ(grid()->state().horizontalOverlap, initial);
+    triggerRedo();
+    EXPECT_EQ(grid()->state().horizontalOverlap, initial + 3);
+}
+
+// U6 : revenir par Ctrl+Z à l'état propre efface l'indicateur de modification (*).
+TEST_F(UndoRedoTestFixture, UndoingBackToCleanStateClearsWindowModified)
+{
+    setMode(FrontendUtils::kModeGrid);
+    ASSERT_FALSE(m_window->isWindowModified());
+
+    applyGridChange(QStringLiteral("Recouvrement"), [this]() { grid()->setHorizontalOverlap(30); });
+    EXPECT_TRUE(m_window->isWindowModified());
+
+    triggerUndo();
+    EXPECT_FALSE(m_window->isWindowModified());
 
     triggerRedo();
-    EXPECT_TRUE(canvas()->isSeamVisible());
-    EXPECT_TRUE(seamCheck->isChecked());
+    EXPECT_TRUE(m_window->isWindowModified());
+}
+
+// U2 : l'annulation d'une modification de grille restaure aussi validResultStepCount et les calques imageLayers.
+TEST_F(UndoRedoTestFixture, UndoingGridChangeRestoresValidStepCountAndImageLayers)
+{
+    setMode(FrontendUtils::kModeGrid);
+    setupSampleResults();
+    setValidResultStepCount(6);
+    QImage layerImg(32, 32, QImage::Format_RGB32);
+    layerImg.fill(Qt::blue);
+    ImageLayer layer;
+    layer.id = QStringLiteral("tile_0");
+    layer.name = QStringLiteral("tile_0");
+    layer.image = layerImg;
+    layer.worldRect = QRectF(0, 0, 32, 32);
+    canvas()->setImageLayers({layer}, QRectF(0, 0, 32, 32));
+
+    applyGridChange(QStringLiteral("Permuter"), [this]() { grid()->swapGridTiles(0, 1); });
+    EXPECT_EQ(validResultStepCount(), 0);
+    EXPECT_TRUE(canvas()->imageLayersList().isEmpty());
+
+    triggerUndo();
+    EXPECT_EQ(validResultStepCount(), 6);
+    ASSERT_EQ(canvas()->imageLayersList().size(), 1);
+    EXPECT_EQ(canvas()->imageLayersList().first().id, QStringLiteral("tile_0"));
+}
+
+// Piège de focus : après un renommage via projectNameEdit, Ctrl+Z doit fonctionner même si le champ reprend le focus.
+TEST_F(UndoRedoTestFixture, CtrlZWorksWithProjectNameEditFocusWhenNotTyping)
+{
+    setMode(0);
+    QLineEdit *nameEdit = ui()->centerArea()->findChild<QLineEdit *>(QStringLiteral("projectNameEdit"));
+    ASSERT_NE(nameEdit, nullptr);
+
+    renameProject(QStringLiteral("RenommeTest"));
+    QApplication::processEvents();
+    ASSERT_EQ(projectName(), QStringLiteral("RenommeTest"));
+    EXPECT_FALSE(nameEdit->isModified());
+
+    sendCtrlZShortcutOverrideTo(nameEdit);
+    EXPECT_EQ(projectName(), QStringLiteral("TestUndo"));
 }
 
 TEST_F(UndoRedoTestFixture, DispatchingNewCalculationClearsPreviousResultsHistory)
@@ -1071,6 +1292,121 @@ TEST_F(UndoRedoTestFixture, MethodChangeWithoutFinalMosaicStillNeedsACalculation
     overlapCombo->setCurrentIndex(initialIndex == 0 ? 1 : 0);
     overlapCombo->setCurrentIndex(initialIndex);
     EXPECT_TRUE(resultsNeedRecalculation());
+}
+
+// Lot 4 : le recadrage appliqué doit être effectivement rendu en mode Image finale (et pas masqué par l'original).
+TEST_F(UndoRedoTestFixture, AppliedCropRendersCroppedPixelsInExportMode)
+{
+    setupSampleResults();
+    QImage splitMosaic(200, 100, QImage::Format_RGB32);
+    splitMosaic.fill(Qt::red);
+    for (int y = 0; y < splitMosaic.height(); ++y) {
+        for (int x = splitMosaic.width() / 2; x < splitMosaic.width(); ++x)
+            splitMosaic.setPixelColor(x, y, Qt::blue);
+    }
+    canvas()->setMosaicPreview(splitMosaic);
+    setMode(FrontendUtils::kModeExport);
+    canvas()->setZoom(100.0);
+    QApplication::processEvents();
+
+    const QRect displayed = mosaicDisplayedRect();
+    ASSERT_FALSE(displayed.isEmpty());
+    // Sélectionne uniquement la moitié droite (bleue).
+    const QRect rightHalf(displayed.center().x() + 5, displayed.top() + 5,
+                          displayed.width() / 2 - 10, displayed.height() - 10);
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(rightHalf);
+    canvas()->applyCrop();
+    QApplication::processEvents();
+
+    ASSERT_TRUE(canvas()->isCropped());
+    const QImage rendered = canvas()->grab().toImage();
+    const QColor centerColor = rendered.pixelColor(rendered.rect().center());
+    EXPECT_GT(centerColor.blue(), 200);
+    EXPECT_LT(centerColor.red(), 50);
+}
+
+// Lot 4 : un redimensionnement du canevas ne doit pas faire dériver le rectangle de sélection de recadrage.
+TEST_F(UndoRedoTestFixture, CropSelectionStaysAnchoredAfterCanvasResize)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    const QRect beforeDisplayed = mosaicDisplayedRect();
+    ASSERT_FALSE(beforeDisplayed.isEmpty());
+    const QRect initialSelection = beforeDisplayed.adjusted(15, 10, -15, -10);
+    setCropSelectionRect(initialSelection);
+    const QPoint offsetBefore = cropSelectionRect().topLeft() - beforeDisplayed.topLeft();
+
+    m_window->resize(1241, 833);
+    QApplication::processEvents();
+
+    const QRect afterDisplayed = mosaicDisplayedRect();
+    const QPoint offsetAfter = cropSelectionRect().topLeft() - afterDisplayed.topLeft();
+    EXPECT_EQ(offsetAfter, offsetBefore);
+    EXPECT_EQ(cropSelectionRect().size(), initialSelection.size());
+}
+
+// Lot 4 : une paire au statut Dubious (même avec totalMatches > 0) doit apparaître dans « À vérifier ».
+TEST_F(UndoRedoTestFixture, DubiousPairIsCountedAndReachableWithNextToCheck)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModePair);
+    QApplication::processEvents();
+    ASSERT_EQ(pairs().at(0).status, FrontendUtils::PairStatus::Dubious);
+    ASSERT_GT(pairs().at(0).totalMatches, 0);
+
+    bool foundSummary = false;
+    for (QLabel *label : alignmentTab()->findChildren<QLabel *>()) {
+        if (label->text().contains(QStringLiteral("1 à vérifier"))) {
+            foundSummary = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundSummary);
+
+    QPushButton *nextBtn = nullptr;
+    for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
+        if (btn->text().contains(QStringLiteral("Suivante"))) {
+            nextBtn = btn;
+            break;
+        }
+    }
+    ASSERT_NE(nextBtn, nullptr);
+    EXPECT_TRUE(nextBtn->isEnabled());
+}
+
+// Vider le cache après un assemblage réussi doit désactiver l'onglet Export et réinitialiser l'état associé.
+TEST_F(UndoRedoTestFixture, ClearingProjectCacheDisablesExportAndResetsFinalMosaic)
+{
+    setupSampleResults();
+    setValidResultStepCount(6);
+    recordResultsConfiguration();
+    setCachedMosaicState(toQString(m_tempDir / "mosaic_image.tif"),
+                         toQString(m_tempDir / "mosaic.tif"),
+                         QStringLiteral("assembly-id-123"));
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    ASSERT_TRUE(hasFinalMosaic());
+    ASSERT_TRUE(ui()->topToolbars()->isModeEnabled(FrontendUtils::kModeExport));
+    ASSERT_TRUE(ui()->topToolbars()->isExportVisible());
+    ASSERT_EQ(currentMode(), FrontendUtils::kModeExport);
+
+    triggerProjectCacheCleared();
+    QApplication::processEvents();
+
+    EXPECT_FALSE(hasFinalMosaic());
+    EXPECT_FALSE(ui()->topToolbars()->isModeEnabled(FrontendUtils::kModeExport));
+    EXPECT_FALSE(ui()->topToolbars()->isExportVisible());
+    EXPECT_NE(currentMode(), FrontendUtils::kModeExport);
+    EXPECT_TRUE(mosaicFilePath().isEmpty());
+    EXPECT_TRUE(exportedMosaicFilePath().isEmpty());
+    EXPECT_TRUE(exportedMosaicAssemblyId().isEmpty());
+    EXPECT_EQ(validResultStepCount(), 0);
+    EXPECT_TRUE(canvas()->mosaicPreview().isNull());
+    EXPECT_EQ(projectUndoStack()->count(), 0);
 }
 
 int main(int argc, char **argv)

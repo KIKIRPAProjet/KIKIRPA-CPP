@@ -3,8 +3,10 @@
 
 #include "core/checkpoint/checkpoint.h"
 #include "core/config/pipeline_config.h"
+#include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/pipeline/run_state.h"
+#include "core/step/data_store.h"
 #include "core/step/step.h"
 
 #include <algorithm>
@@ -12,11 +14,13 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -42,13 +46,32 @@ namespace PipelineNs {
         //    est complet et à jour. Dès qu'un step est invalide, lui et tous les suivants sont à refaire ;
         //  - startFromStep permet de revenir plus tôt (refaire un step), jamais d'aller au-delà de validStepCount
         //    (les données des steps précédents manqueraient).
+        // NOLINTNEXTLINE(readability-function-size) -- Validation des checkpoints en tête et résolution du step de reprise.
         size_t resolveStart(const std::vector<std::unique_ptr<StepNs::StepClass>>& steps, const RunState& runState,
                             const CheckpointNs::CheckpointClass& checkpoint, const PipelineClass::Logger& log) {
             // On avance tant que le step d'index validStepCount est déjà fait ET a un checkpoint valide ; on s'arrête au premier qui ne l'est pas.
+            // Un DataStore léger fournit les sorties déjà validées (ex. Mosaic) aux steps dont externalInputsFingerprint() les consulte.
+            StepNs::DataStoreClass previewStore;
             size_t validStepCount = 0;
             while (validStepCount < runState.completedSteps.size() && validStepCount < steps.size() &&
-                runState.completedSteps[validStepCount] == stepName(*steps[validStepCount]) && checkpoint.valid(validStepCount, *steps[validStepCount]))
+                runState.completedSteps[validStepCount] == stepName(*steps[validStepCount])) {
+                steps[validStepCount]->setDataStore(previewStore);
+                if (!checkpoint.valid(validStepCount, *steps[validStepCount]))
+                    break;
+                if (checkpoint.enabled() && validStepCount + 1 < runState.completedSteps.size() && validStepCount + 1 < steps.size()) {
+                    try {
+                        const auto config = steps[validStepCount]->getConfigJson().get<ConfigNs::StepConfig>();
+                        for (const auto& outputSlot : config.outputs) {
+                            if (outputSlot.dataType == "Mosaic")
+                                checkpoint.load(validStepCount, *steps[validStepCount], outputSlot.key, outputSlot.dataType, previewStore);
+                        }
+                    } catch (const std::exception&) {
+                        // Une sortie de checkpoint corrompue sera signalée proprement lors de la phase 3.
+                        previewStore = StepNs::DataStoreClass{};
+                    }
+                }
                 ++validStepCount;
+            }
             if (checkpoint.enabled() && validStepCount < runState.completedSteps.size())
                 report(log, "checkpoint of step " + std::to_string(validStepCount + 1) + " ('" + runState.completedSteps[validStepCount] +
                                 "') is missing or outdated: resuming from there", false);
@@ -72,6 +95,19 @@ namespace PipelineNs {
             ScopedProgressCallback(const ScopedProgressCallback&) = delete;
             ScopedProgressCallback& operator=(const ScopedProgressCallback&) = delete;
             ~ScopedProgressCallback() { step.setProgressCallback({}); }
+        };
+
+        // Supprime le temporaire en sortie de portée (y compris sur exception) tant que le remplacement n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
+            }
         };
 
     }
@@ -110,19 +146,23 @@ namespace PipelineNs {
         return script;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Écriture atomique via fichier temporaire et gestion d'erreurs.
     void PipelineClass::saveScript(const Logger& log) const {
         if (scriptPath.empty()) return;
         try {
             if (scriptPath.has_parent_path()) fs::create_directories(scriptPath.parent_path());
-            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié.
-            fs::path temporaryPath = scriptPath;
-            temporaryPath += ".tmp";
+            // Fichier temporaire puis renommage : le script n'est jamais écrit à moitié ni laissé orphelin si le JSON lève.
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(scriptPath)};
             {
-                std::ofstream output(temporaryPath, std::ios::binary);
-                output << exportScript().dump(2) << '\n';
+                std::ofstream output(temporaryFile.path, std::ios::binary);
+                output << std::setw(2) << exportScript() << '\n';
+                output.close();
                 if (!output) throw std::runtime_error("write failed");
             }
-            fs::rename(temporaryPath, scriptPath);
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryFile.path, scriptPath, replaceError))
+                throw std::runtime_error(replaceError);
+            temporaryFile.committed = true;
         } catch (const std::exception& exception) {
             report(log, "warning: cannot write " + IONs::pathToUtf8(scriptPath) + ": " + exception.what(), true);
         }
@@ -204,6 +244,19 @@ namespace PipelineNs {
             for (const auto& [key, producer] : latestOutputByKey) checkpoint.load(producer.first, *steps[producer.first], key, producer.second, dataStore);
         } catch (const std::exception& exception) {
             report(log, std::string("cannot restore checkpoint: ") + exception.what(), true);
+            restorePendingRerun();
+            runState.status = RunStatus::Failed;
+            saveScript(log);
+            return false;
+        }
+
+        // Un compte rendu restauré peut ne plus tenir (ex. overlap-estimation : une paire non mesurée dont la
+        // correction manuelle a été retirée) : le calcul s'arrête alors sur ce step, comme s'il venait d'échouer.
+        for (size_t stepIndex = 0; stepIndex < startIndex; ++stepIndex) {
+            const std::string restoredError = steps[stepIndex]->checkRestoredResult();
+            if (restoredError.empty()) continue;
+            report(log, "Step " + std::to_string(stepIndex + 1) + "/" + std::to_string(stepCount) + " failed: " + restoredError, true);
+            failedStepIndex = stepIndex;
             restorePendingRerun();
             runState.status = RunStatus::Failed;
             saveScript(log);

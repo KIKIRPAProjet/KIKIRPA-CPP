@@ -6,9 +6,11 @@
 
 #include <QApplication>
 #include <QtConcurrent>
+#include <QContextMenuEvent>
 #include <QEvent>
 #include <QHideEvent>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
@@ -43,10 +45,16 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
     connect(m_previewWatcher, &QFutureWatcher<QImage>::finished, this, [this]() {
         const QImage image = m_previewWatcher->result();
         const QString key = m_pendingPreviewKey;
+        const QString path = m_pendingPreviewPath;
+        const QString revision = m_pendingPreviewRevision;
         m_pendingPreviewKey.clear();
+        m_pendingPreviewPath.clear();
+        m_pendingPreviewRevision.clear();
         if (!image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, image.sizeInBytes());
             m_imageCache.insert(key, new QImage(image), cost);
+            if (!path.isEmpty() && !revision.isEmpty())
+                m_lastPreviews.insert(path, CachedPreview{image, revision});
             m_failedPreviewKeys.clear();
         } else if (m_pendingPreviewGeneration == m_pyramidCacheGeneration) {
             m_failedPreviewKeys.insert(key);
@@ -58,10 +66,18 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
             this, [this]() {
         const FrontendUtils::PyramidalViewport viewport = m_viewportWatcher->result();
         const QString key = m_pendingViewportKey;
+        const QString path = m_pendingViewportPath;
+        const QString revision = m_pendingViewportRevision;
         m_pendingViewportKey.clear();
+        m_pendingViewportPath.clear();
+        m_pendingViewportRevision.clear();
         if (!viewport.image.isNull() && !key.isEmpty()) {
             const qsizetype cost = std::max<qsizetype>(1, viewport.image.sizeInBytes());
             m_imageCache.insert(key, new QImage(viewport.image), cost);
+            if (!viewport.fullResolutionRegion.isEmpty())
+                m_viewportRegions.insert(key, viewport.fullResolutionRegion);
+            if (!path.isEmpty() && !revision.isEmpty() && !viewport.fullResolutionRegion.isEmpty())
+                m_lastViewports.insert(path, CachedViewport{viewport.image, viewport.fullResolutionRegion, revision});
             m_failedViewportKeys.clear();
         } else if (m_pendingViewportGeneration == m_pyramidCacheGeneration) {
             m_failedViewportKeys.insert(key);
@@ -69,6 +85,22 @@ ArtworkCanvas::ArtworkCanvas(QWidget *parent) : QWidget(parent)
         update();
     });
     initializeGridNavigation();
+}
+
+ArtworkCanvas::~ArtworkCanvas()
+{
+    if (m_previewWatcher) {
+        m_previewWatcher->disconnect(this);
+        m_previewWatcher->cancel();
+        if (m_previewWatcher->isRunning())
+            m_previewWatcher->waitForFinished();
+    }
+    if (m_viewportWatcher) {
+        m_viewportWatcher->disconnect(this);
+        m_viewportWatcher->cancel();
+        if (m_viewportWatcher->isRunning())
+            m_viewportWatcher->waitForFinished();
+    }
 }
 
 void ArtworkCanvas::setImagePaths(const QStringList &paths)
@@ -82,6 +114,11 @@ void ArtworkCanvas::setImagePaths(const QStringList &paths)
         imagePaths = paths;
         m_projectCacheDirectory = cacheDirectory;
         m_imageCache.clear();
+        m_lastPreviews.clear();
+        m_lastViewports.clear();
+        m_viewportRegions.clear();
+        m_cachedFirstImagePath.clear();
+        m_cachedFirstImageSize = QSize();
         refreshPyramidCache();
     }
     updateGridNavigation();
@@ -92,6 +129,8 @@ void ArtworkCanvas::refreshPyramidCache()
     // Un échec lancé avant la publication ne doit pas interdire la nouvelle tentative demandée ici.
     ++m_pyramidCacheGeneration;
     m_pyramidLevels.clear();
+    m_lastViewports.clear();
+    m_viewportRegions.clear();
     forgetFileRevisions();
     m_failedPreviewKeys.clear();
     m_failedViewportKeys.clear();
@@ -105,6 +144,16 @@ void ArtworkCanvas::forgetFileRevisions()
 
 void ArtworkCanvas::resizeEvent(QResizeEvent* event)
 {
+    if (m_cropSelectionRect.isValid() && !m_cropSelectionRect.isEmpty() && event->oldSize().isValid()) {
+        const QSize displaySize = mosaicDisplaySize();
+        if (!displaySize.isEmpty()) {
+            const int oldLeft = (event->oldSize().width() - displaySize.width()) / 2;
+            const int oldTop = (event->oldSize().height() - displaySize.height()) / 2;
+            const int newLeft = (event->size().width() - displaySize.width()) / 2;
+            const int newTop = (event->size().height() - displaySize.height()) / 2;
+            m_cropSelectionRect.translate(newLeft - oldLeft, newTop - oldTop);
+        }
+    }
     QWidget::resizeEvent(event);
     updateGridNavigation();
 }
@@ -112,23 +161,27 @@ void ArtworkCanvas::resizeEvent(QResizeEvent* event)
 void ArtworkCanvas::hideEvent(QHideEvent* event)
 {
     m_panning = false;
+    m_lastReferencePos.reset();
+    m_referenceDragDelta = {};
     cancelGridDrag();
     QWidget::hideEvent(event);
 }
 
-void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey)
+void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const QString &cacheKey,
+                                   const QString &revision)
 {
-    // Vérifie aussi m_pending*Key : entre la fin du thread worker (isRunning() == false) et la livraison du signal
+    // Vérifie aussi m_pendingPreviewKey : entre la fin du thread worker (isRunning() == false) et la livraison du signal
     // finished() dans la boucle d'événements, un nouveau setFuture() annulerait l'événement en file et perdrait
-    // l'aperçu tout juste lu.
+    // l'aperçu tout juste lu. Les deux watchers (preview et viewport) tournent désormais indépendamment.
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedPreviewKeys.contains(cacheKey)
-        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
-        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()
-        || m_viewportWatcher->isRunning()) {
+        || !m_pendingPreviewKey.isEmpty()
+        || m_imageCache.contains(cacheKey) || m_previewWatcher->isRunning()) {
         return;
     }
 
     m_pendingPreviewKey = cacheKey;
+    m_pendingPreviewPath = path;
+    m_pendingPreviewRevision = revision;
     m_pendingPreviewGeneration = m_pyramidCacheGeneration;
     // Une exception levée dans le fil de lecture (mémoire insuffisante, cv::Exception, TIFF corrompu) serait
     // relancée par result() dans le slot finished, hors de tout try : Qt appellerait std::terminate. On la
@@ -142,21 +195,22 @@ void ArtworkCanvas::requestPreview(const QString &path, const QSize &size, const
     }));
 }
 
-void ArtworkCanvas::requestViewport(const QString &path, const QPointF &origin, const QSize &size,
-                                   qreal zoom, const QString &cacheKey)
+void ArtworkCanvas::requestViewport(const QString &path, const QString &sourcePath, const QPointF &origin,
+                                    const QSize &size, qreal zoom, const QString &cacheKey, const QString &revision)
 {
     if (path.isEmpty() || cacheKey.isEmpty() || m_failedViewportKeys.contains(cacheKey)
-        || !m_pendingPreviewKey.isEmpty() || !m_pendingViewportKey.isEmpty()
-        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()
-        || m_previewWatcher->isRunning()) {
+        || !m_pendingViewportKey.isEmpty()
+        || m_imageCache.contains(cacheKey) || m_viewportWatcher->isRunning()) {
         return;
     }
 
     m_pendingViewportKey = cacheKey;
+    m_pendingViewportPath = path;
+    m_pendingViewportRevision = revision;
     m_pendingViewportGeneration = m_pyramidCacheGeneration;
-    m_viewportWatcher->setFuture(QtConcurrent::run([path, origin, size, zoom]() -> FrontendUtils::PyramidalViewport {
+    m_viewportWatcher->setFuture(QtConcurrent::run([path, sourcePath, origin, size, zoom]() -> FrontendUtils::PyramidalViewport {
         try {
-            return FrontendUtils::readPyramidalViewport(path, origin, size, zoom);
+            return FrontendUtils::readPyramidalViewport(path, origin, size, zoom, sourcePath);
         } catch (...) {
             return {};   // même traitement qu'une lecture en échec (voir requestPreview)
         }
@@ -182,6 +236,8 @@ void ArtworkCanvas::setMode(int mode)
     if (modeValue != mode) {
         m_panning = false;
         cancelGridDrag();
+        m_lastReferencePos.reset();
+        m_referenceDragDelta = {};
         modeValue = mode;
 
         // Une sélection en attente doit redevenir visible
@@ -302,7 +358,7 @@ void ArtworkCanvas::setGridState(int rows, int columns,
 void ArtworkCanvas::setGridCallbacks(std::function<void(int)> selectionChanged,
                                      std::function<void(int, int)> cellsSwapped,
                                      std::function<void(int)> cellDoubleClicked,
-                                     std::function<void()> cellDeleteRequested)
+                                     std::function<void(bool)> cellDeleteRequested)
 {
     selectionChangedCallback = std::move(selectionChanged);
     cellsSwappedCallback = std::move(cellsSwapped);
@@ -420,6 +476,15 @@ void ArtworkCanvas::mousePressEvent(QMouseEvent *event)
         }
     }
 
+    if (modeValue == kModeExport && !m_cropToolActive && m_referenceMoveEnabled
+        && referenceVisible && hasReferenceImage() && !mosaicDisplayedRect().isEmpty()
+        && event->button() == Qt::LeftButton) {
+        m_referenceDragDelta = {};
+        m_lastReferencePos = event->position();
+        event->accept();
+        return;
+    }
+
     if (modeValue == kModePair && m_pickingPoints) {
         const QPointF scenePos = viewTransform().inverted().map(QPointF(event->pos()));
         int hitIndex = -1;
@@ -496,8 +561,25 @@ void ArtworkCanvas::mouseDoubleClickEvent(QMouseEvent *event)
     QWidget::mouseDoubleClickEvent(event);
 }
 
+void ArtworkCanvas::updateReferenceDrag(const QPointF &position)
+{
+    if (!m_lastReferencePos)
+        return;
+
+    // Les deux positions passent par la même transformation, même après un zoom.
+    const QTransform toScene = viewTransform().inverted();
+    m_referenceDragDelta += toScene.map(position) - toScene.map(*m_lastReferencePos);
+    m_lastReferencePos = position;
+    update();
+}
+
 void ArtworkCanvas::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_lastReferencePos && (event->buttons() & Qt::LeftButton)) {
+        updateReferenceDrag(event->position());
+        event->accept();
+        return;
+    }
     if (!hasActiveImages()) {
         const bool hovered = emptyImportCardRect().contains(event->pos());
         if (hovered != m_emptyCardHovered) {
@@ -703,6 +785,15 @@ void ArtworkCanvas::leaveEvent(QEvent *event)
 
 void ArtworkCanvas::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (m_lastReferencePos && event->button() == Qt::LeftButton) {
+        updateReferenceDrag(event->position());
+        m_referenceOffset += m_referenceDragDelta;
+        m_referenceDragDelta = {};
+        m_lastReferencePos.reset();
+        emit referenceOffsetEdited(m_referenceOffset);
+        event->accept();
+        return;
+    }
     if (modeValue == GRID_MODE) {
         const int sourceCell = dragStartCell;
         const int targetCell = gridCellAt(event->pos());
@@ -816,7 +907,7 @@ void ArtworkCanvas::keyPressEvent(QKeyEvent *event)
     // Grille : Suppr ou Retour arrière retire la tuile de la case sélectionnée (après confirmation).
     if (modeValue == GRID_MODE && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
             && cellDeleteRequestedCallback) {
-        cellDeleteRequestedCallback();
+        cellDeleteRequestedCallback(true);
         event->accept();
         return;
     }
@@ -885,12 +976,40 @@ int ArtworkCanvas::gridCellAt(const QPoint& point) const
 
 // Dessine la zone de recouvrement (orange) et les points retenus (verts) / rejetés (rouges) de la paire courante.
 // exemple avant la connection au backend : les positions (x, y) des points sont simulées en attendant la connexion avec Matches::pointsInA / pointsInB du backend.
+void ArtworkCanvas::contextMenuEvent(QContextMenuEvent *event)
+{
+    if (modeValue != GRID_MODE || !cellDeleteRequestedCallback) {
+        QWidget::contextMenuEvent(event);
+        return;
+    }
+    const int cell = gridCellAt(event->pos());
+    if (cell < 0 || cell >= gridTiles.size()
+            || (gridTiles.at(cell).path.isEmpty() && !gridTiles.at(cell).empty)) {
+        event->ignore();
+        return;
+    }
+    selectedGridCell = cell;
+    if (selectionChangedCallback)
+        selectionChangedCallback(cell);
+    update();
+
+    QMenu menu(this);
+    QAction *compactAction = menu.addAction(tr("Supprimer et décaler les suivantes"));
+    QAction *leaveEmptyAction = menu.addAction(tr("Retirer de la case (laisser vide)"));
+    QAction *chosen = menu.exec(event->globalPos());
+    if (chosen == compactAction)
+        cellDeleteRequestedCallback(true);
+    else if (chosen == leaveEmptyAction)
+        cellDeleteRequestedCallback(false);
+    event->accept();
+}
+
 void ArtworkCanvas::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), QColor("#484848"));
-    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, !m_panning);
 
     const qreal scale = zoomPercent / 100.0;
     const QPointF viewCenter(width() / 2.0, height() / 2.0);
@@ -1024,6 +1143,12 @@ bool ArtworkCanvas::hasBrightnessCorrection() const
 {
     return std::any_of(imageLayers.cbegin(), imageLayers.cend(),
                        [](const ImageLayer &layer) { return !layer.correctedImage.isNull(); });
+}
+
+void ArtworkCanvas::resetReferenceOffset()
+{
+    setReferenceOffset({});
+    emit referenceOffsetEdited(m_referenceOffset);
 }
 
 void ArtworkCanvas::setReferenceVisible(bool visible)
@@ -1260,8 +1385,13 @@ void ArtworkCanvas::setMosaicPreview(const QImage &image) {
 
 void ArtworkCanvas::setMosaicFilePath(const QString &path)
 {
+    if (m_mosaicFilePath == path && (path.isEmpty() || !m_mosaicFullDimensions.isEmpty()))
+        return;
     if (m_mosaicFilePath != path) {
         m_imageCache.clear();
+        m_lastPreviews.clear();
+        m_lastViewports.clear();
+        m_viewportRegions.clear();
         m_pyramidLevels.clear();
         m_failedPreviewKeys.clear();
         m_failedViewportKeys.clear();
@@ -1325,29 +1455,26 @@ void ArtworkCanvas::restoreMosaicPreview(const QImage &original, const MosaicCro
     update();
 }
 
+QSize ArtworkCanvas::mosaicDisplaySize() const
+{
+    const bool showCropped = (modeValue == kModeExport && m_isCropped);
+    if (showCropped) {
+        if (!m_mosaicFullDimensions.isEmpty()) {
+            return QSize(qMax(1, qRound(m_mosaicFullDimensions.width() * m_cropNormalizedRect.width())),
+                         qMax(1, qRound(m_mosaicFullDimensions.height() * m_cropNormalizedRect.height())));
+        }
+        return m_mosaicPreview.size();
+    }
+    return !m_mosaicFullDimensions.isEmpty() ? m_mosaicFullDimensions : m_originalMosaicPreview.size();
+}
+
 QRect ArtworkCanvas::mosaicDisplayedRect() const
 {
-    QSize displaySize = !m_mosaicFullDimensions.isEmpty()
-        ? m_mosaicFullDimensions
-        : m_originalMosaicPreview.size();
-
-    if (displaySize.isEmpty())
-        return {};
-
-    // Le recadrage concerne uniquement le mode Image finale.
-    if (modeValue == kModeExport && m_isCropped) {
-        displaySize = QSize(
-            qMax(1, static_cast<int>(
-                displaySize.width() * m_cropNormalizedRect.width())),
-            qMax(1, static_cast<int>(
-                displaySize.height() * m_cropNormalizedRect.height())));
-    }
-
-    return QRect(
-        (width() - displaySize.width()) / 2,
-        (height() - displaySize.height()) / 2,
-        displaySize.width(),
-        displaySize.height());
+    const QSize displaySize = mosaicDisplaySize();
+    if (displaySize.isEmpty()) return QRect();
+    return QRect((width() - displaySize.width()) / 2,
+                 (height() - displaySize.height()) / 2,
+                 displaySize.width(), displaySize.height());
 }
 
 void ArtworkCanvas::drawCropOverlay(QPainter &painter, const QRect &imageRect)

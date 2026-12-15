@@ -31,7 +31,7 @@ Ajouter `.exe` sous Windows. Sans argument (ou avec des options de Qt comme `-pl
 - Avec `--resume`, les steps déjà faits dont le checkpoint est encore valide (mêmes paramètres, mêmes entrées) sont sautés, et le run reprend au premier step à refaire. On peut donc corriger le paramètre d'un step qui a échoué, puis reprendre : seuls ce step et les suivants sont refaits.
 - Sans `--resume`, tous les steps sont refaits et les anciens checkpoints sont remplacés.
 - Sans `--resume`, `completedSteps` est vidé mais `run.startFromStep` n'est pas effacé : s'il désigne un step après le premier (ou un step inconnu), `stitching` échoue avec le code `2`. Pour relancer depuis le début, retirer ou vider `run.startFromStep` dans le script.
-- **Dossier de cache.** `import` et `fusion` écrivent dans leur paramètre `cacheDirectory`. Si le script ne le donne pas (ou le laisse vide), `stitching` y met `<Documents>/KIK-IRPA Assemblage/.cache/<nom du script>_<empreinte de son chemin>` (`PipelineNs::fillEmptyCacheDirectory`, `core/io/work_directory.h`) : le même script retrouve son cache à chaque lancement, et rien n'est écrit dans le dossier des photos. `KIKIRPA_WORK_DIRECTORY` remplace la racine (tests).
+- **Dossier de cache.** `import` et `fusion` écrivent dans leur paramètre `cacheDirectory`. Si le script ne le donne pas (ou le laisse vide), `stitching` y met `<Documents>/Polyptik/.cache/<nom du script>_<empreinte de son chemin>` (`PipelineNs::fillEmptyCacheDirectory`, `core/io/work_directory.h`) : le même script retrouve son cache à chaque lancement, et rien n'est écrit dans le dossier des photos. `KIKIRPA_WORK_DIRECTORY` remplace la racine (tests).
 
 ### Depuis le code
 
@@ -114,6 +114,7 @@ Le champ facultatif **`"run"`** du script, à côté de `"pipeline"`, contient d
 
 **Dans le dossier des checkpoints :**
 - Il y a un sous-dossier par step (`00_import/`, `01_phase-correlation/`…), avec les sorties du step et un `manifest.json` écrit en dernier (incluant `formatVersion` et `result`, restauré à la reprise).
+- À la reprise, après la restauration, chaque step sauté peut revérifier son `result` restauré avec ce que `buildPipeline` lui a donné hors paramètres (`StepClass::checkRestoredResult`, par défaut rien). Une erreur arrête le run sur ce step comme un échec (`getFailedStepIndex()`), sans le refaire ni toucher aux checkpoints. Exemple : `overlap-estimation`, dont une paire non mesurée n'est tolérée que si elle a une correction manuelle.
 - Un checkpoint est valide si le manifest est complet, pour le même step, avec les mêmes paramètres, la même empreinte des entrées externes et la même version de format (voir plus bas).
 - Dès qu'un step est invalide, lui et tous les suivants sont refaits.
 - `setScriptPath()` réécrit le script complet (`pipeline` + `run`) après chaque step, par exemple dans `<checkpoints>/run.json`.

@@ -14,22 +14,26 @@
 #include <opencv2/core/check.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <filesystem>
-#include <future>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -433,33 +437,99 @@ namespace StepsNs {
                 report({ ++completedCount, totalTiles, PYRAMID_PROGRESS_PHASE });
             }
 
-            for (std::size_t first = 0; first < pendingIndices.size();
-                first += workerCount) {
-                const std::size_t count =
-                    std::min(workerCount, pendingIndices.size() - first);
+            if (pendingIndices.empty()) return tiles;
 
-                std::vector<std::future<std::shared_ptr<DataNs::TileClass>>> tasks;
-                tasks.reserve(count);
-
-                for (std::size_t offset = 0; offset < count; ++offset) {
-                    const std::size_t index = pendingIndices[first + offset];
-                    tasks.push_back(std::async(
-                        std::launch::async,
-                        [&imageFiles, &outputDirectory, index]() {
-                            return createTile(
-                                imageFiles[index],
-                                static_cast<int>(index),
-                                outputDirectory);
-                        }));
-                }
-
-                // Les résultats et la progression sont publiés par le thread appelant.
-                // L'ordre des identifiants reste indépendant de l'ordre de fin.
-                for (std::size_t offset = 0; offset < count; ++offset) {
-                    tiles[pendingIndices[first + offset]] = tasks[offset].get();
+            const std::size_t activeWorkers = std::max<std::size_t>(
+                1, std::min(workerCount, pendingIndices.size()));
+            if (activeWorkers == 1) {
+                for (const std::size_t index : pendingIndices) {
+                    tiles[index] = createTile(imageFiles[index], static_cast<int>(index), outputDirectory);
                     report({ ++completedCount, totalTiles, PYRAMID_PROGRESS_PHASE });
                 }
+                return tiles;
             }
+
+            struct TileCompletion {
+                std::size_t index = 0;
+                std::shared_ptr<DataNs::TileClass> tile;
+                std::exception_ptr error;
+            };
+
+            std::atomic<std::size_t> nextPosition{0};
+            std::atomic<bool> stopRequested{false};
+            std::mutex completionMutex;
+            std::condition_variable completionCv;
+            std::deque<TileCompletion> completions;
+            std::size_t finishedWorkers = 0;
+
+            std::vector<std::thread> workers;
+            workers.reserve(activeWorkers);
+            struct WorkerJoinGuard {
+                std::atomic<bool>& stop;
+                std::vector<std::thread>& threads;
+                ~WorkerJoinGuard() {
+                    stop.store(true, std::memory_order_release);
+                    for (std::thread& thread : threads) {
+                        if (thread.joinable()) thread.join();
+                    }
+                }
+            } joinGuard{stopRequested, workers};
+            for (std::size_t worker = 0; worker < activeWorkers; ++worker) {
+                workers.emplace_back([&]() {
+                    while (!stopRequested.load(std::memory_order_acquire)) {
+                        const std::size_t position = nextPosition.fetch_add(1, std::memory_order_relaxed);
+                        if (position >= pendingIndices.size()) break;
+                        const std::size_t index = pendingIndices[position];
+                        TileCompletion result;
+                        result.index = index;
+                        try {
+                            result.tile = createTile(imageFiles[index], static_cast<int>(index), outputDirectory);
+                        } catch (...) {
+                            result.error = std::current_exception();
+                            stopRequested.store(true, std::memory_order_release);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(completionMutex);
+                            completions.push_back(std::move(result));
+                        }
+                        completionCv.notify_one();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(completionMutex);
+                        ++finishedWorkers;
+                    }
+                    completionCv.notify_one();
+                });
+            }
+
+            std::exception_ptr firstError;
+            while (true) {
+                TileCompletion result;
+                bool hasResult = false;
+                {
+                    std::unique_lock<std::mutex> lock(completionMutex);
+                    completionCv.wait(lock, [&]() {
+                        return !completions.empty() || finishedWorkers == activeWorkers;
+                    });
+                    if (!completions.empty()) {
+                        result = std::move(completions.front());
+                        completions.pop_front();
+                        hasResult = true;
+                    }
+                }
+                if (!hasResult) break;
+                if (result.error) {
+                    if (!firstError) firstError = result.error;
+                    continue;
+                }
+                tiles[result.index] = std::move(result.tile);
+                if (!firstError) report({ ++completedCount, totalTiles, PYRAMID_PROGRESS_PHASE });
+            }
+
+            for (std::thread& worker : workers) {
+                if (worker.joinable()) worker.join();
+            }
+            if (firstError) std::rethrow_exception(firstError);
 
             return tiles;
         }

@@ -3,6 +3,7 @@
 
 #include "core/checkpoint/checkpoint_types.h"
 #include "core/config/pipeline_config.h"
+#include "core/io/file_replacement.h"
 #include "core/io/unicode_path.h"
 #include "core/step/data_store.h"
 #include "core/step/step.h"
@@ -16,10 +17,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <ios>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace CheckpointNs {
@@ -47,16 +50,32 @@ namespace CheckpointNs {
             return registry;
         }
 
-        // Écrit via un fichier temporaire puis renommage : un crash ne laisse jamais un fichier tronqué.
-        void writeAtomic(const fs::path& filePath, const std::string& content) {
-            fs::path temporaryPath = filePath;
-            temporaryPath += ".tmp";
-            {
-                std::ofstream output(temporaryPath, std::ios::binary);
-                output << content;
-                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryPath));
+        // Supprime le fichier temporaire en sortie de portée (y compris sur exception) tant que le renommage n'a pas réussi.
+        struct TemporaryFileGuard {
+            fs::path path;
+            bool committed = false;
+
+            ~TemporaryFileGuard() {
+                if (!committed && !path.empty()) {
+                    std::error_code removeError;
+                    fs::remove(path, removeError);
+                }
             }
-            fs::rename(temporaryPath, filePath);
+        };
+
+        // Écrit via un fichier temporaire puis renommage : un crash ne laisse jamais un fichier tronqué.
+        void writeAtomicJson(const fs::path& filePath, const Json& content) {
+            TemporaryFileGuard temporaryFile{IONs::makeTemporaryPath(filePath)};
+            {
+                std::ofstream output(temporaryFile.path, std::ios::binary);
+                output << std::setw(2) << content;
+                output.close();
+                if (!output) throw std::runtime_error("cannot write " + IONs::pathToUtf8(temporaryFile.path));
+            }
+            std::string replaceError;
+            if (!IONs::replaceFile(temporaryFile.path, filePath, replaceError))
+                throw std::runtime_error("cannot replace " + IONs::pathToUtf8(filePath) + ": " + replaceError);
+            temporaryFile.committed = true;
         }
 
         // Manifest du dossier, ou JSON nul s'il est absent ou corrompu (sans exception).
@@ -116,7 +135,7 @@ namespace CheckpointNs {
         const Json manifest = {{"step", stepConfig.name}, {"parameters", step.getConfigJson().value("parameters", Json::array())},
                             {"inputs", step.externalInputsFingerprint()}, {"formatVersion", step.checkpointFormatVersion()},
                             {"outputs", outputs}, {"result", step.getResult()}, {"complete", complete}};
-        writeAtomic(directory / "manifest.json", manifest.dump(2));   // en dernier : sa présence marque le checkpoint complet
+        writeAtomicJson(directory / "manifest.json", manifest);   // en dernier : sa présence marque le checkpoint complet
         return complete;
     }
 

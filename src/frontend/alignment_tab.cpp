@@ -82,10 +82,12 @@ QColor stateColor(FrontendUtils::PairStatus status)
     return {200, 200, 200};
 }
 
-// Seules les paires sans aucun point trouvé (0 point) doivent être vérifiées et corrigées à la main.
+// Les paires en échec, marquées « À vérifier » (Dubious) ou sans point non validées doivent être contrôlées.
 bool needsCheck(const FrontendUtils::PairAlignmentInfo &pair)
 {
-    return pair.totalMatches == 0;
+    return pair.status == FrontendUtils::PairStatus::Failed
+        || pair.status == FrontendUtils::PairStatus::Dubious
+        || (pair.totalMatches == 0 && pair.status != FrontendUtils::PairStatus::Validated);
 }
 
 QString formatPixels(double value)
@@ -174,9 +176,9 @@ AlignmentTab::AlignmentTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidge
                                                : tr("Points de contrôle masqués."));
         });
         connect(alignmentErrors, &QCheckBox::toggled, this, [this](bool visible) {
-            const QString label = visible ? tr("Afficher le calque « Erreur d'alignement »")
-                                          : tr("Masquer le calque « Erreur d'alignement »");
-            m_mainWindow->applyLayerVisibilityChange(label, m_canvas->isSeamVisible(), visible);
+            m_canvas->setAlignmentErrorVisible(visible);
+            m_mainWindow->updateStatus(visible ? tr("Erreurs d'alignement affichées.")
+                                               : tr("Erreurs d'alignement masquées."));
         });
     } else {
         controlPoints->setEnabled(false);
@@ -221,6 +223,7 @@ void AlignmentTab::createSummary(QVBoxLayout *layout)
     layout->addWidget(m_relaunchBar);
 
     connect(m_relaunchButton, &QPushButton::clicked, this, [this]() {
+        commitPointPickingIfNeeded(true);
         cancelPointPickingUi();
         emit relaunchWithCorrectionsRequested();
     });
@@ -346,9 +349,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
             m_canvas->clearPickedPoints();
     });
     connect(m_finishPickingButton, &QPushButton::clicked, this, [this]() {
-        if (m_modifiedDuringSession)
-            m_mainWindow->recordCompletedPointPicking(m_currentPairIndex, m_editingBackupPair,
-                                                       m_correctionsBeforeEditing);
+        commitPointPickingIfNeeded(true);
         cancelPointPickingUi();
     });
     connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
@@ -394,6 +395,10 @@ void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pai
         && m_pairs.at(m_currentPairIndex).tileIndexA == pairs.at(nextIndex).tileIndexA
         && m_pairs.at(m_currentPairIndex).tileIndexB == pairs.at(nextIndex).tileIndexB;
 
+    if (!sameSelectedPair) {
+        commitPointPickingIfNeeded(false);
+        cancelPointPickingUi();
+    }
     m_pairs = pairs;
     m_shortTileNames = shortTileNames(m_pairs);
     m_currentPairIndex = nextIndex;
@@ -403,9 +408,6 @@ void AlignmentTab::setPairs(const QVector<FrontendUtils::PairAlignmentInfo> &pai
     updateSelectionVisibility();
     if (m_pairs.isEmpty() && m_relaunchBar)
         m_relaunchBar->setVisible(false);
-    if (!sameSelectedPair) {
-        cancelPointPickingUi();
-    }
     if (m_pairs.isEmpty())
         return;
     setCurrentPair(m_pairs.at(m_currentPairIndex));
@@ -441,7 +443,9 @@ void AlignmentTab::fillRow(int row, const FrontendUtils::PairAlignmentInfo &pair
     pointsItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
     errorItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
     if (needsCheck(pair)) {
-        const QColor alertColor = stateColor(FrontendUtils::PairStatus::Failed);
+        const QColor alertColor = stateColor(pair.status == FrontendUtils::PairStatus::Dubious
+                                                 ? FrontendUtils::PairStatus::Dubious
+                                                 : FrontendUtils::PairStatus::Failed);
         QFont bold = pairItem->font();
         bold.setBold(true);
         pairItem->setFont(bold);
@@ -505,6 +509,9 @@ void AlignmentTab::setCurrentPair(const FrontendUtils::PairAlignmentInfo &pair)
 {
     const bool pairChanged = (pair.pairIndex != m_currentPairIndex);
     const bool wasPicking = m_canvas && m_canvas->isPickingPoints();
+    if (pairChanged && wasPicking) {
+        commitPointPickingIfNeeded(false);
+    }
     m_currentPairIndex = pair.pairIndex;
     if (m_currentPairIndex >= 0 && m_currentPairIndex < m_pairs.size())
         m_pairs[m_currentPairIndex] = pair;
@@ -714,6 +721,24 @@ void AlignmentTab::rebuildPickedPointsList(const QVector<QPointF> &pointsInA, co
     m_pickedPointsList->setVisible(count > 0);
     if (m_canvas)
         m_pickedPointsList->setCurrentRow(m_canvas->selectedPickedPointIndex());
+}
+
+void AlignmentTab::commitPointPickingIfNeeded(bool forceCommit)
+{
+    if (!m_modifiedDuringSession || !m_mainWindow)
+        return;
+    // Après Ctrl+Z sur « Annuler le placement », quitter la saisie sans édition supplémentaire ne doit ni écraser
+    // la commande de rétablissement sur la pile projet ni laisser une correction vivante non enregistrée dans la
+    // grille : on rétablit l'état d'avant saisie tout en préservant le Rétablir de l'annulation. Un clic explicite
+    // sur « Terminer » valide toujours.
+    if (!forceCommit && m_mainWindow->isPendingPickingCancelRedo()) {
+        m_modifiedDuringSession = false;
+        emit manualPairEditReverted(m_currentPairIndex, m_editingBackupPair, m_correctionsBeforeEditing);
+        return;
+    }
+    m_modifiedDuringSession = false;
+    m_mainWindow->recordCompletedPointPicking(m_currentPairIndex, m_editingBackupPair,
+                                               m_correctionsBeforeEditing);
 }
 
 void AlignmentTab::cancelPointPickingUi()

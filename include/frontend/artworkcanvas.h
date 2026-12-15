@@ -25,6 +25,7 @@
 #include <functional>
 #include <optional>
 
+class QContextMenuEvent;
 class QHideEvent;
 class QKeyEvent;
 class QMouseEvent;
@@ -91,6 +92,7 @@ public:
     };
 
     explicit ArtworkCanvas(QWidget *parent = nullptr);
+    ~ArtworkCanvas() override;
 
     void setMode(int mode);
     void setZoom(qreal zoom);
@@ -107,8 +109,13 @@ public:
         globalImageLayerOpacity = 1.0;
         update();
     }
+    const QVector<ImageLayer> &imageLayersList() const { return imageLayers; }
+    const QRectF &imageLayerBoundsRect() const { return imageLayerBounds; }
     bool hasBrightnessCorrection() const;
     void setReferenceImage(const QImage &image) { m_referenceImage = image; update(); }
+    void setReferenceMoveEnabled(bool enabled) { m_referenceMoveEnabled = enabled; }
+    void setReferenceOffset(const QPointF &offset) { m_referenceOffset = offset; update(); }
+    void resetReferenceOffset();
     bool hasReferenceImage() const { return !m_referenceImage.isNull(); }
     void setReferenceVisible(bool visible);
     bool isReferenceVisible() const { return referenceVisible; }
@@ -166,10 +173,10 @@ public:
     void setFusedMosaicVisible(bool visible) { fusedMosaicVisible = visible; update(); }
     void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
                       int selectedCell);
-    void setGridCallbacks(std::function<void(int)> selectionChanged,
+        void setGridCallbacks(std::function<void(int)> selectionChanged,
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
-                          std::function<void()> cellDeleteRequested = nullptr);
+                          std::function<void(bool)> cellDeleteRequested = nullptr);
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -301,6 +308,7 @@ public:
     void setImagePaths(const QStringList &paths);
 
     signals:
+        void referenceOffsetEdited(QPointF offset);
         void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
         // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
@@ -327,6 +335,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
     void paintEvent(QPaintEvent *) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
@@ -352,7 +361,8 @@ private:
     void drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
     // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
-    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
+    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth,
+                           const QRectF &normalizedSourceRegion = QRectF(0.0, 0.0, 1.0, 1.0));
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
@@ -383,10 +393,12 @@ private:
     // Taille et date du fichier, mémorisées (voir m_fileRevisions) : elles périment les clés de lecture.
     QString fileRevision(const QString &path) const;
     void forgetFileRevisions();
-    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
-    void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
-                         qreal zoom, const QString &cacheKey);
+    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey,
+                        const QString &revision = QString());
+    void requestViewport(const QString &path, const QString &sourcePath, const QPointF &origin, const QSize &size,
+                         qreal zoom, const QString &cacheKey, const QString &revision = QString());
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
+    QSize mosaicDisplaySize() const;
 
     // Navigation propre à la grille, indépendante du zoom des autres vues.
     void initializeGridNavigation();
@@ -435,7 +447,7 @@ private:
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
     std::function<void(int)> cellDoubleClickedCallback;
-    std::function<void()> cellDeleteRequestedCallback;
+    std::function<void(bool)> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;
@@ -444,6 +456,11 @@ private:
     bool m_pyramidLoading = false;
     QImage m_mosaicPreview;
     QImage m_referenceImage;
+    QPointF m_referenceOffset;
+    bool m_referenceMoveEnabled = false;
+    std::optional<QPointF> m_lastReferencePos;
+    QPointF m_referenceDragDelta;
+    void updateReferenceDrag(const QPointF &position);
     QImage m_excludedMaskOverlay;
     QString m_mosaicFilePath;
     QSize m_mosaicFullDimensions;
@@ -494,15 +511,29 @@ private:
     quint64 m_pendingViewportGeneration = 0;
     QFutureWatcher<QImage> *m_previewWatcher = nullptr;
     QString m_pendingPreviewKey;
+    QString m_pendingPreviewPath;
+    QString m_pendingPreviewRevision;
     // Un ensemble, et non une seule clé : avec deux images illisibles, la seconde chassait la première, qui
     // repartait en lecture à chaque dessin. Vidé dès qu'une lecture réussit ou qu'une pyramide est publiée.
     QSet<QString> m_failedPreviewKeys;
     QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
     QString m_pendingViewportKey;
+    QString m_pendingViewportPath;
+    QString m_pendingViewportRevision;
     QSet<QString> m_failedViewportKeys;
+    // Dernier aperçu / viewport valide par chemin (même révision) : évite les flashs « Chargement… » ou flous
+    // pendant la lecture asynchrone d'un nouveau niveau de zoom ou d'un bloc voisin.
+    struct CachedPreview { QImage image; QString revision; };
+    struct CachedViewport { QImage image; QRectF fullResRegion; QString revision; };
+    QHash<QString, CachedPreview> m_lastPreviews;
+    QHash<QString, CachedViewport> m_lastViewports;
+    QHash<QString, QRectF> m_viewportRegions;
+    // Dimensions de imagePaths.first() mémorisées pour éviter QImageReader::size() dans contentRect().
+    mutable QString m_cachedFirstImagePath;
+    mutable QSize m_cachedFirstImageSize;
     // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
     // Les dimensions sont relues si la source ou le TIFF a changé, ou si une pyramide vient d'être publiée.
-    struct PyramidLevels { QString path; QVector<QSize> sizes; QString revision; };
+    struct PyramidLevels { QString path; QString sourcePath; QVector<QSize> sizes; QString revision; };
     QHash<QString, PyramidLevels> m_pyramidLevels;
 
     // Taille et date d'un fichier, relues au plus toutes les kFileRevisionTtlMs. Sans ce cache, chaque dessin

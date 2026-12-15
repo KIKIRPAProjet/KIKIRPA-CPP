@@ -13,6 +13,7 @@
 #include <QImageReader>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QPushButton>
 
 #include <algorithm>
 
@@ -48,6 +49,26 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
         layersLayout->addWidget(check);
     }
 
+    auto *moveReference = new QCheckBox(tr("Déplacer la référence"), this);
+    moveReference->setObjectName(QStringLiteral("moveReferenceCheck"));
+    moveReference->setToolTip(tr("Glissez avec le bouton gauche hors recadrage. Le bouton central déplace la vue."));
+    auto *resetReference = FrontendUtils::makeButton(tr("Recentrer la référence"), this);
+    resetReference->setObjectName(QStringLiteral("resetReferenceButton"));
+    const int referenceRow = layersLayout->indexOf(m_referenceCheck);
+    layersLayout->insertWidget(referenceRow + 1, moveReference);
+    layersLayout->insertWidget(referenceRow + 2, resetReference);
+    connect(moveReference, &QCheckBox::toggled, m_canvas, &ArtworkCanvas::setReferenceMoveEnabled);
+    connect(resetReference, &QPushButton::clicked, m_canvas, &ArtworkCanvas::resetReferenceOffset);
+    const auto syncReferenceActions = [this, moveReference, resetReference]() {
+        const bool visible = m_canvas->isReferenceVisible();
+        if (!visible)
+            moveReference->setChecked(false);
+        moveReference->setVisible(visible);
+        resetReference->setVisible(visible);
+    };
+    connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, syncReferenceActions);
+    syncReferenceActions();
+
     connect(m_referenceCheck, &QCheckBox::toggled, this, [this](bool visible) {
         m_canvas->setReferenceVisible(visible);
         m_mainWindow->updateStatus(visible ? tr("Image de référence affichée.")
@@ -75,9 +96,9 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
                                            : tr("Corrections de luminosité masquées."));
     });
     connect(m_seamCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        const QString label = checked ? tr("Afficher le calque « Lignes de couture »")
-                                      : tr("Masquer le calque « Lignes de couture »");
-        m_mainWindow->applyLayerVisibilityChange(label, checked, m_canvas->isAlignmentErrorVisible());
+        m_canvas->setSeamVisible(checked);
+        m_mainWindow->updateStatus(checked ? tr("Lignes de couture affichées.")
+                                           : tr("Lignes de couture masquées."));
     });
     connect(m_canvas, &ArtworkCanvas::layerVisibilityChanged, this, &MasksTab::syncLayerVisibilityControls);
 
@@ -116,6 +137,11 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
 
     connect(fusedMosaicCheck, &QCheckBox::toggled, this, [this](bool fused) {
         m_canvas->setFusedMosaicVisible(fused);
+        if (fused && m_brightnessCorrectionCheck->isChecked()) {
+            const QSignalBlocker brightnessBlocker(m_brightnessCorrectionCheck);
+            m_brightnessCorrectionCheck->setChecked(false);
+            m_canvas->setBrightnessCorrectionVisible(false);
+        }
         syncSelectedLayerControls();
     });
     connect(globalOpacitySlider, &QSlider::valueChanged, this, [this](int percent) {
@@ -142,11 +168,14 @@ void MasksTab::setImageLayers(const QVector<ImageLayer> &layers, const QRectF &b
 
     const QSignalBlocker blockSelection(layerSelector);
     const QSignalBlocker blockGlobalOpacity(globalOpacitySlider);
+    const QSignalBlocker blockFused(fusedMosaicCheck);
     layerSelector->clear();
     for (const ImageLayer &layer : layers)
         layerSelector->addItem(layer.name, layer.id);
 
     fusedMosaicCheck->setChecked(true);
+    m_canvas->setFusedMosaicVisible(true);
+    m_canvas->setBrightnessCorrectionVisible(false);
     globalOpacitySlider->setValue(MAX_OPACITY_PERCENT);
     layerSelector->setCurrentIndex(layers.isEmpty() ? -1 : 0);
     imageLayerControls->setEnabled(!layers.isEmpty());
@@ -165,20 +194,13 @@ void MasksTab::reloadReferenceImage(const QString &path)
 {
     QImage image;
     if (!path.isEmpty()) {
-        QImageReader reader(path);
-        reader.setAutoTransform(true);
-        const QSize sourceSize = reader.size();
-        if (sourceSize.isValid()) {
-            const QSize previewSize = sourceSize.scaled(QSize(1600, 1600), Qt::KeepAspectRatio);
-            if (previewSize != sourceSize)
-                reader.setScaledSize(previewSize);
-        }
-        image = reader.read();
+        // readPreviewImage utilise la pyramide si elle existe et gère les TIFF 16 bits qu'un QImageReader brut refuse.
+        image = readPreviewImage(path, QSize(1600, 1600));
         if (image.isNull() && m_mainWindow) {
             // Un rafraîchissement automatique ne doit pas ouvrir une boîte modale pour une ancienne référence.
             m_mainWindow->updateStatus(
-                tr("L'image de référence « %1 » n'a pas pu être chargée : %2")
-                    .arg(QFileInfo(path).fileName(), reader.errorString()));
+                tr("L'image de référence « %1 » n'a pas pu être chargée.")
+                    .arg(QFileInfo(path).fileName()));
         }
     }
     // Une lecture échouée n'est pas mise en cache ; un prochain import doit pouvoir réessayer.

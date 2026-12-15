@@ -5,6 +5,7 @@
 #include <QFutureWatcher>
 #include <QList>
 #include <QObject>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -46,6 +47,7 @@ public:
         QStringList tilePaths;
         QVector<GridTile> gridTiles;
         QString referenceImagePath;
+        QPointF referenceOffset;
         int gridRows = 3;
         int gridColumns = 2;
         int captureOrder = 0;
@@ -56,6 +58,7 @@ public:
         double uncertaintyMargin = 0.0;
         bool automaticUncertainty = true;
         bool gridValidated = false;
+        bool customTileOrder = false;
         FrontendNs::PipelineChoices pipelineChoices;   // méthodes choisies dans l'onglet Chaîne, enregistrées avec le projet
 
         bool operator==(const State &other) const
@@ -64,6 +67,7 @@ public:
                    && tilePaths == other.tilePaths
                    && gridTiles == other.gridTiles
                    && referenceImagePath == other.referenceImagePath
+                   && referenceOffset == other.referenceOffset
                    && gridRows == other.gridRows
                    && gridColumns == other.gridColumns
                    && captureOrder == other.captureOrder
@@ -74,6 +78,7 @@ public:
                    && qFuzzyCompare(1.0 + uncertaintyMargin, 1.0 + other.uncertaintyMargin)
                    && automaticUncertainty == other.automaticUncertainty
                    && gridValidated == other.gridValidated
+                   && customTileOrder == other.customTileOrder
                    && pipelineChoices == other.pipelineChoices;
         }
 
@@ -87,7 +92,8 @@ public:
     ~ProjectGrid() override;
 
     const State &state() const;
-    void setState(const State &state);
+    void setState(const State &state, bool scheduleMissingPyramids = false);
+    void setReferenceOffset(const QPointF &offset) { gridState.referenceOffset = offset; }
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
     struct ValidationResult {
@@ -120,7 +126,7 @@ public:
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
     void toggleSelectedCellEmpty();
     void addTileToSelectedCell(const QString &path);
-    void removeSelectedTile();
+    void removeSelectedTile(bool compact = false);
     // Prépare en arrière-plan les TIFF pyramidaux manquants des tuiles actives de la grille, ou annonce la réutilisation des caches déjà valides.
     void startBackgroundPyramidGeneration();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :
@@ -140,6 +146,8 @@ public:
 signals:
     void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lors d'un simple changement de case sélectionnée (ne marque pas le projet comme modifié).
+    void selectionUpdated();
     // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
     // sans marquer le document comme modifié.
     void pyramidCacheUpdated();

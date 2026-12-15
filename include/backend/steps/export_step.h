@@ -37,6 +37,8 @@ namespace StepsNs {
         bool preview = true;
         // Valeurs : none, lzw, deflate ou zstd. Deflate est la valeur par défaut.
         std::string compression = "deflate";
+        // Remplacer le fichier existant au lieu de numéroter « (1) », « (2) »... (utilisé pour le cache projet).
+        bool replaceExisting = false;
     };
 
     // Taille brute (largeur x hauteur x 6 octets, RGB 16 bits) au-delà de laquelle le format "auto" choisit PSB

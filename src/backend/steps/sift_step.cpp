@@ -19,13 +19,16 @@
 #include <opencv2/core/types.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -275,21 +278,87 @@ namespace StepsNs {
             }
         }
 
+        constexpr std::size_t MAX_SIFT_WORKERS = 4;
+
+        // NOLINTNEXTLINE(readability-function-size) -- Mesure parallèle SIFT par paires avec cache de lecture par worker.
         void measurePairs(const std::vector<NeighborPair>& pairs, const PairProcessingContext& context,
                           SiftOutput& output, nlohmann::json& result) {
-            MatchingReadCache cache;
+            std::vector<PairMeasurement> measurements(pairs.size());
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const std::size_t maxWorkers = hw > 1 ? std::min<std::size_t>(hw, MAX_SIFT_WORKERS) : 1;
+            const std::size_t workerCount = std::min(pairs.size(), maxWorkers);
+
+            if (workerCount <= 1) {
+                MatchingReadCache cache;
+                for (std::size_t i = 0; i < pairs.size(); ++i) {
+                    if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
+                    cache.second = {};
+                    measurements[i] = tryMeasurePair(pairs[i], context, cache);
+                }
+            } else {
+                const nlohmann::json matcherParams{
+                    {"max_features", context.input.maxFeatures},
+                    {"lowe_ratio", context.input.loweRatio},
+                    {"contrast_threshold", context.input.contrastThreshold},
+                    {"clahe_clip_limit", context.input.claheClipLimit},
+                };
+                PhaseCorrelationNs::Parameters firstPassParameters;
+                firstPassParameters.railMargin = context.input.railMargin;
+
+                std::atomic<std::size_t> nextIndex{0};
+                std::mutex exceptionMutex;
+                std::exception_ptr firstException;
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount);
+                struct WorkerJoinGuard {
+                    std::atomic<std::size_t>& next;
+                    std::size_t stopValue;
+                    std::vector<std::thread>& threads;
+                    ~WorkerJoinGuard() {
+                        next.store(stopValue);
+                        for (std::thread& thread : threads) {
+                            if (thread.joinable()) thread.join();
+                        }
+                    }
+                } joinGuard{nextIndex, pairs.size(), workers};
+                for (std::size_t w = 0; w < workerCount; ++w) {
+                    workers.emplace_back([&]() {
+                        try {
+                            SiftNs::SiftMatcherClass localMatcher(matcherParams);
+                            OverlapEstimationNs::OverlapEstimatorClass localEstimator(firstPassParameters);
+                            const PairProcessingContext localContext{context.input, localMatcher, localEstimator,
+                                                                     context.overlapEstimates};
+                            MatchingReadCache cache;
+                            while (true) {
+                                const std::size_t i = nextIndex.fetch_add(1);
+                                if (i >= pairs.size()) break;
+                                if (cache.first.tileId != pairs[i].tileA->getId()) cache.first = {};
+                                cache.second = {};
+                                measurements[i] = tryMeasurePair(pairs[i], localContext, cache);
+                            }
+                        } catch (...) {
+                            const std::lock_guard<std::mutex> lock(exceptionMutex);
+                            if (!firstException) firstException = std::current_exception();
+                            nextIndex.store(pairs.size());
+                        }
+                    });
+                }
+                for (std::thread& worker : workers) {
+                    if (worker.joinable()) worker.join();
+                }
+                if (firstException) std::rethrow_exception(firstException);
+            }
+
             std::size_t removed = 0;
             std::size_t directRegionPairs = 0;
-            for (const auto& pair : pairs) {
-                if (cache.first.tileId != pair.tileA->getId()) cache.first = {};
-                cache.second = {};
-                auto measurement = tryMeasurePair(pair, context, cache);
+            for (std::size_t i = 0; i < pairs.size(); ++i) {
+                auto& measurement = measurements[i];
                 removed += measurement.removedMatches;
                 if (measurement.value) {
                     if (measurement.usedDirectRegionRead) ++directRegionPairs;
                     output.value.push_back(std::move(*measurement.value));
                 } else {
-                    result["failures"].push_back({{"idA", pair.tileA->getId()}, {"idB", pair.tileB->getId()},
+                    result["failures"].push_back({{"idA", pairs[i].tileA->getId()}, {"idB", pairs[i].tileB->getId()},
                                                   {"reason", measurement.error}});
                 }
             }
@@ -366,8 +435,9 @@ namespace StepsNs {
             const PairProcessingContext context{input, matcher, estimator, findOverlapEstimates(*dataStore)};
             measurePairs(pairs, context, output, result);
             result["pairs"] = output.value.size();
-            if (output.value.empty()) {
-                result["error"] = "no pair could be measured";
+            // Aucune paire mesurée : on continue (liste vide) seulement si manual-matches fournit des paires.
+            if (output.value.empty() && !allowsEmptyMatches()) {
+                result["error"] = NO_PAIR_MEASURED;
                 return false;
             }
             dataStore->replace(output.key, output.value);

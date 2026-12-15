@@ -247,34 +247,36 @@ namespace DynamicProgrammingDijkstraNs {
             return mask;
         }
 
-        // Une paire ne peut retirer un pixel qu'à son autre tuile. Un propriétaire
-        // tiers reste inchangé : cela évite de réattribuer des pixels hors de la paire.
-        void applyPairCut(cv::Mat& owners, const cv::Rect& block,
-            const PairCut& cut, int candidateIndex) {
+        // Une paire arbitre symétriquement entre ses deux tuiles sans toucher à un propriétaire tiers :
+        // cela garantit qu'aux jonctions 4-tuiles, aucune couture active n'est contournée par l'ordre des paires.
+        // NOLINTNEXTLINE(readability-function-size) -- Arbitrage symétrique pixel par pixel sur l'overlap du bloc.
+        bool applyPairCut(cv::Mat& owners, const cv::Rect& block, const PairCut& cut) {
             const cv::Rect area = block & cut.overlap;
-            if (area.empty()) return;
+            if (area.empty()) return false;
 
             const cv::Mat sideA = rasterizeSideA(cut, area);
             cv::Mat areaOwners = owners(cv::Rect(area.tl() - block.tl(), area.size()));
-            const int previousIndex = candidateIndex == cut.tileIndexA ?
-                cut.tileIndexB : cut.tileIndexA;
+            bool changed = false;
 
             for (int rowIndex = 0; rowIndex < area.height; ++rowIndex) {
                 int* ownerRow = areaOwners.ptr<int>(rowIndex);
                 const unsigned char* sideRow = sideA.ptr<unsigned char>(rowIndex);
                 for (int columnIndex = 0; columnIndex < area.width; ++columnIndex) {
-                    const bool candidateWins =
-                        (sideRow[columnIndex] != 0) ==
-                        (candidateIndex == cut.tileIndexA);
-                    if (ownerRow[columnIndex] == previousIndex && candidateWins)
-                        ownerRow[columnIndex] = candidateIndex;
+                    const int owner = ownerRow[columnIndex];
+                    if (owner != cut.tileIndexA && owner != cut.tileIndexB) continue;
+                    const int winner = (sideRow[columnIndex] != 0) ? cut.tileIndexA : cut.tileIndexB;
+                    if (owner != winner) {
+                        ownerRow[columnIndex] = winner;
+                        changed = true;
+                    }
                 }
             }
+            return changed;
         }
 
         // Une case contient un seul propriétaire. Les tuiles remplissent d'abord
-        // les cases libres, puis leurs coutures peuvent remplacer un propriétaire
-        // précédent. Sans couture entre les deux, la première tuile reste prioritaire.
+        // les cases libres, puis leurs coutures arbitrent entre leurs deux tuiles.
+        // Sans couture entre deux tuiles, la première tuile reste prioritaire.
         cv::Mat buildBlockOwners(const TerritoryGeometry& geometry,
             const PairCuts& cuts, const cv::Rect& block) {
             cv::Mat owners(block.size(), CV_32SC1, cv::Scalar(NO_TILE));
@@ -293,8 +295,13 @@ namespace DynamicProgrammingDijkstraNs {
                 cv::Mat areaOwners = owners(cv::Rect(area.tl() - block.tl(), area.size()));
                 areaOwners.setTo(candidateIndex, areaOwners == NO_TILE);
 
-                for (const PairCut* cut : cutsByCandidate[tileIndex])
-                    applyPairCut(owners, block, *cut, candidateIndex);
+                constexpr int MAX_PASSES = 2;
+                for (int pass = 0; pass < MAX_PASSES; ++pass) {
+                    bool changed = false;
+                    for (const PairCut* cut : cutsByCandidate[tileIndex])
+                        changed |= applyPairCut(owners, block, *cut);
+                    if (!changed) break;
+                }
             }
             return owners;
         }
