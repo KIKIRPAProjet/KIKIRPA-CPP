@@ -10,6 +10,7 @@
 #include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
 #include <tiff.h>
 #include <tiffio.h>
@@ -113,6 +114,110 @@ namespace {
     bool areEqual(const cv::Mat& first, const cv::Mat& second) {
         return first.size() == second.size() && first.type() == second.type() &&
                cv::norm(first, second, cv::NORM_INF) == 0.0;
+    }
+
+    constexpr int PYRAMID_TEST_WIDTH = 1200;
+    constexpr int PYRAMID_TEST_HEIGHT = 1100;
+    constexpr int CROP_ORIGIN_X = 137;
+    constexpr int CROP_ORIGIN_Y = 59;
+    constexpr int CROP_EXPORT_WIDTH = 1048;
+    constexpr int CROP_EXPORT_HEIGHT = 900;
+    constexpr int HALF_OPAQUE_SPLIT = 524;
+    constexpr int OPAQUE_TEST_COL = 10;
+    constexpr int TRANSPARENT_TEST_COL = 300;
+    constexpr std::uint8_t MASK_OPAQUE_8U = 255U;
+    constexpr std::uint16_t ALPHA_OPAQUE_16U = 65535U;
+    constexpr std::uint16_t BITS_PER_SAMPLE_16 = 16U;
+    constexpr std::uint16_t RGB_CHANNELS = 3U;
+    constexpr std::uint16_t RGBA_CHANNELS = 4U;
+    constexpr std::uint16_t EXPECTED_SUBIFD_COUNT = 1U;
+    constexpr int BOX_AREA = 4;
+    constexpr double MAX_PYRAMID_ROUNDING_ERROR = 2.0;
+
+    struct SixteenBitTagExpectation {
+        std::uint16_t channels = RGB_CHANNELS;
+        std::uint16_t subIfdCount = EXPECTED_SUBIFD_COUNT;
+    };
+
+    void writeTiledMat(const FsNs::path& path, const cv::Mat& image) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        ASSERT_TRUE(writer.open(path, image.size(), image.type(), errorMessage)) << errorMessage;
+        ASSERT_TRUE(writeBlocks(writer, image, blockRectangles(image.size()), errorMessage)) << errorMessage;
+        ASSERT_TRUE(writer.close(errorMessage)) << errorMessage;
+    }
+
+    cv::Mat makeHalfOpaqueMask(cv::Size size, int splitCol) {
+        cv::Mat mask(size, CV_8UC1, cv::Scalar(0));
+        mask(cv::Rect(0, 0, splitCol, size.height)).setTo(MASK_OPAQUE_8U);
+        return mask;
+    }
+
+    cv::Vec3w boxAverageRgb16Pixel(const cv::Mat& source, cv::Point origin) {
+        cv::Vec3w averaged;
+        for (int ch = 0; ch < 3; ++ch) {
+            const std::uint32_t sum =
+                static_cast<std::uint32_t>(source.at<cv::Vec3w>(origin.y, origin.x)[ch]) +
+                source.at<cv::Vec3w>(origin.y, origin.x + 1)[ch] +
+                source.at<cv::Vec3w>(origin.y + 1, origin.x)[ch] +
+                source.at<cv::Vec3w>(origin.y + 1, origin.x + 1)[ch];
+            averaged[ch] = static_cast<std::uint16_t>((sum + 2U) / BOX_AREA);
+        }
+        return averaged;
+    }
+
+    cv::Mat expectedBoxDownsampledRgb16(const cv::Mat& source) {
+        const cv::Size halfSize(source.cols / 2, source.rows / 2);
+        cv::Mat reduced(halfSize, CV_16UC3);
+        for (int r = 0; r < halfSize.height; ++r) {
+            auto* dst = reduced.ptr<cv::Vec3w>(r);
+            for (int c = 0; c < halfSize.width; ++c) {
+                dst[c] = boxAverageRgb16Pixel(source, {c * 2, r * 2});
+            }
+        }
+        return reduced;
+    }
+
+    cv::Mat readLevelImage(const FsNs::path& path, int level, cv::Size size) {
+        cv::Mat image;
+        std::string errorMessage;
+        const IONs::PyramidalTiffReaderClass reader(path);
+        EXPECT_TRUE(reader.readRegion(level, cv::Rect({0, 0}, size), image, errorMessage)) << errorMessage;
+        return image;
+    }
+
+    void verifyBaseSixteenBitTags(const FsNs::path& path, const SixteenBitTagExpectation& expected) {
+        TIFF* tiff = IONs::openTiff(path, "r");
+        ASSERT_NE(tiff, nullptr);
+        std::uint16_t bitsPerSample = 0;
+        std::uint16_t samplesPerPixel = 0;
+        std::uint16_t subIfdCount = 0;
+        toff_t* subIfdOffsets = nullptr;
+        EXPECT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_BITSPERSAMPLE, &bitsPerSample));
+        EXPECT_TRUE(TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel));
+        EXPECT_EQ(bitsPerSample, BITS_PER_SAMPLE_16);
+        EXPECT_EQ(samplesPerPixel, expected.channels);
+        EXPECT_TRUE(TIFFGetField(tiff, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets));
+        EXPECT_EQ(subIfdCount, expected.subIfdCount);
+        TIFFClose(tiff);
+    }
+
+    void verifyCroppedAlphaLevels(const FsNs::path& outputPath, const cv::Mat& reference,
+                                  const cv::Rect& crop, cv::Size level1Size) {
+        const cv::Mat level0 = readLevelImage(outputPath, 0, crop.size());
+        std::vector<cv::Mat> ch0;
+        cv::split(level0, ch0);
+        EXPECT_EQ(cv::countNonZero(ch0[3].col(OPAQUE_TEST_COL) == ALPHA_OPAQUE_16U), crop.height);
+        EXPECT_EQ(cv::countNonZero(ch0[3].col(CROP_EXPORT_WIDTH - OPAQUE_TEST_COL) == 0), crop.height);
+        cv::Mat rgb0;
+        cv::merge(std::vector<cv::Mat>{ch0[0], ch0[1], ch0[2]}, rgb0);
+        EXPECT_TRUE(areEqual(rgb0, reference(crop)));
+
+        const cv::Mat level1 = readLevelImage(outputPath, 1, level1Size);
+        std::vector<cv::Mat> ch1;
+        cv::split(level1, ch1);
+        EXPECT_EQ(ch1[3].at<std::uint16_t>(OPAQUE_TEST_COL, OPAQUE_TEST_COL), ALPHA_OPAQUE_16U);
+        EXPECT_EQ(ch1[3].at<std::uint16_t>(OPAQUE_TEST_COL, TRANSPARENT_TEST_COL), 0U);
     }
 
     class TiledTiffWriterTypeTestClass : public testing::TestWithParam<int> {};
@@ -360,4 +465,47 @@ TEST(CopyRegionToTiledTiffTest, RejectsAnEmptyOrOutsideRegionAndLeavesNoFile) {
     EXPECT_FALSE(errorMessage.empty());
 
     EXPECT_EQ(fileNames(temporaryDirectory.path), std::vector<std::string>{"source.tif"});
+}
+
+TEST(PyramidalTiffExportTest, PreservesSixteenBitPixelsAndPyramidLevelsInRawCopyPath) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    const FsNs::path sourcePath = temporaryDirectory.path / "source.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "pyramidal.tif";
+    const cv::Size fullSize(PYRAMID_TEST_WIDTH, PYRAMID_TEST_HEIGHT);
+    const cv::Mat reference = makeReferenceImage(fullSize, CV_16UC3);
+    writeTiledMat(sourcePath, reference);
+
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        sourcePath, {}, outputPath, false, true, {}, errorMessage)) << errorMessage;
+
+    std::vector<cv::Size> dimensions;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(outputPath).readPyramidDimensions(dimensions, errorMessage));
+    ASSERT_EQ(dimensions, (std::vector<cv::Size>{fullSize, {fullSize.width / 2, fullSize.height / 2}}));
+    verifyBaseSixteenBitTags(outputPath, {RGB_CHANNELS, EXPECTED_SUBIFD_COUNT});
+    EXPECT_TRUE(areEqual(readLevelImage(outputPath, 0, fullSize), reference));
+    const cv::Mat level1 = readLevelImage(outputPath, 1, dimensions[1]);
+    EXPECT_LE(cv::norm(level1, expectedBoxDownsampledRgb16(reference), cv::NORM_INF), MAX_PYRAMID_ROUNDING_ERROR);
+}
+
+TEST(PyramidalTiffExportTest, PreservesSixteenBitCroppedAlphaAndPyramidLevels) {
+    const TemporaryDirectoryClass temporaryDirectory;
+    const FsNs::path sourcePath = temporaryDirectory.path / "source.tif";
+    const FsNs::path maskPath = temporaryDirectory.path / "mask.tif";
+    const FsNs::path outputPath = temporaryDirectory.path / "cropped_alpha.tif";
+    const cv::Size fullSize(PYRAMID_TEST_WIDTH, PYRAMID_TEST_HEIGHT);
+    const cv::Mat reference = makeReferenceImage(fullSize, CV_16UC3);
+    writeTiledMat(sourcePath, reference);
+    const cv::Rect crop(CROP_ORIGIN_X, CROP_ORIGIN_Y, CROP_EXPORT_WIDTH, CROP_EXPORT_HEIGHT);
+    writeTiledMat(maskPath, makeHalfOpaqueMask(fullSize, CROP_ORIGIN_X + HALF_OPAQUE_SPLIT));
+
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        sourcePath, maskPath, outputPath, true, true, {}, errorMessage, crop)) << errorMessage;
+
+    std::vector<cv::Size> dimensions;
+    ASSERT_TRUE(IONs::PyramidalTiffReaderClass(outputPath).readPyramidDimensions(dimensions, errorMessage));
+    ASSERT_EQ(dimensions, (std::vector<cv::Size>{crop.size(), {crop.width / 2, crop.height / 2}}));
+    verifyBaseSixteenBitTags(outputPath, {RGBA_CHANNELS, EXPECTED_SUBIFD_COUNT});
+    verifyCroppedAlphaLevels(outputPath, reference, crop, dimensions[1]);
 }

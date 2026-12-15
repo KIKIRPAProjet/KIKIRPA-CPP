@@ -138,6 +138,17 @@ protected:
     void setValidResultStepCount(int count) { m_window->validResultStepCount = count; }
     void renameProject(const QString &name) { m_window->renameProject(name); }
     bool resultsNeedRecalculation() const { return m_window->resultsNeedRecalculation; }
+    int currentMode() const { return m_window->currentMode; }
+    const QString &mosaicFilePath() const { return m_window->mosaicFilePath; }
+    const QString &exportedMosaicFilePath() const { return m_window->exportedMosaicFilePath; }
+    const QString &exportedMosaicAssemblyId() const { return m_window->m_exportedMosaicAssemblyId; }
+    void setCachedMosaicState(const QString &mosaicPath, const QString &exportedPath, const QString &assemblyId)
+    {
+        m_window->mosaicFilePath = mosaicPath;
+        m_window->exportedMosaicFilePath = exportedPath;
+        m_window->m_exportedMosaicAssemblyId = assemblyId;
+    }
+    void triggerProjectCacheCleared() { m_window->handleProjectCacheCleared(); }
     // Comme après un calcul réussi : les résultats affichés viennent des choix actuels.
     void recordResultsConfiguration()
     {
@@ -1345,6 +1356,38 @@ TEST_F(UndoRedoTestFixture, DubiousPairIsCountedAndReachableWithNextToCheck)
     }
     ASSERT_NE(nextBtn, nullptr);
     EXPECT_TRUE(nextBtn->isEnabled());
+}
+
+// Vider le cache après un assemblage réussi doit désactiver l'onglet Export et réinitialiser l'état associé.
+TEST_F(UndoRedoTestFixture, ClearingProjectCacheDisablesExportAndResetsFinalMosaic)
+{
+    setupSampleResults();
+    setValidResultStepCount(6);
+    recordResultsConfiguration();
+    setCachedMosaicState(toQString(m_tempDir / "mosaic_image.tif"),
+                         toQString(m_tempDir / "mosaic.tif"),
+                         QStringLiteral("assembly-id-123"));
+    setMode(FrontendUtils::kModeExport);
+    QApplication::processEvents();
+
+    ASSERT_TRUE(hasFinalMosaic());
+    ASSERT_TRUE(ui()->topToolbars()->isModeEnabled(FrontendUtils::kModeExport));
+    ASSERT_TRUE(ui()->topToolbars()->isExportVisible());
+    ASSERT_EQ(currentMode(), FrontendUtils::kModeExport);
+
+    triggerProjectCacheCleared();
+    QApplication::processEvents();
+
+    EXPECT_FALSE(hasFinalMosaic());
+    EXPECT_FALSE(ui()->topToolbars()->isModeEnabled(FrontendUtils::kModeExport));
+    EXPECT_FALSE(ui()->topToolbars()->isExportVisible());
+    EXPECT_NE(currentMode(), FrontendUtils::kModeExport);
+    EXPECT_TRUE(mosaicFilePath().isEmpty());
+    EXPECT_TRUE(exportedMosaicFilePath().isEmpty());
+    EXPECT_TRUE(exportedMosaicAssemblyId().isEmpty());
+    EXPECT_EQ(validResultStepCount(), 0);
+    EXPECT_TRUE(canvas()->mosaicPreview().isNull());
+    EXPECT_EQ(projectUndoStack()->count(), 0);
 }
 
 int main(int argc, char **argv)

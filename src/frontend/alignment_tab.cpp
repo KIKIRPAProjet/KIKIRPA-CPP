@@ -223,7 +223,7 @@ void AlignmentTab::createSummary(QVBoxLayout *layout)
     layout->addWidget(m_relaunchBar);
 
     connect(m_relaunchButton, &QPushButton::clicked, this, [this]() {
-        commitPointPickingIfNeeded(false);
+        commitPointPickingIfNeeded(true);
         cancelPointPickingUi();
         emit relaunchWithCorrectionsRequested();
     });
@@ -757,10 +757,15 @@ void AlignmentTab::commitPointPickingIfNeeded(bool forceCommit)
 {
     if (!m_modifiedDuringSession || !m_mainWindow)
         return;
-    // Après Ctrl+Z sur « Annuler le placement », quitter le mode sans édition supplémentaire ne doit pas écraser
-    // la commande de rétablissement sur la pile projet ; un clic explicite sur « Terminer » valide toujours.
-    if (!forceCommit && m_mainWindow->isPendingPickingCancelRedo())
+    // Après Ctrl+Z sur « Annuler le placement », quitter la saisie sans édition supplémentaire ne doit ni écraser
+    // la commande de rétablissement sur la pile projet ni laisser une correction vivante non enregistrée dans la
+    // grille : on rétablit l'état d'avant saisie tout en préservant le Rétablir de l'annulation. Un clic explicite
+    // sur « Terminer » valide toujours.
+    if (!forceCommit && m_mainWindow->isPendingPickingCancelRedo()) {
+        m_modifiedDuringSession = false;
+        emit manualPairEditReverted(m_currentPairIndex, m_editingBackupPair, m_correctionsBeforeEditing);
         return;
+    }
     m_modifiedDuringSession = false;
     m_mainWindow->recordCompletedPointPicking(m_currentPairIndex, m_editingBackupPair,
                                                m_correctionsBeforeEditing);

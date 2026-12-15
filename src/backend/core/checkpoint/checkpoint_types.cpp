@@ -390,11 +390,14 @@ namespace CheckpointNs {
             dataStore.replace(key, std::move(mosaic));
         }
 
-        // Sauvegarde du type "ExportedImage" : { path, format }. Le fichier lui-même reste où l'export l'a écrit ;
-        // l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
+        // Sauvegarde du type "ExportedImage" : { path, format, sourceFingerprint }. Le fichier lui-même reste où l'export
+        // l'a écrit ; l'empreinte de l'export périme son checkpoint s'il disparaît ou change.
         void saveExportedImage(const StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
             const auto& exported = dataStore.get<DataNs::ExportedImage>(key);
-            writeJson(directory, key, {{"path", IONs::pathToUtf8(exported.path)}, {"format", exported.format}});
+            writeJson(directory, key,
+                      {{"path", IONs::pathToUtf8(exported.path)},
+                       {"format", exported.format},
+                       {"sourceFingerprint", exported.sourceFingerprint}});
         }
 
         void loadExportedImage(StepNs::DataStoreClass& dataStore, const std::string& key, const fs::path& directory) {
@@ -402,6 +405,7 @@ namespace CheckpointNs {
             DataNs::ExportedImage exported;
             exported.path = IONs::pathFromUtf8(exportedJson.at("path").get<std::string>());
             exported.format = exportedJson.at("format").get<std::string>();
+            exported.sourceFingerprint = exportedJson.value("sourceFingerprint", std::string{});
             dataStore.replace(key, std::move(exported));
         }
     }

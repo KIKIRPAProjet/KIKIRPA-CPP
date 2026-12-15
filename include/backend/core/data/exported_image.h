@@ -11,6 +11,7 @@ namespace DataNs {
     struct ExportedImage {
         std::filesystem::path path;
         std::string format;   // "tiff", "jpeg", "psd" ou "psb"
+        std::string sourceFingerprint;
     };
 
 }

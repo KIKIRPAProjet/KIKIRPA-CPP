@@ -413,10 +413,9 @@ namespace StepsNs {
 
         bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,  // NOLINT(readability-function-size)
                                  JpegStreamPlan& plan, std::string& errorMessage, int maximumSide) {
-            std::vector<cv::Size> dimensions;
-            if (!reader.readPyramidDimensions(dimensions, errorMessage) || dimensions.empty()) return false;
-            const int fullWidth = dimensions.front().width;
-            const int fullHeight = dimensions.front().height;
+            int fullWidth = 0;
+            int fullHeight = 0;
+            if (!reader.getLevelDimensions(0, fullWidth, fullHeight, errorMessage)) return false;
 
             const cv::Rect fullCanvas(0, 0, fullWidth, fullHeight);
             plan.region = requestedRegion.empty() ? fullCanvas : (requestedRegion & fullCanvas);
@@ -434,23 +433,31 @@ namespace StepsNs {
             plan.sourceRegion = plan.region;
             plan.sourceScaleX = plan.scale;
             plan.sourceScaleY = plan.scale;
+
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            if (!reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage)) return false;
+
             // Lorsque l'export couvre toute l'image avec réduction (notamment _preview.jpg), lire le niveau
-            // pyramidal le plus grossier encore >= outputSize évite de décompresser tout le niveau 0.
-            if (requestedRegion.empty() && plan.scale < 1.0 && dimensions.size() > 1) {
-                for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
-                    const cv::Size& levelSize = dimensions[level];
-                    if (levelSize.width >= plan.outputSize.width && levelSize.height >= plan.outputSize.height) {
-                        plan.sourceLevel = static_cast<int>(level);
-                        plan.sourceRegion = cv::Rect(0, 0, levelSize.width, levelSize.height);
-                        plan.sourceScaleX = static_cast<double>(plan.outputSize.width) / levelSize.width;
-                        plan.sourceScaleY = static_cast<double>(plan.outputSize.height) / levelSize.height;
-                        break;
+            // pyramidal le plus grossier encore >= outputSize évite de décompresser tout le niveau 0. En cas
+            // d'échec d'inspection des suréchantillons/niveaux réduits, on conserve le plan niveau 0.
+            if (requestedRegion.empty() && plan.scale < 1.0) {
+                std::vector<cv::Size> dimensions;
+                std::string overviewError;
+                if (reader.readPyramidDimensions(dimensions, overviewError) && dimensions.size() > 1) {
+                    for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
+                        const cv::Size& levelSize = dimensions[level];
+                        if (levelSize.width >= plan.outputSize.width && levelSize.height >= plan.outputSize.height) {
+                            plan.sourceLevel = static_cast<int>(level);
+                            plan.sourceRegion = cv::Rect(0, 0, levelSize.width, levelSize.height);
+                            plan.sourceScaleX = static_cast<double>(plan.outputSize.width) / levelSize.width;
+                            plan.sourceScaleY = static_cast<double>(plan.outputSize.height) / levelSize.height;
+                            break;
+                        }
                     }
                 }
             }
-            double scaleX = 1.0;
-            double scaleY = 1.0;
-            return reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage);
+            return true;
         }
 
         bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
@@ -598,6 +605,20 @@ namespace StepsNs {
             return false;
         }
 
+        bool streamTiffToJpegWithFallback(const FsNs::path& tiffPath, JpegStreamPlan& plan,
+                                          const FsNs::path& temporaryPath, std::string& errorMessage) {
+            if (streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage)) return true;
+            if (plan.sourceLevel <= 0) return false;
+            std::error_code removeError;
+            FsNs::remove(temporaryPath, removeError);
+            errorMessage.clear();
+            plan.sourceLevel = 0;
+            plan.sourceRegion = plan.region;
+            plan.sourceScaleX = plan.scale;
+            plan.sourceScaleY = plan.scale;
+            return streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage);
+        }
+
         bool runJpegExport(const JpegExportRequest& request, JpegExportGeometry& geometry, std::string& errorMessage) {
             const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
             JpegStreamPlan plan;
@@ -605,11 +626,10 @@ namespace StepsNs {
                 !ensureParentDirectory(request.outputPath, errorMessage)) {
                 return false;
             }
-
             const FsNs::path temporaryPath = IONs::makeTemporaryPath(request.outputPath);
             try {
                 const auto publish = request.replaceExisting ? IONs::replaceFile : IONs::renameWithoutReplacing;
-                if (!streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage) ||
+                if (!streamTiffToJpegWithFallback(request.tiffPath, plan, temporaryPath, errorMessage) ||
                     !publish(temporaryPath, request.outputPath, errorMessage)) {
                     std::error_code removeError;
                     FsNs::remove(temporaryPath, removeError);
@@ -1016,12 +1036,14 @@ namespace StepsNs {
             // Après un échec, un step suivant ne doit pas relire le fichier d'un export précédent.
             dataStore->replace(EXPORTED_IMAGE_KEY, DataNs::ExportedImage{});
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
+            const std::string sourceFingerprint = IONs::computeFileFingerprint(mosaic.imagePath).dump();
             const DataNs::TileList* tiles =
                 dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
             if (!exportMosaic({mosaic, tiles, configJson, output, result})) return false;
             dataStore->replace(EXPORTED_IMAGE_KEY,
                                DataNs::ExportedImage{IONs::pathFromUtf8(result.at("image").at("path").get<std::string>()),
-                                                     result.at("image").at("format").get<std::string>()});
+                                                     result.at("image").at("format").get<std::string>(),
+                                                     sourceFingerprint});
             return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();

@@ -181,10 +181,10 @@ namespace GraphCutNs {
             return {maxConcurrentPairs, std::max(remainingForCache, minBatchCacheBytes)};
         }
 
-        // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ petite bordure d'ancrage), puis recopie les
+        // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ bordure d'ancrage), puis recopie les
         // masques mis à jour. Pour les grands recouvrements (> 120 000 px), procède en deux passes grossier -> fin :
-        // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban de
-        // ±16 px retrouve la coupe exacte 10 à 25x plus vite.
+        // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban
+        // autour de la frontière grossière (et des bords de recouvrement multi-tuiles) retrouve la coupe exacte.
         // NOLINTNEXTLINE(readability-function-size)
         void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
                                const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
@@ -193,7 +193,8 @@ namespace GraphCutNs {
             const cv::Rect overlap = rectA & rectB;
             if (overlap.empty()) return;
 
-            constexpr int BORDER_PAD = 4;
+            // OpenCV GraphCutSeamFinder lit une marge de 10 px autour du recouvrement (gap = 10 dans findInPair).
+            constexpr int BORDER_PAD = 10;
             const cv::Rect paddedOverlap(overlap.x - BORDER_PAD, overlap.y - BORDER_PAD,
                                          overlap.width + 2 * BORDER_PAD, overlap.height + 2 * BORDER_PAD);
             const cv::Rect cropRectA = rectA & paddedOverlap;
@@ -239,7 +240,8 @@ namespace GraphCutNs {
                 return;
             }
 
-            // Passe 1 : coupe grossière sous-échantillonnée dans un repère local aligné sur cropOrigin.
+            // Passe 1 : coupe grossière sous-échantillonnée sur une grille commune dans l'espace mosaïque alignée sur
+            // cropOrigin (chaque cellule couvre [cropOrigin + c * sub, cropOrigin + (c + 1) * sub)).
             const cv::Point cropOrigin(std::min(cropRectA.x, cropRectB.x), std::min(cropRectA.y, cropRectB.y));
             const int sub = (overlapPixels > COARSE_SUB4_THRESHOLD && minOverlapSide >= COARSE_SUB4_MIN_SIDE) ? 4 : 2;
             const auto downRect = [sub, cropOrigin](const cv::Rect& r) {
@@ -249,36 +251,98 @@ namespace GraphCutNs {
                 const int y1 = std::max(y0 + 1, (r.br().y - cropOrigin.y + sub - 1) / sub);
                 return cv::Rect(x0, y0, x1 - x0, y1 - y0);
             };
+            struct CoarseTileInput {
+                const cv::Mat& img;
+                const cv::Mat& mask;
+                cv::Rect cropRect;
+                cv::Rect coarseRect;
+            };
+            struct CoarseTileOutput {
+                cv::Mat img;
+                cv::Mat mask;
+            };
+            struct UpsampleInput {
+                const cv::Mat& coarseMask;
+                cv::Rect coarseRect;
+                cv::Rect cropRect;
+            };
+            const auto downsampleOnSharedGrid = [sub, cropOrigin](const CoarseTileInput& in) -> CoarseTileOutput {
+                CoarseTileOutput out;
+                const cv::Rect gridRect(cropOrigin.x + in.coarseRect.x * sub, cropOrigin.y + in.coarseRect.y * sub,
+                                        in.coarseRect.width * sub, in.coarseRect.height * sub);
+                if (gridRect == in.cropRect) {
+                    cv::resize(in.img, out.img, in.coarseRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                    cv::resize(in.mask, out.mask, in.coarseRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                    return out;
+                }
+                const int padLeft = in.cropRect.x - gridRect.x;
+                const int padTop = in.cropRect.y - gridRect.y;
+                const int padRight = gridRect.br().x - in.cropRect.br().x;
+                const int padBottom = gridRect.br().y - in.cropRect.br().y;
+                cv::Mat alignedImg;
+                cv::Mat alignedMask;
+                cv::copyMakeBorder(in.img, alignedImg, padTop, padBottom, padLeft, padRight, cv::BORDER_REPLICATE);
+                cv::copyMakeBorder(in.mask, alignedMask, padTop, padBottom, padLeft, padRight, cv::BORDER_CONSTANT,
+                                   cv::Scalar(0));
+                cv::resize(alignedImg, out.img, in.coarseRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                cv::resize(alignedMask, out.mask, in.coarseRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                return out;
+            };
+            const auto upsampleFromSharedGrid = [sub, cropOrigin](const UpsampleInput& in) -> cv::Mat {
+                const cv::Rect gridRect(cropOrigin.x + in.coarseRect.x * sub, cropOrigin.y + in.coarseRect.y * sub,
+                                        in.coarseRect.width * sub, in.coarseRect.height * sub);
+                if (gridRect == in.cropRect) {
+                    cv::Mat upMask;
+                    cv::resize(in.coarseMask, upMask, in.cropRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                    return upMask;
+                }
+                cv::Mat gridUpMask;
+                cv::resize(in.coarseMask, gridUpMask, gridRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                const cv::Rect cropInGrid(in.cropRect.tl() - gridRect.tl(), in.cropRect.size());
+                return gridUpMask(cropInGrid).clone();
+            };
+
             const cv::Rect coarseRectA = downRect(cropRectA);
             const cv::Rect coarseRectB = downRect(cropRectB);
-            cv::Mat coarseImgA, coarseImgB, coarseMaskA, coarseMaskB;
-            cv::resize(subImgA, coarseImgA, coarseRectA.size(), 0.0, 0.0, cv::INTER_AREA);
-            cv::resize(subImgB, coarseImgB, coarseRectB.size(), 0.0, 0.0, cv::INTER_AREA);
-            cv::resize(subMaskA, coarseMaskA, coarseRectA.size(), 0.0, 0.0, cv::INTER_NEAREST);
-            cv::resize(subMaskB, coarseMaskB, coarseRectB.size(), 0.0, 0.0, cv::INTER_NEAREST);
+            CoarseTileOutput coarseA = downsampleOnSharedGrid({subImgA, subMaskA, cropRectA, coarseRectA});
+            CoarseTileOutput coarseB = downsampleOnSharedGrid({subImgB, subMaskB, cropRectB, coarseRectB});
 
-            runDirectCut(coarseImgA, coarseRectA.tl(), coarseMaskA, coarseImgB, coarseRectB.tl(), coarseMaskB);
+            runDirectCut(coarseA.img, coarseRectA.tl(), coarseA.mask, coarseB.img, coarseRectB.tl(), coarseB.mask);
 
-            // Remonte les masques grossiers à l'échelle cible et restreint le second GraphCut au ruban de couture ±16 px.
-            cv::Mat upMaskA, upMaskB;
-            cv::resize(coarseMaskA, upMaskA, subMaskA.size(), 0.0, 0.0, cv::INTER_NEAREST);
-            cv::resize(coarseMaskB, upMaskB, subMaskB.size(), 0.0, 0.0, cv::INTER_NEAREST);
+            // Remonte les masques grossiers à l'échelle cible sur la même grille et restreint le second GraphCut au
+            // ruban de couture (élargi pour sub=4 et calculé sur l'union A∪B afin de raffiner aussi près des bords).
+            const cv::Mat upMaskA = upsampleFromSharedGrid({coarseA.mask, coarseRectA, cropRectA});
+            const cv::Mat upMaskB = upsampleFromSharedGrid({coarseB.mask, coarseRectB, cropRectB});
 
             const cv::Rect ovInA(overlap.tl() - cropRectA.tl(), overlap.size());
             const cv::Rect ovInB(overlap.tl() - cropRectB.tl(), overlap.size());
             const cv::Mat ovUpA = upMaskA(ovInA);
             const cv::Mat ovUpB = upMaskB(ovInB);
-
-            constexpr int BAND_RADIUS = 16;
-            const cv::Mat bandKernel = cv::getStructuringElement(
-                cv::MORPH_RECT, cv::Size(2 * BAND_RADIUS + 1, 2 * BAND_RADIUS + 1));
-            cv::Mat dilA, dilB, seamRibbon;
-            cv::dilate(ovUpA, dilA, bandKernel);
-            cv::dilate(ovUpB, dilB, bandKernel);
-            cv::bitwise_and(dilA, dilB, seamRibbon);
-
             const cv::Mat bothOrigOv = (subMaskA(ovInA) > 0) & (subMaskB(ovInB) > 0);
             const cv::Mat coarseDecided = bothOrigOv & ((ovUpA > 0) | (ovUpB > 0));
+
+            const cv::Rect unionRect = cropRectA | cropRectB;
+            const cv::Rect rectAInUnion(cropRectA.tl() - unionRect.tl(), cropRectA.size());
+            const cv::Rect rectBInUnion(cropRectB.tl() - unionRect.tl(), cropRectB.size());
+            const cv::Rect ovInUnion(overlap.tl() - unionRect.tl(), overlap.size());
+            cv::Mat unionMaskA = cv::Mat::zeros(unionRect.size(), CV_8U);
+            cv::Mat unionMaskB = cv::Mat::zeros(unionRect.size(), CV_8U);
+            subMaskA.copyTo(unionMaskA(rectAInUnion));
+            subMaskB.copyTo(unionMaskB(rectBInUnion));
+            cv::Mat ovUnionA = unionMaskA(ovInUnion);
+            cv::Mat ovUnionB = unionMaskB(ovInUnion);
+            ovUpA.copyTo(ovUnionA, coarseDecided);
+            ovUpB.copyTo(ovUnionB, coarseDecided);
+
+            constexpr int BAND_RADIUS_SUB2 = 16;
+            constexpr int BAND_RADIUS_SUB4 = 24;
+            const int bandRadius = (sub > 2) ? BAND_RADIUS_SUB4 : BAND_RADIUS_SUB2;
+            const cv::Mat bandKernel = cv::getStructuringElement(
+                cv::MORPH_RECT, cv::Size(2 * bandRadius + 1, 2 * bandRadius + 1));
+            cv::Mat dilA, dilB, seamRibbon;
+            cv::dilate(unionMaskA, dilA, bandKernel);
+            cv::dilate(unionMaskB, dilB, bandKernel);
+            cv::bitwise_and(dilA(ovInUnion), dilB(ovInUnion), seamRibbon);
 
             if (cv::countNonZero(seamRibbon) == 0) {
                 // La couture grossière n'a aucune frontière interne : n'applique le vainqueur grossier que là où
