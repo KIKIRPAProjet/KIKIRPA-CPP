@@ -1311,22 +1311,21 @@ TEST_F(GraphCutStepTest, ExecuteIgnoresDirectIntensityCorrectionWhenStoredTilesR
 
 TEST_F(GraphCutSeamFinderTest, CoarseToFineAvoidsHighContrastObstacleAndIsDeterministic) {
     // Recouvrement de 360x450 = 162 000 px (> COARSE_TO_FINE_THRESHOLD = 120 000 px) : active la passe grossier->fin.
+    // Hors d'une vallée diagonale étroite (où A == B exactement au centre), les deux tuiles ont un fort contraste
+    // (10000 vs 50000) : la coupe grossier->fin doit suivre la vallée au pixel près et rester déterministe.
     constexpr int W = 600;
     constexpr int H = 450;
     constexpr int STEP_X = 240;
-    const TileSpec specA{"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL, cv::Size(W, H)};
-    const TileSpec specB{"r00_c01", cv::Point(STEP_X, 0), GAIN_NEUTRAL, cv::Size(W, H)};
-    cv::Mat tileA = makeTileImage(specA);
-    cv::Mat tileB = makeTileImage(specB);
-
-    // Ajoute une bande de fort contraste au centre du recouvrement (x = 400..440 en coordonnées mosaïque)
-    // avec des détails fins de texture de chaque côté : la couture doit contourner cette zone.
-    constexpr int OBSTACLE_LEFT = 400;
-    constexpr int OBSTACLE_RIGHT = 440;
+    constexpr int OVERLAP_W = W - STEP_X;
+    cv::Mat tileA(H, W, CV_16UC3, cv::Scalar(10000, 10000, 10000));
+    cv::Mat tileB(H, W, CV_16UC3, cv::Scalar(50000, 50000, 50000));
+    auto valleyX = [=](int y) { return 120 + (y * 120) / H; };
     for (int y = 0; y < H; ++y) {
-        for (int x = OBSTACLE_LEFT; x < OBSTACLE_RIGHT; ++x) {
-            tileA.at<cv::Vec3w>(y, x) = cv::Vec3w(58000, 58000, 58000);
-            tileB.at<cv::Vec3w>(y, x - STEP_X) = cv::Vec3w(4000, 4000, 4000);
+        const int vx = valleyX(y);
+        for (int ox = std::max(0, vx - 8); ox <= std::min(OVERLAP_W - 1, vx + 8); ++ox) {
+            const int dist = std::abs(ox - vx);
+            tileA.at<cv::Vec3w>(y, STEP_X + ox) = cv::Vec3w(30000 - dist * 400, 30000 - dist * 400, 30000 - dist * 400);
+            tileB.at<cv::Vec3w>(y, ox) = cv::Vec3w(30000 + dist * 400, 30000 + dist * 400, 30000 + dist * 400);
         }
     }
 
@@ -1358,16 +1357,19 @@ TEST_F(GraphCutSeamFinderTest, CoarseToFineAvoidsHighContrastObstacleAndIsDeterm
     const cv::Mat labels2 = rasterizeTerritories(secondRun.getOutput().territories, canvasSize);
     EXPECT_EQ(cv::countNonZero(labels1 != labels2), 0);
 
-    // La frontière entre la tuile 0 et la tuile 1 ne doit pas couper à travers l'obstacle très contrasté.
-    int seamCrossingsInObstacle = 0;
+    int maxDeviation = 0;
     for (int y = 0; y < H; ++y) {
-        for (int x = OBSTACLE_LEFT + 2; x < OBSTACLE_RIGHT - 2; ++x) {
-            if (labels1.at<std::uint16_t>(y, x) != labels1.at<std::uint16_t>(y, x + 1)) {
-                ++seamCrossingsInObstacle;
+        int seamX = -1;
+        for (int x = STEP_X - 1; x < W; ++x) {
+            if (labels1.at<std::uint16_t>(y, x) == 0 && labels1.at<std::uint16_t>(y, x + 1) == 1) {
+                seamX = x;
+                break;
             }
         }
+        ASSERT_GE(seamX, STEP_X) << "row " << y;
+        maxDeviation = std::max(maxDeviation, std::abs((seamX - STEP_X) - valleyX(y)));
     }
-    EXPECT_EQ(seamCrossingsInObstacle, 0);
+    EXPECT_LE(maxDeviation, 2);
 }
 
 TEST_F(GraphCutSeamFinderTest, CoarseToFineMultiTileIntersectionPreservesExactTilingAndQuality) {
