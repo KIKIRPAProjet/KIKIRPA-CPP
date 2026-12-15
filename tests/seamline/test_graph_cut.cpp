@@ -1401,6 +1401,24 @@ TEST_F(GraphCutSeamFinderTest, CoarseToFineMultiTileIntersectionPreservesExactTi
         expectedRects.emplace_back(specs[idx].position, specs[idx].size);
     }
 
+    struct ScopedCvThreads {
+        int previous = cv::getNumThreads();
+        explicit ScopedCvThreads(int count) { cv::setNumThreads(count); }
+        ~ScopedCvThreads() { cv::setNumThreads(previous); }
+        ScopedCvThreads(const ScopedCvThreads&) = delete;
+        ScopedCvThreads& operator=(const ScopedCvThreads&) = delete;
+    };
+
+    const cv::Size canvasSize(STEP_X + W, STEP_Y + H);
+    cv::Mat serialLabels;
+    {
+        const ScopedCvThreads serialScope(1);
+        StepsNs::GraphCutStepClass serialStep(input);
+        ASSERT_TRUE(serialStep.execute()) << serialStep.getResult().dump();
+        serialLabels = rasterizeTerritories(serialStep.getOutput().territories, canvasSize);
+    }
+
+    const ScopedCvThreads parallelScope(std::max(2, cv::getNumThreads()));
     StepsNs::GraphCutStepClass step(input);
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
 
@@ -1417,8 +1435,11 @@ TEST_F(GraphCutSeamFinderTest, CoarseToFineMultiTileIntersectionPreservesExactTi
     EXPECT_EQ(check.gapPixelCount, 0);
     EXPECT_EQ(check.differentPixelCount, 0);
 
-    // La tuile 0 ne doit pas s'approprier son défaut localisé à fort contraste dans l'intersection à 4 tuiles.
-    const cv::Mat labels = rasterizeTerritories(territories, cv::Size(STEP_X + W, STEP_Y + H));
+    // La tuile 0 ne doit pas s'approprier son défaut localisé à fort contraste dans l'intersection à 4 tuiles,
+    // et l'ordonnancement parallèle des paires disjointes (0,3) et (1,2) doit produire exactement les mêmes labels
+    // que l'exécution sérielle à 1 fil.
+    const cv::Mat labels = rasterizeTerritories(territories, canvasSize);
+    EXPECT_EQ(cv::countNonZero(serialLabels != labels), 0);
     const cv::Rect defectCore(STEP_X + 70, STEP_Y + 70, 60, 60);
     EXPECT_EQ(cv::countNonZero(labels(defectCore) == 0), 0);
 }

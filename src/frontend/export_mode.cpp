@@ -221,22 +221,7 @@ namespace {
                 }
                 if (exported && !job.previewPath.empty()) {
                     job.progress->phase.store(ExportDisplayPhase::Preview);
-                    bool previewReady = false;
-                    if (reusedCache) {
-                        const std::filesystem::path cachedPreview =
-                            job.cachedPyramidalTiffPath.parent_path() /
-                            IONs::pathFromUtf8(IONs::pathToUtf8(job.cachedPyramidalTiffPath.stem()) + "_preview.jpg");
-                        std::error_code ec;
-                        if (std::filesystem::is_regular_file(cachedPreview, ec)) {
-                            const auto previewTime = std::filesystem::last_write_time(cachedPreview, ec);
-                            const auto tiffTime = std::filesystem::last_write_time(job.cachedPyramidalTiffPath, ec);
-                            if (!ec && previewTime >= tiffTime) {
-                                std::string copyError;
-                                previewReady = IONs::copyFileWithoutReplacing(cachedPreview, job.previewPath, copyError);
-                            }
-                        }
-                    }
-                    if (!previewReady && !StepsNs::exportTiffRegionToBaselineJpeg(
+                    if (!StepsNs::exportTiffRegionToBaselineJpeg(
                             job.destinationPath, cv::Rect(), job.previewPath, error, StepsNs::TIFF_PREVIEW_MAXIMUM_SIDE, false)) {
                         std::error_code ignored;
                         std::filesystem::remove(job.destinationPath, ignored);
@@ -800,15 +785,35 @@ namespace FrontendUtils {
             return true;
         }
 
-        bool spotCheckLevelZeroPixels(const std::filesystem::path &sourcePath,
-                                      const std::filesystem::path &cachedPath,
-                                      int width, int height) {
+        bool verifyCachedPyramidAndPixels(const std::filesystem::path &sourcePath,
+                                          const std::filesystem::path &cachedPath,
+                                          int width, int height) {
             if (width <= 0 || height <= 0) return false;
             IONs::PyramidalTiffSessionClass sourceSession(sourcePath);
             IONs::PyramidalTiffSessionClass cachedSession(cachedPath);
             std::string error;
             if (!sourceSession.open(error) || !cachedSession.open(error))
                 return false;
+
+            constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
+            std::vector<cv::Size> expectedDimensions{{width, height}};
+            while (std::max(expectedDimensions.back().width, expectedDimensions.back().height) > MAXIMUM_OVERVIEW_SIDE) {
+                expectedDimensions.emplace_back(
+                    (expectedDimensions.back().width + 1) / 2,
+                    (expectedDimensions.back().height + 1) / 2);
+            }
+            std::vector<cv::Size> cachedDimensions;
+            if (!cachedSession.readPyramidDimensions(cachedDimensions, error) ||
+                cachedDimensions != expectedDimensions) {
+                return false;
+            }
+            for (std::size_t level = 1; level < expectedDimensions.size(); ++level) {
+                cv::Mat overviewSample;
+                if (!cachedSession.readRegion(static_cast<int>(level), cv::Rect(0, 0, 1, 1), overviewSample, error) ||
+                    overviewSample.type() != CV_16UC3) {
+                    return false;
+                }
+            }
 
             constexpr int PATCH_SIDE = 64;
             const int patchW = std::min(PATCH_SIDE, width);
@@ -1018,13 +1023,6 @@ namespace FrontendUtils {
                 predictor != PREDICTOR_HORIZONTAL || fillOrder != FILLORDER_MSB2LSB) {
                 return false;
             }
-            constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
-            if (std::max(sourceWidth, sourceHeight) > MAXIMUM_OVERVIEW_SIDE) {
-                std::uint16_t subIfdCount = 0;
-                toff_t *subIfdOffsets = nullptr;
-                if (!TIFFGetField(cachedTiff.get(), TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) || subIfdCount == 0)
-                    return false;
-            }
             std::vector<std::uint8_t> sourceIcc;
             std::vector<std::uint8_t> cachedIcc;
             const bool hasSourceIcc = readIccProfileTag(sourceTiff.get(), sourceIcc);
@@ -1037,7 +1035,7 @@ namespace FrontendUtils {
                               IONs::readTiffResolution(check.cachedPath))) {
             return false;
         }
-        return spotCheckLevelZeroPixels(check.sourcePath, check.cachedPath, sourceWidth, sourceHeight);
+        return verifyCachedPyramidAndPixels(check.sourcePath, check.cachedPath, sourceWidth, sourceHeight);
     }
 
 } // namespace FrontendUtils

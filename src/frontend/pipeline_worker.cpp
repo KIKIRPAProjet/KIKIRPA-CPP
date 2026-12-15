@@ -797,8 +797,15 @@ QImage PipelineWorkerClass::generatePreviewImage() {
         if (fusedPreviewCacheValid && !cachedFusedPreview.isNull())
             return cachedFusedPreview;
         try {
-            const QImage fused = renderFusedMosaicPreview(
-                dataStore.get<DataNs::Mosaic>("mosaic"), exportedTiffPathIfValid(dataStore));
+            const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+            const std::filesystem::path exportedPath = exportedTiffPathIfValid(dataStore);
+            QImage fused;
+            if (!exportedPath.empty()) {
+                fused = renderFusedMosaicPreview(mosaic, exportedPath);
+            }
+            if (fused.isNull() && (exportedPath.empty() || exportedPath != mosaic.imagePath)) {
+                fused = renderFusedMosaicPreview(mosaic);
+            }
             if (!fused.isNull()) {
                 cachedFusedPreview = fused;
                 fusedPreviewCacheValid = true;

@@ -644,6 +644,8 @@ void MainWindow::setupSavedResultsConnections()
             updateStatus(tr("Aucun résultat enregistré : validez la grille puis lancez le calcul."));
         else
             updateStatus(tr("Résultats disponibles chargés. Le calcul peut être repris."));
+        if (isClosing)
+            return;
         if (success && load.resume && resultsNeedRecalculation) {
             startPipeline(1, true);
             return;

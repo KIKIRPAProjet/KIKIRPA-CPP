@@ -413,10 +413,9 @@ namespace StepsNs {
 
         bool buildJpegStreamPlan(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& requestedRegion,  // NOLINT(readability-function-size)
                                  JpegStreamPlan& plan, std::string& errorMessage, int maximumSide) {
-            std::vector<cv::Size> dimensions;
-            if (!reader.readPyramidDimensions(dimensions, errorMessage) || dimensions.empty()) return false;
-            const int fullWidth = dimensions.front().width;
-            const int fullHeight = dimensions.front().height;
+            int fullWidth = 0;
+            int fullHeight = 0;
+            if (!reader.getLevelDimensions(0, fullWidth, fullHeight, errorMessage)) return false;
 
             const cv::Rect fullCanvas(0, 0, fullWidth, fullHeight);
             plan.region = requestedRegion.empty() ? fullCanvas : (requestedRegion & fullCanvas);
@@ -434,23 +433,31 @@ namespace StepsNs {
             plan.sourceRegion = plan.region;
             plan.sourceScaleX = plan.scale;
             plan.sourceScaleY = plan.scale;
+
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            if (!reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage)) return false;
+
             // Lorsque l'export couvre toute l'image avec réduction (notamment _preview.jpg), lire le niveau
-            // pyramidal le plus grossier encore >= outputSize évite de décompresser tout le niveau 0.
-            if (requestedRegion.empty() && plan.scale < 1.0 && dimensions.size() > 1) {
-                for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
-                    const cv::Size& levelSize = dimensions[level];
-                    if (levelSize.width >= plan.outputSize.width && levelSize.height >= plan.outputSize.height) {
-                        plan.sourceLevel = static_cast<int>(level);
-                        plan.sourceRegion = cv::Rect(0, 0, levelSize.width, levelSize.height);
-                        plan.sourceScaleX = static_cast<double>(plan.outputSize.width) / levelSize.width;
-                        plan.sourceScaleY = static_cast<double>(plan.outputSize.height) / levelSize.height;
-                        break;
+            // pyramidal le plus grossier encore >= outputSize évite de décompresser tout le niveau 0. En cas
+            // d'échec d'inspection des suréchantillons/niveaux réduits, on conserve le plan niveau 0.
+            if (requestedRegion.empty() && plan.scale < 1.0) {
+                std::vector<cv::Size> dimensions;
+                std::string overviewError;
+                if (reader.readPyramidDimensions(dimensions, overviewError) && dimensions.size() > 1) {
+                    for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
+                        const cv::Size& levelSize = dimensions[level];
+                        if (levelSize.width >= plan.outputSize.width && levelSize.height >= plan.outputSize.height) {
+                            plan.sourceLevel = static_cast<int>(level);
+                            plan.sourceRegion = cv::Rect(0, 0, levelSize.width, levelSize.height);
+                            plan.sourceScaleX = static_cast<double>(plan.outputSize.width) / levelSize.width;
+                            plan.sourceScaleY = static_cast<double>(plan.outputSize.height) / levelSize.height;
+                            break;
+                        }
                     }
                 }
             }
-            double scaleX = 1.0;
-            double scaleY = 1.0;
-            return reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage);
+            return true;
         }
 
         bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
@@ -608,9 +615,19 @@ namespace StepsNs {
 
             const FsNs::path temporaryPath = IONs::makeTemporaryPath(request.outputPath);
             try {
+                bool encoded = streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage);
+                if (!encoded && plan.sourceLevel > 0) {
+                    std::error_code removeError;
+                    FsNs::remove(temporaryPath, removeError);
+                    errorMessage.clear();
+                    plan.sourceLevel = 0;
+                    plan.sourceRegion = plan.region;
+                    plan.sourceScaleX = plan.scale;
+                    plan.sourceScaleY = plan.scale;
+                    encoded = streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage);
+                }
                 const auto publish = request.replaceExisting ? IONs::replaceFile : IONs::renameWithoutReplacing;
-                if (!streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage) ||
-                    !publish(temporaryPath, request.outputPath, errorMessage)) {
+                if (!encoded || !publish(temporaryPath, request.outputPath, errorMessage)) {
                     std::error_code removeError;
                     FsNs::remove(temporaryPath, removeError);
                     return false;
