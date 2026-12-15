@@ -779,7 +779,7 @@ void MainWindow::setupMenuConnections()
     }
     connect(menuBarManager, &MenuBarManager::aboutRequested, this, [this]() {
         QMessageBox::about(this, tr("À propos"),
-            tr("KIK-IRPA Assemblage, version 1.0.0\n\n"
+            tr("Polyptik, version 1.0.0\n\n"
                "Assemblage de photographies d'œuvres d'art en une image haute résolution.\n\n"
                "Réalisé pour l'Institut royal du Patrimoine artistique (KIK-IRPA) "
                "par des étudiants de l'Université de Mons "
@@ -1683,7 +1683,7 @@ void MainWindow::deleteRecentProject(const QString &path)
                                     && QFileInfo(projectPath).canonicalFilePath() == deletedPath;
     // Projet ouvert : sa clé active, que le fichier n'a pas forcément (projet ancien ouvert, puis non enregistré).
     const QString deletedCacheKey = deletesOpenProject ? cacheKey : ProjectSerializer::readCacheKey(path);
-    // Un .kikproj copié garde la clé de l'original : son cache est alors celui du projet ouvert.
+    // Un .projPolyptik copié garde la clé de l'original : son cache est alors celui du projet ouvert.
     const bool usesOpenCache = deletesOpenProject || (!deletedCacheKey.isEmpty() && deletedCacheKey == cacheKey);
     if (usesOpenCache && pipelineRunner->isBusy()) {
         QMessageBox::warning(this, tr("Suppression impossible"),
@@ -2140,8 +2140,8 @@ bool MainWindow::saveProjectToFile()
             QString::fromStdString(IONs::pathToUtf8(IONs::projectDirectory(projectName.toStdString())));
         QDir().mkpath(proposedDirectory);
         path = QFileDialog::getSaveFileName(this, tr("Enregistrer le projet"),
-            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".kikproj")),
-            tr("Projet KIK-IRPA (*.kikproj);;JSON (*.json)"));
+            QDir(proposedDirectory).filePath(projectFileStem() + QStringLiteral(".projPolyptik")),
+            tr("Projet Polyptik (*.projPolyptik);;JSON (*.json)"));
     }
     if (path.isEmpty())
         return false;
@@ -2235,7 +2235,7 @@ void MainWindow::markProjectModified()
 
 void MainWindow::refreshWindowTitle()
 {
-    const QString baseTitle = tr("KIK-IRPA Assemblage");
+    const QString baseTitle = tr("Polyptik");
     const QString title = projectCreated
         ? projectName + QStringLiteral("[*] - ") + baseTitle
         : baseTitle + QStringLiteral("[*]");

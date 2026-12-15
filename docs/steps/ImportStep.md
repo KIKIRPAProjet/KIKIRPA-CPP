@@ -24,7 +24,7 @@ Premier step de tout pipeline. Il crée la fiche de chaque tuile (`DataNs::TileC
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
 | `path` | string | `images/` | dossier des images (non récursif) ; les fichiers relatifs de `tiles` y sont cherchés. Le step n'y écrit **rien** |
-| `cacheDirectory` | string | vide | dossier de cache du projet (`core/io/work_directory.h`) : les pyramides vont dans `<cacheDirectory>/pyramids`. L'interface y met `<Documents>/KIK-IRPA Assemblage/.cache/<projet>_<id>`, la ligne de commande celui du script (`.cache/<script>_<id>`). Vide : `<travail>/.cache/_default` |
+| `cacheDirectory` | string | vide | dossier de cache du projet (`core/io/work_directory.h`) : les pyramides vont dans `<cacheDirectory>/pyramids`. L'interface y met `<Documents>/Polyptik/.cache/<projet>_<id>`, la ligne de commande celui du script (`.cache/<script>_<id>`). Vide : `<travail>/.cache/_default` |
 | `tiles` | json | `[]` | **liste des tuiles** : pour chacune, son fichier et sa case (voir ci-dessous). Vide : on utilise `format` |
 | `format` | string | `img_C(\d+)_R(\d+)\.tif` | utilisé seulement si `tiles` est vide : expression régulière sur le **nom complet** du fichier, insensible à la casse, **groupe 1 = colonne, groupe 2 = ligne** |
 | `columns` | int | `0` | utilisé seulement si `tiles` est vide **et** qu'aucun nom ne correspond à `format` : nombre de colonnes de la grille, que les images remplissent dans l'ordre de leurs noms. `0` = non donné |
@@ -94,11 +94,11 @@ Avec `1_….tif`, `2_….tif`, `3_….tif` et `4_….tif`, on obtient `1` et `2`
 ```json
 [
   { "id": 0, "source": "D:/oeuvre/tuiles/2_no filter.tif", "row": 0, "column": 0,
-    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/pyramids/2_no filter_3f1c9a07_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": -1, "right": 1, "top": -1, "bottom": 2,
     "observedMaximum": 4095.0, "effectiveBitDepth": 12 },
   { "id": 1, "source": "D:/oeuvre/tuiles/3_no filter.tif", "row": 0, "column": 1,
-    "tiff": "C:/Users/me/Documents/KIK-IRPA Assemblage/.cache/Polyptik_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
+    "tiff": "C:/Users/me/Documents/Polyptik/.cache/Polyptik_3f9a2c1b/pyramids/3_no filter_8b42d5e1_pyramid.tif",
     "width": 9000, "height": 7000, "type": 18, "left": 0, "right": -1, "top": -1, "bottom": 3,
     "observedMaximum": 4012.0, "effectiveBitDepth": 12 }
 ]
