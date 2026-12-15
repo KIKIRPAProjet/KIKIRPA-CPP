@@ -1309,4 +1309,116 @@ TEST_F(GraphCutStepTest, ExecuteIgnoresDirectIntensityCorrectionWhenStoredTilesR
     EXPECT_EQ(step.getOutput().territories.size(), 2u);
 }
 
+TEST_F(GraphCutSeamFinderTest, CoarseToFineAvoidsHighContrastObstacleAndIsDeterministic) {
+    // Recouvrement de 360x450 = 162 000 px (> COARSE_TO_FINE_THRESHOLD = 120 000 px) : active la passe grossier->fin.
+    constexpr int W = 600;
+    constexpr int H = 450;
+    constexpr int STEP_X = 240;
+    const TileSpec specA{"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL, cv::Size(W, H)};
+    const TileSpec specB{"r00_c01", cv::Point(STEP_X, 0), GAIN_NEUTRAL, cv::Size(W, H)};
+    cv::Mat tileA = makeTileImage(specA);
+    cv::Mat tileB = makeTileImage(specB);
+
+    // Ajoute une bande de fort contraste au centre du recouvrement (x = 400..440 en coordonnées mosaïque)
+    // avec des détails fins de texture de chaque côté : la couture doit contourner cette zone.
+    constexpr int OBSTACLE_LEFT = 400;
+    constexpr int OBSTACLE_RIGHT = 440;
+    for (int y = 0; y < H; ++y) {
+        for (int x = OBSTACLE_LEFT; x < OBSTACLE_RIGHT; ++x) {
+            tileA.at<cv::Vec3w>(y, x) = cv::Vec3w(58000, 58000, 58000);
+            tileB.at<cv::Vec3w>(y, x - STEP_X) = cv::Vec3w(4000, 4000, 4000);
+        }
+    }
+
+    const std::string pathA = (tileDirectory / "c2f_A.tif").string();
+    const std::string pathB = (tileDirectory / "c2f_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    StepsNs::GraphCutInput input;
+    input.tilePaths = {pathA, pathB};
+    input.positions = {{0, {0.0, 0.0}, 0.0}, {1, {static_cast<double>(STEP_X), 0.0}, 0.0}};
+    input.scale = 1.0;
+
+    StepsNs::GraphCutStepClass firstRun(input);
+    ASSERT_TRUE(firstRun.execute()) << firstRun.getResult().dump();
+    StepsNs::GraphCutStepClass secondRun(input);
+    ASSERT_TRUE(secondRun.execute()) << secondRun.getResult().dump();
+
+    const std::vector<cv::Rect> tileRects{cv::Rect(0, 0, W, H), cv::Rect(STEP_X, 0, W, H)};
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(firstRun.getOutput().territories, tileRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+
+    const cv::Size canvasSize(STEP_X + W, H);
+    const cv::Mat labels1 = rasterizeTerritories(firstRun.getOutput().territories, canvasSize);
+    const cv::Mat labels2 = rasterizeTerritories(secondRun.getOutput().territories, canvasSize);
+    EXPECT_EQ(cv::countNonZero(labels1 != labels2), 0);
+
+    // La frontière entre la tuile 0 et la tuile 1 ne doit pas couper à travers l'obstacle très contrasté.
+    int seamCrossingsInObstacle = 0;
+    for (int y = 0; y < H; ++y) {
+        for (int x = OBSTACLE_LEFT + 2; x < OBSTACLE_RIGHT - 2; ++x) {
+            if (labels1.at<std::uint16_t>(y, x) != labels1.at<std::uint16_t>(y, x + 1)) {
+                ++seamCrossingsInObstacle;
+            }
+        }
+    }
+    EXPECT_EQ(seamCrossingsInObstacle, 0);
+}
+
+TEST_F(GraphCutSeamFinderTest, CoarseToFineMultiTileIntersectionPreservesExactTilingAndQuality) {
+    // Grille 2x2 à l'échelle 1.0 où chaque paire adjacente dépasse 120 000 px de recouvrement, avec intersection
+    // centrale à 4 tuiles et une zone perturbée à fort contraste sur l'un des recouvrements.
+    constexpr int W = 520;
+    constexpr int H = 520;
+    constexpr int STEP_X = 200;
+    constexpr int STEP_Y = 200;
+    const std::vector<TileSpec> specs{
+        {"r00_c00", cv::Point(0, 0), GAIN_NEUTRAL, cv::Size(W, H)},
+        {"r00_c01", cv::Point(STEP_X, 0), GAIN_NEUTRAL, cv::Size(W, H)},
+        {"r01_c00", cv::Point(0, STEP_Y), GAIN_NEUTRAL, cv::Size(W, H)},
+        {"r01_c01", cv::Point(STEP_X, STEP_Y), GAIN_NEUTRAL, cv::Size(W, H)}};
+
+    StepsNs::GraphCutInput input;
+    input.scale = 1.0;
+    std::vector<cv::Rect> expectedRects;
+    for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+        cv::Mat img = makeTileImage(specs[idx]);
+        if (idx == 0) {
+            // Crée un défaut localisé dans la zone d'intersection 4-tuiles sur la tuile 0 uniquement.
+            img(cv::Rect(STEP_X + 60, STEP_Y + 60, 80, 80)).setTo(cv::Scalar(60000, 2000, 2000));
+        }
+        const std::string path = (tileDirectory / ("grid_c2f_" + makeTileFileName(specs[idx].id))).string();
+        ASSERT_TRUE(cv::imwrite(path, img));
+        input.tilePaths.push_back(path);
+        input.positions.push_back({static_cast<int>(idx), cv::Point2d(specs[idx].position.x, specs[idx].position.y), 0.0});
+        expectedRects.emplace_back(specs[idx].position, specs[idx].size);
+    }
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+
+    const std::vector<DataNs::TileTerritory>& territories = step.getOutput().territories;
+    ASSERT_EQ(territories.size(), 4u);
+    for (std::size_t i = 0; i < 4u; ++i) {
+        EXPECT_FALSE(territories[i].polygons.empty()) << "tile " << i;
+    }
+
+    GraphCutNs::GraphCutSeamFinderClass verifier;
+    const GraphCutNs::SeamCheck check = verifier.verifyTiling(territories, expectedRects);
+    EXPECT_TRUE(check.isExactTiling);
+    EXPECT_EQ(check.overlapPixelCount, 0);
+    EXPECT_EQ(check.gapPixelCount, 0);
+    EXPECT_EQ(check.differentPixelCount, 0);
+
+    // La tuile 0 ne doit pas s'approprier son défaut localisé à fort contraste dans l'intersection à 4 tuiles.
+    const cv::Mat labels = rasterizeTerritories(territories, cv::Size(STEP_X + W, STEP_Y + H));
+    const cv::Rect defectCore(STEP_X + 70, STEP_Y + 70, 60, 60);
+    EXPECT_EQ(cv::countNonZero(labels(defectCore) == 0), 0);
+}
+
 // NOLINTEND(readability-magic-numbers,readability-function-size,misc-include-cleaner)

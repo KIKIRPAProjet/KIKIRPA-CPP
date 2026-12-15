@@ -1,10 +1,13 @@
 // tests/frontend/test_project_cache.cpp
 // Le cache d'un projet vu depuis l'interface : sa taille et son vidage (« Libérer l'espace »), et quand il est encore
 // en train d'être écrit — y compris par une tâche annulée, qui finit toujours l'image commencée.
+#include "export_cache_utils.h"
 #include "frontendutils.h"
 #include "projectgrid.h"
 
+#include "core/data/tile.h"
 #include "core/io/pyramid_cache.h"
+#include "core/io/tiled_tiff_writer.h"
 #include "core/io/unicode_path.h"
 
 #include <gtest/gtest.h>
@@ -70,6 +73,33 @@ namespace {
         const fs::path path = directory / fileName;
         const cv::Mat image(TILE_SIZE, TILE_SIZE, CV_8UC3, cv::Scalar::all(GREY_LEVEL));
         EXPECT_TRUE(IONs::writeImage(path, image));
+        return path;
+    }
+
+    fs::path writeTiledRgb16Tiff(const fs::path& path, const cv::Size& size, std::uint16_t bias) {
+        IONs::TiledTiffWriterClass writer;
+        std::string errorMessage;
+        EXPECT_TRUE(writer.open(path, size, CV_16UC3, errorMessage)) << errorMessage;
+        for (int top = 0; top < size.height; top += DataNs::BLOCK_SIZE) {
+            const int blockH = std::min(DataNs::BLOCK_SIZE, size.height - top);
+            for (int left = 0; left < size.width; left += DataNs::BLOCK_SIZE) {
+                const int blockW = std::min(DataNs::BLOCK_SIZE, size.width - left);
+                cv::Mat block(blockH, blockW, CV_16UC3);
+                for (int r = 0; r < blockH; ++r) {
+                    auto* dst = block.ptr<std::uint16_t>(r);
+                    for (int c = 0; c < blockW; ++c) {
+                        const int base = c * 3;
+                        const int gx = left + c;
+                        const int gy = top + r;
+                        dst[base] = static_cast<std::uint16_t>((gx * 7 + gy * 11 + bias) % 65535);
+                        dst[base + 1] = static_cast<std::uint16_t>((gx * 13 + gy * 5 + bias * 3) % 65535);
+                        dst[base + 2] = static_cast<std::uint16_t>((gx * 17 + gy * 19 + bias * 7) % 65535);
+                    }
+                }
+                EXPECT_TRUE(writer.writeBlock({left, top}, block, errorMessage)) << errorMessage;
+            }
+        }
+        EXPECT_TRUE(writer.close(errorMessage)) << errorMessage;
         return path;
     }
 
@@ -386,6 +416,62 @@ TEST(ProjectGridTest, SetPipelineChoicesDoesNotEmitGridChanged) {
     EXPECT_EQ(updatedCount, 1);
     EXPECT_EQ(changedCount, 0);
     ASSERT_EQ(grid.state().pipelineChoices.manualCorrections.size(), 1U);
+}
+
+// Deux assemblages de mêmes dimensions mais au contenu ou à la configuration différents ne doivent jamais réutiliser
+// l'ancien TIFF pyramidal en cache, même si l'horodatage du cache semble plus récent.
+TEST(ProjectCacheTest, CachedPyramidalTiffReuseRejectsModifiedAssemblyWithSameDimensions) {
+    const TestDirectory dir("cache-reuse");
+    const cv::Size mosaicSize(1200, 600);
+    const fs::path sourcePath = writeTiledRgb16Tiff(dir.path / "mosaic_image.tif", mosaicSize, 0);
+    const fs::path cachedPath = dir.path / "mosaic.tif";
+
+    std::string errorMessage;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiffFromTiff(
+        sourcePath, {}, cachedPath, false, true, {}, errorMessage)) << errorMessage;
+
+    const std::string configA = R"({"step":"assembly","run":1})";
+    const std::string configB = R"({"step":"assembly","run":2})";
+    const std::string idA = FrontendUtils::computeAssemblyCacheId(sourcePath, configA);
+    const std::string idB = FrontendUtils::computeAssemblyCacheId(sourcePath, configB);
+    ASSERT_FALSE(idA.empty());
+    ASSERT_NE(idA, idB);
+
+    FrontendUtils::CachedPyramidalTiffCheck validCheck{
+        sourcePath, cachedPath, {}, IONs::TiffCompression::Deflate, false, true, idA, idA};
+    EXPECT_TRUE(FrontendUtils::canReuseCachedPyramidalTiff(validCheck));
+
+    auto wrongConfigCheck = validCheck;
+    wrongConfigCheck.expectedAssemblyId = idB;
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff(wrongConfigCheck));
+
+    auto missingIdCheck = validCheck;
+    missingIdCheck.cachedAssemblyId.clear();
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff(missingIdCheck));
+
+    auto croppedCheck = validCheck;
+    croppedCheck.region = cv::Rect(10, 10, 200, 200);
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff(croppedCheck));
+
+    auto lzwCheck = validCheck;
+    lzwCheck.compression = IONs::TiffCompression::Lzw;
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff(lzwCheck));
+
+    // Remplace la mosaïque source par un autre assemblage de mêmes dimensions (1200x600), puis force le cache à
+    // paraître plus récent : l'identifiant d'assemblage et la vérification pixel doivent tous deux invalider le cache.
+    writeTiledRgb16Tiff(sourcePath, mosaicSize, 47);
+    std::error_code ec;
+    const auto sourceTime = fs::last_write_time(sourcePath, ec);
+    ASSERT_FALSE(ec);
+    fs::last_write_time(cachedPath, sourceTime + std::chrono::seconds(5), ec);
+    ASSERT_FALSE(ec);
+
+    const std::string idModified = FrontendUtils::computeAssemblyCacheId(sourcePath, configA);
+    EXPECT_NE(idModified, idA);
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff({
+        sourcePath, cachedPath, {}, IONs::TiffCompression::Deflate, false, true, idModified, idA}));
+    EXPECT_FALSE(FrontendUtils::canReuseCachedPyramidalTiff({
+        sourcePath, cachedPath, {}, IONs::TiffCompression::Deflate, false, true, idModified, idModified}));
 }
 
 int main(int argc, char** argv) {

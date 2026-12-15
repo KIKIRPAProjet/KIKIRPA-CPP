@@ -17,6 +17,7 @@
 // Code historique de la fenêtre d'export non encore découpé selon les seuils clang-tidy (CONVENTIONS.md §9).
 // NOLINTBEGIN
 #include "assembly_report.h"
+#include "export_cache_utils.h"
 #include "mainwindow.h"
 #include "pipeline_runner.h"
 #include "artworkcanvas.h"
@@ -37,8 +38,10 @@
 #include <opencv2/core/types.hpp>
 
 
+#include <QByteArrayView>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -65,6 +68,12 @@
 #include <tiff.h>
 #include <tiffio.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -72,7 +81,6 @@
 #include <utility>
 #include <vector>
 #include <atomic>
-#include <memory>
 #include <exception>
 
 namespace {
@@ -142,6 +150,8 @@ namespace {
         int formatIndex = Tiff16Index;
         std::filesystem::path sourcePath;
         std::filesystem::path cachedPyramidalTiffPath;
+        std::string expectedAssemblyId;
+        std::string cachedAssemblyId;
         std::filesystem::path destinationPath;
         cv::Rect region;   // vide : image entière
         IONs::PhotoshopExportRequest photoshop;
@@ -160,54 +170,16 @@ namespace {
     };
 
     bool canReuseCachedPyramidalTiff(const ExportJob &job) {
-        if (!job.region.empty() || job.includeAlpha || !job.includePyramid ||
-            job.tiffOptions.compression != IONs::TiffCompression::Deflate ||
-            job.cachedPyramidalTiffPath.empty()) {
-            return false;
-        }
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(job.cachedPyramidalTiffPath, ec) ||
-            !std::filesystem::is_regular_file(job.sourcePath, ec)) {
-            return false;
-        }
-        const auto cachedTime = std::filesystem::last_write_time(job.cachedPyramidalTiffPath, ec);
-        if (ec) return false;
-        const auto sourceTime = std::filesystem::last_write_time(job.sourcePath, ec);
-        if (ec || cachedTime < sourceTime) return false;
-
-        int sourceWidth = 0;
-        int sourceHeight = 0;
-        std::string ignored;
-        if (!IONs::PyramidalTiffReaderClass(job.sourcePath).getLevelDimensions(0, sourceWidth, sourceHeight, ignored))
-            return false;
-
-        const std::unique_ptr<TIFF, decltype(&TIFFClose)> cachedTiff(
-            IONs::openTiff(job.cachedPyramidalTiffPath, "r"), &TIFFClose);
-        if (!cachedTiff || !TIFFIsTiled(cachedTiff.get())) return false;
-        std::uint32_t cachedWidth = 0;
-        std::uint32_t cachedHeight = 0;
-        std::uint16_t samplesPerPixel = 0;
-        std::uint16_t bitsPerSample = 0;
-        std::uint16_t compression = 0;
-        if (!TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGEWIDTH, &cachedWidth) ||
-            !TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGELENGTH, &cachedHeight) ||
-            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel) ||
-            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_BITSPERSAMPLE, &bitsPerSample) ||
-            !TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_COMPRESSION, &compression)) {
-            return false;
-        }
-        if (static_cast<int>(cachedWidth) != sourceWidth || static_cast<int>(cachedHeight) != sourceHeight ||
-            samplesPerPixel != 3 || bitsPerSample != 16 || compression != COMPRESSION_ADOBE_DEFLATE) {
-            return false;
-        }
-        constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
-        if (std::max(sourceWidth, sourceHeight) > MAXIMUM_OVERVIEW_SIDE) {
-            std::uint16_t subIfdCount = 0;
-            toff_t *subIfdOffsets = nullptr;
-            if (!TIFFGetField(cachedTiff.get(), TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) || subIfdCount == 0)
-                return false;
-        }
-        return true;
+        return FrontendUtils::canReuseCachedPyramidalTiff({
+            job.sourcePath,
+            job.cachedPyramidalTiffPath,
+            job.region,
+            job.tiffOptions.compression,
+            job.includeAlpha,
+            job.includePyramid,
+            job.expectedAssemblyId,
+            job.cachedAssemblyId
+        });
     }
 
     ExportJobResult runExportJob(const ExportJob &job) {
@@ -510,13 +482,12 @@ void MainWindow::showExportDialog()
         ExportJob job;
         job.formatIndex = formatIndex;
         job.sourcePath = IONs::pathFromUtf8(mosaicFilePath.toStdString());
-        if (!exportedMosaicFilePath.isEmpty()) {
+        if (!exportedMosaicFilePath.isEmpty() && !m_exportedMosaicAssemblyId.isEmpty()) {
             job.cachedPyramidalTiffPath = IONs::pathFromUtf8(exportedMosaicFilePath.toStdString());
-        } else {
-            const std::filesystem::path candidate = job.sourcePath.parent_path().parent_path() / "mosaic.tif";
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(candidate, ec))
-                job.cachedPyramidalTiffPath = candidate;
+            job.cachedAssemblyId = m_exportedMosaicAssemblyId.toStdString();
+            const std::string configJson =
+                resultsConfiguration.script.is_object() ? resultsConfiguration.script.dump() : std::string();
+            job.expectedAssemblyId = FrontendUtils::computeAssemblyCacheId(job.sourcePath, configJson);
         }
         job.destinationPath = IONs::pathFromUtf8(destination.toStdString());
         job.region = cropRegion;
@@ -770,4 +741,304 @@ void MainWindow::showExportDialog()
     });
     dialog.exec();
 }
+
+namespace FrontendUtils {
+
+    namespace {
+
+        template <typename T>
+        void appendPod(QCryptographicHash &hasher, const T &value) {
+            hasher.addData(QByteArrayView(reinterpret_cast<const char *>(&value), sizeof(value)));
+        }
+
+        void appendBytes(QCryptographicHash &hasher, const void *data, std::size_t size) {
+            const std::uint64_t count = size;
+            appendPod(hasher, count);
+            if (size > 0 && data != nullptr) {
+                hasher.addData(QByteArrayView(static_cast<const char *>(data), static_cast<qsizetype>(size)));
+            }
+        }
+
+        bool readIccProfileTag(TIFF *tiff, std::vector<std::uint8_t> &profile) {
+            profile.clear();
+            if (!tiff) return false;
+            std::uint32_t length = 0;
+            void *raw = nullptr;
+            if (!TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &length, &raw) || raw == nullptr || length == 0)
+                return false;
+            const auto *bytes = static_cast<const std::uint8_t *>(raw);
+            profile.assign(bytes, bytes + length);
+            return true;
+        }
+
+        bool resolutionsMatch(const IONs::TiffResolution &lhs, const IONs::TiffResolution &rhs) {
+            constexpr double EPSILON = 1e-3;
+            return lhs.unit == rhs.unit &&
+                   std::abs(lhs.horizontal - rhs.horizontal) <= EPSILON &&
+                   std::abs(lhs.vertical - rhs.vertical) <= EPSILON;
+        }
+
+        bool patchesAreByteEqual(IONs::PyramidalTiffSessionClass &sourceSession,
+                                 IONs::PyramidalTiffSessionClass &cachedSession,
+                                 const cv::Rect &region) {
+            cv::Mat sourcePatch;
+            cv::Mat cachedPatch;
+            std::string error;
+            if (!sourceSession.readRegion(0, region, sourcePatch, error) ||
+                !cachedSession.readRegion(0, region, cachedPatch, error)) {
+                return false;
+            }
+            if (sourcePatch.type() != CV_16UC3 || cachedPatch.type() != CV_16UC3 ||
+                sourcePatch.size() != region.size() || cachedPatch.size() != region.size()) {
+                return false;
+            }
+            const std::size_t rowBytes = static_cast<std::size_t>(region.width) * sourcePatch.elemSize();
+            for (int row = 0; row < region.height; ++row) {
+                if (std::memcmp(sourcePatch.ptr(row), cachedPatch.ptr(row), rowBytes) != 0)
+                    return false;
+            }
+            return true;
+        }
+
+        bool spotCheckLevelZeroPixels(const std::filesystem::path &sourcePath,
+                                      const std::filesystem::path &cachedPath,
+                                      int width, int height) {
+            if (width <= 0 || height <= 0) return false;
+            IONs::PyramidalTiffSessionClass sourceSession(sourcePath);
+            IONs::PyramidalTiffSessionClass cachedSession(cachedPath);
+            std::string error;
+            if (!sourceSession.open(error) || !cachedSession.open(error))
+                return false;
+
+            constexpr int PATCH_SIDE = 64;
+            const int patchW = std::min(PATCH_SIDE, width);
+            const int patchH = std::min(PATCH_SIDE, height);
+            const int maxX = std::max(0, width - patchW);
+            const int maxY = std::max(0, height - patchH);
+            const std::array<cv::Rect, 5> patches = {
+                cv::Rect(0, 0, patchW, patchH),
+                cv::Rect(maxX, 0, patchW, patchH),
+                cv::Rect(0, maxY, patchW, patchH),
+                cv::Rect(maxX, maxY, patchW, patchH),
+                cv::Rect(maxX / 2, maxY / 2, patchW, patchH)
+            };
+            for (const cv::Rect &patch : patches) {
+                if (!patchesAreByteEqual(sourceSession, cachedSession, patch))
+                    return false;
+            }
+            return true;
+        }
+
+    } // namespace
+
+    std::string computeAssemblyCacheId(const std::filesystem::path &sourcePath,
+                                       const std::string &pipelineConfigJson) {
+        if (sourcePath.empty()) return {};
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(sourcePath, ec)) return {};
+        const std::uint64_t fileSize = std::filesystem::file_size(sourcePath, ec);
+        if (ec) return {};
+        const auto modifiedTime = std::filesystem::last_write_time(sourcePath, ec);
+        if (ec) return {};
+        const std::int64_t modifiedTicks = static_cast<std::int64_t>(modifiedTime.time_since_epoch().count());
+
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(IONs::openTiff(sourcePath, "r"), &TIFFClose);
+        if (!tiff || !TIFFSetDirectory(tiff.get(), 0)) return {};
+
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint16_t samples = 1;
+        std::uint16_t bits = 1;
+        std::uint16_t compression = COMPRESSION_NONE;
+        if (!TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &width) ||
+            !TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &height)) {
+            return {};
+        }
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samples);
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_COMPRESSION, &compression);
+        std::uint16_t predictor = PREDICTOR_NONE;
+        std::uint16_t fillOrder = FILLORDER_MSB2LSB;
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PREDICTOR, &predictor);
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_FILLORDER, &fillOrder);
+
+        QCryptographicHash hasher(QCryptographicHash::Sha256);
+        constexpr char VERSION_TAG[] = "kikirpa-assembly-cache-v1";
+        appendBytes(hasher, VERSION_TAG, sizeof(VERSION_TAG) - 1);
+        appendBytes(hasher, pipelineConfigJson.data(), pipelineConfigJson.size());
+        appendPod(hasher, fileSize);
+        appendPod(hasher, modifiedTicks);
+        appendPod(hasher, width);
+        appendPod(hasher, height);
+        appendPod(hasher, samples);
+        appendPod(hasher, bits);
+        appendPod(hasher, compression);
+        appendPod(hasher, predictor);
+        appendPod(hasher, fillOrder);
+
+        std::vector<std::uint8_t> iccProfile;
+        readIccProfileTag(tiff.get(), iccProfile);
+        appendBytes(hasher, iccProfile.data(), iccProfile.size());
+
+        const IONs::TiffResolution resolution = IONs::readTiffResolution(sourcePath);
+        appendPod(hasher, resolution.horizontal);
+        appendPod(hasher, resolution.vertical);
+        appendPod(hasher, resolution.unit);
+        appendPod(hasher, resolution.orientation);
+
+        const bool tiled = TIFFIsTiled(tiff.get()) != 0;
+        appendPod(hasher, tiled);
+        constexpr std::uint32_t MAX_SAMPLED_UNITS = 16;
+        if (tiled) {
+            std::uint32_t tileWidth = 0;
+            std::uint32_t tileHeight = 0;
+            TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_TILEWIDTH, &tileWidth);
+            TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_TILELENGTH, &tileHeight);
+            appendPod(hasher, tileWidth);
+            appendPod(hasher, tileHeight);
+
+            const ttile_t tileCount = TIFFNumberOfTiles(tiff.get());
+            toff_t *tileByteCounts = nullptr;
+            if (tileCount == 0 || !TIFFGetField(tiff.get(), TIFFTAG_TILEBYTECOUNTS, &tileByteCounts) ||
+                tileByteCounts == nullptr) {
+                return {};
+            }
+            appendPod(hasher, tileCount);
+            for (ttile_t idx = 0; idx < tileCount; ++idx) {
+                const std::uint64_t count = tileByteCounts[idx];
+                appendPod(hasher, count);
+            }
+            const std::uint32_t sampleCount = std::min<std::uint32_t>(tileCount, MAX_SAMPLED_UNITS);
+            std::vector<std::uint8_t> rawBuffer;
+            for (std::uint32_t s = 0; s < sampleCount; ++s) {
+                const ttile_t idx = (sampleCount <= 1 || tileCount <= MAX_SAMPLED_UNITS)
+                    ? static_cast<ttile_t>(s)
+                    : static_cast<ttile_t>((static_cast<std::uint64_t>(s) * (tileCount - 1)) / (sampleCount - 1));
+                const toff_t rawSize = tileByteCounts[idx];
+                appendPod(hasher, idx);
+                if (rawSize == 0) {
+                    appendBytes(hasher, nullptr, 0);
+                    continue;
+                }
+                rawBuffer.resize(static_cast<std::size_t>(rawSize));
+                if (TIFFReadRawTile(tiff.get(), idx, rawBuffer.data(), static_cast<tmsize_t>(rawSize)) !=
+                    static_cast<tmsize_t>(rawSize)) {
+                    return {};
+                }
+                appendBytes(hasher, rawBuffer.data(), rawBuffer.size());
+            }
+        } else {
+            std::uint32_t rowsPerStrip = 0;
+            TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+            appendPod(hasher, rowsPerStrip);
+
+            const tstrip_t stripCount = TIFFNumberOfStrips(tiff.get());
+            toff_t *stripByteCounts = nullptr;
+            if (stripCount == 0 || !TIFFGetField(tiff.get(), TIFFTAG_STRIPBYTECOUNTS, &stripByteCounts) ||
+                stripByteCounts == nullptr) {
+                return {};
+            }
+            appendPod(hasher, stripCount);
+            for (tstrip_t idx = 0; idx < stripCount; ++idx) {
+                const std::uint64_t count = stripByteCounts[idx];
+                appendPod(hasher, count);
+            }
+            const std::uint32_t sampleCount = std::min<std::uint32_t>(stripCount, MAX_SAMPLED_UNITS);
+            std::vector<std::uint8_t> rawBuffer;
+            for (std::uint32_t s = 0; s < sampleCount; ++s) {
+                const tstrip_t idx = (sampleCount <= 1 || stripCount <= MAX_SAMPLED_UNITS)
+                    ? static_cast<tstrip_t>(s)
+                    : static_cast<tstrip_t>((static_cast<std::uint64_t>(s) * (stripCount - 1)) / (sampleCount - 1));
+                const toff_t rawSize = stripByteCounts[idx];
+                appendPod(hasher, idx);
+                if (rawSize == 0) {
+                    appendBytes(hasher, nullptr, 0);
+                    continue;
+                }
+                rawBuffer.resize(static_cast<std::size_t>(rawSize));
+                if (TIFFReadRawStrip(tiff.get(), idx, rawBuffer.data(), static_cast<tmsize_t>(rawSize)) !=
+                    static_cast<tmsize_t>(rawSize)) {
+                    return {};
+                }
+                appendBytes(hasher, rawBuffer.data(), rawBuffer.size());
+            }
+        }
+        return hasher.result().toHex().toStdString();
+    }
+
+    bool canReuseCachedPyramidalTiff(const CachedPyramidalTiffCheck &check) {
+        if (!check.region.empty() || check.includeAlpha || !check.includePyramid ||
+            check.compression != IONs::TiffCompression::Deflate ||
+            check.cachedPath.empty() || check.sourcePath.empty() ||
+            check.expectedAssemblyId.empty() || check.cachedAssemblyId.empty() ||
+            check.expectedAssemblyId != check.cachedAssemblyId) {
+            return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(check.cachedPath, ec) ||
+            !std::filesystem::is_regular_file(check.sourcePath, ec)) {
+            return false;
+        }
+        const auto cachedTime = std::filesystem::last_write_time(check.cachedPath, ec);
+        if (ec) return false;
+        const auto sourceTime = std::filesystem::last_write_time(check.sourcePath, ec);
+        if (ec || cachedTime < sourceTime) return false;
+
+        int sourceWidth = 0;
+        int sourceHeight = 0;
+        {
+            std::string ignored;
+            if (!IONs::PyramidalTiffReaderClass(check.sourcePath).getLevelDimensions(0, sourceWidth, sourceHeight, ignored))
+                return false;
+
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> sourceTiff(
+                IONs::openTiff(check.sourcePath, "r"), &TIFFClose);
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> cachedTiff(
+                IONs::openTiff(check.cachedPath, "r"), &TIFFClose);
+            if (!sourceTiff || !cachedTiff || !TIFFIsTiled(cachedTiff.get())) return false;
+
+            std::uint32_t cachedWidth = 0;
+            std::uint32_t cachedHeight = 0;
+            std::uint16_t samplesPerPixel = 0;
+            std::uint16_t bitsPerSample = 0;
+            std::uint16_t compression = COMPRESSION_NONE;
+            std::uint16_t predictor = PREDICTOR_NONE;
+            std::uint16_t fillOrder = FILLORDER_MSB2LSB;
+            if (!TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGEWIDTH, &cachedWidth) ||
+                !TIFFGetField(cachedTiff.get(), TIFFTAG_IMAGELENGTH, &cachedHeight)) {
+                return false;
+            }
+            TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel);
+            TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_BITSPERSAMPLE, &bitsPerSample);
+            TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_COMPRESSION, &compression);
+            TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_PREDICTOR, &predictor);
+            TIFFGetFieldDefaulted(cachedTiff.get(), TIFFTAG_FILLORDER, &fillOrder);
+            if (static_cast<int>(cachedWidth) != sourceWidth || static_cast<int>(cachedHeight) != sourceHeight ||
+                samplesPerPixel != 3 || bitsPerSample != 16 || compression != COMPRESSION_ADOBE_DEFLATE ||
+                predictor != PREDICTOR_HORIZONTAL || fillOrder != FILLORDER_MSB2LSB) {
+                return false;
+            }
+            constexpr int MAXIMUM_OVERVIEW_SIDE = 1024;
+            if (std::max(sourceWidth, sourceHeight) > MAXIMUM_OVERVIEW_SIDE) {
+                std::uint16_t subIfdCount = 0;
+                toff_t *subIfdOffsets = nullptr;
+                if (!TIFFGetField(cachedTiff.get(), TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) || subIfdCount == 0)
+                    return false;
+            }
+            std::vector<std::uint8_t> sourceIcc;
+            std::vector<std::uint8_t> cachedIcc;
+            const bool hasSourceIcc = readIccProfileTag(sourceTiff.get(), sourceIcc);
+            const bool hasCachedIcc = readIccProfileTag(cachedTiff.get(), cachedIcc);
+            if (hasSourceIcc != hasCachedIcc || sourceIcc != cachedIcc)
+                return false;
+        }
+
+        if (!resolutionsMatch(IONs::readTiffResolution(check.sourcePath),
+                              IONs::readTiffResolution(check.cachedPath))) {
+            return false;
+        }
+        return spotCheckLevelZeroPixels(check.sourcePath, check.cachedPath, sourceWidth, sourceHeight);
+    }
+
+} // namespace FrontendUtils
 // NOLINTEND

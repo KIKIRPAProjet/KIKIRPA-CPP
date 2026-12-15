@@ -181,10 +181,10 @@ namespace GraphCutNs {
             return {maxConcurrentPairs, std::max(remainingForCache, minBatchCacheBytes)};
         }
 
-        // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ petite bordure d'ancrage), puis recopie les
+        // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ bordure d'ancrage), puis recopie les
         // masques mis à jour. Pour les grands recouvrements (> 120 000 px), procède en deux passes grossier -> fin :
-        // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban de
-        // ±16 px retrouve la coupe exacte 10 à 25x plus vite.
+        // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban
+        // autour de la frontière grossière (et des bords de recouvrement multi-tuiles) retrouve la coupe exacte.
         // NOLINTNEXTLINE(readability-function-size)
         void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
                                const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
@@ -193,7 +193,7 @@ namespace GraphCutNs {
             const cv::Rect overlap = rectA & rectB;
             if (overlap.empty()) return;
 
-            constexpr int BORDER_PAD = 4;
+            constexpr int BORDER_PAD = 8;
             const cv::Rect paddedOverlap(overlap.x - BORDER_PAD, overlap.y - BORDER_PAD,
                                          overlap.width + 2 * BORDER_PAD, overlap.height + 2 * BORDER_PAD);
             const cv::Rect cropRectA = rectA & paddedOverlap;
@@ -259,7 +259,8 @@ namespace GraphCutNs {
 
             runDirectCut(coarseImgA, coarseRectA.tl(), coarseMaskA, coarseImgB, coarseRectB.tl(), coarseMaskB);
 
-            // Remonte les masques grossiers à l'échelle cible et restreint le second GraphCut au ruban de couture ±16 px.
+            // Remonte les masques grossiers à l'échelle cible et restreint le second GraphCut au ruban de couture
+            // (élargi pour sub=4 et calculé sur l'union A∪B afin de raffiner aussi les frontières près des bords).
             cv::Mat upMaskA, upMaskB;
             cv::resize(coarseMaskA, upMaskA, subMaskA.size(), 0.0, 0.0, cv::INTER_NEAREST);
             cv::resize(coarseMaskB, upMaskB, subMaskB.size(), 0.0, 0.0, cv::INTER_NEAREST);
@@ -268,17 +269,31 @@ namespace GraphCutNs {
             const cv::Rect ovInB(overlap.tl() - cropRectB.tl(), overlap.size());
             const cv::Mat ovUpA = upMaskA(ovInA);
             const cv::Mat ovUpB = upMaskB(ovInB);
-
-            constexpr int BAND_RADIUS = 16;
-            const cv::Mat bandKernel = cv::getStructuringElement(
-                cv::MORPH_RECT, cv::Size(2 * BAND_RADIUS + 1, 2 * BAND_RADIUS + 1));
-            cv::Mat dilA, dilB, seamRibbon;
-            cv::dilate(ovUpA, dilA, bandKernel);
-            cv::dilate(ovUpB, dilB, bandKernel);
-            cv::bitwise_and(dilA, dilB, seamRibbon);
-
             const cv::Mat bothOrigOv = (subMaskA(ovInA) > 0) & (subMaskB(ovInB) > 0);
             const cv::Mat coarseDecided = bothOrigOv & ((ovUpA > 0) | (ovUpB > 0));
+
+            const cv::Rect unionRect = cropRectA | cropRectB;
+            const cv::Rect rectAInUnion(cropRectA.tl() - unionRect.tl(), cropRectA.size());
+            const cv::Rect rectBInUnion(cropRectB.tl() - unionRect.tl(), cropRectB.size());
+            const cv::Rect ovInUnion(overlap.tl() - unionRect.tl(), overlap.size());
+            cv::Mat unionMaskA = cv::Mat::zeros(unionRect.size(), CV_8U);
+            cv::Mat unionMaskB = cv::Mat::zeros(unionRect.size(), CV_8U);
+            subMaskA.copyTo(unionMaskA(rectAInUnion));
+            subMaskB.copyTo(unionMaskB(rectBInUnion));
+            cv::Mat ovUnionA = unionMaskA(ovInUnion);
+            cv::Mat ovUnionB = unionMaskB(ovInUnion);
+            ovUpA.copyTo(ovUnionA, coarseDecided);
+            ovUpB.copyTo(ovUnionB, coarseDecided);
+
+            constexpr int BAND_RADIUS_SUB2 = 16;
+            constexpr int BAND_RADIUS_SUB4 = 24;
+            const int bandRadius = (sub > 2) ? BAND_RADIUS_SUB4 : BAND_RADIUS_SUB2;
+            const cv::Mat bandKernel = cv::getStructuringElement(
+                cv::MORPH_RECT, cv::Size(2 * bandRadius + 1, 2 * bandRadius + 1));
+            cv::Mat dilA, dilB, seamRibbon;
+            cv::dilate(unionMaskA, dilA, bandKernel);
+            cv::dilate(unionMaskB, dilB, bandKernel);
+            cv::bitwise_and(dilA(ovInUnion), dilB(ovInUnion), seamRibbon);
 
             if (cv::countNonZero(seamRibbon) == 0) {
                 // La couture grossière n'a aucune frontière interne : n'applique le vainqueur grossier que là où

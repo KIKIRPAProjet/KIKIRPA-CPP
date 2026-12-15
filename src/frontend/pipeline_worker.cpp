@@ -10,6 +10,7 @@
 #include "core/pipeline/pipeline_builder.h"
 #include "core/pipeline/run_state.h"
 #include "core/step/data_store.h"
+#include "core/io/file_fingerprint.h"
 #include "core/io/unicode_path.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
@@ -26,9 +27,11 @@
 #include <QRegularExpression>
 
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -274,12 +277,18 @@ namespace {
     }
 
     std::filesystem::path exportedTiffPathIfValid(const StepNs::DataStoreClass& dataStore) {
-        if (!dataStore.has(StepsNs::EXPORTED_IMAGE_KEY)) return {};
+        if (!dataStore.has(StepsNs::EXPORTED_IMAGE_KEY) || !dataStore.has("mosaic")) return {};
         const auto& exported = dataStore.get<DataNs::ExportedImage>(StepsNs::EXPORTED_IMAGE_KEY);
-        if (exported.format != "tiff" || exported.path.empty()) return {};
+        const auto& mosaic = dataStore.get<DataNs::Mosaic>("mosaic");
+        if (exported.format != "tiff" || exported.path.empty() || exported.sourceFingerprint.empty()) return {};
         std::error_code errorCode;
-        return std::filesystem::is_regular_file(exported.path, errorCode) ? exported.path
-                                                                          : std::filesystem::path{};
+        if (!std::filesystem::is_regular_file(exported.path, errorCode)) return {};
+        try {
+            if (IONs::computeFileFingerprint(mosaic.imagePath).dump() != exported.sourceFingerprint) return {};
+        } catch (const std::exception&) {
+            return {};
+        }
+        return exported.path;
     }
 
     // Largeur pleine résolution de la mosaïque montrée par l'aperçu : celle de la fusion, sinon la boîte des tuiles

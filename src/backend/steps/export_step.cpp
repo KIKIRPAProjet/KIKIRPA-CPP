@@ -1016,12 +1016,14 @@ namespace StepsNs {
             // Après un échec, un step suivant ne doit pas relire le fichier d'un export précédent.
             dataStore->replace(EXPORTED_IMAGE_KEY, DataNs::ExportedImage{});
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
+            const std::string sourceFingerprint = IONs::computeFileFingerprint(mosaic.imagePath).dump();
             const DataNs::TileList* tiles =
                 dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
             if (!exportMosaic({mosaic, tiles, configJson, output, result})) return false;
             dataStore->replace(EXPORTED_IMAGE_KEY,
                                DataNs::ExportedImage{IONs::pathFromUtf8(result.at("image").at("path").get<std::string>()),
-                                                     result.at("image").at("format").get<std::string>()});
+                                                     result.at("image").at("format").get<std::string>(),
+                                                     sourceFingerprint});
             return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();

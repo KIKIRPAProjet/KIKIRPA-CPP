@@ -21,6 +21,7 @@
 #include "artworkcanvas.h"
 #include "core/pipeline/pipeline_builder.h"
 #include "dialog_helpers.h"
+#include "export_cache_utils.h"
 #include "frontendutils.h"
 #include "homepage.h"
 #include "logpanel.h"
@@ -458,6 +459,8 @@ void MainWindow::setupPipelineConnections()
         this, [this](const QString& imagePath) {
             if (pipelineResultsStale)
                 return;
+            if (mosaicFilePath != imagePath)
+                m_exportedMosaicAssemblyId.clear();
             mosaicFilePath = imagePath;
             const QString displayPath = (!exportedMosaicFilePath.isEmpty() && QFileInfo::exists(exportedMosaicFilePath))
                 ? exportedMosaicFilePath
@@ -471,7 +474,14 @@ void MainWindow::setupPipelineConnections()
             if (pipelineResultsStale)
                 return;
             exportedMosaicFilePath = imagePath;
+            m_exportedMosaicAssemblyId.clear();
             if (!imagePath.isEmpty() && QFileInfo::exists(imagePath)) {
+                if (!mosaicFilePath.isEmpty()) {
+                    const std::string configJson =
+                        resultsConfiguration.script.is_object() ? resultsConfiguration.script.dump() : std::string();
+                    m_exportedMosaicAssemblyId = QString::fromStdString(FrontendUtils::computeAssemblyCacheId(
+                        IONs::pathFromUtf8(mosaicFilePath.toStdString()), configJson));
+                }
                 if (auto *canvas = dynamic_cast<ArtworkCanvas*>(workspaceUI->canvas())) {
                     canvas->setMosaicFilePath(imagePath);
                 }
@@ -482,6 +492,7 @@ void MainWindow::setupPipelineConnections()
     connect(pipelineRunner, &PipelineRunnerClass::runStarted, this, [this]() {
         mosaicFilePath.clear();
         exportedMosaicFilePath.clear();
+        m_exportedMosaicAssemblyId.clear();
         m_assemblyReportJson.clear();
         markProjectModified();
         hasFinalMosaic = false;
@@ -1330,6 +1341,7 @@ void MainWindow::markPipelineResultsStale()
     workspaceUI->setImageLayers({}, {});
     mosaicFilePath.clear();
     exportedMosaicFilePath.clear();
+    m_exportedMosaicAssemblyId.clear();
     m_assemblyReportJson.clear();
     if (auto *top = workspaceUI->topToolbars())
         top->setExportVisible(false);
@@ -1398,6 +1410,7 @@ void MainWindow::initializeNewProject(const QString &name, const QString &select
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     exportedMosaicFilePath.clear();
+    m_exportedMosaicAssemblyId.clear();
     m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -1550,6 +1563,7 @@ void MainWindow::applyLoadedProject(const QString &path)
     pendingResumeScriptJson.clear();
     mosaicFilePath.clear();
     exportedMosaicFilePath.clear();
+    m_exportedMosaicAssemblyId.clear();
     m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -1739,6 +1753,7 @@ void MainWindow::closeProject()
     savedLoad = {};
     mosaicFilePath.clear();
     exportedMosaicFilePath.clear();
+    m_exportedMosaicAssemblyId.clear();
     m_assemblyReportJson.clear();
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = dynamic_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -1929,7 +1944,7 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
 
 void MainWindow::refreshResultNavigation()
 {
-    if (auto *top = workspaceUI->topToolbars()) {
+    if (auto *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         // Tuiles reste ouvert dès qu'un projet existe : c'est là qu'on importe les tuiles (#182).
         top->setModeEnabled(kModeGrid, projectCreated || hasResultTiles);
         top->setModeEnabled(kModePair, !m_pairs.isEmpty());
@@ -2922,6 +2937,7 @@ MainWindow::PipelineViewSnapshot MainWindow::capturePipelineViewSnapshot() const
     snapshot.currentPairIndex = m_currentPairIndex;
     snapshot.mosaicFilePath = mosaicFilePath;
     snapshot.exportedMosaicFilePath = exportedMosaicFilePath;
+    snapshot.exportedMosaicAssemblyId = m_exportedMosaicAssemblyId;
     snapshot.assemblyReportJson = m_assemblyReportJson;
     snapshot.pipelineResultsStale = pipelineResultsStale;
     snapshot.hasFinalMosaic = hasFinalMosaic;
@@ -2974,6 +2990,7 @@ void MainWindow::restoreProjectSnapshot(const ProjectGrid::State &gridState,
     continuingFromValidatedCheckpoint = results.continuingFromValidatedCheckpoint;
     mosaicFilePath = results.mosaicFilePath;
     exportedMosaicFilePath = results.exportedMosaicFilePath;
+    m_exportedMosaicAssemblyId = results.exportedMosaicAssemblyId;
     m_assemblyReportJson = results.assemblyReportJson;
     if (workspaceUI) {
         if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
@@ -3024,18 +3041,29 @@ void MainWindow::handleProjectCacheCleared()
     // Le cache du projet vient d'être vidé : les TIFF intermédiaires/finaux et checkpoints ne sont plus sur disque.
     mosaicFilePath.clear();
     exportedMosaicFilePath.clear();
+    m_exportedMosaicAssemblyId.clear();
+    m_assemblyReportJson.clear();
     validResultStepCount = 0;
     resultsConfiguration = {};
     pendingResumeScriptJson.clear();
     savedLoad = {};
     continuingFromValidatedCheckpoint = false;
+    hasFinalMosaic = false;
+    resultsNeedRecalculation = false;
     pipelineRunner->invalidateImageLayers();
     if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI ? workspaceUI->canvas() : nullptr)) {
+        canvasView->setMosaicPreview(QImage());
         canvasView->setMosaicFilePath(QString());
         canvasView->refreshPyramidCache();
     }
     if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
         top->setExportVisible(false);
+    }
+    refreshResultNavigation();
+    if (TopToolbars *top = workspaceUI ? workspaceUI->topToolbars() : nullptr) {
+        if (!top->isModeEnabled(currentMode)) {
+            setMode(projectCreated ? kModeGrid : 0);
+        }
     }
     if ((m_projectUndoStack && !m_projectUndoStack->isClean()) || m_activePickingModified)
         m_nonUndoableModified = true;

@@ -59,6 +59,7 @@ private:
     friend class WorkspaceStatusBar;
     QString mosaicFilePath;
     QString exportedMosaicFilePath;
+    QString m_exportedMosaicAssemblyId;
     // Données du rapport associées au dernier calcul terminé.
     QString m_assemblyReportJson;
     bool m_exportInProgress = false;
@@ -131,6 +132,7 @@ private:
         QRectF imageLayerBounds;
         QString mosaicFilePath;
         QString exportedMosaicFilePath;
+        QString exportedMosaicAssemblyId;
         QString assemblyReportJson;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
