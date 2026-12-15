@@ -7,6 +7,7 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFile>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFileInfo>
@@ -15,6 +16,7 @@
 #include <QLabel>
 #include <QLinearGradient>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPolygonF>
 #include <QPushButton>
@@ -22,6 +24,12 @@
 #include <QStringList>
 #include <QStyle>
 #include <QTimer>
+#include <QTextBlock>
+#include <QTextBrowser>
+#include <QTextCursor>
+#include <QTextFormat>
+#include <QUrl>
+#include <QTextDocument>
 #include <QTransform>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -35,6 +43,40 @@ namespace
 QString translate(const char *text)
 {
     return QCoreApplication::translate("DialogHelpers", text);
+}
+
+// Le lecteur Markdown de Qt ne crée pas les ancres GitHub des titres du guide.
+void addGuideAnchors(QTextDocument &document)
+{
+    for (QTextBlock block = document.begin(); block.isValid(); block = block.next()) {
+        if (block.blockFormat().headingLevel() != 2 || block.text().isEmpty())
+            continue;
+        QString id;
+        for (const QChar ch : block.text().toLower()) {
+            if (ch.isLetterOrNumber() || ch == QLatin1Char('-'))
+                id += ch;
+            else if (ch.isSpace())
+                id += QLatin1Char('-');
+        }
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+        QTextCharFormat anchor;
+        anchor.setAnchor(true);
+        anchor.setAnchorNames({id});
+        cursor.mergeCharFormat(anchor);
+    }
+}
+
+void displayGuide(QTextBrowser *browser, const QString &markdown)
+{
+    browser->setOpenLinks(false);
+    browser->document()->setMarkdown(markdown,
+                                     QTextDocument::MarkdownDialectGitHub);
+    addGuideAnchors(*browser->document());
+    QObject::connect(browser, &QTextBrowser::anchorClicked, browser, [browser](const QUrl &url) {
+        if (url.isRelative() && url.path().isEmpty() && url.hasFragment())
+            browser->scrollToAnchor(url.fragment(QUrl::FullyDecoded));
+    });
 }
 
 constexpr int ERROR_ICON_SIZE_PX = 32;
@@ -205,7 +247,7 @@ private:
         const int textWidth = logicalWidth - 2 * margin;
 
         const QString episodeTitle = translate("POLYPTIK");
-        //Je désaprouve ce nom 
+        //Je désaprouve ce nom
         //Dikri Adam
         const QString subtitle = translate("CRÉDITS DU PROJET");
         const QString body = translate(
@@ -509,7 +551,7 @@ bool DialogHelpers::confirmPipelineInvalidation(QWidget *parent, const QString &
 
 void DialogHelpers::showCreditsDialog(QWidget *parent)
 {
-    
+
 
     QDialog dialog(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                            Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
@@ -557,6 +599,35 @@ void DialogHelpers::showCreditsDialog(QWidget *parent)
     layout->addLayout(logoRow);
 
     dialog.showMaximized();
+    dialog.exec();
+}
+
+void DialogHelpers::showUserGuideDialog(QWidget *parent)
+{
+    QFile guideFile(QStringLiteral(":/docs/GUIDE_UTILISATEUR.md"));
+    if (!guideFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(parent, translate("Guide indisponible"),
+                             translate("Le guide utilisateur n'est pas disponible dans cette installation."));
+        return;
+    }
+
+    QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("userGuideDialog"));
+    dialog.setWindowTitle(translate("Guide utilisateur"));
+    dialog.setMinimumSize(720, 520);
+    dialog.resize(1000, 760);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *browser = new QTextBrowser(&dialog);
+    browser->setObjectName(QStringLiteral("userGuideBrowser"));
+    displayGuide(browser, QString::fromUtf8(guideFile.readAll()));
+    layout->addWidget(browser, 1);
+
+    auto *buttons = new QDialogButtonBox(&dialog);
+    buttons->addButton(translate("Fermer"), QDialogButtonBox::RejectRole);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
     dialog.exec();
 }
 

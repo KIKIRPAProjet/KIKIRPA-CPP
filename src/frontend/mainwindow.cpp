@@ -792,6 +792,9 @@ void MainWindow::setupMenuConnections()
     connect(menuBarManager, &MenuBarManager::creditsRequested, this, [this]() {
         DialogHelpers::showCreditsDialog(this);
     });
+    connect(menuBarManager, &MenuBarManager::userGuideRequested, this, [this]() {
+        DialogHelpers::showUserGuideDialog(this);
+    });
 }
 
 void MainWindow::setupPageConnections()

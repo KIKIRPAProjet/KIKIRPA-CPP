@@ -36,6 +36,7 @@ signals:
     void runRequested(int startStep);
     void aboutRequested();
     void creditsRequested();
+    void userGuideRequested();
 
 private:
     QAction *logAction = nullptr;

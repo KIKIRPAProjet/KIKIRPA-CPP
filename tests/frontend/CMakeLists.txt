@@ -102,6 +102,13 @@ target_link_libraries(test_frontend_right_panel PRIVATE kikirpa_frontend GTest::
 target_compile_features(test_frontend_right_panel PRIVATE cxx_std_17)
 gtest_discover_tests(test_frontend_right_panel PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
 
+add_executable(test_frontend_user_guide test_user_guide.cpp "${PROJECT_SOURCE_DIR}/resources/resources.qrc")
+set_target_properties(test_frontend_user_guide PROPERTIES AUTORCC ON)
+kikirpa_copy_onnxruntime_dlls(test_frontend_user_guide)
+target_link_libraries(test_frontend_user_guide PRIVATE kikirpa_frontend GTest::gtest)
+target_compile_features(test_frontend_user_guide PRIVATE cxx_std_17)
+gtest_discover_tests(test_frontend_user_guide PROPERTIES LABELS "unit" ENVIRONMENT "${KIKIRPA_TEST_ENVIRONMENT}")
+
 # Même stockage temporaire pour tous les tests frontend, y compris ceux qui utilisent le main de GoogleTest.
 # Une bibliothèque objet garantit l'enregistrement de l'environnement sans le recompiler pour chaque binaire.
 # La boucle ci-dessous ne voit que les cibles déjà déclarées : tout nouvel exécutable de test va au-dessus.

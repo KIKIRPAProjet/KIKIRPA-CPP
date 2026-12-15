@@ -23,6 +23,7 @@ std::optional<FrontendNs::PipelineChoices> confirmRunRestart(QWidget *parent, in
 // Demande confirmation avant une modification de la grille, qui efface les résultats existants du pipeline.
 bool confirmPipelineInvalidation(QWidget *parent, const QString &actionDescription);
 void showCreditsDialog(QWidget *parent);
+void showUserGuideDialog(QWidget *parent);
 
 enum class PipelineErrorAction : std::uint8_t
 {
