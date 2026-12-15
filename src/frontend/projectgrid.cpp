@@ -723,6 +723,7 @@ void ProjectGrid::swapGridTiles(int first, int second)
     std::swap(gridState.gridTiles[first], gridState.gridTiles[second]);
     gridState.selectedGridCell = second;
     gridState.gridValidated = false;
+    gridState.customTileOrder = true;
     gridState.pipelineChoices.manualCorrections.clear();   // désignent des tuiles qui ont changé de case ou d'image
     emit gridUpdated();
     emit gridChanged();
@@ -764,7 +765,7 @@ void ProjectGrid::resizeGrid(int rows, int columns)
 
     QVector<GridTile> resizedTiles(newCellCount);
     QSet<int> coordinateCells;
-    bool canRestoreNamedCoordinates = true;
+    bool canRestoreNamedCoordinates = !gridState.customTileOrder;
     // Si chaque nom désigne une case valide, restaure ces coordonnées plutôt que l'ancien rangement linéaire.
     for (const GridTile &tile : gridState.gridTiles) {
         if (tile.path.isEmpty())
@@ -1020,7 +1021,7 @@ void ProjectGrid::addTileToSelectedCell(const QString &path)
         : tr("Tuile remplacée dans la case sélectionnée : %1").arg(tileInfo.fileName()));
 }
 
-void ProjectGrid::removeSelectedTile()
+void ProjectGrid::removeSelectedTile(bool compact)
 {
     const int cell = gridState.selectedGridCell;
     if (cell < 0 || cell >= gridState.gridTiles.size()) {
@@ -1036,11 +1037,58 @@ void ProjectGrid::removeSelectedTile()
     gridState.gridTiles[cell] = GridTile{};
     if (!removed.path.isEmpty())
         forgetUnusedTilePath(gridState, removed.path);
+
+    if (compact) {
+        const int cols = qMax(1, gridState.gridColumns);
+        const int cellCount = gridState.gridRows * cols;
+        if (gridState.gridTiles.size() < cellCount)
+            gridState.gridTiles.resize(cellCount);
+
+        const QVector<int> order = captureOrderCells(gridState.gridRows, cols, gridState.captureOrder);
+        const int orderPos = order.indexOf(cell);
+        if (orderPos >= 0) {
+            for (int i = orderPos; i + 1 < order.size(); ++i)
+                gridState.gridTiles[order.at(i)] = gridState.gridTiles.at(order.at(i + 1));
+
+            const int lastCell = order.last();
+            if (gridState.gridTiles.size() > cellCount) {
+                gridState.gridTiles[lastCell] = gridState.gridTiles.at(cellCount);
+                gridState.gridTiles.removeAt(cellCount);
+            } else {
+                gridState.gridTiles[lastCell] = GridTile{};
+            }
+        }
+
+        if (gridState.gridTiles.size() == cellCount) {
+            int newRows = gridState.gridRows;
+            while (newRows > 1) {
+                bool rowEmpty = true;
+                const int rowStart = (newRows - 1) * cols;
+                for (int c = 0; c < cols; ++c) {
+                    const GridTile &t = gridState.gridTiles.at(rowStart + c);
+                    if (!t.path.isEmpty() || t.empty) {
+                        rowEmpty = false;
+                        break;
+                    }
+                }
+                if (!rowEmpty)
+                    break;
+                --newRows;
+            }
+            if (newRows < gridState.gridRows) {
+                gridState.gridRows = newRows;
+                gridState.gridTiles.resize(newRows * cols);
+            }
+        }
+        gridState.selectedGridCell = qBound(0, gridState.selectedGridCell, qMax(0, gridState.gridRows * cols - 1));
+        gridState.customTileOrder = true;
+    }
+
     gridState.gridValidated = false;
     gridState.pipelineChoices.manualCorrections.clear();
     emit gridUpdated();
     emit gridChanged();
-    emit statusRequested(tr("Tuile retirée de la case sélectionnée."));
+    emit statusRequested(tr("Tuile retirée de la grille."));
 }
 
 void ProjectGrid::reportPyramidProgress(const QString& message)
