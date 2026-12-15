@@ -6,6 +6,7 @@
 
 #include <tiffio.h>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -103,6 +104,30 @@ namespace IONs {
             // Méthodes propres à readMetadata
             void extractResolution(TIFF* tiffFile, double& scaleX, double& scaleY) const;
             void extractIccProfile(TIFF* tiffFile, std::vector<uint8_t>& iccProfile) const;
+    };
+
+    // Session de lecture persistante sur un TIFF pyramidal (mono-thread) : ouvre le descripteur une seule fois,
+    // conserve le niveau courant positionné et réutilise le tampon de décodage de bloc entre les appels readRegion().
+    class PyramidalTiffSessionClass {
+
+        public:
+            explicit PyramidalTiffSessionClass(std::filesystem::path tiffPath);
+            ~PyramidalTiffSessionClass();
+            PyramidalTiffSessionClass(const PyramidalTiffSessionClass&) = delete;
+            PyramidalTiffSessionClass& operator=(const PyramidalTiffSessionClass&) = delete;
+            PyramidalTiffSessionClass(PyramidalTiffSessionClass&&) noexcept;
+            PyramidalTiffSessionClass& operator=(PyramidalTiffSessionClass&&) noexcept;
+
+            bool open(std::string& errorMessage);
+            void close();
+            bool isOpen() const;
+
+            bool readRegion(int level, const cv::Rect& region, cv::Mat& output, std::string& errorMessage);
+            bool readPyramidDimensions(std::vector<cv::Size>& dimensions, std::string& errorMessage);
+
+        private:
+            struct Implementation;
+            std::unique_ptr<Implementation> implementation;
     };
 
 }

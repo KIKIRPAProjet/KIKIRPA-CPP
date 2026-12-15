@@ -12,12 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <memory>
-#include <ios>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,11 +108,14 @@ namespace IONs {
         };
 
         struct RowOffsetReadContext {
+            TIFF* tiffFile;
+            TIFFSeekProc seekProc;
+            TIFFReadWriteProc readProc;
             const cv::Rect& region;
             cv::Mat& output;
             std::string& errorMessage;
-            std::ifstream& stream;
             std::uint64_t* stripOffsets;
+            std::uint64_t* stripByteCounts;
             size_t pixelSize;
             size_t imageRowBytes;
             size_t copiedBytes;
@@ -462,21 +464,29 @@ namespace IONs {
 
         bool readRowByOffset(const RowOffsetReadContext& context, int row) {
             const int stripIndex = row / context.stripHeight;
-            // stripOffsets est prêté par libtiff : vérifier sa borne avant l'accès.
             if (stripIndex < 0 || static_cast<std::uint32_t>(stripIndex) >= context.stripCount) {
                 context.errorMessage = "TIFF strip index is out of range";
                 return false;
             }
-            const std::uint64_t offset = context.stripOffsets[stripIndex] +
+            const std::uint64_t relativeOffset =
                 static_cast<std::uint64_t>(row - stripIndex * context.stripHeight) * context.imageRowBytes +
                 static_cast<std::uint64_t>(context.region.x) * context.pixelSize;
-            context.stream.seekg(static_cast<std::streamoff>(offset));
-            context.stream.read(
-                reinterpret_cast<char*>(context.output.ptr(row - context.region.y)),
-                static_cast<std::streamsize>(context.copiedBytes));
-            if (context.stream) return true;
-            context.errorMessage = "cannot read TIFF rows at their offset";
-            return false;
+            const std::uint64_t stripLength = context.stripByteCounts[stripIndex];
+            const std::uint64_t stripOffset = context.stripOffsets[stripIndex];
+            if (relativeOffset > stripLength || context.copiedBytes > stripLength - relativeOffset ||
+                stripOffset > std::numeric_limits<std::uint64_t>::max() - relativeOffset) {
+                context.errorMessage = "TIFF row is outside its strip";
+                return false;
+            }
+            const thandle_t handle = TIFFClientdata(context.tiffFile);
+            const std::uint64_t position = stripOffset + relativeOffset;
+            const auto expectedBytes = static_cast<tmsize_t>(context.copiedBytes);
+            if (context.seekProc(handle, position, SEEK_SET) != position ||
+                context.readProc(handle, context.output.ptr(row - context.region.y), expectedBytes) != expectedBytes) {
+                context.errorMessage = "cannot read TIFF rows at their offset";
+                return false;
+            }
+            return true;
         }
 
         // L'échec est fatal; unsupported indique seulement que le chemin par offsets ne s'applique pas.
@@ -484,12 +494,14 @@ namespace IONs {
             unsupported = true;
             uint32_t rowsPerStrip = 0;
             std::uint64_t* stripOffsets = nullptr;
+            std::uint64_t* stripByteCounts = nullptr;
+            const TIFFSeekProc seekProc = TIFFGetSeekProc(opened.tiffFile);
+            const TIFFReadWriteProc readProc = TIFFGetReadProc(opened.tiffFile);
             if (!TIFFGetFieldDefaulted(opened.tiffFile, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip) || rowsPerStrip == 0 ||
-                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr)
+                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPOFFSETS, &stripOffsets) || stripOffsets == nullptr ||
+                !TIFFGetField(opened.tiffFile, TIFFTAG_STRIPBYTECOUNTS, &stripByteCounts) || stripByteCounts == nullptr ||
+                seekProc == nullptr || readProc == nullptr)
                 return false;
-            std::ifstream stream(opened.tiffPath, std::ios::binary);
-            if (!stream) return false;   // le fichier est déjà ouvert par libtiff : si le partage le refuse, on
-                                         // retombe sur les bandes au lieu d'échouer.
             unsupported = false;
 
             const size_t pixelSize = CV_ELEM_SIZE(image.type);
@@ -497,8 +509,8 @@ namespace IONs {
             const size_t copiedBytes = static_cast<size_t>(opened.request.region.width) * pixelSize;
             const int stripHeight = stripHeightOf(rowsPerStrip, image.height);
             const RowOffsetReadContext context{
-                opened.request.region, opened.output, opened.errorMessage, stream, stripOffsets, pixelSize,
-                imageRowBytes, copiedBytes, stripHeight,
+                opened.tiffFile, seekProc, readProc, opened.request.region, opened.output, opened.errorMessage,
+                stripOffsets, stripByteCounts, pixelSize, imageRowBytes, copiedBytes, stripHeight,
                 static_cast<std::uint32_t>(TIFFNumberOfStrips(opened.tiffFile))};
             for (int row = opened.request.region.y;
                  row < opened.request.region.y + opened.request.region.height; ++row) {
@@ -856,6 +868,147 @@ namespace IONs {
             return false;
 
         header = decodedHeader;
+        return true;
+    }
+
+    struct PyramidalTiffSessionClass::Implementation {
+        std::filesystem::path tiffPath;
+        std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
+        int currentLevel = -1;
+        ImageMetadata currentImage;
+        bool currentTiled = false;
+        TileMetadata currentTile;
+        std::vector<std::uint8_t> tileBuffer;
+
+        void resetLevelCache() {
+            currentLevel = -1;
+            currentImage = {};
+            currentTiled = false;
+            currentTile = {};
+        }
+
+        bool ensureLevelSelected(int level, std::string& errorMessage) {
+            if (currentLevel == level) return true;
+            resetLevelCache();
+            if (!selectLevel(tiffFile.get(), level, errorMessage) ||
+                !getImageMetadata(tiffFile.get(), currentImage, errorMessage)) {
+                return false;
+            }
+            currentTiled = TIFFIsTiled(tiffFile.get()) != 0;
+            if (currentTiled) {
+                if (!getTileMetadata(tiffFile.get(), currentImage.type, currentTile, errorMessage)) {
+                    return false;
+                }
+                tileBuffer.resize(static_cast<size_t>(currentTile.size));
+            }
+            currentLevel = level;
+            return true;
+        }
+    };
+
+    PyramidalTiffSessionClass::PyramidalTiffSessionClass(std::filesystem::path path)
+        : implementation(std::make_unique<Implementation>()) {
+        implementation->tiffPath = std::move(path);
+    }
+
+    PyramidalTiffSessionClass::~PyramidalTiffSessionClass() = default;
+    PyramidalTiffSessionClass::PyramidalTiffSessionClass(PyramidalTiffSessionClass&&) noexcept = default;
+    PyramidalTiffSessionClass& PyramidalTiffSessionClass::operator=(PyramidalTiffSessionClass&&) noexcept = default;
+
+    bool PyramidalTiffSessionClass::open(std::string& errorMessage) {
+        errorMessage.clear();
+        if (!implementation) {
+            errorMessage = "TIFF session has been moved from";
+            return false;
+        }
+        if (implementation->tiffFile) return true;
+        TIFF* handle = openTiffForReading(implementation->tiffPath, errorMessage);
+        if (handle == nullptr) return false;
+        implementation->tiffFile.reset(handle);
+        implementation->resetLevelCache();
+        return true;
+    }
+
+    void PyramidalTiffSessionClass::close() {
+        if (!implementation) return;
+        implementation->tiffFile.reset();
+        implementation->resetLevelCache();
+    }
+
+    bool PyramidalTiffSessionClass::isOpen() const {
+        return implementation && implementation->tiffFile != nullptr;
+    }
+
+    bool PyramidalTiffSessionClass::readRegion(
+        int level,
+        const cv::Rect& region,
+        cv::Mat& output,
+        std::string& errorMessage
+    ) {
+        errorMessage.clear();
+        output.release();
+        if (!validateLevel(level, errorMessage) || !validateRegion(region, errorMessage)) return false;
+        if (!open(errorMessage)) return false;
+        if (!implementation->ensureLevelSelected(level, errorMessage)) return false;
+
+        const ImageMetadata& image = implementation->currentImage;
+        if (region.x > image.width - region.width || region.y > image.height - region.height) {
+            errorMessage = "region is outside the requested pyramid level";
+            return false;
+        }
+
+        output.create(region.height, region.width, image.type);
+        bool success = false;
+        if (implementation->currentTiled) {
+            RegionReadContext context{
+                implementation->tiffFile.get(), region, implementation->currentTile, output,
+                implementation->tileBuffer, errorMessage};
+            success = readTiles(context);
+        } else {
+            const ReadRequest request{level, region};
+            success = readStripRegion(
+                {implementation->tiffPath, implementation->tiffFile.get(), request, output, errorMessage}, image);
+        }
+        if (!success) output.release();
+        return success;
+    }
+
+    // NOLINTNEXTLINE(readability-function-size) -- Lecture du répertoire de base et de tous les SubIFD de la pyramide.
+    bool PyramidalTiffSessionClass::readPyramidDimensions(
+        std::vector<cv::Size>& dimensions,
+        std::string& errorMessage
+    ) {
+        errorMessage.clear();
+        dimensions.clear();
+        if (!open(errorMessage)) return false;
+
+        TIFF* handle = implementation->tiffFile.get();
+        implementation->resetLevelCache();
+        if (!TIFFSetDirectory(handle, 0)) {
+            errorMessage = "cannot select TIFF base directory";
+            return false;
+        }
+
+        ImageMetadata image;
+        if (!getImageMetadata(handle, image, errorMessage)) return false;
+        dimensions.emplace_back(image.width, image.height);
+
+        uint16_t subIfdCount = 0;
+        toff_t* subIfdOffsets = nullptr;
+        const bool hasSubIfds = TIFFGetField(handle, TIFFTAG_SUBIFD, &subIfdCount, &subIfdOffsets) != 0;
+        if (hasSubIfds && subIfdCount > 0 && subIfdOffsets == nullptr) {
+            errorMessage = "cannot read TIFF pyramid offsets";
+            dimensions.clear();
+            return false;
+        }
+        for (uint16_t index = 0; hasSubIfds && index < subIfdCount; ++index) {
+            if (!selectLevel(handle, static_cast<int>(index) + 1, errorMessage) ||
+                !getImageMetadata(handle, image, errorMessage)) {
+                dimensions.clear();
+                return false;
+            }
+            dimensions.emplace_back(image.width, image.height);
+        }
         return true;
     }
 }

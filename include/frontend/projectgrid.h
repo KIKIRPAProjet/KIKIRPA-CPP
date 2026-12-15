@@ -5,6 +5,7 @@
 #include <QFutureWatcher>
 #include <QList>
 #include <QObject>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -46,6 +47,7 @@ public:
         QStringList tilePaths;
         QVector<GridTile> gridTiles;
         QString referenceImagePath;
+        QPointF referenceOffset;
         int gridRows = 3;
         int gridColumns = 2;
         int captureOrder = 0;
@@ -65,6 +67,7 @@ public:
                    && tilePaths == other.tilePaths
                    && gridTiles == other.gridTiles
                    && referenceImagePath == other.referenceImagePath
+                   && referenceOffset == other.referenceOffset
                    && gridRows == other.gridRows
                    && gridColumns == other.gridColumns
                    && captureOrder == other.captureOrder
@@ -89,7 +92,8 @@ public:
     ~ProjectGrid() override;
 
     const State &state() const;
-    void setState(const State &state);
+    void setState(const State &state, bool scheduleMissingPyramids = false);
+    void setReferenceOffset(const QPointF &offset) { gridState.referenceOffset = offset; }
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
     struct ValidationResult {
@@ -142,6 +146,8 @@ public:
 signals:
     void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lors d'un simple changement de case sélectionnée (ne marque pas le projet comme modifié).
+    void selectionUpdated();
     // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
     // sans marquer le document comme modifié.
     void pyramidCacheUpdated();

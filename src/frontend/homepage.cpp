@@ -282,13 +282,14 @@ void HomePage::rememberRecentProject(const QString &path)
 }
 
 void HomePage::setCurrentProjectInfo(bool created, const QString &path,
-                                     const QString &name, int tileCount)
+                                     const QString &name, int tileCount, bool refresh)
 {
     currentProjectCreated = created;
     currentProjectPath = path;
     currentProjectName = name;
     currentTileCount = tileCount;
-    refreshRecentProjects();
+    if (refresh)
+        refreshRecentProjects();
 }
 
 void HomePage::createProject()

@@ -24,14 +24,18 @@
 
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <system_error>
 #include <vector>
@@ -311,30 +315,102 @@ QImage matToQImage(const cv::Mat &mat)
 {
     if (mat.empty())
         return {};
-
-    cv::Mat mat8;
-    if (mat.depth() == CV_16U) {
-        mat.convertTo(mat8, CV_8U, 1.0 / 256.0);
-    } else if (mat.depth() == CV_8U) {
-        mat8 = mat;
-    } else {
+    if (mat.depth() != CV_8U && mat.depth() != CV_16U)
         return {};
+
+    const int width = mat.cols;
+    const int height = mat.rows;
+    const int channels = mat.channels();
+    const bool is16Bit = (mat.depth() == CV_16U);
+
+    if (channels == 1) {
+        QImage image(width, height, QImage::Format_Grayscale8);
+        if (image.isNull())
+            return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
+        if (!is16Bit) {
+            for (int y = 0; y < height; ++y)
+                std::memcpy(dstBits + static_cast<qsizetype>(y) * stride, mat.ptr<uchar>(y),
+                            static_cast<std::size_t>(width));
+        } else {
+            cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const auto *src = mat.ptr<std::uint16_t>(y);
+                    auto *dst = dstBits + static_cast<qsizetype>(y) * stride;
+                    for (int x = 0; x < width; ++x)
+                        dst[x] = static_cast<uchar>(src[x] >> 8);
+                }
+            });
+        }
+        return image;
     }
 
-    if (mat8.channels() == 1) {
-        return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
-                      QImage::Format_Grayscale8).copy();
+    // Format_RGB32 (3 canaux) et Format_ARGB32 (4 canaux) sont les formats natifs du moteur raster Qt :
+    // aucun surcoût de conversion RGB888 -> RGB32 à chaque paintEvent, aucune perte d'arrondi de prémultiplication,
+    // et l'ordre RGB(A) déclaré par le TIFF pyramidal est converti directement via qRgb / qRgba sans tampon mat8.
+    if (channels == 3) {
+        QImage image(width, height, QImage::Format_RGB32);
+        if (image.isNull())
+            return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
+        if (!is16Bit) {
+            cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const auto *src = mat.ptr<uchar>(y);
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
+                    for (int x = 0; x < width; ++x) {
+                        const int base = x * 3;
+                        dst[x] = qRgb(src[base], src[base + 1], src[base + 2]);
+                    }
+                }
+            });
+        } else {
+            cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const auto *src = mat.ptr<std::uint16_t>(y);
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
+                    for (int x = 0; x < width; ++x) {
+                        const int base = x * 3;
+                        dst[x] = qRgb(src[base] >> 8, src[base + 1] >> 8, src[base + 2] >> 8);
+                    }
+                }
+            });
+        }
+        return image;
     }
-    // Les trois appelants lisent un niveau d'un TIFF pyramidal, qui contient ce qu'il déclare : du RGB à 3 canaux,
-    // du RGBA à 4 (core/io/pyramid_cache.h). Les formats Qt sont donc ceux de l'ordre des octets R, G, B, A, et non
-    // Format_BGR888 / Format_ARGB32, qui attendent l'ordre BGR(A) d'OpenCV.
-    if (mat8.channels() == 3) {
-        return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
-                      QImage::Format_RGB888).copy();
-    }
-    if (mat8.channels() == 4) {
-        return QImage(mat8.data, mat8.cols, mat8.rows, static_cast<int>(mat8.step),
-                      QImage::Format_RGBA8888).copy();
+
+    if (channels == 4) {
+        QImage image(width, height, QImage::Format_ARGB32);
+        if (image.isNull())
+            return {};
+        uchar *dstBits = image.bits();
+        const qsizetype stride = image.bytesPerLine();
+        if (!is16Bit) {
+            cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const auto *src = mat.ptr<uchar>(y);
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
+                    for (int x = 0; x < width; ++x) {
+                        const int base = x * 4;
+                        dst[x] = qRgba(src[base], src[base + 1], src[base + 2], src[base + 3]);
+                    }
+                }
+            });
+        } else {
+            cv::parallel_for_(cv::Range(0, height), [&](const cv::Range &range) {
+                for (int y = range.start; y < range.end; ++y) {
+                    const auto *src = mat.ptr<std::uint16_t>(y);
+                    auto *dst = reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(y) * stride);
+                    for (int x = 0; x < width; ++x) {
+                        const int base = x * 4;
+                        dst[x] = qRgba(src[base] >> 8, src[base + 1] >> 8, src[base + 2] >> 8, src[base + 3] >> 8);
+                    }
+                }
+            });
+        }
+        return image;
     }
     return {};
 }
@@ -489,13 +565,85 @@ PyramidalViewport readPyramidalViewport(
     const QString &path,
     const QPointF &originInFullResolution,
     const QSize &viewportScreenSize,
-    double zoomPercent)
+    double zoomPercent,
+    const QString &sourcePath)
 {
+    if (path.isEmpty() || viewportScreenSize.width() <= 0 || viewportScreenSize.height() <= 0 || zoomPercent <= 0.0)
+        return {};
+
+    // Quand la source est distincte de la pyramide, passer par TilePixelReaderClass afin d'accéder aussi au niveau 0
+    // dans la source lorsque le cache pyramidal ne stocke que les niveaux réduits.
+    if (!sourcePath.isEmpty() && sourcePath != path) {
+        const IONs::TilePixelReaderClass reader(IONs::pathFromUtf8(sourcePath.toStdString()),
+                                                IONs::pathFromUtf8(path.toStdString()));
+        const int levelCount = reader.getLevelCount();
+        if (levelCount > 0) {
+            std::vector<cv::Size> dimensions;
+            dimensions.reserve(static_cast<std::size_t>(levelCount));
+            std::string errorMessage;
+            bool ok = true;
+            for (int level = 0; level < levelCount; ++level) {
+                int w = 0;
+                int h = 0;
+                if (!reader.getLevelDimensions(level, w, h, errorMessage) || w <= 0 || h <= 0) {
+                    ok = false;
+                    break;
+                }
+                dimensions.emplace_back(w, h);
+            }
+            if (ok && !dimensions.empty()) {
+                const cv::Size fullSize = dimensions.front();
+                const double scale = zoomPercent / 100.0;
+                const double requestedRight = originInFullResolution.x() + viewportScreenSize.width() / scale;
+                const double requestedBottom = originInFullResolution.y() + viewportScreenSize.height() / scale;
+                if (std::isfinite(requestedRight) && std::isfinite(requestedBottom)) {
+                    const double left = std::max(0.0, originInFullResolution.x());
+                    const double top = std::max(0.0, originInFullResolution.y());
+                    const double right = std::min(static_cast<double>(fullSize.width), requestedRight);
+                    const double bottom = std::min(static_cast<double>(fullSize.height), requestedBottom);
+                    if (right > left && bottom > top) {
+                        int selectedLevel = 0;
+                        double bestDistance = std::numeric_limits<double>::infinity();
+                        for (int level = 0; level < static_cast<int>(dimensions.size()); ++level) {
+                            const cv::Size levelSize = dimensions[static_cast<std::size_t>(level)];
+                            const double distX = std::abs(std::log(scale * fullSize.width / levelSize.width));
+                            const double distY = std::abs(std::log(scale * fullSize.height / levelSize.height));
+                            const double distance = std::max(distX, distY);
+                            if (distance < bestDistance) {
+                                selectedLevel = level;
+                                bestDistance = distance;
+                            }
+                        }
+                        const cv::Size levelSize = dimensions[static_cast<std::size_t>(selectedLevel)];
+                        const double levelScaleX = static_cast<double>(levelSize.width) / fullSize.width;
+                        const double levelScaleY = static_cast<double>(levelSize.height) / fullSize.height;
+                        const int regionLeft = static_cast<int>(std::floor(left * levelScaleX));
+                        const int regionTop = static_cast<int>(std::floor(top * levelScaleY));
+                        const int regionRight = std::min(levelSize.width, static_cast<int>(std::ceil(right * levelScaleX)));
+                        const int regionBottom = std::min(levelSize.height, static_cast<int>(std::ceil(bottom * levelScaleY)));
+                        if (regionRight > regionLeft && regionBottom > regionTop) {
+                            const cv::Rect region(regionLeft, regionTop, regionRight - regionLeft, regionBottom - regionTop);
+                            cv::Mat pixels;
+                            if (reader.readRegion(selectedLevel, region, pixels, errorMessage)) {
+                                PyramidalViewport result;
+                                result.image = matToQImage(pixels);
+                                result.level = selectedLevel;
+                                result.fullResolutionRegion = QRectF(
+                                    regionLeft / levelScaleX, regionTop / levelScaleY,
+                                    region.width / levelScaleX, region.height / levelScaleY);
+                                return result;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     IONs::PyramidViewportRegion output;
     std::string errorMessage;
     const IONs::PyramidalTiffReaderClass reader(IONs::pathFromUtf8(path.toStdString()));
-    if (path.isEmpty() ||
-        !reader.readViewport(cv::Point2d(originInFullResolution.x(), originInFullResolution.y()),
+    if (!reader.readViewport(cv::Point2d(originInFullResolution.x(), originInFullResolution.y()),
                              cv::Size(viewportScreenSize.width(), viewportScreenSize.height()),
                              zoomPercent, output, errorMessage))
         return {};
@@ -503,6 +651,8 @@ PyramidalViewport readPyramidalViewport(
     PyramidalViewport result;
     result.image = matToQImage(output.pixels);
     result.level = output.level;
+    result.fullResolutionRegion = QRectF(output.fullResolutionRegion.x, output.fullResolutionRegion.y,
+                                         output.fullResolutionRegion.width, output.fullResolutionRegion.height);
     return result;
 }
 

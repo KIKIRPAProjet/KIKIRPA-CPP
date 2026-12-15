@@ -402,8 +402,12 @@ namespace StepsNs {
 
         struct JpegStreamPlan {
             cv::Rect region;
+            int sourceLevel = 0;
+            cv::Rect sourceRegion;
             cv::Size outputSize;
             double scale = 1.0;
+            double sourceScaleX = 1.0;
+            double sourceScaleY = 1.0;
             std::vector<std::uint8_t> iccProfile;
         };
 
@@ -424,9 +428,36 @@ namespace StepsNs {
             plan.scale = maxSide > outputMaximumSide ? static_cast<double>(outputMaximumSide) / maxSide : 1.0;
             plan.outputSize = {std::max(1, static_cast<int>(std::round(plan.region.width * plan.scale))),
                                std::max(1, static_cast<int>(std::round(plan.region.height * plan.scale)))};
+
+            plan.sourceLevel = 0;
+            plan.sourceRegion = plan.region;
+            plan.sourceScaleX = plan.scale;
+            plan.sourceScaleY = plan.scale;
+
             double scaleX = 1.0;
             double scaleY = 1.0;
-            return reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage);
+            if (!reader.readMetadata(plan.iccProfile, scaleX, scaleY, errorMessage)) return false;
+
+            // Lorsque l'export couvre toute l'image avec réduction (notamment _preview.jpg), lire le niveau
+            // pyramidal le plus grossier encore >= outputSize évite de décompresser tout le niveau 0. En cas
+            // d'échec d'inspection des suréchantillons/niveaux réduits, on conserve le plan niveau 0.
+            if (requestedRegion.empty() && plan.scale < 1.0) {
+                std::vector<cv::Size> dimensions;
+                std::string overviewError;
+                if (reader.readPyramidDimensions(dimensions, overviewError) && dimensions.size() > 1) {
+                    for (std::size_t level = dimensions.size() - 1; level > 0; --level) {
+                        const cv::Size& levelSize = dimensions[level];
+                        if (levelSize.width >= plan.outputSize.width && levelSize.height >= plan.outputSize.height) {
+                            plan.sourceLevel = static_cast<int>(level);
+                            plan.sourceRegion = cv::Rect(0, 0, levelSize.width, levelSize.height);
+                            plan.sourceScaleX = static_cast<double>(plan.outputSize.width) / levelSize.width;
+                            plan.sourceScaleY = static_cast<double>(plan.outputSize.height) / levelSize.height;
+                            break;
+                        }
+                    }
+                }
+            }
+            return true;
         }
 
         bool convertBlockToRgb8(const cv::Mat& block, cv::Mat& output, std::string& errorMessage) {
@@ -454,22 +485,22 @@ namespace StepsNs {
             cv::Mat buffer;
         };
 
-        bool fillStripBuffer(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+        bool fillStripBuffer(IONs::PyramidalTiffSessionClass& session, const JpegStreamPlan& plan,
                              StripTarget& strip, std::string& errorMessage) {
-            for (int offsetX = 0; offsetX < plan.region.width; offsetX += DataNs::BLOCK_SIZE) {
-                const int blockWidth = std::min(DataNs::BLOCK_SIZE, plan.region.width - offsetX);
-                const cv::Rect sourceRect(plan.region.x + offsetX, plan.region.y + strip.sourceY, blockWidth,
+            for (int offsetX = 0; offsetX < plan.sourceRegion.width; offsetX += DataNs::BLOCK_SIZE) {
+                const int blockWidth = std::min(DataNs::BLOCK_SIZE, plan.sourceRegion.width - offsetX);
+                const cv::Rect sourceRect(plan.sourceRegion.x + offsetX, plan.sourceRegion.y + strip.sourceY, blockWidth,
                                           strip.sourceHeight);
                 cv::Mat blockRaw;
                 cv::Mat block8;
-                if (!reader.readRegion(0, sourceRect, blockRaw, errorMessage) ||
+                if (!session.readRegion(plan.sourceLevel, sourceRect, blockRaw, errorMessage) ||
                     !convertBlockToRgb8(blockRaw, block8, errorMessage)) {
                     return false;
                 }
-                const int destX0 = static_cast<int>(std::round(offsetX * plan.scale));
-                const int destX1 = (offsetX + blockWidth == plan.region.width)
+                const int destX0 = static_cast<int>(std::round(offsetX * plan.sourceScaleX));
+                const int destX1 = (offsetX + blockWidth == plan.sourceRegion.width)
                                        ? plan.outputSize.width
-                                       : static_cast<int>(std::round((offsetX + blockWidth) * plan.scale));
+                                       : static_cast<int>(std::round((offsetX + blockWidth) * plan.sourceScaleX));
                 if (destX1 <= destX0) continue;
                 const cv::Rect destRect(destX0, 0, destX1 - destX0, strip.buffer.rows);
                 if (destRect.size() == block8.size()) {
@@ -489,19 +520,19 @@ namespace StepsNs {
             }
         }
 
-        bool encodeJpegStrips(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+        bool encodeJpegStrips(IONs::PyramidalTiffSessionClass& session, const JpegStreamPlan& plan,
                               JpegCompressor& compressor, std::string& errorMessage) {
-            for (int offsetY = 0; offsetY < plan.region.height; offsetY += DataNs::BLOCK_SIZE) {
-                const int sourceHeight = std::min(DataNs::BLOCK_SIZE, plan.region.height - offsetY);
-                const int destY0 = static_cast<int>(std::round(offsetY * plan.scale));
-                const int destY1 = (offsetY + sourceHeight == plan.region.height)
+            for (int offsetY = 0; offsetY < plan.sourceRegion.height; offsetY += DataNs::BLOCK_SIZE) {
+                const int sourceHeight = std::min(DataNs::BLOCK_SIZE, plan.sourceRegion.height - offsetY);
+                const int destY0 = static_cast<int>(std::round(offsetY * plan.sourceScaleY));
+                const int destY1 = (offsetY + sourceHeight == plan.sourceRegion.height)
                                        ? plan.outputSize.height
-                                       : static_cast<int>(std::round((offsetY + sourceHeight) * plan.scale));
+                                       : static_cast<int>(std::round((offsetY + sourceHeight) * plan.sourceScaleY));
                 const int destHeight = destY1 - destY0;
                 if (destHeight <= 0) continue;
 
                 StripTarget strip{offsetY, sourceHeight, cv::Mat(destHeight, plan.outputSize.width, CV_8UC3)};
-                if (!fillStripBuffer(reader, plan, strip, errorMessage)) return false;
+                if (!fillStripBuffer(session, plan, strip, errorMessage)) return false;
                 if (!runJpegCall(compressor.errorContext, errorMessage,
                                  [&]() { writeStripScanlines(compressor.cinfo, strip.buffer); }))
                     return false;
@@ -527,8 +558,10 @@ namespace StepsNs {
             }
         }
 
-        bool streamTiffToJpegFile(const IONs::PyramidalTiffReaderClass& reader, const JpegStreamPlan& plan,
+        bool streamTiffToJpegFile(const FsNs::path& tiffPath, const JpegStreamPlan& plan,
                                   const FsNs::path& temporaryPath, std::string& errorMessage) {
+            IONs::PyramidalTiffSessionClass session(tiffPath);
+            if (!session.open(errorMessage)) return false;
             std::unique_ptr<std::FILE, decltype(&std::fclose)> outputFile(openBinaryOutput(temporaryPath), &std::fclose);
             if (!outputFile) {
                 errorMessage = "cannot open temporary JPEG file '" + IONs::pathToUtf8(temporaryPath) + "'";
@@ -540,7 +573,7 @@ namespace StepsNs {
                                  [&]() { startBaselineJpeg(compressor, outputFile.get(), plan); })) {
                     return false;
                 }
-                if (!encodeJpegStrips(reader, plan, compressor, errorMessage)) return false;
+                if (!encodeJpegStrips(session, plan, compressor, errorMessage)) return false;
                 if (!runJpegCall(compressor.errorContext, errorMessage,
                                  [&]() { jpeg_finish_compress(&compressor.cinfo); })) {
                     return false;
@@ -572,6 +605,20 @@ namespace StepsNs {
             return false;
         }
 
+        bool streamTiffToJpegWithFallback(const FsNs::path& tiffPath, JpegStreamPlan& plan,
+                                          const FsNs::path& temporaryPath, std::string& errorMessage) {
+            if (streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage)) return true;
+            if (plan.sourceLevel <= 0) return false;
+            std::error_code removeError;
+            FsNs::remove(temporaryPath, removeError);
+            errorMessage.clear();
+            plan.sourceLevel = 0;
+            plan.sourceRegion = plan.region;
+            plan.sourceScaleX = plan.scale;
+            plan.sourceScaleY = plan.scale;
+            return streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage);
+        }
+
         bool runJpegExport(const JpegExportRequest& request, JpegExportGeometry& geometry, std::string& errorMessage) {
             const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
             JpegStreamPlan plan;
@@ -579,11 +626,10 @@ namespace StepsNs {
                 !ensureParentDirectory(request.outputPath, errorMessage)) {
                 return false;
             }
-
             const FsNs::path temporaryPath = IONs::makeTemporaryPath(request.outputPath);
             try {
                 const auto publish = request.replaceExisting ? IONs::replaceFile : IONs::renameWithoutReplacing;
-                if (!streamTiffToJpegFile(reader, plan, temporaryPath, errorMessage) ||
+                if (!streamTiffToJpegWithFallback(request.tiffPath, plan, temporaryPath, errorMessage) ||
                     !publish(temporaryPath, request.outputPath, errorMessage)) {
                     std::error_code removeError;
                     FsNs::remove(temporaryPath, removeError);
@@ -642,9 +688,9 @@ namespace StepsNs {
         }
 
         bool publishJpegMosaic(const FsNs::path& sourcePath, const FsNs::path& imagePath, ExportOutput& output,  // NOLINT(readability-function-size)
-                               std::string& errorMessage, int maximumSide = JPEG_MAX_SIDE) {
+                               std::string& errorMessage, bool replaceExisting = true, int maximumSide = JPEG_MAX_SIDE) {
             JpegExportGeometry geometry;
-            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath, maximumSide};
+            const JpegExportRequest request{sourcePath, cv::Rect(), imagePath, maximumSide, replaceExisting};
             if (!exportTiffRegionToBaselineJpegImpl(request, geometry, errorMessage)) return false;
             output = {imagePath, geometry.writtenSize, false};
             return true;
@@ -685,7 +731,7 @@ namespace StepsNs {
             request.isLargeDocument = isLargeDocument;
             // Le nom vient d'être choisi libre ; un autre run qui le prendrait entre-temps n'est pas écrasé : la
             // collision est signalée (« destination already exists »).
-            request.replaceExisting = false;
+            request.replaceExisting = configuredBool(context.config, "replaceExisting", false);
             request.splitLayers = configuredBool(context.config, "splitLayers", true);
             if (request.splitLayers) {
                 request.provenanceTiffPath = context.mosaic.provenancePath;
@@ -700,9 +746,10 @@ namespace StepsNs {
         }
 
         bool writeTiffMosaic(const ExportContext& context, const FsNs::path& imagePath, std::string& errorMessage) {
+            const bool replaceExisting = configuredBool(context.config, "replaceExisting", false);
             IONs::TiledTiffOptions options;
             options.compression = configuredCompression(context.config);
-            options.replaceExisting = false;
+            options.replaceExisting = replaceExisting;
             bool isBigTiff = false;
             if (!IONs::createPyramidalTiledTiffFromTiff(
                     context.mosaic.imagePath, context.mosaic.maskPath, imagePath,
@@ -712,8 +759,9 @@ namespace StepsNs {
             if (configuredBool(context.config, "preview", true)) {
                 const FsNs::path previewPath = previewPathFor(imagePath);
                 JpegExportGeometry preview;
-                if (!exportTiffRegionToBaselineJpegImpl({imagePath, cv::Rect(), previewPath, TIFF_PREVIEW_MAXIMUM_SIDE, false},
-                                                       preview, errorMessage)) {
+                if (!exportTiffRegionToBaselineJpegImpl(
+                        {imagePath, cv::Rect(), previewPath, TIFF_PREVIEW_MAXIMUM_SIDE, replaceExisting},
+                        preview, errorMessage)) {
                     std::error_code ignored;
                     FsNs::remove(imagePath, ignored);
                     return false;
@@ -730,7 +778,8 @@ namespace StepsNs {
                          std::string& errorMessage) {
             switch (format) {
                 case ExportFormat::Jpeg:
-                    return publishJpegMosaic(context.mosaic.imagePath, imagePath, context.output, errorMessage);
+                    return publishJpegMosaic(context.mosaic.imagePath, imagePath, context.output, errorMessage,
+                                             configuredBool(context.config, "replaceExisting", false));
                 case ExportFormat::Psd: return writePhotoshopMosaic(context, imagePath, false, errorMessage);
                 case ExportFormat::Psb: return writePhotoshopMosaic(context, imagePath, true, errorMessage);
                 case ExportFormat::Tiff: break;
@@ -762,8 +811,11 @@ namespace StepsNs {
             }
             FsNs::path directory;
             if (!prepareOutputDirectory(context.config, directory, context.result)) return false;
-            const FsNs::path imagePath = nextExportPath(directory, exportFilename(context.config, format),
-                format == ExportFormat::Tiff && configuredBool(context.config, "preview", true));
+            const bool replaceExisting = configuredBool(context.config, "replaceExisting", false);
+            const FsNs::path imagePath = replaceExisting
+                ? (directory / IONs::pathFromUtf8(exportFilename(context.config, format)))
+                : nextExportPath(directory, exportFilename(context.config, format),
+                                 format == ExportFormat::Tiff && configuredBool(context.config, "preview", true));
             if (!writeExport(context, format, imagePath, errorMessage)) {
                 context.result["error"] = errorMessage;
                 return false;
@@ -786,14 +838,21 @@ namespace StepsNs {
         // Dernier export présent sur le disque : celui de rang maximal, et le plus récent si deux formats sont
         // possibles.
         std::optional<FsNs::path> latestExistingExport(const Json& configJson, const DataNs::Mosaic* mosaic) {
+            const bool replaceExisting = configuredBool(configJson, "replaceExisting", false);
             std::optional<FsNs::path> newest;
             FsNs::file_time_type newestTime{};
             for (const ExportFormat format : candidateFormats(configJson, mosaic)) {
-                const ExportName name = splitExportName(configuredOutputDirectory(configJson), exportFilename(configJson, format));
-                const auto rank = latestExportRank(name);
-                if (!rank) continue;
                 std::error_code errorCode;
-                const FsNs::path path = exportPath(name, *rank);
+                FsNs::path path;
+                if (replaceExisting) {
+                    path = configuredOutputDirectory(configJson) / IONs::pathFromUtf8(exportFilename(configJson, format));
+                    if (!FsNs::exists(path, errorCode)) continue;
+                } else {
+                    const ExportName name = splitExportName(configuredOutputDirectory(configJson), exportFilename(configJson, format));
+                    const auto rank = latestExportRank(name);
+                    if (!rank) continue;
+                    path = exportPath(name, *rank);
+                }
                 const FsNs::file_time_type time = FsNs::last_write_time(path, errorCode);
                 if (errorCode || (newest && time <= newestTime)) continue;
                 newest = path;
@@ -859,10 +918,10 @@ namespace StepsNs {
         return true;
     }
 
-    bool readEightBitTiffBlock(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& sourceRegion,
+    bool readEightBitTiffBlock(IONs::PyramidalTiffSessionClass& session, const cv::Rect& sourceRegion,
                                cv::Mat& outputBlock, std::string& errorMessage) {
         cv::Mat sourceBlock;
-        if (!reader.readRegion(0, sourceRegion, sourceBlock, errorMessage)) return false;
+        if (!session.readRegion(0, sourceRegion, sourceBlock, errorMessage)) return false;
         if (sourceBlock.type() != CV_16UC3) {
             errorMessage = "source image must contain 16-bit RGB pixels";
             return false;
@@ -872,7 +931,7 @@ namespace StepsNs {
         return true;
     }
 
-    bool writeEightBitTiffRegion(const IONs::PyramidalTiffReaderClass& reader, const cv::Rect& exportRegion,
+    bool writeEightBitTiffRegion(IONs::PyramidalTiffSessionClass& session, const cv::Rect& exportRegion,
                                  IONs::TiledTiffWriterClass& writer, std::string& errorMessage) {
         for (int offsetY = 0; offsetY < exportRegion.height; offsetY += DataNs::BLOCK_SIZE) {
             for (int offsetX = 0; offsetX < exportRegion.width; offsetX += DataNs::BLOCK_SIZE) {
@@ -880,7 +939,7 @@ namespace StepsNs {
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.width - offsetX),
                                              std::min(DataNs::BLOCK_SIZE, exportRegion.height - offsetY));
                 cv::Mat outputBlock;
-                if (!readEightBitTiffBlock(reader, blockInExport + exportRegion.tl(), outputBlock, errorMessage) ||
+                if (!readEightBitTiffBlock(session, blockInExport + exportRegion.tl(), outputBlock, errorMessage) ||
                     !writer.writeBlock(blockInExport.tl(), outputBlock, errorMessage))
                     return false;
             }
@@ -910,9 +969,12 @@ namespace StepsNs {
 
             IONs::TiledTiffWriterClass writer;
             writer.setIccProfile(std::move(iccProfile));
+            writer.setResolution(IONs::readTiffResolution(tiffPath));
             if (!writer.open(outputPath, exportRegion.size(), CV_8UC3, errorMessage)) return false;
 
-            if (!writeEightBitTiffRegion(reader, exportRegion, writer, errorMessage)) return false;
+            IONs::PyramidalTiffSessionClass session(tiffPath);
+            if (!session.open(errorMessage)) return false;
+            if (!writeEightBitTiffRegion(session, exportRegion, writer, errorMessage)) return false;
             return writer.close(errorMessage);
         } catch (const std::exception& exception) {
             errorMessage = exception.what();
@@ -931,7 +993,8 @@ namespace StepsNs {
                                  {"bool", "preview", initialInput.preview},
                                  {"string", "compression", initialInput.compression},
                                  {"string", "format", initialInput.format},
-                                 {"bool", "splitLayers", initialInput.splitLayers}};
+                                 {"bool", "splitLayers", initialInput.splitLayers},
+                                 {"bool", "replaceExisting", initialInput.replaceExisting}};
         stepConfig.inputs = {{"Mosaic", "mosaic"}, {"Tiles", "tiles"}};
         stepConfig.outputs = {{"ExportedImage", EXPORTED_IMAGE_KEY}};
         configJson = stepConfig;
@@ -973,12 +1036,14 @@ namespace StepsNs {
             // Après un échec, un step suivant ne doit pas relire le fichier d'un export précédent.
             dataStore->replace(EXPORTED_IMAGE_KEY, DataNs::ExportedImage{});
             const auto& mosaic = dataStore->get<DataNs::Mosaic>("mosaic");
+            const std::string sourceFingerprint = IONs::computeFileFingerprint(mosaic.imagePath).dump();
             const DataNs::TileList* tiles =
                 dataStore->has("tiles") ? &dataStore->get<DataNs::TileList>("tiles") : nullptr;
             if (!exportMosaic({mosaic, tiles, configJson, output, result})) return false;
             dataStore->replace(EXPORTED_IMAGE_KEY,
                                DataNs::ExportedImage{IONs::pathFromUtf8(result.at("image").at("path").get<std::string>()),
-                                                     result.at("image").at("format").get<std::string>()});
+                                                     result.at("image").at("format").get<std::string>(),
+                                                     sourceFingerprint});
             return true;
         } catch (const std::exception& exception) {
             result["error"] = exception.what();

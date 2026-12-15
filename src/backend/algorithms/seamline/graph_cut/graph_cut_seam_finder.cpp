@@ -10,6 +10,7 @@
 #include "core/data/tile.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
+#include "core/memory/import_memory.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
@@ -19,6 +20,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/stitching/detail/seam_finders.hpp>
@@ -26,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -33,9 +36,9 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
-#include <initializer_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
@@ -135,56 +138,445 @@ namespace GraphCutNs {
                                           overlap);
         }
 
-        // Dernier tour (indice de la tuile « première ») où chaque tuile sert encore. Les paires qui se chevauchent
-        // ne sont jamais conservées : la mémoire reste en O(nombre de tuiles), quel que soit le nombre de
-        // recouvrements, et ne dépend donc pas de la largeur de l'étiquette (16 bits, soit 65 534 tuiles).
-        std::vector<std::size_t> findLastRound(const ReducedTiles& reducedTiles) {
-            const std::size_t tileCount = reducedTiles.masks.size();
-            std::vector<std::size_t> lastRound(tileCount, NOT_USED);
-            for (std::size_t firstIndex = 0; firstIndex + 1 < tileCount; ++firstIndex) {
-                for (std::size_t secondIndex = firstIndex + 1; secondIndex < tileCount; ++secondIndex) {
-                    if (!reducedTilesOverlap(reducedTiles, firstIndex, secondIndex)) continue;
-                    lastRound[firstIndex] = firstIndex;
-                    lastRound[secondIndex] = firstIndex;
-                }
-            }
-            return lastRound;
+        struct SeamCutMemoryPlan {
+            std::size_t maxConcurrentPairs = 1;
+            std::uint64_t imageCacheBudgetBytes = 0;
+        };
+
+        struct SeamCutWorkload {
+            std::uint64_t largestTileBytes = 0;
+            std::uint64_t maxOverlapPixels = 0;
+        };
+
+        // Dimensionne le nombre de paires exécutées en parallèle et le plafond du cache d'images réduites en fonction
+        // de la RAM réellement disponible, de la taille des tuiles réduites (CV_32FC3) et du graphe OpenCV par paire.
+        SeamCutMemoryPlan computeSeamCutMemoryPlan(const SeamCutWorkload& workload) {
+            constexpr std::uint64_t MIB = 1024ULL * 1024ULL;
+            constexpr std::uint64_t MIN_TOTAL_BUDGET = 256ULL * MIB;
+            constexpr std::uint64_t DEFAULT_TOTAL_BUDGET = 1024ULL * MIB;
+            constexpr std::uint64_t MAX_TOTAL_BUDGET = 4096ULL * MIB;
+            constexpr std::uint64_t MIN_WORKER_GRAPH_BYTES = 16ULL * MIB;
+            constexpr std::uint64_t BYTES_PER_OVERLAP_PIXEL = 160ULL; // GCGraph<float> + tampons temporaires
+
+            const std::optional<std::uint64_t> available = MemoryNs::availableMemoryBytes();
+            const std::uint64_t totalBudget = available
+                ? std::clamp<std::uint64_t>(*available / std::uint64_t{4}, MIN_TOTAL_BUDGET, MAX_TOTAL_BUDGET)
+                : DEFAULT_TOTAL_BUDGET;
+
+            const std::uint64_t workerGraphBytes =
+                std::max(MIN_WORKER_GRAPH_BYTES, workload.maxOverlapPixels * BYTES_PER_OVERLAP_PIXEL);
+            const std::uint64_t bytesPerConcurrentPair = workerGraphBytes + 2ULL * workload.largestTileBytes;
+            const std::size_t hwThreads = static_cast<std::size_t>(std::max(1, cv::getNumThreads()));
+            const std::size_t budgetPairs = bytesPerConcurrentPair > 0
+                ? static_cast<std::size_t>(totalBudget / bytesPerConcurrentPair)
+                : hwThreads;
+            const std::size_t maxConcurrentPairs = std::clamp<std::size_t>(budgetPairs, 1, hwThreads);
+
+            const std::uint64_t reservedForWorkers =
+                static_cast<std::uint64_t>(maxConcurrentPairs) * workerGraphBytes;
+            const std::uint64_t remainingForCache =
+                totalBudget > reservedForWorkers ? totalBudget - reservedForWorkers : 0ULL;
+            const std::uint64_t minBatchCacheBytes =
+                static_cast<std::uint64_t>(maxConcurrentPairs) * 2ULL * workload.largestTileBytes;
+            return {maxConcurrentPairs, std::max(remainingForCache, minBatchCacheBytes)};
         }
 
+        // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ bordure d'ancrage), puis recopie les
+        // masques mis à jour. Pour les grands recouvrements (> 120 000 px), procède en deux passes grossier -> fin :
+        // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban
+        // autour de la frontière grossière (et des bords de recouvrement multi-tuiles) retrouve la coupe exacte.
         // NOLINTNEXTLINE(readability-function-size)
-        bool ensurePairLoaded(const ReducedTiles& reducedTiles,
-                              std::size_t firstIndex,
-                              std::size_t secondIndex,
-                              std::vector<cv::UMat>& loadedImages,
-                              std::string& errorMessage) {
-            for (std::size_t tileIndex : {firstIndex, secondIndex}) {
-                if (loadedImages[tileIndex].empty() &&
-                    !loadReducedTile(reducedTiles, tileIndex, loadedImages[tileIndex], errorMessage)) {
-                    return false;
+        void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
+                               const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
+            const cv::Rect rectA(cornerA, maskA.size());
+            const cv::Rect rectB(cornerB, maskB.size());
+            const cv::Rect overlap = rectA & rectB;
+            if (overlap.empty()) return;
+
+            // OpenCV GraphCutSeamFinder lit une marge de 10 px autour du recouvrement (gap = 10 dans findInPair).
+            constexpr int BORDER_PAD = 10;
+            const cv::Rect paddedOverlap(overlap.x - BORDER_PAD, overlap.y - BORDER_PAD,
+                                         overlap.width + 2 * BORDER_PAD, overlap.height + 2 * BORDER_PAD);
+            const cv::Rect cropRectA = rectA & paddedOverlap;
+            const cv::Rect cropRectB = rectB & paddedOverlap;
+            if (cropRectA.empty() || cropRectB.empty()) return;
+
+            const cv::Rect localA(cropRectA.tl() - rectA.tl(), cropRectA.size());
+            const cv::Rect localB(cropRectB.tl() - rectB.tl(), cropRectB.size());
+
+            cv::Mat subImgA = imgA(localA);
+            cv::Mat subImgB = imgB(localB);
+            cv::Mat subMaskA = maskA(localA).clone();
+            cv::Mat subMaskB = maskB(localB).clone();
+
+            const auto runDirectCut = [](const cv::Mat& aImg, cv::Point aCorner, cv::Mat& aMask,
+                                         const cv::Mat& bImg, cv::Point bCorner, cv::Mat& bMask) {
+                cv::Ptr<cv::detail::SeamFinder> finder =
+                    cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR);
+                cv::UMat uImgA, uImgB, uMaskA, uMaskB;
+                aImg.copyTo(uImgA);
+                bImg.copyTo(uImgB);
+                aMask.copyTo(uMaskA);
+                bMask.copyTo(uMaskB);
+                std::vector<cv::UMat> imgs{uImgA, uImgB};
+                std::vector<cv::Point> corners{aCorner, bCorner};
+                std::vector<cv::UMat> masks{uMaskA, uMaskB};
+                finder->find(imgs, corners, masks);
+                masks[0].copyTo(aMask);
+                masks[1].copyTo(bMask);
+            };
+
+            const std::int64_t overlapPixels = static_cast<std::int64_t>(overlap.width) * overlap.height;
+            constexpr std::int64_t COARSE_TO_FINE_THRESHOLD = 120000;
+            constexpr int MIN_COARSE_OVERLAP_SIDE = 48;
+            constexpr std::int64_t COARSE_SUB4_THRESHOLD = 800000;
+            constexpr int COARSE_SUB4_MIN_SIDE = 160;
+            const int minOverlapSide = std::min(overlap.width, overlap.height);
+
+            if (overlapPixels <= COARSE_TO_FINE_THRESHOLD || minOverlapSide < MIN_COARSE_OVERLAP_SIDE) {
+                runDirectCut(subImgA, cropRectA.tl(), subMaskA, subImgB, cropRectB.tl(), subMaskB);
+                subMaskA.copyTo(maskA(localA));
+                subMaskB.copyTo(maskB(localB));
+                return;
+            }
+
+            // Passe 1 : coupe grossière sous-échantillonnée sur une grille commune dans l'espace mosaïque alignée sur
+            // cropOrigin (chaque cellule couvre [cropOrigin + c * sub, cropOrigin + (c + 1) * sub)).
+            const cv::Point cropOrigin(std::min(cropRectA.x, cropRectB.x), std::min(cropRectA.y, cropRectB.y));
+            const int sub = (overlapPixels > COARSE_SUB4_THRESHOLD && minOverlapSide >= COARSE_SUB4_MIN_SIDE) ? 4 : 2;
+            const auto downRect = [sub, cropOrigin](const cv::Rect& r) {
+                const int x0 = (r.x - cropOrigin.x) / sub;
+                const int y0 = (r.y - cropOrigin.y) / sub;
+                const int x1 = std::max(x0 + 1, (r.br().x - cropOrigin.x + sub - 1) / sub);
+                const int y1 = std::max(y0 + 1, (r.br().y - cropOrigin.y + sub - 1) / sub);
+                return cv::Rect(x0, y0, x1 - x0, y1 - y0);
+            };
+            struct CoarseTileInput {
+                const cv::Mat& img;
+                const cv::Mat& mask;
+                cv::Rect cropRect;
+                cv::Rect coarseRect;
+            };
+            struct CoarseTileOutput {
+                cv::Mat img;
+                cv::Mat mask;
+            };
+            struct UpsampleInput {
+                const cv::Mat& coarseMask;
+                cv::Rect coarseRect;
+                cv::Rect cropRect;
+            };
+            const auto downsampleOnSharedGrid = [sub, cropOrigin](const CoarseTileInput& in) -> CoarseTileOutput {
+                CoarseTileOutput out;
+                const cv::Rect gridRect(cropOrigin.x + in.coarseRect.x * sub, cropOrigin.y + in.coarseRect.y * sub,
+                                        in.coarseRect.width * sub, in.coarseRect.height * sub);
+                if (gridRect == in.cropRect) {
+                    cv::resize(in.img, out.img, in.coarseRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                    cv::resize(in.mask, out.mask, in.coarseRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                    return out;
                 }
+                const int padLeft = in.cropRect.x - gridRect.x;
+                const int padTop = in.cropRect.y - gridRect.y;
+                const int padRight = gridRect.br().x - in.cropRect.br().x;
+                const int padBottom = gridRect.br().y - in.cropRect.br().y;
+                cv::Mat alignedImg;
+                cv::Mat alignedMask;
+                cv::copyMakeBorder(in.img, alignedImg, padTop, padBottom, padLeft, padRight, cv::BORDER_REPLICATE);
+                cv::copyMakeBorder(in.mask, alignedMask, padTop, padBottom, padLeft, padRight, cv::BORDER_CONSTANT,
+                                   cv::Scalar(0));
+                cv::resize(alignedImg, out.img, in.coarseRect.size(), 0.0, 0.0, cv::INTER_AREA);
+                cv::resize(alignedMask, out.mask, in.coarseRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                return out;
+            };
+            const auto upsampleFromSharedGrid = [sub, cropOrigin](const UpsampleInput& in) -> cv::Mat {
+                const cv::Rect gridRect(cropOrigin.x + in.coarseRect.x * sub, cropOrigin.y + in.coarseRect.y * sub,
+                                        in.coarseRect.width * sub, in.coarseRect.height * sub);
+                if (gridRect == in.cropRect) {
+                    cv::Mat upMask;
+                    cv::resize(in.coarseMask, upMask, in.cropRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                    return upMask;
+                }
+                cv::Mat gridUpMask;
+                cv::resize(in.coarseMask, gridUpMask, gridRect.size(), 0.0, 0.0, cv::INTER_NEAREST);
+                const cv::Rect cropInGrid(in.cropRect.tl() - gridRect.tl(), in.cropRect.size());
+                return gridUpMask(cropInGrid).clone();
+            };
+
+            const cv::Rect coarseRectA = downRect(cropRectA);
+            const cv::Rect coarseRectB = downRect(cropRectB);
+            CoarseTileOutput coarseA = downsampleOnSharedGrid({subImgA, subMaskA, cropRectA, coarseRectA});
+            CoarseTileOutput coarseB = downsampleOnSharedGrid({subImgB, subMaskB, cropRectB, coarseRectB});
+
+            runDirectCut(coarseA.img, coarseRectA.tl(), coarseA.mask, coarseB.img, coarseRectB.tl(), coarseB.mask);
+
+            // Remonte les masques grossiers à l'échelle cible sur la même grille et restreint le second GraphCut au
+            // ruban de couture (élargi pour sub=4 et calculé sur l'union A∪B afin de raffiner aussi près des bords).
+            const cv::Mat upMaskA = upsampleFromSharedGrid({coarseA.mask, coarseRectA, cropRectA});
+            const cv::Mat upMaskB = upsampleFromSharedGrid({coarseB.mask, coarseRectB, cropRectB});
+
+            const cv::Rect ovInA(overlap.tl() - cropRectA.tl(), overlap.size());
+            const cv::Rect ovInB(overlap.tl() - cropRectB.tl(), overlap.size());
+            const cv::Mat ovUpA = upMaskA(ovInA);
+            const cv::Mat ovUpB = upMaskB(ovInB);
+            const cv::Mat bothOrigOv = (subMaskA(ovInA) > 0) & (subMaskB(ovInB) > 0);
+            const cv::Mat coarseDecided = bothOrigOv & ((ovUpA > 0) | (ovUpB > 0));
+
+            const cv::Rect unionRect = cropRectA | cropRectB;
+            const cv::Rect rectAInUnion(cropRectA.tl() - unionRect.tl(), cropRectA.size());
+            const cv::Rect rectBInUnion(cropRectB.tl() - unionRect.tl(), cropRectB.size());
+            const cv::Rect ovInUnion(overlap.tl() - unionRect.tl(), overlap.size());
+            cv::Mat unionMaskA = cv::Mat::zeros(unionRect.size(), CV_8U);
+            cv::Mat unionMaskB = cv::Mat::zeros(unionRect.size(), CV_8U);
+            subMaskA.copyTo(unionMaskA(rectAInUnion));
+            subMaskB.copyTo(unionMaskB(rectBInUnion));
+            cv::Mat ovUnionA = unionMaskA(ovInUnion);
+            cv::Mat ovUnionB = unionMaskB(ovInUnion);
+            ovUpA.copyTo(ovUnionA, coarseDecided);
+            ovUpB.copyTo(ovUnionB, coarseDecided);
+
+            constexpr int BAND_RADIUS_SUB2 = 16;
+            constexpr int BAND_RADIUS_SUB4 = 24;
+            const int bandRadius = (sub > 2) ? BAND_RADIUS_SUB4 : BAND_RADIUS_SUB2;
+            const cv::Mat bandKernel = cv::getStructuringElement(
+                cv::MORPH_RECT, cv::Size(2 * bandRadius + 1, 2 * bandRadius + 1));
+            cv::Mat dilA, dilB, seamRibbon;
+            cv::dilate(unionMaskA, dilA, bandKernel);
+            cv::dilate(unionMaskB, dilB, bandKernel);
+            cv::bitwise_and(dilA(ovInUnion), dilB(ovInUnion), seamRibbon);
+
+            if (cv::countNonZero(seamRibbon) == 0) {
+                // La couture grossière n'a aucune frontière interne : n'applique le vainqueur grossier que là où
+                // les deux masques d'origine se recouvrent, en préservant intacts les pixels exclusifs à une tuile.
+                cv::Mat ovA = subMaskA(ovInA);
+                cv::Mat ovB = subMaskB(ovInB);
+                ovUpA.copyTo(ovA, coarseDecided);
+                ovUpB.copyTo(ovB, coarseDecided);
+                subMaskA.copyTo(maskA(localA));
+                subMaskB.copyTo(maskB(localB));
+                return;
+            }
+
+            // Hors du ruban de couture, verrouille uniquement les pixels couverts par les deux masques d'origine sur
+            // le vainqueur grossier ; dans le ruban et hors recouvrement mutuel, garde les masques d'origine.
+            cv::Mat bandMaskA = subMaskA.clone();
+            cv::Mat bandMaskB = subMaskB.clone();
+            cv::Mat ovBandA = bandMaskA(ovInA);
+            cv::Mat ovBandB = bandMaskB(ovInB);
+            const cv::Mat lockRegion = (seamRibbon == 0) & coarseDecided;
+            ovUpA.copyTo(ovBandA, lockRegion);
+            ovUpB.copyTo(ovBandB, lockRegion);
+
+            runDirectCut(subImgA, cropRectA.tl(), bandMaskA, subImgB, cropRectB.tl(), bandMaskB);
+            bandMaskA.copyTo(maskA(localA));
+            bandMaskB.copyTo(maskB(localB));
+        }
+
+        // Charge une tuile réduite en cv::Mat CPU (thread-safe).
+        bool loadReducedTileCpu(const ReducedTiles& reducedTiles,
+                                std::size_t tileIndex,
+                                cv::Mat& image,
+                                std::string& errorMessage) {
+            const EffectiveCorrection correction = getCorrection(reducedTiles.sourceOptions, tileIndex);
+            const std::string pyramidPath = tileIndex < reducedTiles.sourceOptions.pyramidPaths.size()
+                                                ? reducedTiles.sourceOptions.pyramidPaths[tileIndex]
+                                                : std::string{};
+            const SmallTileRequest request{
+                reducedTiles.tilePaths[tileIndex],
+                pyramidPath,
+                reducedTiles.masks[tileIndex].size(),
+                reducedTiles.scale,
+                correction.gain,
+                correction.fieldStrength};
+            image = ImagePretreatmentClass::readSmallTile(request);
+            if (image.empty() || image.size() != reducedTiles.masks[tileIndex].size()) {
+                errorMessage = "Impossible to read tile: " + reducedTiles.tilePaths[tileIndex];
+                return false;
             }
             return true;
         }
 
+        // Exécute les coupes paire par paire par petits lots de paires mutuellement disjointes, avec parallélisme et
+        // cache d'images réduites strictement bornés par le budget RAM : fonctionne en multi-cœurs aussi bien pour
+        // 6 tuiles que pour 100+ tuiles, en libérant chaque tuile dès sa dernière utilisation (et éviction LRU si
+        // nécessaire), sans jamais matérialiser les O(N²) paires en mémoire.
+        // NOLINTNEXTLINE(readability-function-size)
         bool cutSeamsPairByPair(ReducedTiles& reducedTiles, std::string& errorMessage) {
-            cv::Ptr<cv::detail::SeamFinder> seamFinder =
-                cv::makePtr<cv::detail::GraphCutSeamFinder>(cv::detail::GraphCutSeamFinderBase::COST_COLOR);
+            constexpr std::size_t MAX_PENDING_PAIRS = 4096;
             const std::size_t tileCount = reducedTiles.masks.size();
-            const std::vector<std::size_t> lastRound = findLastRound(reducedTiles);
-            std::vector<cv::UMat> loadedImages(tileCount);
+            std::vector<std::size_t> remainingPairs(tileCount, 0);
+            std::vector<std::uint64_t> tileImageBytes(tileCount, 0);
+            std::uint64_t largestTileBytes = 0;
+            std::uint64_t maxOverlapPixels = 0;
+            std::size_t remainingCount = 0;
+
+            for (std::size_t i = 0; i < tileCount; ++i) {
+                const cv::Size sz = reducedTiles.masks[i].size();
+                tileImageBytes[i] = static_cast<std::uint64_t>(sz.width) * static_cast<std::uint64_t>(sz.height) *
+                                    3ULL * sizeof(float);
+            }
 
             for (std::size_t firstIndex = 0; firstIndex + 1 < tileCount; ++firstIndex) {
+                const cv::Rect rectA(reducedTiles.corners[firstIndex], reducedTiles.masks[firstIndex].size());
                 for (std::size_t secondIndex = firstIndex + 1; secondIndex < tileCount; ++secondIndex) {
-                    if (!reducedTilesOverlap(reducedTiles, firstIndex, secondIndex)) continue;
-                    if (!ensurePairLoaded(reducedTiles, firstIndex, secondIndex, loadedImages, errorMessage))
-                        return false;
-                    std::vector<cv::UMat> pairImages{loadedImages[firstIndex], loadedImages[secondIndex]};
-                    std::vector<cv::Point> pairCorners{reducedTiles.corners[firstIndex], reducedTiles.corners[secondIndex]};
-                    std::vector<cv::UMat> pairMasks{reducedTiles.masks[firstIndex], reducedTiles.masks[secondIndex]};
-                    seamFinder->find(pairImages, pairCorners, pairMasks);
+                    const cv::Rect rectB(reducedTiles.corners[secondIndex], reducedTiles.masks[secondIndex].size());
+                    const cv::Rect overlap = rectA & rectB;
+                    if (overlap.empty()) continue;
+                    ++remainingCount;
+                    ++remainingPairs[firstIndex];
+                    ++remainingPairs[secondIndex];
+                    largestTileBytes = std::max({largestTileBytes, tileImageBytes[firstIndex], tileImageBytes[secondIndex]});
+                    maxOverlapPixels = std::max(
+                        maxOverlapPixels,
+                        static_cast<std::uint64_t>(overlap.width) * static_cast<std::uint64_t>(overlap.height));
                 }
-                for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
-                    if (lastRound[tileIndex] == firstIndex) loadedImages[tileIndex].release();
+            }
+            if (remainingCount == 0) return true;
+
+            const SeamCutMemoryPlan plan = computeSeamCutMemoryPlan({largestTileBytes, maxOverlapPixels});
+            std::vector<cv::Mat> cpuMasks(tileCount);
+            for (std::size_t i = 0; i < tileCount; ++i) {
+                if (remainingPairs[i] > 0) cpuMasks[i] = reducedTiles.masks[i].getMat(cv::ACCESS_READ).clone();
+            }
+
+            std::vector<cv::Mat> loadedImages(tileCount);
+            std::vector<std::uint64_t> lastUsedStep(tileCount, 0);
+            std::uint64_t cachedBytes = 0;
+            std::uint64_t stepCounter = 0;
+
+            std::vector<std::pair<std::size_t, std::size_t>> pendingPairs;
+            pendingPairs.reserve(std::min(remainingCount, MAX_PENDING_PAIRS));
+            std::size_t nextFirst = 0;
+            std::size_t nextSecond = 1;
+            const auto refillPending = [&]() {
+                while (pendingPairs.size() < MAX_PENDING_PAIRS && nextFirst + 1 < tileCount) {
+                    const cv::Rect rectA(reducedTiles.corners[nextFirst], reducedTiles.masks[nextFirst].size());
+                    while (pendingPairs.size() < MAX_PENDING_PAIRS && nextSecond < tileCount) {
+                        const cv::Rect rectB(reducedTiles.corners[nextSecond], reducedTiles.masks[nextSecond].size());
+                        if (!(rectA & rectB).empty()) pendingPairs.emplace_back(nextFirst, nextSecond);
+                        ++nextSecond;
+                    }
+                    if (nextSecond >= tileCount) {
+                        ++nextFirst;
+                        nextSecond = nextFirst + 1;
+                    }
+                }
+            };
+
+            while (remainingCount > 0) {
+                refillPending();
+
+                // Sélection gloutonne dans l'ordre lexicographique strict : préserve la localité spatiale et garantit
+                // qu'aucune paire ne double une paire antérieure partageant une tuile (déterminisme multi-cœurs).
+                std::vector<bool> inBatch(tileCount, false);
+                std::vector<bool> deferred(tileCount, false);
+                std::vector<std::pair<std::size_t, std::size_t>> batch;
+                batch.reserve(plan.maxConcurrentPairs);
+                std::size_t keepPos = 0;
+                for (std::size_t p = 0; p < pendingPairs.size(); ++p) {
+                    const auto pair = pendingPairs[p];
+                    const auto [a, b] = pair;
+                    if (batch.size() < plan.maxConcurrentPairs && !inBatch[a] && !inBatch[b] && !deferred[a] &&
+                        !deferred[b]) {
+                        inBatch[a] = true;
+                        inBatch[b] = true;
+                        batch.push_back(pair);
+                        --remainingCount;
+                    } else {
+                        deferred[a] = true;
+                        deferred[b] = true;
+                        pendingPairs[keepPos++] = pair;
+                    }
+                }
+                pendingPairs.resize(keepPos);
+
+                // Calcule les tuiles manquantes pour ce lot et évince en LRU si le budget cache serait dépassé.
+                std::vector<std::size_t> tilesToLoad;
+                std::uint64_t neededBytes = 0;
+                for (const auto& [a, b] : batch) {
+                    for (std::size_t idx : {a, b}) {
+                        if (loadedImages[idx].empty()) {
+                            tilesToLoad.push_back(idx);
+                            neededBytes += tileImageBytes[idx];
+                        }
+                    }
+                }
+                while (cachedBytes + neededBytes > plan.imageCacheBudgetBytes) {
+                    std::size_t victim = tileCount;
+                    std::uint64_t oldestStep = std::numeric_limits<std::uint64_t>::max();
+                    for (std::size_t i = 0; i < tileCount; ++i) {
+                        if (loadedImages[i].empty() || inBatch[i]) continue;
+                        if (lastUsedStep[i] < oldestStep) {
+                            oldestStep = lastUsedStep[i];
+                            victim = i;
+                        }
+                    }
+                    if (victim == tileCount) break;
+                    loadedImages[victim].release();
+                    cachedBytes -= tileImageBytes[victim];
+                }
+
+                // Charge en parallèle les tuiles manquantes du lot courant.
+                if (tilesToLoad.size() == 1) {
+                    const std::size_t idx = tilesToLoad[0];
+                    if (!loadReducedTileCpu(reducedTiles, idx, loadedImages[idx], errorMessage)) return false;
+                    cachedBytes += tileImageBytes[idx];
+                } else if (tilesToLoad.size() > 1) {
+                    std::mutex errMutex;
+                    std::string firstLoadError;
+                    cv::parallel_for_(cv::Range(0, static_cast<int>(tilesToLoad.size())), [&](const cv::Range& range) {
+                        for (int k = range.start; k < range.end; ++k) {
+                            const std::size_t tileIdx = tilesToLoad[static_cast<std::size_t>(k)];
+                            std::string localErr;
+                            if (!loadReducedTileCpu(reducedTiles, tileIdx, loadedImages[tileIdx], localErr)) {
+                                const std::lock_guard<std::mutex> lock(errMutex);
+                                if (firstLoadError.empty()) firstLoadError = std::move(localErr);
+                            }
+                        }
+                    });
+                    if (!firstLoadError.empty()) {
+                        errorMessage = std::move(firstLoadError);
+                        return false;
+                    }
+                    cachedBytes += neededBytes;
+                }
+
+                ++stepCounter;
+                for (const auto& [a, b] : batch) {
+                    lastUsedStep[a] = stepCounter;
+                    lastUsedStep[b] = stepCounter;
+                }
+
+                // Exécute les paires disjointes du lot en parallèle.
+                if (batch.size() == 1) {
+                    const auto [a, b] = batch[0];
+                    runGraphCutOnPair(loadedImages[a], reducedTiles.corners[a], cpuMasks[a],
+                                      loadedImages[b], reducedTiles.corners[b], cpuMasks[b]);
+                } else {
+                    cv::parallel_for_(cv::Range(0, static_cast<int>(batch.size())), [&](const cv::Range& range) {
+                        for (int k = range.start; k < range.end; ++k) {
+                            const auto [a, b] = batch[static_cast<std::size_t>(k)];
+                            runGraphCutOnPair(loadedImages[a], reducedTiles.corners[a], cpuMasks[a],
+                                              loadedImages[b], reducedTiles.corners[b], cpuMasks[b]);
+                        }
+                    });
+                }
+
+                // Libère immédiatement chaque tuile ayant terminé sa dernière paire.
+                for (const auto& [a, b] : batch) {
+                    for (std::size_t idx : {a, b}) {
+                        if (remainingPairs[idx] > 0) {
+                            --remainingPairs[idx];
+                            if (remainingPairs[idx] == 0 && !loadedImages[idx].empty()) {
+                                loadedImages[idx].release();
+                                cachedBytes -= tileImageBytes[idx];
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (std::size_t i = 0; i < tileCount; ++i) {
+                if (!cpuMasks[i].empty()) cpuMasks[i].copyTo(reducedTiles.masks[i]);
             }
             return true;
         }
@@ -217,6 +609,33 @@ namespace GraphCutNs {
                 gridHeight = std::max(gridHeight, reducedTiles.corners[tileIndex].y + maskSize.height);
             }
             return cv::Size(gridWidth, gridHeight);
+        }
+
+        // Écrit les étiquettes des masques réduits CPU dans une carte CV_16U couvrant `region` (origine `region.tl()`).
+        // Thread-safe : ne lit que des cv::Mat en lecture seule sans verrouiller de cv::UMat.
+        // NOLINTNEXTLINE(readability-function-size) -- Variante CPU thread-safe de paintSmallMasksInRegion.
+        void paintSmallCpuMasksInRegion(const std::vector<cv::Point>& corners,
+                                        const std::vector<cv::Mat>& masks,
+                                        const cv::Rect& region,
+                                        cv::Mat& labelMap,
+                                        const std::vector<std::size_t>& subset) {
+            for (std::size_t tileIndex : subset) {
+                const cv::Rect maskRect(corners[tileIndex], masks[tileIndex].size());
+                const cv::Rect overlap = maskRect & region;
+                if (overlap.empty()) continue;
+                const cv::Rect srcRect(overlap.tl() - maskRect.tl(), overlap.size());
+                const cv::Rect dstRect(overlap.tl() - region.tl(), overlap.size());
+                const cv::Mat mask = masks[tileIndex](srcRect);
+                cv::Mat dst = labelMap(dstRect);
+                for (int y = 0; y < overlap.height; ++y) {
+                    const auto* maskRow = mask.ptr<uchar>(y);
+                    auto* labelRow = dst.ptr<std::uint16_t>(y);
+                    for (int x = 0; x < overlap.width; ++x) {
+                        if (maskRow[x] > MASK_KEPT_THRESHOLD && labelRow[x] == NO_TILE)
+                            labelRow[x] = static_cast<std::uint16_t>(tileIndex);
+                    }
+                }
+            }
         }
 
         // Écrit les étiquettes des masques réduits dans une carte CV_16U couvrant `region` (origine `region.tl()`).
@@ -393,17 +812,36 @@ namespace GraphCutNs {
                                          std::int64_t& fallbackCount) {
             const cv::Mat& smallLabelMap = smallMap.labels;
             blockOwners.create(blockRect.size(), CV_16U);
+            std::vector<int> smallXs(static_cast<std::size_t>(blockRect.width));
+            const int maxSmallX = smallLabelMap.cols - 1;
+            const int maxSmallY = smallLabelMap.rows - 1;
+            for (int x = 0; x < blockRect.width; ++x) {
+                smallXs[static_cast<std::size_t>(x)] =
+                    std::clamp(static_cast<int>((blockRect.x + x) * smallMap.scale) - smallMap.origin.x, 0, maxSmallX);
+            }
+
+            if (activeTiles.size() == 1) {
+                const auto onlyTile = static_cast<std::uint16_t>(activeTiles.front());
+                blockOwners.setTo(onlyTile);
+                for (int y = 0; y < blockRect.height; ++y) {
+                    const int smallY = std::clamp(
+                        static_cast<int>((blockRect.y + y) * smallMap.scale) - smallMap.origin.y, 0, maxSmallY);
+                    const auto* smallRow = smallLabelMap.ptr<std::uint16_t>(smallY);
+                    for (int x = 0; x < blockRect.width; ++x) {
+                        if (smallRow[smallXs[static_cast<std::size_t>(x)]] != onlyTile) ++fallbackCount;
+                    }
+                }
+                return;
+            }
+
             for (int y = 0; y < blockRect.height; ++y) {
                 const int fullY = blockRect.y + y;
-                const int smallY = std::clamp(static_cast<int>(fullY * smallMap.scale) - smallMap.origin.y, 0,
-                                              smallLabelMap.rows - 1);
+                const int smallY = std::clamp(static_cast<int>(fullY * smallMap.scale) - smallMap.origin.y, 0, maxSmallY);
                 const auto* smallRow = smallLabelMap.ptr<std::uint16_t>(smallY);
                 auto* ownerRow = blockOwners.ptr<std::uint16_t>(y);
                 for (int x = 0; x < blockRect.width; ++x) {
                     const int fullX = blockRect.x + x;
-                    const int smallX = std::clamp(static_cast<int>(fullX * smallMap.scale) - smallMap.origin.x, 0,
-                                                  smallLabelMap.cols - 1);
-                    const std::uint16_t wanted = smallRow[smallX];
+                    const std::uint16_t wanted = smallRow[smallXs[static_cast<std::size_t>(x)]];
                     if (wanted < geometry.rects.size() && geometry.rects[wanted].contains(cv::Point(fullX, fullY))) {
                         ownerRow[x] = wanted;
                     } else {
@@ -420,13 +858,19 @@ namespace GraphCutNs {
                                      const std::vector<std::size_t>& cutIndices,
                                      const cv::Rect& blockRect,
                                      cv::Mat& blockOwners) {
+            const int blockYEnd = blockRect.br().y;
+            const int blockXEnd = blockRect.br().x;
             for (std::size_t cutIndex : cutIndices) {
                 const RefinedPairCut& cut = refinedCuts[cutIndex];
-                if ((cut.region & blockRect).empty()) continue;
-                for (const RefinedRowSpan& span : cut.spans) {
-                    if (span.y < blockRect.y || span.y >= blockRect.br().y) continue;
+                if ((cut.region & blockRect).empty() || cut.spans.empty()) continue;
+                auto it = std::lower_bound(
+                    cut.spans.begin(), cut.spans.end(), blockRect.y,
+                    [](const RefinedRowSpan& span, int targetY) { return span.y < targetY; });
+                for (; it != cut.spans.end(); ++it) {
+                    const RefinedRowSpan& span = *it;
+                    if (span.y >= blockYEnd) break;
                     const int x0 = std::max(span.xBegin, blockRect.x);
-                    const int x1 = std::min(span.xEnd, blockRect.br().x);
+                    const int x1 = std::min(span.xEnd, blockXEnd);
                     if (x0 >= x1) continue;
                     auto* ownerRow = blockOwners.ptr<std::uint16_t>(span.y - blockRect.y);
                     for (int x = x0; x < x1; ++x) {
@@ -541,7 +985,9 @@ namespace GraphCutNs {
                 if (raw.channels() == 4) cv::cvtColor(raw, raw, cv::COLOR_BGRA2RGB);
             }
             if (raw.empty()) return {};
-            const cv::Mat rgb = toCorrectableDepth(toThreeChannelsRgb(raw));
+            cv::Mat rgb = toCorrectableDepth(toThreeChannelsRgb(raw));
+            if (request.correction.gain == 1.0 && request.correction.fieldStrength == 0.0 && rgb.depth() == CV_16U)
+                return rgb;
             const BrightnessEqualizationNs::RegionInTile placement{request.regionInTile.tl(), request.fullTileSize};
             return BrightnessEqualizationNs::OutputClass::correctRegion(rgb, placement, request.correction.gain,
                                                                         request.correction.fieldStrength);
@@ -1060,21 +1506,79 @@ namespace GraphCutNs {
             return fallback;
         }
 
+        bool areSpansSortedByRow(const std::vector<RefinedRowSpan>& spans) {
+            return std::is_sorted(spans.begin(), spans.end(),
+                                  [](const RefinedRowSpan& left, const RefinedRowSpan& right) {
+                                      return left.y < right.y;
+                                  });
+        }
+
+        // Dimensionne le nombre de masques de territoire pleine résolution alloués simultanément selon la RAM libre.
+        std::size_t chooseTerritoryExtractionWorkers(const std::vector<cv::Rect>& tileRects) {
+            const std::size_t tileCount = tileRects.size();
+            if (tileCount <= 1) return tileCount;
+            std::uint64_t largestMaskBytes = 0;
+            for (const cv::Rect& rect : tileRects) {
+                if (rect.empty()) continue;
+                const std::uint64_t pixels =
+                    static_cast<std::uint64_t>(rect.width) * static_cast<std::uint64_t>(rect.height);
+                largestMaskBytes = std::max(largestMaskBytes, pixels);
+            }
+            if (largestMaskBytes == 0) return 1;
+            constexpr std::uint64_t MIB = std::uint64_t{1024} * std::uint64_t{1024};
+            constexpr std::uint64_t DEFAULT_BUDGET = std::uint64_t{1024} * MIB;
+            constexpr std::uint64_t CONTOUR_MEMORY_MULTIPLIER = std::uint64_t{2};
+            const std::optional<std::uint64_t> available = MemoryNs::availableMemoryBytes();
+            const std::uint64_t budget = available ? (*available / std::uint64_t{4}) : DEFAULT_BUDGET;
+            const std::uint64_t bytesPerWorker = largestMaskBytes * CONTOUR_MEMORY_MULTIPLIER;
+            const std::size_t hwThreads = static_cast<std::size_t>(std::max(1, cv::getNumThreads()));
+            const std::size_t budgetWorkers =
+                bytesPerWorker > 0 ? static_cast<std::size_t>(budget / bytesPerWorker) : hwThreads;
+            return std::clamp<std::size_t>(budgetWorkers, 1, std::min(hwThreads, tileCount));
+        }
+
         // Vectorise chaque territoire d'un seul tenant : un masque de la taille de la tuile est rempli cellule par
         // cellule, puis ses contours sont extraits. Un territoire a donc un polygone par région connexe, et non un par
         // cellule de 512 px. Les propriétaires d'une cellule ne dépendent que de la cellule : deux tuiles qui la
-        // partagent la voient identique, et le pavage reste exact. Mémoire : une tuile en 8 bits et une cellule, jamais
-        // la mosaïque. Renvoie les pixels de repli, comptés une fois par cellule.
+        // partagent la voient identique, et le pavage reste exact. Le parallélisme est borné par le budget RAM afin
+        // que les masques pleine résolution simultanés restent dans la mémoire disponible.
+        // NOLINTNEXTLINE(readability-function-size) -- Vectorisation parallèle bornée par tuile.
         std::int64_t extractTerritoriesByTile(const TerritoryExtraction& extraction) {
-            std::int64_t totalFallback = 0;
-            cv::Mat tileMask;
-            for (std::size_t tileIndex = 0; tileIndex < extraction.tileRects.size(); ++tileIndex) {
-                const cv::Rect& tileRect = extraction.tileRects[tileIndex];
-                if (tileRect.empty()) continue;
-                tileMask = cv::Mat::zeros(tileRect.size(), CV_8U);
-                totalFallback += fillTileMaskFromCells(extraction, tileIndex, tileMask);
-                appendContoursToTerritory(tileMask, tileRect.tl() + extraction.origin, extraction.territoryOf(tileIndex));
+            const std::size_t tileCount = extraction.tileRects.size();
+            const std::size_t workerCount = chooseTerritoryExtractionWorkers(extraction.tileRects);
+            if (workerCount <= 1) {
+                std::int64_t totalFallback = 0;
+                for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
+                    const cv::Rect& tileRect = extraction.tileRects[tileIndex];
+                    if (tileRect.empty()) continue;
+                    cv::Mat tileMask = cv::Mat::zeros(tileRect.size(), CV_8U);
+                    totalFallback += fillTileMaskFromCells(extraction, tileIndex, tileMask);
+                    appendContoursToTerritory(tileMask, tileRect.tl() + extraction.origin,
+                                              extraction.territoryOf(tileIndex));
+                }
+                return totalFallback;
             }
+
+            std::vector<std::int64_t> tileFallbacks(tileCount, 0);
+            std::atomic<std::size_t> nextTile{0};
+            cv::parallel_for_(
+                cv::Range(0, static_cast<int>(workerCount)),
+                [&](const cv::Range&) {
+                    while (true) {
+                        const std::size_t tileIndex = nextTile.fetch_add(1, std::memory_order_relaxed);
+                        if (tileIndex >= tileCount) break;
+                        const cv::Rect& tileRect = extraction.tileRects[tileIndex];
+                        if (tileRect.empty()) continue;
+                        cv::Mat tileMask = cv::Mat::zeros(tileRect.size(), CV_8U);
+                        tileFallbacks[tileIndex] = fillTileMaskFromCells(extraction, tileIndex, tileMask);
+                        appendContoursToTerritory(tileMask, tileRect.tl() + extraction.origin,
+                                                  extraction.territoryOf(tileIndex));
+                    }
+                },
+                static_cast<double>(workerCount));
+
+            std::int64_t totalFallback = 0;
+            for (std::int64_t value : tileFallbacks) totalFallback += value;
             return totalFallback;
         }
 
@@ -1116,6 +1620,7 @@ namespace GraphCutNs {
         return true;
     }
 
+    // NOLINTNEXTLINE(readability-function-size) -- Recense les paires qui se chevauchent et les raffine en parallèle.
     std::vector<RefinedPairCut> GraphCutSeamFinderClass::refineSeams(const SeamRefineRequest& request) {
         std::vector<RefinedPairCut> cuts;
         refinementReport = {};
@@ -1128,13 +1633,38 @@ namespace GraphCutNs {
         const SeamRefineRequest req16{request.tilePaths, request.fullResolution, map16, request.gridScale,
                                       request.smallOrigin};
 
+        constexpr std::size_t PAIR_REFINEMENT_CHUNK_SIZE = 256;
+        std::vector<std::pair<std::size_t, std::size_t>> pairChunk;
+        pairChunk.reserve(PAIR_REFINEMENT_CHUNK_SIZE);
+        const auto flushChunk = [&]() {
+            if (pairChunk.empty()) return;
+            std::vector<PairRefinement> chunkResults(pairChunk.size());
+            if (pairChunk.size() == 1) {
+                chunkResults[0] = refineOnePair(req16, geometry, sourceOptions, pairChunk[0].first, pairChunk[0].second);
+            } else {
+                cv::parallel_for_(cv::Range(0, static_cast<int>(pairChunk.size())), [&](const cv::Range& range) {
+                    for (int i = range.start; i < range.end; ++i) {
+                        const auto pairIndex = static_cast<std::size_t>(i);
+                        chunkResults[pairIndex] = refineOnePair(req16, geometry, sourceOptions,
+                                                                pairChunk[pairIndex].first, pairChunk[pairIndex].second);
+                    }
+                });
+            }
+            for (std::size_t i = 0; i < pairChunk.size(); ++i) {
+                recordPairRefinement(std::move(chunkResults[i]),
+                                     {static_cast<int>(pairChunk[i].first), static_cast<int>(pairChunk[i].second)},
+                                     {cuts, refinementReport});
+            }
+            pairChunk.clear();
+        };
         for (std::size_t indexA = 0; indexA + 1 < tileRects.size(); ++indexA) {
             for (std::size_t indexB = indexA + 1; indexB < tileRects.size(); ++indexB) {
                 if ((tileRects[indexA] & tileRects[indexB]).empty()) continue;
-                recordPairRefinement(refineOnePair(req16, geometry, sourceOptions, indexA, indexB),
-                                     {static_cast<int>(indexA), static_cast<int>(indexB)}, {cuts, refinementReport});
+                pairChunk.emplace_back(indexA, indexB);
+                if (pairChunk.size() == PAIR_REFINEMENT_CHUNK_SIZE) flushChunk();
             }
         }
+        flushChunk();
         return cuts;
     }
 
@@ -1271,47 +1801,79 @@ namespace GraphCutNs {
                 const std::vector<cv::Rect> localRects = buildTileRects(compFullCorners, compSizes);
                 const TileGeometry geometry = buildTileGeometry(localRects);
 
+                std::vector<cv::Mat> compMasksCpu;
+                compMasksCpu.reserve(compMasks.size());
+                for (const cv::UMat& mask : compMasks)
+                    compMasksCpu.push_back(mask.getMat(cv::ACCESS_READ).clone());
+
                 std::vector<RefinedPairCut> cuts;
                 if (gridScale < 1.0) {
-                    for (std::size_t indexA = 0; indexA + 1 < localRects.size(); ++indexA) {
-                        for (std::size_t indexB = indexA + 1; indexB < localRects.size(); ++indexB) {
-                            const cv::Rect overlap = localRects[indexA] & localRects[indexB];
-                            if (overlap.empty()) continue;
-                            const int osx0 = std::max(0, static_cast<int>(overlap.x * gridScale) - 1);
-                            const int osy0 = std::max(0, static_cast<int>(overlap.y * gridScale) - 1);
-                            const int osx1 = std::max(osx0 + 1, static_cast<int>(overlap.br().x * gridScale) + 2);
-                            const int osy1 = std::max(osy0 + 1, static_cast<int>(overlap.br().y * gridScale) + 2);
-                            const cv::Rect smallOverlapRegion(osx0, osy0, osx1 - osx0, osy1 - osy0);
-                            std::vector<std::size_t> overlapTiles;
-                            for (std::size_t k = 0; k < localRects.size(); ++k)
-                                if (!(localRects[k] & overlap).empty()) overlapTiles.push_back(k);
-                            // La carte de la paire suit la taille du recouvrement, que la limite de la composante ne
-                            // borne pas : au-delà du budget d'une carte réduite, la couture garde son tracé réduit.
-                            const std::int64_t pairMapArea = static_cast<std::int64_t>(smallOverlapRegion.width) *
-                                                             smallOverlapRegion.height;
-                            if (pairMapArea > MAX_SMALL_MAP_PIXELS) {
-                                recordPairRefinement(skipPair("reduced overlap map of " + std::to_string(pairMapArea) +
-                                                              " pixels exceeds the limit of " +
-                                                              std::to_string(MAX_SMALL_MAP_PIXELS)),
-                                                     {static_cast<int>(comp[indexA]), static_cast<int>(comp[indexB])},
-                                                     {cuts, report});
-                                continue;
-                            }
-                            cv::Mat smallOverlapMap(smallOverlapRegion.size(), CV_16U, cv::Scalar(NO_TILE));
-                            paintSmallMasksInRegion(compReducedTiles, smallOverlapRegion, smallOverlapMap, &overlapTiles);
-                            for (std::size_t k : overlapTiles) {
-                                const cv::Rect tileSmall(compSmallCorners[k] - smallOverlapRegion.tl(), compMasks[k].size());
-                                fillUnclaimedInTileRoi(smallOverlapMap, tileSmall, k, compSmallRects, smallOverlapRegion.tl());
-                            }
-                            // La carte de la paire commence en smallOverlapRegion.tl() de la grille réduite : la
-                            // géométrie reste celle de la composante, sans décalage pleine résolution.
-                            const SeamRefineRequest pairReq{compPaths, compFull, smallOverlapMap, gridScale,
-                                                            smallOverlapRegion.tl()};
-                            recordPairRefinement(refineOnePair(pairReq, geometry, subFinder.sourceOptions, indexA, indexB),
-                                                 {static_cast<int>(comp[indexA]), static_cast<int>(comp[indexB])},
+                    constexpr std::size_t PAIR_REFINEMENT_CHUNK_SIZE = 256;
+                    std::vector<std::pair<std::size_t, std::size_t>> pairChunk;
+                    pairChunk.reserve(PAIR_REFINEMENT_CHUNK_SIZE);
+                    const auto refineLargePair = [&](const std::pair<std::size_t, std::size_t>& pair) -> PairRefinement {
+                        const std::size_t indexA = pair.first;
+                        const std::size_t indexB = pair.second;
+                        const cv::Rect overlap = localRects[indexA] & localRects[indexB];
+                        const int osx0 = std::max(0, static_cast<int>(overlap.x * gridScale) - 1);
+                        const int osy0 = std::max(0, static_cast<int>(overlap.y * gridScale) - 1);
+                        const int osx1 = std::max(osx0 + 1, static_cast<int>(overlap.br().x * gridScale) + 2);
+                        const int osy1 = std::max(osy0 + 1, static_cast<int>(overlap.br().y * gridScale) + 2);
+                        const cv::Rect smallOverlapRegion(osx0, osy0, osx1 - osx0, osy1 - osy0);
+                        std::vector<std::size_t> overlapTiles;
+                        for (std::size_t k = 0; k < localRects.size(); ++k)
+                            if (!(localRects[k] & overlap).empty()) overlapTiles.push_back(k);
+                        // La carte de la paire suit la taille du recouvrement, que la limite de la composante ne
+                        // borne pas : au-delà du budget d'une carte réduite, la couture garde son tracé réduit.
+                        const std::int64_t pairMapArea = static_cast<std::int64_t>(smallOverlapRegion.width) *
+                                                         smallOverlapRegion.height;
+                        if (pairMapArea > MAX_SMALL_MAP_PIXELS) {
+                            return skipPair("reduced overlap map of " + std::to_string(pairMapArea) +
+                                            " pixels exceeds the limit of " + std::to_string(MAX_SMALL_MAP_PIXELS));
+                        }
+                        cv::Mat smallOverlapMap(smallOverlapRegion.size(), CV_16U, cv::Scalar(NO_TILE));
+                        paintSmallCpuMasksInRegion(compSmallCorners, compMasksCpu, smallOverlapRegion, smallOverlapMap,
+                                                   overlapTiles);
+                        for (std::size_t k : overlapTiles) {
+                            const cv::Rect tileSmall(compSmallCorners[k] - smallOverlapRegion.tl(), compMasksCpu[k].size());
+                            fillUnclaimedInTileRoi(smallOverlapMap, tileSmall, k, compSmallRects, smallOverlapRegion.tl());
+                        }
+                        // La carte de la paire commence en smallOverlapRegion.tl() de la grille réduite : la
+                        // géométrie reste celle de la composante, sans décalage pleine résolution.
+                        const SeamRefineRequest pairReq{compPaths, compFull, smallOverlapMap, gridScale,
+                                                        smallOverlapRegion.tl()};
+                        return refineOnePair(pairReq, geometry, subFinder.sourceOptions, indexA, indexB);
+                    };
+                    const auto flushChunk = [&]() {
+                        if (pairChunk.empty()) return;
+                        std::vector<PairRefinement> chunkResults(pairChunk.size());
+                        if (pairChunk.size() == 1) {
+                            chunkResults[0] = refineLargePair(pairChunk[0]);
+                        } else {
+                            cv::parallel_for_(cv::Range(0, static_cast<int>(pairChunk.size())),
+                                              [&](const cv::Range& range) {
+                                                  for (int i = range.start; i < range.end; ++i) {
+                                                      const auto idx = static_cast<std::size_t>(i);
+                                                      chunkResults[idx] = refineLargePair(pairChunk[idx]);
+                                                  }
+                                              });
+                        }
+                        for (std::size_t i = 0; i < pairChunk.size(); ++i) {
+                            recordPairRefinement(std::move(chunkResults[i]),
+                                                 {static_cast<int>(comp[pairChunk[i].first]),
+                                                  static_cast<int>(comp[pairChunk[i].second])},
                                                  {cuts, report});
                         }
+                        pairChunk.clear();
+                    };
+                    for (std::size_t indexA = 0; indexA + 1 < localRects.size(); ++indexA) {
+                        for (std::size_t indexB = indexA + 1; indexB < localRects.size(); ++indexB) {
+                            if ((localRects[indexA] & localRects[indexB]).empty()) continue;
+                            pairChunk.emplace_back(indexA, indexB);
+                            if (pairChunk.size() == PAIR_REFINEMENT_CHUNK_SIZE) flushChunk();
+                        }
                     }
+                    flushChunk();
                 }
 
                 BlockTileIndexMap blockTiles;
@@ -1331,9 +1893,10 @@ namespace GraphCutNs {
                     const int sy1 = std::max(sy0 + 1, static_cast<int>(blockRect.br().y * gridScale) + 2);
                     const cv::Rect smallRegion(sx0, sy0, sx1 - sx0, sy1 - sy0);
                     cv::Mat localSmallMap(smallRegion.size(), CV_16U, cv::Scalar(NO_TILE));
-                    paintSmallMasksInRegion(compReducedTiles, smallRegion, localSmallMap, &activeTiles);
+                    paintSmallCpuMasksInRegion(compSmallCorners, compMasksCpu, smallRegion, localSmallMap, activeTiles);
                     for (std::size_t localIdx : activeTiles) {
-                        const cv::Rect tileSmall(compSmallCorners[localIdx] - smallRegion.tl(), compMasks[localIdx].size());
+                        const cv::Rect tileSmall(compSmallCorners[localIdx] - smallRegion.tl(),
+                                                 compMasksCpu[localIdx].size());
                         fillUnclaimedInTileRoi(localSmallMap, tileSmall, localIdx, compSmallRects, smallRegion.tl());
                     }
                     fillBlockOwnersFromSmallMap(geometry, activeTiles, {localSmallMap, smallRegion.tl(), gridScale},
@@ -1379,9 +1942,28 @@ namespace GraphCutNs {
         for (std::size_t tileIndex = 0; tileIndex < tileRects.size(); ++tileIndex)
             indexRectIntoBlocks(tileRects[tileIndex], tileIndex, blockTiles);
 
+        // Normalise une seule fois d'éventuels spans non triés par ligne (tri stable pour préserver l'ordre intra-ligne),
+        // sans aucune copie lorsque les spans sont déjà triés (cas nominal de refineSeams).
+        const bool needsNormalization = std::any_of(
+            refinedCuts.begin(), refinedCuts.end(),
+            [](const RefinedPairCut& cut) { return !areSpansSortedByRow(cut.spans); });
+        std::vector<RefinedPairCut> normalizedCuts;
+        if (needsNormalization) {
+            normalizedCuts = refinedCuts;
+            for (RefinedPairCut& cut : normalizedCuts) {
+                if (!areSpansSortedByRow(cut.spans)) {
+                    std::stable_sort(cut.spans.begin(), cut.spans.end(),
+                                     [](const RefinedRowSpan& left, const RefinedRowSpan& right) {
+                                         return left.y < right.y;
+                                     });
+                }
+            }
+        }
+        const std::vector<RefinedPairCut>& activeCuts = needsNormalization ? normalizedCuts : refinedCuts;
+
         BlockCutIndexMap blockCuts;
-        for (std::size_t cutIndex = 0; cutIndex < refinedCuts.size(); ++cutIndex)
-            indexRectIntoBlocks(refinedCuts[cutIndex].region, cutIndex, blockCuts);
+        for (std::size_t cutIndex = 0; cutIndex < activeCuts.size(); ++cutIndex)
+            indexRectIntoBlocks(activeCuts[cutIndex].region, cutIndex, blockCuts);
 
         const SmallMapView smallMap{map16, cv::Point(0, 0), scale};
         const auto computeCellOwners = [&](const BlockKey& key, const std::vector<std::size_t>& activeTiles,
@@ -1391,7 +1973,7 @@ namespace GraphCutNs {
             fillBlockOwnersFromSmallMap(geometry, activeTiles, smallMap, blockRect, blockOwners, fallbackCount);
             const auto cutEntry = blockCuts.find(key);
             if (cutEntry != blockCuts.end())
-                applyRefinedCutsToBlock(refinedCuts, cutEntry->second, blockRect, blockOwners);
+                applyRefinedCutsToBlock(activeCuts, cutEntry->second, blockRect, blockOwners);
             return blockRect;
         };
         fallbackPixelCount = extractTerritoriesByTile(

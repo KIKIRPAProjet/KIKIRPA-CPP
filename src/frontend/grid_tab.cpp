@@ -46,6 +46,14 @@ constexpr int ADVANCED_SPACING_PX = 6;
 // Au-delà, le nom de la référence est raccourci en son milieu : il ne doit pas fixer la largeur du panneau.
 constexpr int kMaxReferenceNameCharacters = 28;
 
+// Identifiants de fusion QUndoCommand pour les champs numériques : les pas successifs sur une même spinbox
+// fusionnent en une seule action Ctrl+Z.
+constexpr int kMergeGridRows = 1001;
+constexpr int kMergeGridColumns = 1002;
+constexpr int kMergeHorizOverlap = 1003;
+constexpr int kMergeVertOverlap = 1004;
+constexpr int kMergeUncertainty = 1005;
+
 // Met à jour un contrôle sans déclencher ses signaux (évite les mises à jour récursives).
 template <typename Widget, typename Setter, typename Value>
 void setSilently(Widget *widget, Setter setter, const Value &value)
@@ -265,6 +273,12 @@ void GridTab::freePyramidCache()
 
     bool failed = false;
     const std::size_t removed = FrontendUtils::clearProjectCache(cacheDirectory, &failed);
+    if (removed > 0) {
+        if (m_canvas)
+            m_canvas->refreshPyramidCache();
+        if (m_mainWindow)
+            m_mainWindow->handleProjectCacheCleared();
+    }
     // Un ménage interrompu ne doit pas être annoncé comme terminé : il reste des fichiers, et c'est un deuxième
     // appui sur le bouton qui les emportera.
     if (failed) {
@@ -315,13 +329,13 @@ QWidget *GridTab::createGridCaptureGroup(QWidget *parent)
     auto *captureForm = FrontendUtils::makePanelFormLayout();
 
     m_horizontalOverlapSpin = new NoWheelSpinBox(captureGroup);
-    m_horizontalOverlapSpin->setRange(0, kMaxOverlapPercent);
+    m_horizontalOverlapSpin->setRange(1, kMaxOverlapPercent);
     m_horizontalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_horizontalOverlapSpin->setValue(m_projectGrid->state().horizontalOverlap);
     m_horizontalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles côte à côte."));
 
     m_verticalOverlapSpin = new NoWheelSpinBox(captureGroup);
-    m_verticalOverlapSpin->setRange(0, kMaxOverlapPercent);
+    m_verticalOverlapSpin->setRange(1, kMaxOverlapPercent);
     m_verticalOverlapSpin->setSuffix(QStringLiteral(" %"));
     m_verticalOverlapSpin->setValue(m_projectGrid->state().verticalOverlap);
     m_verticalOverlapSpin->setToolTip(tr("Part de l'image qui se retrouve entre deux tuiles superposées verticalement."));
@@ -389,6 +403,7 @@ void GridTab::setupConnections()
           static_cast<QAbstractSpinBox *>(m_horizontalOverlapSpin),
           static_cast<QAbstractSpinBox *>(m_verticalOverlapSpin),
           static_cast<QAbstractSpinBox *>(m_uncertaintySpin)}) {
+        spinBox->setKeyboardTracking(false);
         FrontendNs::installSpinBoxUndoForwarder(spinBox);
         FrontendUtils::applySpinBoxTextMargins(spinBox);
     }
@@ -398,24 +413,26 @@ void GridTab::setupConnections()
             [this](int value) {
                 m_mainWindow->applyGridChange(tr("Modifier le nombre de lignes (%1)").arg(value), [this, value]() {
                     m_projectGrid->setGridRows(value);
-                });
+                }, true, kMergeGridRows);
             });
     connect(m_gridColumnsSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) {
                 m_mainWindow->applyGridChange(tr("Modifier le nombre de colonnes (%1)").arg(value), [this, value]() {
                     m_projectGrid->setGridColumns(value);
-                });
+                }, true, kMergeGridColumns);
             });
     // Recouvrement
     connect(m_horizontalOverlapSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) {
                 m_mainWindow->applyGridChange(tr("Modifier le recouvrement horizontal (%1 %)").arg(value),
-                                              [this, value]() { m_projectGrid->setHorizontalOverlap(value); });
+                                              [this, value]() { m_projectGrid->setHorizontalOverlap(value); },
+                                              true, kMergeHorizOverlap);
             });
     connect(m_verticalOverlapSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged), this,
             [this](int value) {
                 m_mainWindow->applyGridChange(tr("Modifier le recouvrement vertical (%1 %)").arg(value),
-                                              [this, value]() { m_projectGrid->setVerticalOverlap(value); });
+                                              [this, value]() { m_projectGrid->setVerticalOverlap(value); },
+                                              true, kMergeVertOverlap);
             });
     connect(m_linkedOverlapCheck, &QCheckBox::toggled, this,
             [this](bool linked) {
@@ -434,7 +451,8 @@ void GridTab::setupConnections()
     connect(m_uncertaintySpin, static_cast<void (QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged), this,
             [this](double value) {
                 m_mainWindow->applyGridChange(tr("Modifier la marge d'incertitude"),
-                                              [this, value]() { m_projectGrid->setUncertaintyMargin(value); });
+                                              [this, value]() { m_projectGrid->setUncertaintyMargin(value); },
+                                              true, kMergeUncertainty);
             });
 
     // Actions sur la tuile et la grille
@@ -450,19 +468,45 @@ void GridTab::setupConnections()
     connect(m_addTileButton, &QPushButton::clicked, this, [this, keepsCorrections]() {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Choisir une tuile pour la case"), QString(), tr("Images TIFF (*.tif *.tiff)"));
-        if (!path.isEmpty() && keepsCorrections(tr("Ajouter la tuile")))
+        if (path.isEmpty())
+            return;
+        const int cell = m_projectGrid->state().selectedGridCell;
+        if (cell >= 0 && cell < m_projectGrid->state().gridTiles.size()
+            && QFileInfo(m_projectGrid->state().gridTiles.at(cell).path).absoluteFilePath()
+                   == QFileInfo(path).absoluteFilePath()) {
+            return;
+        }
+        if (keepsCorrections(tr("Ajouter la tuile")))
             m_mainWindow->applyGridChange(tr("Ajouter ou remplacer la tuile"),
                                           [this, path]() { m_projectGrid->addTileToSelectedCell(path); });
     });
-    // Le retrait est toujours confirmé : il perd aussi la validation de la grille.
-        auto removeTile = [this, keepsCorrections](bool compact) {
+    auto removeTile = [this](bool compact) {
         if (!m_removeTileButton->isEnabled())
             return;
-        const QString question = compact
+
+        const ProjectGrid::State &state = m_projectGrid->state();
+        const int cell = state.selectedGridCell;
+
+        if (cell < 0 || cell >= state.gridTiles.size()
+            || (state.gridTiles.at(cell).path.isEmpty()
+                && !state.gridTiles.at(cell).empty)) {
+            return;
+        }
+
+        const qulonglong correctionCount =
+            state.pipelineChoices.manualCorrections.size();
+
+        QString question = compact
             ? tr("Retirer la tuile et décaler les suivantes ?")
             : tr("Retirer la tuile de la case sélectionnée (en laissant la case vide) ?");
-        if (QMessageBox::question(this, tr("Supprimer la tuile"), question) == QMessageBox::Yes
-                && keepsCorrections(tr("Supprimer la tuile")))
+
+        if (correctionCount > 0) {
+            question += tr("\n\nLes %1 correction(s) manuelle(s) de paires seront également effacées.")
+                            .arg(correctionCount);
+        }
+
+        if (QMessageBox::question(this, tr("Supprimer la tuile"), question)
+            == QMessageBox::Yes)
             m_mainWindow->applyGridChange(tr("Retirer la tuile"),
                                           [this, compact]() { m_projectGrid->removeSelectedTile(compact); });
     };

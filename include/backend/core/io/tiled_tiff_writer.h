@@ -43,6 +43,7 @@ namespace IONs {
         std::function<void(int, TiffExportPhase)>;
     struct TiledTiffOptions {
         TiffCompression compression = TiffCompression::Deflate;
+        int deflateQuality = 1;
         std::vector<std::uint8_t> iccProfile;
         TiffResolution resolution;
         int pyramidLevelCount = 1;
@@ -95,6 +96,14 @@ namespace IONs {
             // Un bloc ne peut être écrit qu'une fois. Renvoie false avec la cause dans errorMessage.
             bool writeBlock(cv::Point blockOrigin, const cv::Mat& block, std::string& errorMessage);
 
+            // Écrit un lot de blocs en parallélisant la compression DEFLATE sur les cœurs CPU disponibles.
+            bool writeBlocksBatch(const std::vector<cv::Point>& origins, const std::vector<cv::Mat>& blocks,
+                                  std::string& errorMessage);
+
+            // Écrit directement une tuile déjà encodée (même compression, prédicteur et format que le répertoire courant).
+            bool writeRawTile(cv::Point blockOrigin, const std::uint8_t* rawData, std::size_t rawSize,
+                              std::string& errorMessage);
+
             // Termine le répertoire courant et commence le prochain niveau de la pyramide dans le même TIFF.
             bool nextDirectory(cv::Size imageSize, int imageType, std::string& errorMessage);
 
@@ -106,6 +115,7 @@ namespace IONs {
             bool isBigTiff() const { return bigTiff; }
 
         private:
+            bool validateBlockOrigin(cv::Point blockOrigin, std::string& errorMessage) const;
             bool validateBlock(cv::Point blockOrigin, const cv::Mat& block, std::string& errorMessage) const;
             bool finishCurrentDirectory(std::string& errorMessage);
             bool configureDirectory(cv::Size imageSize, int imageType, std::string& errorMessage);
@@ -125,6 +135,8 @@ namespace IONs {
             std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile{nullptr, &TIFFClose};
             cv::Mat tileBuffer;               // un bloc complet : libtiff n'écrit que des blocs entiers
             std::vector<bool> writtenBlocks;  // un indicateur par bloc de la grille, ligne par ligne
+            TiffCompression activeDirectoryCompression = TiffCompression::Deflate;
+            int activeDirectoryDeflateQuality = 1;
             TiledTiffOptions options;
 
     };

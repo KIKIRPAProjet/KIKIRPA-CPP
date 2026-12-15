@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GraphCutNs {
@@ -148,6 +149,10 @@ namespace GraphCutNs {
                 std::uint32_t height = 0;
                 if (TIFFGetField(tiffFile.get(), TIFFTAG_IMAGEWIDTH, &width) &&
                     TIFFGetField(tiffFile.get(), TIFFTAG_IMAGELENGTH, &height) && width > 0 && height > 0) {
+                    std::uint16_t orientation = ORIENTATION_TOPLEFT;
+                    TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_ORIENTATION, &orientation);
+                    if (orientation >= ORIENTATION_LEFTTOP && orientation <= ORIENTATION_LEFTBOT)
+                        std::swap(width, height);
                     size = cv::Size(static_cast<int>(width), static_cast<int>(height));
                     return true;
                 }

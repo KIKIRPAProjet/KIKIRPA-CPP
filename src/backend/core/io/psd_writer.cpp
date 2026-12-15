@@ -7,9 +7,12 @@
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/unicode_path.h"
 
+#include <opencv2/core/cvdef.h>
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <tiff.h>
+#include <tiffio.h>
 
 #include <algorithm>
 #include <array>
@@ -22,7 +25,6 @@
 #include <ios>
 #include <iosfwd>
 #include <limits>
-#include <map>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -78,10 +80,13 @@ namespace IONs {
         constexpr std::array<char, 8> NORMAL_BLEND{'8', 'B', 'I', 'M', 'n', 'o', 'r', 'm'};
         constexpr std::array<char, 8> UNICODE_NAME_KEY{'8', 'B', 'I', 'M', 'l', 'u', 'n', 'i'};
         constexpr std::array<std::int16_t, LAYER_CHANNEL_COUNT> LAYER_CHANNEL_IDS{0, 1, 2, -1};
-        // Lectures calées sur les blocs du TIFF : chaque bloc n'est lu qu'une fois par passe, et le cache n'a besoin
-        // de garder que le bloc en cours (deux pour la marge), quel que soit le nombre de blocs de la bande.
-        constexpr std::size_t READER_CACHE_BYTES =
-            2ULL * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE * RGB_CHANNEL_COUNT * BYTES_PER_SAMPLE;
+        // Cache lecteur dimensionné pour tenir au moins une bande horizontale complète (évite le thrashing entre
+        // les passes R/G/B/A de chaque calque et les 3 passes du composite), plafonné à 128 Mio par lecteur.
+        constexpr std::size_t MAXIMUM_READER_CACHE_BYTES = 128ULL * 1024 * 1024;
+        constexpr std::size_t MINIMUM_STRIP_READER_CACHE_BYTES =
+            static_cast<std::size_t>(2) * DataNs::BLOCK_SIZE * DataNs::BLOCK_SIZE *
+            RGB_CHANNEL_COUNT * BYTES_PER_SAMPLE;
+        constexpr std::size_t OUTPUT_STREAM_BUFFER_BYTES = 4ULL * 1024 * 1024;
         constexpr int PIXEL_TYPE_16UC3 = CV_16UC3;   // NOLINT(bugprone-signed-bitwise)
         constexpr int PIXEL_TYPE_16UC1 = CV_16UC1;   // NOLINT(bugprone-signed-bitwise)
         constexpr int PIXEL_TYPE_8UC1 = CV_8UC1;     // NOLINT(bugprone-signed-bitwise)
@@ -359,13 +364,77 @@ namespace IONs {
             std::unique_ptr<CachedTiffReaderClass> mask;
         };
 
-        bool openReader(const fs::path& path, int expectedType, std::unique_ptr<CachedTiffReaderClass>& reader,
+        struct TileLayout {
+            int tileWidth = DataNs::BLOCK_SIZE;
+            std::size_t tileBytes = 0;
+            bool tiled = false;
+        };
+
+        struct BandCacheSpec {
+            int regionWidth = 0;
+            TileLayout layout;
+        };
+
+        // Sonde les dimensions réelles des tuiles (ou des bandes) du TIFF pour dimensionner le cache lecteur sans jamais
+        // rejeter un bloc valide (même sur un recadrage étroit ou une bande compressée > 1 bloc).
+        TileLayout probeTileLayout(const fs::path& path, int expectedType) {
+            TileLayout layout;
+            const std::size_t defaultElemBytes = CV_ELEM_SIZE(expectedType);
+            layout.tileBytes = static_cast<std::size_t>(DataNs::BLOCK_SIZE) * DataNs::BLOCK_SIZE * defaultElemBytes;
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(openTiff(path, "r"), &TIFFClose);
+            if (!tiff) return layout;
+            if (TIFFIsTiled(tiff.get()) == 0) {
+                const tmsize_t stripBytes = TIFFStripSize(tiff.get());
+                if (stripBytes > 0)
+                    layout.tileBytes = std::max(layout.tileBytes, static_cast<std::size_t>(stripBytes));
+                return layout;
+            }
+            std::uint32_t tileWidth = 0;
+            std::uint32_t tileLength = 0;
+            const tmsize_t tiffTileBytes = TIFFTileSize(tiff.get());
+            if (!TIFFGetField(tiff.get(), TIFFTAG_TILEWIDTH, &tileWidth) || tileWidth == 0 ||
+                !TIFFGetField(tiff.get(), TIFFTAG_TILELENGTH, &tileLength) || tileLength == 0 ||
+                tiffTileBytes <= 0 || tileWidth > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+                return layout;
+            }
+            const std::size_t expectedTileBytes =
+                static_cast<std::size_t>(tileWidth) * static_cast<std::size_t>(tileLength) * defaultElemBytes;
+            layout.tileWidth = static_cast<int>(tileWidth);
+            layout.tileBytes = std::max(static_cast<std::size_t>(tiffTileBytes), expectedTileBytes);
+            layout.tiled = true;
+            return layout;
+        }
+
+        std::size_t cacheBytesForBand(const BandCacheSpec& spec) {
+            const int tileWidth = std::max(1, spec.layout.tileWidth);
+            const std::size_t blocksAcross = static_cast<std::size_t>(
+                (std::max(1, spec.regionWidth) - 1) / tileWidth + 2);
+            const std::size_t blockBytes = std::max<std::size_t>(1, spec.layout.tileBytes);
+            const std::size_t budgetCeiling = std::max(MAXIMUM_READER_CACHE_BYTES, blockBytes);
+            std::size_t minimumBytes =
+                blockBytes > budgetCeiling / std::size_t{2} ? budgetCeiling : std::size_t{2} * blockBytes;
+            if (!spec.layout.tiled)
+                minimumBytes = std::max(minimumBytes, std::min(MINIMUM_STRIP_READER_CACHE_BYTES, budgetCeiling));
+            const std::size_t bandBytes = blocksAcross > budgetCeiling / blockBytes
+                ? budgetCeiling
+                : blocksAcross * blockBytes;
+            return std::clamp(bandBytes, minimumBytes, budgetCeiling);
+        }
+
+        struct ReaderSpec {
+            const fs::path& path;
+            int expectedType = 0;
+            int regionWidth = 0;
+        };
+
+        bool openReader(const ReaderSpec& spec, std::unique_ptr<CachedTiffReaderClass>& reader,
                         std::string& errorMessage) {
-            reader = std::make_unique<CachedTiffReaderClass>(path, READER_CACHE_BYTES);
+            const TileLayout layout = probeTileLayout(spec.path, spec.expectedType);
+            reader = std::make_unique<CachedTiffReaderClass>(spec.path, cacheBytesForBand({spec.regionWidth, layout}));
             if (!reader->open(errorMessage)) return false;
-            reader->reserveForRows(DataNs::BLOCK_SIZE);
-            if (reader->getType() == expectedType) return true;
-            errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(path);
+            if (!layout.tiled) reader->reserveForRows(DataNs::BLOCK_SIZE);
+            if (reader->getType() == spec.expectedType) return true;
+            errorMessage = "Photoshop export received a TIFF with an unexpected pixel type: " + pathToUtf8(spec.path);
             return false;
         }
 
@@ -378,7 +447,7 @@ namespace IONs {
         // ---- Calques : première passe, boîtes englobantes ----
 
         struct LayerData {
-            std::map<int, std::size_t> layerIndexById;
+            std::vector<int> layerIndexById;   // table plate indexée par tileId (0..65535), -1 si absent
             std::vector<PhotoshopLayer> activeLayers;
             std::vector<LayerBounds> activeBounds;
         };
@@ -391,9 +460,10 @@ namespace IONs {
         };
 
         bool openLayerMaps(const LayerScan& scan) {
-            if (!openReader(scan.request.provenanceTiffPath, PIXEL_TYPE_16UC1, scan.readers.provenance,
+            const int width = scan.request.region.width;
+            if (!openReader({scan.request.provenanceTiffPath, PIXEL_TYPE_16UC1, width}, scan.readers.provenance,
                             scan.errorMessage) ||
-                !openReader(scan.request.maskTiffPath, PIXEL_TYPE_8UC1, scan.readers.mask, scan.errorMessage))
+                !openReader({scan.request.maskTiffPath, PIXEL_TYPE_8UC1, width}, scan.readers.mask, scan.errorMessage))
                 return false;
             const cv::Size imageSize = scan.readers.image->getSize();
             if (scan.readers.provenance->getSize() == imageSize && scan.readers.mask->getSize() == imageSize) return true;
@@ -402,12 +472,15 @@ namespace IONs {
         }
 
         bool indexLayers(const LayerScan& scan) {
+            scan.layerData.layerIndexById.assign(static_cast<std::size_t>(SAMPLE_MAXIMUM) + 1, -1);
             for (std::size_t index = 0; index < scan.request.layers.size(); ++index) {
                 const int tileId = scan.request.layers[index].tileId;
-                if (tileId < 0 || tileId > SAMPLE_MAXIMUM || !scan.layerData.layerIndexById.emplace(tileId, index).second) {
+                if (tileId < 0 || tileId > SAMPLE_MAXIMUM ||
+                    scan.layerData.layerIndexById[static_cast<std::size_t>(tileId)] != -1) {
                     scan.errorMessage = "Photoshop layers must have unique tile IDs in the 16-bit range";
                     return false;
                 }
+                scan.layerData.layerIndexById[static_cast<std::size_t>(tileId)] = static_cast<int>(index);
             }
             return true;
         }
@@ -430,14 +503,15 @@ namespace IONs {
         bool scanRow(const LayerScan& scan, const ScanBand& band, int row, std::vector<LayerBounds>& bounds) {
             const auto* ids = band.provenance.ptr<std::uint16_t>(row);
             const auto* valid = band.mask.ptr<std::uint8_t>(row);
+            const int* indexById = scan.layerData.layerIndexById.data();
             for (int column = 0; column < band.provenance.cols; ++column) {
                 if (valid[column] == 0) continue;
-                const auto found = scan.layerData.layerIndexById.find(ids[column]);
-                if (found == scan.layerData.layerIndexById.end()) {
+                const int foundIndex = indexById[ids[column]];
+                if (foundIndex < 0) {
                     scan.errorMessage = "Photoshop provenance references unknown tile ID " + std::to_string(ids[column]);
                     return false;
                 }
-                extendBounds(bounds[found->second], column, band.regionRow + row);
+                extendBounds(bounds[static_cast<std::size_t>(foundIndex)], column, band.regionRow + row);
             }
             return true;
         }
@@ -723,7 +797,10 @@ namespace IONs {
         }
 
         bool writeDocumentFile(const fs::path& temporaryPath, const DocumentContext& document, std::string& errorMessage) {
-            std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+            std::vector<char> ioBuffer(OUTPUT_STREAM_BUFFER_BYTES);
+            std::ofstream output;
+            output.rdbuf()->pubsetbuf(ioBuffer.data(), static_cast<std::streamsize>(ioBuffer.size()));
+            output.open(temporaryPath, std::ios::binary | std::ios::trunc);
             if (!output) {
                 errorMessage = "cannot create Photoshop temporary file '" + pathToUtf8(temporaryPath) + "'";
                 return false;
@@ -760,7 +837,8 @@ namespace IONs {
         }
 
         bool openSource(const PhotoshopExportRequest& request, SourceReaders& readers, std::string& errorMessage) {
-            if (!openReader(request.sourceTiffPath, PIXEL_TYPE_16UC3, readers.image, errorMessage)) return false;
+            if (!openReader({request.sourceTiffPath, PIXEL_TYPE_16UC3, request.region.width}, readers.image, errorMessage))
+                return false;
             const cv::Rect source({0, 0}, readers.image->getSize());
             if ((request.region & source) == request.region) return true;
             errorMessage = std::string(request.isLargeDocument ? "PSB" : "PSD") + " region extends beyond the source TIFF";

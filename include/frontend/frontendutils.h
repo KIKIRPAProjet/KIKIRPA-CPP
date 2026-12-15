@@ -163,16 +163,19 @@ QString formatMeasure(const std::optional<double> &value, int decimals, const QS
 QString formatZoomPercent(double zoomPercent);
 
 struct PyramidalViewport {
-    QImage image;   // nulle si la lecture a échoué
-    int level = 0;  // niveau de pyramide lu
+    QImage image;               // nulle si la lecture a échoué
+    int level = 0;              // niveau de pyramide lu
+    QRectF fullResolutionRegion;   // rectangle réellement couvert en pixels pleine résolution
 };
 
-// Zone visible de la pyramide `path` (IONs::PyramidalTiffReaderClass::readViewport).
+// Zone visible de la pyramide `path` (IONs::PyramidalTiffReaderClass::readViewport ou TilePixelReaderClass quand
+// `sourcePath` distinct est fourni pour servir le niveau 0 absent d'un cache réduit).
 PyramidalViewport readPyramidalViewport(
     const QString &path,
     const QPointF &originInFullResolution,
     const QSize &viewportScreenSize,
-    double zoomPercent
+    double zoomPercent,
+    const QString &sourcePath = QString()
 );
 
 // Palier de zoom suivant, strictement au-dessus ou au-dessous de `currentZoom` (boutons + et −).

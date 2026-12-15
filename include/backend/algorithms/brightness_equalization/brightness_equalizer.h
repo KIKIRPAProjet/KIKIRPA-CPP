@@ -3,7 +3,8 @@
 
 #include "algorithms/brightness_equalization/brightness_equalization_types.h"
 
-#include <opencv2/core.hpp>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <optional>
 #include <string>
@@ -54,8 +55,11 @@ namespace BrightnessEqualizationNs {
 
             // 2. Gains A, gains + champ B et bilan de qualité. Vide si l'estimation est impossible
             // (entrées invalides, aucune paire avec des échantillons) : la raison est dans getFailureReason().
+            // computeQualityReports = false évite les 3 passes measureOverlaps (warpAffine + GaussianBlur 51x51)
+            // lorsque seul le résultat d'égalisation est consommé par le pipeline.
             std::optional<EqualizationResult> estimate(const std::vector<ReducedTile>& tiles,
-                                                       const std::vector<NeighbourPair>& pairs);
+                                                       const std::vector<NeighbourPair>& pairs,
+                                                       bool computeQualityReports = true);
 
             // Pourquoi le dernier estimate() a échoué. Vide s'il a réussi.
             const std::string& getFailureReason() const { return failureReason; }
