@@ -221,6 +221,8 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
         1, valueFor(QStringLiteral("gridColumns"), QStringLiteral("grid_columns")).toInt(2), 20);
     gridState.captureOrder = qBound(
         0, valueFor(QStringLiteral("captureOrder"), QStringLiteral("capture_order")).toInt(0), 5);
+    gridState.customTileOrder =
+        valueFor(QStringLiteral("customTileOrder"), QStringLiteral("custom_tile_order")).toBool(false);
     gridState.horizontalOverlap = qBound(
         1, valueFor(QStringLiteral("horizontalOverlap"),
                     QStringLiteral("horizontal_overlap")).toInt(20), 90);
@@ -348,6 +350,7 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
     project.insert(QStringLiteral("gridRows"), gridState.gridRows);
     project.insert(QStringLiteral("gridColumns"), gridState.gridColumns);
     project.insert(QStringLiteral("captureOrder"), gridState.captureOrder);
+    project.insert(QStringLiteral("customTileOrder"), gridState.customTileOrder);
     project.insert(QStringLiteral("horizontalOverlap"), gridState.horizontalOverlap);
     project.insert(QStringLiteral("verticalOverlap"), gridState.verticalOverlap);
     project.insert(QStringLiteral("overlapsLinked"), gridState.overlapsLinked);
