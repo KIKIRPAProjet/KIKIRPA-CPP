@@ -261,6 +261,8 @@ private slots:
     void handleGridValidation(bool valid, int activeTileCount, const QStringList &errors);
     // Affiche une alerte lisible lorsqu'une étape du pipeline échoue et exécute l'action choisie.
     void showPipelineError(int stepNumber, const QString &stepTechnicalName, const QString &explanation);
+    // Relance depuis overlap-estimation en tolérant les paires sans recouvrement (fallback nominal).
+    void continueAfterMissingOverlaps();
 
 private:
     ProjectGrid *projectGrid = nullptr;
@@ -287,6 +289,7 @@ private:
 
     // Vrai si Tab a masqué un journal ouvert.
     bool logHiddenByTab = false;
+    bool allowMissingOverlapsForNextRun = false;
     QVector<FrontendUtils::PairAlignmentInfo> m_pairs;
     int m_currentPairIndex = 0;
     bool isClosing = false;

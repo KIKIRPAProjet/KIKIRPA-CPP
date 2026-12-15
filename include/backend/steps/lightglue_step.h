@@ -7,6 +7,7 @@
 #include "steps/manual_pairs_aware.h"
 
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
@@ -17,7 +18,7 @@ namespace StepsNs {
 
     struct LightGlueInput {
         static constexpr float DEFAULT_OVERLAP = 0.2f;
-        static constexpr float DEFAULT_MIN_CONFIDENCE = 0.9f;
+        static constexpr float DEFAULT_MIN_CONFIDENCE = 0.6f;
         std::string modelPath;
         int minMatches = 4;
         float overlap = DEFAULT_OVERLAP;   // recouvrement nominal (paires horizontales si verticalOverlap > 0)
@@ -52,12 +53,13 @@ namespace StepsNs {
 
         private:
             LightGlueInput readInput() const;
-            void loadMatcher(const std::string& modelPath, float minConfidence);
+            void loadMatcher(const LightGlueInput& input);
 
             MatcherFactory factory;
             std::unique_ptr<StitchingNs::FeatureMatcherClass> matcher;
             std::string loadedModel;
             float loadedMinConfidence = LightGlueInput::DEFAULT_MIN_CONFIDENCE;
+            std::size_t loadedMaxMatches = 0U;
             LightGlueOutput output;
     };
 

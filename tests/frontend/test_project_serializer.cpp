@@ -429,6 +429,33 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
     }
 }
 
+TEST(AssemblyReportTest, FormatsAutoVote2DThresholdsCleanly) {
+    const auto makeReport = [](double seuil, double cellSize) {
+        return nlohmann::json{
+            {"schemaVersion", 1},
+            {"steps", nlohmann::json::array({
+                {{"configuration", {
+                    {"name", "vote-2d"},
+                    {"parameters", nlohmann::json::array({
+                        {{"name", "seuil"}, {"value", seuil}},
+                        {{"name", "case"}, {"value", cellSize}}
+                    })}
+                }}}
+            })}
+        };
+    };
+
+    const auto autoHtml = renderReport(makeReport(0.0, 0.0));
+    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Seuil de tolérance (px)")));
+    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Taille de cellule (px)")));
+    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Automatique (adapté à la taille des tuiles)")));
+
+    const auto explicitHtml = renderReport(makeReport(2.5, 1.5));
+    EXPECT_TRUE(explicitHtml.contains(QStringLiteral("<td>Seuil de tolérance (px)</td><td>2.5</td>")));
+    EXPECT_TRUE(explicitHtml.contains(QStringLiteral("<td>Taille de cellule (px)</td><td>1.5</td>")));
+    EXPECT_FALSE(explicitHtml.contains(QStringLiteral("Automatique (adapté à la taille des tuiles)")));
+}
+
 TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {
     state.referenceImagePath = QStringLiteral("reference.png");
     state.referenceOffset = QPointF(10.5, -7.25);

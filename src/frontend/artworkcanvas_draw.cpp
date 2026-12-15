@@ -2,6 +2,7 @@
 
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "algorithms/stitching/match_refinement.h"
 #include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 #include "core/io/unicode_path.h"
@@ -59,6 +60,13 @@ QString readFileRevision(const QString &path)
         return QStringLiteral("unreadable");
     return QStringLiteral("%1:%2").arg(static_cast<qulonglong>(size))
         .arg(static_cast<qlonglong>(modified.time_since_epoch().count()));
+}
+
+StitchingNs::ManualTileSource makeManualTileSource(const QString &imagePath)
+{
+    const QString pyramid = FrontendUtils::findPyramidPathForSource(imagePath);
+    return {IONs::pathFromUtf8(imagePath.toStdString()),
+            pyramid.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramid.toStdString())};
 }
 
 QSize boundedViewportSize(const QSize &requested)
@@ -990,14 +998,39 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         return true;
     }
     if (m_pendingPointInA.has_value() && placementB.rect.contains(scenePos)) {
-        m_manualPointsA.append(*m_pendingPointInA);
-        m_manualPointsB.append(clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB));
+        const QPointF pointA = *m_pendingPointInA;
+        QPointF pointB = clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB);
+        bool hasRefinement = false;
+        StitchingNs::ManualPointRefinementResult refinement;
+        if (m_autoRefineManualPoints && !currentPair.imagePathA.isEmpty() && !currentPair.imagePathB.isEmpty()) {
+            const StitchingNs::ManualTileSource sourceA = makeManualTileSource(currentPair.imagePathA);
+            const StitchingNs::ManualTileSource sourceB = makeManualTileSource(currentPair.imagePathB);
+            if (StitchingNs::canRefineManualPointCheaply(sourceA, sourceB)) {
+                refinement = StitchingNs::refineManualPointFromTiles(
+                    sourceA, sourceB,
+                    {cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
+                     cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y()))});
+                if (refinement.refined) {
+                    pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
+                }
+            } else {
+                // Sans cache pyramidal ni source tuilée, éviter deux décodages pleine résolution sur le thread UI.
+                refinement.refined = false;
+                refinement.nccScore = -1.0;
+            }
+            hasRefinement = true;
+        }
+        m_manualPointsA.append(pointA);
+        m_manualPointsB.append(pointB);
         m_pendingPointInA.reset();
         const PointPickingState after = pointPickingState();
         emit manualPointsChanged();
         update();
         if (after != before) {
             emit pointPickingEdited(tr("Placer un point dans B"), before, after);
+        }
+        if (hasRefinement) {
+            emit manualPointRefined(refinement.refined, refinement.shiftX, refinement.shiftY, refinement.nccScore);
         }
         return true;
     }

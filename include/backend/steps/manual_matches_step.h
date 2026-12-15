@@ -1,6 +1,7 @@
 // include/backend/steps/manual_matches_step.h
 #pragma once
 
+#include "algorithms/stitching/match_refinement.h"
 #include "core/data/algorithm_types.h"
 #include "core/step/step.h"
 
@@ -16,6 +17,9 @@ namespace StepsNs {
         //   [ { "tileIdA": 0, "tileIdB": 1, "pointsInA": [[x, y], ...], "pointsInB": [[x, y], ...] }, ... ]
         // Tableau vide : matches est transmis sans changement.
         nlohmann::json corrections = nlohmann::json::array();
+        // Si vrai, affine chaque point dans B par corrélation gros->fin sur les tuiles avant calcul de la médiane.
+        bool refinePoints = false;
+        int refineSearchRadius = StitchingNs::MANUAL_DEFAULT_SEARCH_RADIUS_PX;
     };
 
     struct ManualMatchesOutput {

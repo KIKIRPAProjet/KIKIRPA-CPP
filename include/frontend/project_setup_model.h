@@ -16,7 +16,7 @@ using Json = nlohmann::json;
 inline constexpr int MAX_GRID_DIMENSION = 20;
 inline constexpr int MAX_PYRAMID_LEVEL = 5;
 inline constexpr double DEFAULT_OVERLAP = 0.2;
-inline constexpr double DEFAULT_LIGHTGLUE_MIN_CONFIDENCE = 0.9;
+inline constexpr double DEFAULT_LIGHTGLUE_MIN_CONFIDENCE = 0.6;
 
 struct ProjectTile {
   std::filesystem::path path;
@@ -116,6 +116,8 @@ struct ProjectSetup {
   int pyramidLevel = 0;
   std::vector<ProjectTile> tiles;
   PipelineChoices pipelineChoices;
+  // Drapeau temporaire d'un run : autorise overlap-estimation à poursuivre si des paires manquent (non persisté).
+  bool allowMissingOverlaps = false;
   // Chemin du modèle écrit dans le script (paramètre modelPath de lightglue). L'interface y met un chemin absolu, tiré
   // du dossier de l'exécutable, pour que le script ne dépende pas du dossier courant.
   std::filesystem::path lightGlueModelPath = LIGHTGLUE_MODEL_PATH;

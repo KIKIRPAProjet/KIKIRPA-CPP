@@ -24,10 +24,12 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>     // Pour la gestion dynamique du nombre de cœurs disponibles
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,7 +58,7 @@ namespace LightGlueNs {
     namespace {
 
         // Seuil par défaut ; réglable via le paramètre JSON "min_confidence".
-        constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.9f;
+        constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.6f;
 
         // RACO/ALIKED+LightGlue exige des dimensions multiples de 32, même sans réduction. Cette contrainte reste
         // valide pour SuperPoint/DISK.
@@ -69,11 +71,11 @@ namespace LightGlueNs {
         constexpr double MAXIMUM_VALUE_8_BITS = 255.0;
         constexpr std::size_t COORDINATES_PER_POINT = 2;
 
-        // Modèles RACO/ALIKED : une entrée batch, trois sorties.
+        // Modèles batchés (v2.0 SuperPoint/DISK, v3.0 RACO/ALIKED) : une entrée batch, trois sorties.
         constexpr std::size_t BATCH_OUTPUT_COUNT = 3;
         constexpr std::size_t VALUES_PER_BATCH_MATCH = 3;
 
-        // Modèles SuperPoint/DISK : deux entrées, six sorties, dans cet ordre.
+        // Modèles à deux entrées (v0.x SuperPoint/DISK) : deux entrées, six sorties, dans cet ordre.
         //  - matches0 : à l'index i, l'index du point de l'image B apparié au point i de l'image A, ou -1 ;
         //  - mscores0 : le score de chaque élément de matches0 ;
         //  - kpts0, kpts1 : les coordonnées de tous les points détectés, à plat (x0, y0, x1, y1...).
@@ -302,14 +304,26 @@ namespace LightGlueNs {
             return outputs;
         }
 
+        cv::Point2f readKeypoint(const Ort::Value& keypoints, std::size_t pointIndex, const PreparedImage& image) {
+            const std::size_t offset = pointIndex * COORDINATES_PER_POINT;
+            if (keypoints.GetTensorTypeAndShapeInfo().GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                const auto* values = keypoints.GetTensorData<float>();
+                return restorePoint(values[offset], values[offset + 1], image);
+            }
+            const auto* values = keypoints.GetTensorData<int64_t>();
+            return restorePoint(static_cast<float>(values[offset]), static_cast<float>(values[offset + 1]), image);
+        }
+
         void checkBatchOutputs(const std::vector<Ort::Value>& outputs) {
             const auto keypointsInfo = outputs[0].GetTensorTypeAndShapeInfo();
             const auto matchesInfo = outputs[1].GetTensorTypeAndShapeInfo();
             const auto scoresInfo = outputs[2].GetTensorTypeAndShapeInfo();
-            if (keypointsInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+            const auto keypointsType = keypointsInfo.GetElementType();
+            if ((keypointsType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+                 keypointsType != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) ||
                 matchesInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
                 scoresInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                throw std::runtime_error("LightGlue: unexpected RACO/ALIKED output types.");
+                throw std::runtime_error("LightGlue: unexpected batch output types.");
             }
 
             const auto keypointsShape = keypointsInfo.GetShape();
@@ -318,7 +332,7 @@ namespace LightGlueNs {
             if (keypointsShape.size() != 3 || keypointsShape[0] != 2 || keypointsShape[2] != 2 ||
                 matchesShape.size() != 2 || matchesShape[1] != 3 || scoresShape.size() != 1 ||
                 matchesShape[0] != scoresShape[0]) {
-                throw std::runtime_error("LightGlue: unexpected RACO/ALIKED output shapes.");
+                throw std::runtime_error("LightGlue: unexpected batch output shapes.");
             }
         }
 
@@ -327,26 +341,25 @@ namespace LightGlueNs {
                                 DataNs::Matches& matches) {
             const auto keypointCount = static_cast<std::size_t>(outputs[0].GetTensorTypeAndShapeInfo().GetShape()[1]);
             const auto matchCount = static_cast<std::size_t>(outputs[1].GetTensorTypeAndShapeInfo().GetShape()[0]);
-            const auto* keypoints = outputs[0].GetTensorData<float>();
             const auto* matchTriples = outputs[1].GetTensorData<int64_t>();
             const auto* scores = outputs[2].GetTensorData<float>();
 
             for (std::size_t matchIndex = 0; matchIndex < matchCount; ++matchIndex) {
                 const int64_t* triple = matchTriples + matchIndex * VALUES_PER_BATCH_MATCH;
                 if (triple[0] != 0) {
-                    throw std::runtime_error("LightGlue: unexpected RACO/ALIKED batch index.");
+                    throw std::runtime_error("LightGlue: unexpected batch index.");
                 }
                 if (triple[1] < 0 || triple[2] < 0 || static_cast<std::size_t>(triple[1]) >= keypointCount ||
                     static_cast<std::size_t>(triple[2]) >= keypointCount) {
-                    throw std::runtime_error("LightGlue: RACO/ALIKED keypoint index out of range.");
+                    throw std::runtime_error("LightGlue: batch keypoint index out of range.");
                 }
                 if (isBelowConfidenceThreshold(scores[matchIndex], context.minConfidence)) {
                     continue;
                 }
-                const float* pointA = keypoints + static_cast<std::size_t>(triple[1]) * COORDINATES_PER_POINT;
-                const float* pointB = keypoints + (keypointCount + static_cast<std::size_t>(triple[2])) * COORDINATES_PER_POINT;
-                matches.pointsInA.push_back(restorePoint(pointA[0], pointA[1], context.imageA));
-                matches.pointsInB.push_back(restorePoint(pointB[0], pointB[1], context.imageB));
+                const auto indexA = static_cast<std::size_t>(triple[1]);
+                const auto indexB = keypointCount + static_cast<std::size_t>(triple[2]);
+                matches.pointsInA.push_back(readKeypoint(outputs[0], indexA, context.imageA));
+                matches.pointsInB.push_back(readKeypoint(outputs[0], indexB, context.imageB));
                 matches.confidenceScores.push_back(scores[matchIndex]);
             }
         }
@@ -400,16 +413,6 @@ namespace LightGlueNs {
             }
         }
 
-        cv::Point2f readKeypoint(const Ort::Value& keypoints, std::size_t pointIndex, const PreparedImage& image) {
-            const std::size_t offset = pointIndex * COORDINATES_PER_POINT;
-            if (keypoints.GetTensorTypeAndShapeInfo().GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                const auto* values = keypoints.GetTensorData<float>();
-                return restorePoint(values[offset], values[offset + 1], image);
-            }
-            const auto* values = keypoints.GetTensorData<int64_t>();
-            return restorePoint(static_cast<float>(values[offset]), static_cast<float>(values[offset + 1]), image);
-        }
-
         void appendPairMatches(const std::vector<Ort::Value>& outputs, const MatchExtractionContext& context,
                                DataNs::Matches& matches) {
             const std::size_t matchElementCount = outputs[MATCHES0].GetTensorTypeAndShapeInfo().GetElementCount();
@@ -458,6 +461,75 @@ namespace LightGlueNs {
             return value;
         }
 
+        std::size_t parseMaxMatches(const Json& parameters) {
+            if (!parameters.contains("max_matches")) {
+                return DEFAULT_MAXIMUM_MATCHES;
+            }
+            const Json& rawValue = parameters.at("max_matches");
+            if (!rawValue.is_number_integer()) {
+                throw std::invalid_argument("LightGlue: max_matches must be a non-negative integer");
+            }
+            const auto value = rawValue.get<std::int64_t>();
+            if (value < 0) {
+                throw std::invalid_argument("LightGlue: max_matches must be a non-negative integer");
+            }
+            return static_cast<std::size_t>(value);
+        }
+
+        bool isValidMatchCandidate(const DataNs::Matches& matches, std::size_t index) {
+            const auto& pointA = matches.pointsInA[index];
+            const auto& pointB = matches.pointsInB[index];
+            const float score = matches.confidenceScores[index];
+            return std::isfinite(pointA.x) && std::isfinite(pointA.y) &&
+                   std::isfinite(pointB.x) && std::isfinite(pointB.y) &&
+                   std::isfinite(score) && score >= 0.f && score <= 1.f;
+        }
+
+        void reorderMatchesByIndices(DataNs::Matches& matches, const std::vector<std::size_t>& order,
+                                     std::size_t count) {
+            DataNs::Matches trimmed;
+            trimmed.pointsInA.reserve(count);
+            trimmed.pointsInB.reserve(count);
+            trimmed.confidenceScores.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t sourceIndex = order[i];
+                trimmed.pointsInA.push_back(matches.pointsInA[sourceIndex]);
+                trimmed.pointsInB.push_back(matches.pointsInB[sourceIndex]);
+                trimmed.confidenceScores.push_back(matches.confidenceScores[sourceIndex]);
+            }
+            matches.pointsInA = std::move(trimmed.pointsInA);
+            matches.pointsInB = std::move(trimmed.pointsInB);
+            matches.confidenceScores = std::move(trimmed.confidenceScores);
+        }
+
+        // Trie les correspondances par confiance décroissante (en privilégiant les points valides pour qu'un NaN
+        // de restorePoint() n'évince jamais un point valide) puis ne conserve que les `maxMatches` meilleures.
+        void keepTopMatchesByConfidence(DataNs::Matches& matches, std::size_t maxMatches) {
+            const std::size_t count = matches.pointsInA.size();
+            if (count <= 1 || matches.pointsInB.size() != count || matches.confidenceScores.size() != count) {
+                return;
+            }
+            const std::size_t keepCount = (maxMatches == 0) ? count : std::min(count, maxMatches);
+            std::vector<std::size_t> order(count);
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            const auto isBetter = [&matches](std::size_t left, std::size_t right) {
+                const bool leftValid = isValidMatchCandidate(matches, left);
+                const bool rightValid = isValidMatchCandidate(matches, right);
+                if (leftValid != rightValid) return leftValid;
+                if (leftValid && matches.confidenceScores[left] != matches.confidenceScores[right]) {
+                    return matches.confidenceScores[left] > matches.confidenceScores[right];
+                }
+                return left < right;
+            };
+            if (keepCount < count) {
+                std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keepCount),
+                                  order.end(), isBetter);
+            } else {
+                std::sort(order.begin(), order.end(), isBetter);
+            }
+            reorderMatchesByIndices(matches, order, keepCount);
+        }
+
         double computeReductionScale(const MatchExtractionContext& extraction) {
             return std::max({
                 1.0 / static_cast<double>(extraction.imageA.scaleX),
@@ -478,6 +550,7 @@ namespace LightGlueNs {
     struct LightGlueMatcherClass::SessionState {
         Json parameters;
         float minConfidence = DEFAULT_MINIMUM_CONFIDENCE_SCORE;
+        std::size_t maxMatches = DEFAULT_MAXIMUM_MATCHES;
         // Permet de ne pas recharger le modèle à chaque paire d'images
         std::unique_ptr<Ort::Session> session;
     };
@@ -491,6 +564,7 @@ namespace LightGlueNs {
         : state(std::make_unique<SessionState>()) {
         state->parameters = initialParameters.is_null() ? Json::object() : initialParameters;
         state->minConfidence = parseMinConfidence(state->parameters);
+        state->maxMatches = parseMaxMatches(state->parameters);
 
         // Lire le chemin du modèle passé par la configuration du pipeline
         const auto configuredPath = state->parameters.value("model_path", std::string{});
@@ -524,6 +598,7 @@ namespace LightGlueNs {
         };
         collectMatches(session, extraction, matches);
         if (matches.pointsInA.empty()) return false;
+        keepTopMatchesByConfidence(matches, state->maxMatches);
         StitchingNs::refineMatchesAtFullResolution(imageA, imageB, matches, computeReductionScale(extraction));
         return true;
     }

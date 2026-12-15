@@ -9,10 +9,11 @@ Step de rejet des correspondances aberrantes (*outliers*), enregistré sous `vot
 | Sens | Clé | Type JSON | Type C++ | Vient de / va vers |
 |---|---|---|---|---|
 | Entrée | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `phase-correlation`, `sift` ou `lightglue` |
+| Entrée facultative | `tiles` | `Tiles` | `DataNs::TileList` | `import` (lue si présente pour adapter `seuil` et `case` en mode automatique) |
 | Entrée facultative | `overlapEstimates` | `OverlapEstimates` | `DataNs::OverlapEstimates` | `overlap-estimation` (lue si présente, pas déclarée en entrée) |
 | Sortie | `matches` | `PairMatches` | `std::vector<DataNs::PairMatches>` | `manual-matches`, `absolute-pos`, `intensity-correction` |
 
-- **Lit** dans chaque entrée de `matches` les identifiants `tileIdA`, `tileIdB`, la direction `direction` et les correspondances `featureMatches` (`pointsInA`, `pointsInB`, `confidenceScores`). Aucune image n'est relue.
+- **Lit** dans chaque entrée de `matches` les identifiants `tileIdA`, `tileIdB`, la direction `direction` et les correspondances `featureMatches` (`pointsInA`, `pointsInB`, `confidenceScores`). Si `tiles` est présent dans le DataStore, lit les dimensions de pleine résolution (niveau 0) des deux tuiles de chaque paire pour dimensionner les seuils automatiques. Aucune image n'est relue.
 - **Écrit** dans `matches` (en remplaçant l'entrée) uniquement les paires validées par le vote 2D : `pointsInA`, `pointsInB` et `confidenceScores` sont réduits aux seuls *inliers*, et `(translationX, translationY)` est mise à jour avec la translation 2D raffinée par médiane itérative (en pixels de pleine résolution, dans le repère de la tuile A). `confidence` reçoit la confiance de la paire, dans [0, 1] : part d'inliers × (1 − votes du second pic / votes du premier).
 - Si **aucune paire** ne survit, la liste vide est publiée et `execute()` renvoie `true` : `manual-matches` peut encore ajouter des paires saisies à la main, et `absolute-pos` pose les tuiles sans paire à leur position nominale.
 
@@ -22,14 +23,19 @@ Step de rejet des correspondances aberrantes (*outliers*), enregistré sous `vot
 
 | Nom | Type | Défaut | Rôle |
 |---|---|---|---|
-| `seuil` | `float` | `1.5` | Rayon de tolérance euclidienne (en px) autour de la translation estimée pour qualifier un point d'inlier |
-| `case` | `float` | `1.0` | Taille des cellules (en px) de la grille d'accumulation 2D dans l'espace des déplacements $(\Delta x, \Delta y)$ |
+| `seuil` | `float` | `0.0` | Rayon de tolérance euclidienne (en px) autour de la translation estimée pour qualifier un point d'inlier. `0` = automatique selon la taille des tuiles de la paire ($\ge 0$) |
+| `case` | `float` | `0.0` | Taille des cellules (en px) de la grille d'accumulation 2D dans l'espace des déplacements $(\Delta x, \Delta y)$. `0` = automatique, proportionnelle au seuil effectif ($\ge 0$) |
 | `minMatches` | `int` | `3` | Nombre minimal de correspondances à coordonnées finies requis pour tenter l'estimation d'une paire ($\ge 2$) |
 | `minInliers` | `int` | `3` | Nombre minimal d'inliers requis pour valider et conserver une paire ($\ge 2$) |
 | `maxSecondPeakRatio` | `float` | `0.5` | Rejet de la paire si votes du second pic / votes du premier dépasse ce rapport (motif répété). Dans ]0, 1] ; 1 désactive le test |
 | `overlapMargin` | `float` | `20.0` | Écart maximal (px) entre la translation retenue et celle de `overlap-estimation` ; au-delà, la paire est retirée. 0 désactive la comparaison ($\ge 0$) |
 
 Le seuil ne dépend pas du matcher : SIFT et LightGlue affinent leurs points en pleine résolution (#355) avant le vote. Un point que l'affinage n'a pas pu corriger garde son erreur d'image réduite et sort en général comme aberrant.
+
+En mode automatique (`seuil = 0`), pour chaque paire dont les tuiles figurent dans `tiles`, soit `maxDim` la plus grande dimension (largeur ou hauteur, niveau 0) des deux tuiles :
+- `effectiveSeuil = max(1.5, round(0.0008 * maxDim))` (reste à `1,5 px` jusqu'à ~1874 px, donne `4 px` pour 5000 px, `9 px` pour 11 600 px avec un rayon d'exclusion de `18 px` cohérent avec `overlapMargin = 20 px`) ; si `tiles` est absent, repli sur `1.5 px`.
+- En mode automatique (`case = 0`), `effectiveCase = max(1.0, round(effectiveSeuil / 1.5))` (ou `1.0 px` si `effectiveSeuil <= 1.5`), afin de garder la grille $3 \times 3$ cohérente avec l'échelle du seuil.
+- Toute valeur explicite `> 0` passée dans le script reste conservée telle quelle.
 
 Dans la structure C++ `StepsNs::Vote2DInput`, le paramètre JSON `"case"` (mot-clé réservé en C++) correspond au champ `cellSize`.
 
@@ -57,8 +63,8 @@ Après l'étape 5, si `overlapEstimates` contient la paire et que `overlapMargin
       { "name": "sift" },
       { "name": "vote-2d",
         "parameters": [
-          { "valueType": "float", "name": "seuil", "value": 1.5 },
-          { "valueType": "float", "name": "case", "value": 1.0 },
+          { "valueType": "float", "name": "seuil", "value": 0.0 },
+          { "valueType": "float", "name": "case", "value": 0.0 },
           { "valueType": "int", "name": "minMatches", "value": 3 },
           { "valueType": "int", "name": "minInliers", "value": 3 },
           { "valueType": "float", "name": "maxSecondPeakRatio", "value": 0.5 },
@@ -76,7 +82,7 @@ Après l'étape 5, si `overlapEstimates` contient la paire et que `overlapMargin
 
 - aucun `DataStoreClass` n'est attaché au step ;
 - la clé `matches` est absente du DataStore ou d'un autre type ;
-- `seuil` ou `case` n'est pas fini ou est $\le 0$ ;
+- `seuil` ou `case` n'est pas fini ou est $< 0$ ;
 - `minMatches` ou `minInliers` est $< 2$ ou hors de la plage `int` ;
 - `maxSecondPeakRatio` n'est pas dans ]0, 1] ou `overlapMargin` est négatif ou non fini.
 
@@ -94,6 +100,7 @@ Couvre :
 - un bruit sous le pixel (point affiné) gardé et un bruit de ±2 px rejeté au seuil par défaut ;
 - le rejet d'une translation à une période de `overlap-estimation`, la tolérance de 3 px et la désactivation par `overlapMargin = 0` ;
 - la confiance de paire et sa restauration par checkpoint ;
+- l'adaptation automatique de `seuil` / `case` sur petites (`1000×800`, plancher `1,5` / `1,0`) et grandes tuiles (`11600×8700`, `9` / `6` px), ainsi que le respect d'un `seuil` explicite `> 0` ;
 - la lecture des paramètres `seuil`, `case`, `minMatches` et `minInliers` depuis un script JSON (`importConfig`) ;
 - le rejet des paramètres hors bornes et des entrées manquantes ;
 - le filtrage des coordonnées non finies (`NaN`, `Inf`) et le rejet des paires dont `confidenceScores` a une taille incohérente avec `pointsInA` ;

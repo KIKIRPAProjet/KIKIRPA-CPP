@@ -2,18 +2,23 @@
 #include "frontendutils.h"
 #include "mainwindow.h"
 #include "pipeline_runner.h"
+#include "project_setup_model.h"
 #include "projectgrid.h"
 #include "workspace_ui.h"
 
 #include "core/io/pyramid_cache.h"
 #include "core/io/unicode_path.h"
+#include "core/io/work_directory.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>   // NOLINT(misc-include-cleaner)
 #include <opencv2/core.hpp>
+#include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 
 #include <QAction>
 #include <QApplication>
+#include <QByteArray>
 #include <QDeadlineTimer>
 #include <QEventLoop>
 #include <QFuture>
@@ -24,6 +29,7 @@
 #include <QPushButton>
 #include <QSemaphore>
 #include <QStackedWidget>
+#include <QStringList>
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
@@ -386,6 +392,123 @@ TEST_F(MainWindowPyramidWaitTest, CancellingWhileWaitingPreventsTheResume) {
     decode.future.waitForFinished();
     QCoreApplication::processEvents(QEventLoop::AllEvents);
     EXPECT_FALSE(finished);
+    EXPECT_FALSE(runner->isBusy());
+}
+
+namespace {
+
+struct ResumeAllowMissingFixture {
+    static constexpr int TILE_SIDE = 32;
+    static constexpr int COLOR_R = 40;
+    static constexpr int COLOR_G = 80;
+    static constexpr int COLOR_B = 120;
+    static constexpr double DEFAULT_TEST_OVERLAP = 0.2;
+    static constexpr int MODAL_POLL_MS = 20;
+
+    ScopedTestDirectory directory{"kikirpa-resume-allow-missing-"};
+    std::filesystem::path workDir = directory.path / "work";
+    std::filesystem::path tilesDir = directory.path / "tiles";
+    QByteArray previousWorkDir = qgetenv("KIKIRPA_WORK_DIRECTORY");
+    QString savedScript;
+
+    ResumeAllowMissingFixture() {
+        qputenv("KIKIRPA_WORK_DIRECTORY", QByteArray::fromStdString(IONs::pathToUtf8(workDir)));
+        std::filesystem::create_directories(tilesDir);
+    }
+
+    ~ResumeAllowMissingFixture() {
+        if (previousWorkDir.isNull())
+            qunsetenv("KIKIRPA_WORK_DIRECTORY");
+        else
+            qputenv("KIKIRPA_WORK_DIRECTORY", previousWorkDir);
+    }
+
+    void configureWindow(MainWindow& window) {
+        const cv::Mat sample(TILE_SIDE, TILE_SIDE, CV_8UC3, cv::Scalar(COLOR_R, COLOR_G, COLOR_B));
+        const std::filesystem::path path0 = tilesDir / "img_C00_R00.tif";
+        const std::filesystem::path path1 = tilesDir / "img_C01_R00.tif";
+        EXPECT_TRUE(IONs::writeImage(path0, sample));
+        EXPECT_TRUE(IONs::writeImage(path1, sample));
+
+        auto* grid = window.findChild<ProjectGrid*>();
+        ASSERT_NE(grid, nullptr);
+        ProjectGrid::State state = grid->state();
+        state.tileDirectory = QString::fromStdString(IONs::pathToUtf8(tilesDir));
+        const QString qPath0 = QString::fromStdString(IONs::pathToUtf8(path0));
+        const QString qPath1 = QString::fromStdString(IONs::pathToUtf8(path1));
+        state.tilePaths = {qPath0, qPath1};
+        state.gridRows = 1;
+        state.gridColumns = 2;
+        state.gridTiles = {{qPath0, false}, {qPath1, false}};
+        state.gridValidated = false;
+        state.pipelineChoices.estimateOverlap = true;
+        state.pipelineChoices.matchingStep = "sift";
+        grid->setState(state);
+
+        FrontendNs::ProjectSetup savedSetup;
+        savedSetup.projectName = "Polyptik";
+        savedSetup.inputDirectory = tilesDir;
+        savedSetup.cacheDirectory = IONs::defaultCacheDirectory();
+        savedSetup.gridRows = 1;
+        savedSetup.gridColumns = 2;
+        savedSetup.overlap = DEFAULT_TEST_OVERLAP;
+        savedSetup.verticalOverlap = DEFAULT_TEST_OVERLAP;
+        savedSetup.pipelineChoices = state.pipelineChoices;
+        savedSetup.allowMissingOverlaps = true;
+        savedSetup.tiles = {{path0, 0, 0}, {path1, 0, 1}};
+        FrontendNs::ProjectSetupModelClass setupModel;
+        setupModel.setSetup(savedSetup);
+        savedScript = QString::fromStdString(setupModel.createBackendScript().dump());
+    }
+};
+
+}   // namespace
+
+TEST(MainWindowResumeTest, PendingResumeAfterContinueWithNominalOverlapSurvivesGridValidation)
+{
+    constexpr int MODIFIED_OVERLAP_PERCENT = 30;
+    ResumeAllowMissingFixture fixture;
+    MainWindow window;
+    fixture.configureWindow(window);
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* grid = window.findChild<ProjectGrid*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+
+    QTimer closeModals;
+    QObject::connect(&closeModals, &QTimer::timeout, [] {
+        if (QWidget* modal = QApplication::activeModalWidget()) modal->close();
+    });
+    closeModals.start(ResumeAllowMissingFixture::MODAL_POLL_MS);
+
+    bool dispatched = false;
+    QObject::connect(runner, &PipelineRunnerClass::runDispatched, &window, [&dispatched]() { dispatched = true; });
+    QEventLoop completion;
+    QObject::connect(runner, &PipelineRunnerClass::runFinished, &completion, &QEventLoop::quit);
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        &window, "resumeLoadedProject", Qt::DirectConnection,
+        Q_ARG(QString, fixture.savedScript), Q_ARG(bool, false)));
+    ASSERT_FALSE(dispatched);
+    grid->validateGrid();
+    if (runner->isBusy()) {
+        QTimer::singleShot(ASYNC_TEST_TIMEOUT_MS, &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+    EXPECT_TRUE(dispatched);
+    EXPECT_EQ(runner->getScriptJson(), fixture.savedScript);
+
+    dispatched = false;
+    ProjectGrid::State modified = grid->state();
+    modified.horizontalOverlap = MODIFIED_OVERLAP_PERCENT;
+    modified.gridValidated = false;
+    grid->setState(modified);
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        &window, "resumeLoadedProject", Qt::DirectConnection,
+        Q_ARG(QString, fixture.savedScript), Q_ARG(bool, false)));
+    grid->validateGrid();
+    EXPECT_FALSE(dispatched);
     EXPECT_FALSE(runner->isBusy());
 }
 

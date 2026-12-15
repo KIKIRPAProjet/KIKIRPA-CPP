@@ -42,6 +42,18 @@ namespace StepsNs {
         double margin;
     };
 
+    inline constexpr double NOMINAL_FALLBACK_MARGIN_FRACTION = 0.10;
+
+    struct NominalFallbackSpec {
+        DataNs::Direction direction;
+        cv::Size sizeA;
+        float overlap;
+        double baseMargin;
+    };
+
+    // Recadrage de repli calculé depuis le recouvrement nominal lorsque overlap-estimation et l'estimation interne ont échoué.
+    MatchingCrop computeNominalFallbackCrop(const NominalFallbackSpec& spec);
+
     // Les deux régions ont la même taille et contiennent la zone commune avec la marge disponible.
     std::pair<cv::Rect, cv::Rect> computeMatchingAreas(cv::Size sizeA, cv::Size sizeB, const MatchingCrop& crop);
 

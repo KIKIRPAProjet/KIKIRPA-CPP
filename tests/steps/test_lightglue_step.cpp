@@ -1,6 +1,7 @@
 // tests/steps/test_lightglue_step.cpp
 #include <gtest/gtest.h>
 #include "algorithms/stitching/feature_matcher.h"
+#include "algorithms/stitching/lightglue/lightglue_matcher.h"
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
 #include "algorithms/stitching/match_refinement.h"
 #include "core/data/algorithm_types.h"
@@ -22,8 +23,12 @@
 #include <opencv2/imgproc.hpp>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -116,6 +121,7 @@ struct State {
     std::vector<cv::Mat> seenRegionsA;
     std::vector<cv::Mat> seenRegionsB;
     float lastMinConfidence = -1.f;
+    std::size_t lastMaxMatches = 0U;
 };
 class TestMatcherClass : public StitchingNs::FeatureMatcherClass {
     std::shared_ptr<State> state;
@@ -154,7 +160,9 @@ StepsNs::LightGlueStepClass::MatcherFactory factory(const std::shared_ptr<State>
     return [state](const Json& params) {
         require(params.at("model_path").is_string(), "adapter to matcher model_path");
         require(params.at("min_confidence").is_number(), "adapter to matcher min_confidence");
+        require(params.at("max_matches").is_number_integer(), "adapter to matcher max_matches");
         state->lastMinConfidence = params.at("min_confidence").get<float>();
+        state->lastMaxMatches = params.at("max_matches").get<std::size_t>();
         ++state->creations;
         return std::make_unique<TestMatcherClass>(state);
     };
@@ -239,8 +247,8 @@ void pairFailures(Fixtures& fixtures) {
     tiles[0]->setNeighbours(nullptr, tiles[1].get(), nullptr, nullptr);
     tiles[1]->setNeighbours(tiles[0].get(), nullptr, nullptr, nullptr);
     const int calls = state->calls;
-    require(!step.execute() && state->calls == calls && step.getResult()["failures"].size() == 1,
-            "failed overlap estimation never invokes matcher");
+    require(step.execute() && state->calls == calls + 1 && step.getOutput().value.size() == 1U,
+            "failed overlap estimation falls back to nominal band and invokes matcher");
 }
 void sharedCoordinateConversion() {
     DataNs::Matches matches;
@@ -546,4 +554,555 @@ TEST(LightGlueStepTest, FullResolutionRefinementUnderHalfPixel) {
     StitchingNs::refineMatchesAtFullResolution(stripA, stripB, matches, SIMULATED_SCALE);
     EXPECT_LT(std::abs(matches.translationX - static_cast<float>(TRUE_DX)), SUBPIXEL_TOLERANCE);
     EXPECT_LT(std::abs(matches.translationY - static_cast<float>(TRUE_DY)), SUBPIXEL_TOLERANCE);
+}
+
+namespace {
+
+constexpr std::uint8_t PROTO_WIRE_VARINT = 0U;
+constexpr std::uint8_t PROTO_WIRE_BYTES = 2U;
+constexpr std::uint8_t PROTO_VARINT_MASK = 0x7FU;
+constexpr std::uint8_t PROTO_VARINT_MORE = 0x80U;
+constexpr unsigned int PROTO_VARINT_SHIFT = 7U;
+constexpr std::uint64_t ONNX_IR_VERSION = 7U;
+constexpr std::uint64_t ONNX_OPSET_VERSION = 14U;
+constexpr std::uint64_t ONNX_TYPE_FLOAT = 1U;
+constexpr std::uint64_t ONNX_TYPE_INT32 = 6U;
+constexpr std::uint64_t ONNX_TYPE_INT64 = 7U;
+constexpr std::uint32_t FIELD_MODEL_IR = 1U;
+constexpr std::uint32_t FIELD_MODEL_GRAPH = 7U;
+constexpr std::uint32_t FIELD_MODEL_OPSET = 8U;
+constexpr std::uint32_t FIELD_OPSET_VERSION = 2U;
+constexpr std::uint32_t FIELD_GRAPH_NODE = 1U;
+constexpr std::uint32_t FIELD_GRAPH_NAME = 2U;
+constexpr std::uint32_t FIELD_GRAPH_INITIALIZER = 5U;
+constexpr std::uint32_t FIELD_GRAPH_INPUT = 11U;
+constexpr std::uint32_t FIELD_GRAPH_OUTPUT = 12U;
+constexpr std::uint32_t FIELD_NODE_OP_TYPE = 4U;
+constexpr std::uint32_t FIELD_TENSOR_NAME = 8U;
+constexpr std::uint32_t FIELD_TENSOR_RAW_DATA = 9U;
+
+using ByteBuffer = std::vector<std::uint8_t>;
+
+void appendVarint(ByteBuffer& out, std::uint64_t value) {
+    while (value >= PROTO_VARINT_MORE) {
+        out.push_back(static_cast<std::uint8_t>((value & PROTO_VARINT_MASK) | PROTO_VARINT_MORE));
+        value >>= PROTO_VARINT_SHIFT;
+    }
+    out.push_back(static_cast<std::uint8_t>(value));
+}
+
+void appendTag(ByteBuffer& out, std::uint32_t fieldNumber, std::uint8_t wireType) {
+    appendVarint(out, (static_cast<std::uint64_t>(fieldNumber) << 3U) | wireType);
+}
+
+struct VarintField {
+    std::uint32_t fieldNumber;
+    std::uint64_t value;
+};
+
+void appendVarintField(ByteBuffer& out, VarintField field) {
+    appendTag(out, field.fieldNumber, PROTO_WIRE_VARINT);
+    appendVarint(out, field.value);
+}
+
+void appendBytesField(ByteBuffer& out, std::uint32_t fieldNumber, const void* data, std::size_t size) {
+    appendTag(out, fieldNumber, PROTO_WIRE_BYTES);
+    appendVarint(out, size);
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    out.insert(out.end(), bytes, bytes + size);
+}
+
+void appendStringField(ByteBuffer& out, std::uint32_t fieldNumber, const std::string& text) {
+    appendBytesField(out, fieldNumber, text.data(), text.size());
+}
+
+void appendMessageField(ByteBuffer& out, std::uint32_t fieldNumber, const ByteBuffer& message) {
+    appendBytesField(out, fieldNumber, message.data(), message.size());
+}
+
+ByteBuffer encodeValueInfo(const std::string& name, std::uint64_t elemType, const std::vector<int64_t>& dims) {
+    ByteBuffer shape;
+    for (int64_t dimValue : dims) {
+        ByteBuffer dim;
+        if (dimValue >= 0) {
+            appendVarintField(dim, {1U, static_cast<std::uint64_t>(dimValue)});
+        } else {
+            appendStringField(dim, 2U, "dyn");
+        }
+        appendMessageField(shape, 1U, dim);
+    }
+    ByteBuffer tensorType;
+    appendVarintField(tensorType, {1U, elemType});
+    appendMessageField(tensorType, 2U, shape);
+    ByteBuffer typeProto;
+    appendMessageField(typeProto, 1U, tensorType);
+    ByteBuffer info;
+    appendStringField(info, 1U, name);
+    appendMessageField(info, 2U, typeProto);
+    return info;
+}
+
+template <typename Element>
+ByteBuffer encodeTensor(const std::string& name, std::uint64_t elemType, const std::vector<int64_t>& dims,
+                        const std::vector<Element>& values) {
+    ByteBuffer tensor;
+    for (int64_t dim : dims) {
+        appendVarintField(tensor, {1U, static_cast<std::uint64_t>(dim)});
+    }
+    appendVarintField(tensor, {2U, elemType});
+    appendStringField(tensor, FIELD_TENSOR_NAME, name);
+    appendBytesField(tensor, FIELD_TENSOR_RAW_DATA, values.data(), values.size() * sizeof(Element));
+    return tensor;
+}
+
+ByteBuffer encodeIdentityNode(const std::string& inputName, const std::string& outputName) {
+    ByteBuffer node;
+    appendStringField(node, 1U, inputName);
+    appendStringField(node, 2U, outputName);
+    appendStringField(node, FIELD_NODE_OP_TYPE, "Identity");
+    return node;
+}
+
+void appendKeypointsInitializer(ByteBuffer& graph, std::uint64_t keypointsType,
+                                const std::vector<int64_t>& keypointsInt64) {
+    const std::vector<int64_t> dims = {2, 4, 2};
+    if (keypointsType == ONNX_TYPE_FLOAT) {
+        std::vector<float> values;
+        values.reserve(keypointsInt64.size());
+        for (int64_t coord : keypointsInt64) values.push_back(static_cast<float>(coord));
+        appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, values));
+        return;
+    }
+    if (keypointsType == ONNX_TYPE_INT32) {
+        std::vector<std::int32_t> values;
+        values.reserve(keypointsInt64.size());
+        for (int64_t coord : keypointsInt64) values.push_back(static_cast<std::int32_t>(coord));
+        appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, values));
+        return;
+    }
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", keypointsType, dims, keypointsInt64));
+}
+
+constexpr int64_t SYNTHETIC_KP_A0_X = 20;
+constexpr int64_t SYNTHETIC_KP_A0_Y = 20;
+constexpr int64_t SYNTHETIC_KP_A1_X = 36;
+constexpr int64_t SYNTHETIC_KP_A1_Y = 36;
+constexpr int64_t SYNTHETIC_KP_B0_X = 16;
+constexpr int64_t SYNTHETIC_KP_B0_Y = 18;
+constexpr int64_t SYNTHETIC_KP_B1_X = 32;
+constexpr int64_t SYNTHETIC_KP_B1_Y = 34;
+constexpr float SYNTHETIC_SCORE_HIGH_0 = 0.95f;
+constexpr float SYNTHETIC_SCORE_HIGH_1 = 0.96f;
+constexpr float SYNTHETIC_SCORE_HIGH_2 = 0.97f;
+constexpr float SYNTHETIC_SCORE_LOW = 0.50f;
+
+struct SyntheticBatchModelSpec {
+    int64_t channels;
+    std::uint64_t keypointsType;
+};
+
+void appendIdentityBatchNodes(ByteBuffer& graph, const std::string& graphName) {
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("kpts_init", "keypoints"));
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("matches_init", "matches"));
+    appendMessageField(graph, FIELD_GRAPH_NODE, encodeIdentityNode("scores_init", "mscores"));
+    appendStringField(graph, FIELD_GRAPH_NAME, graphName);
+}
+
+std::filesystem::path writeOnnxGraphModel(const std::filesystem::path& path, const ByteBuffer& graph) {
+    ByteBuffer opset;
+    appendVarintField(opset, {FIELD_OPSET_VERSION, ONNX_OPSET_VERSION});
+    ByteBuffer model;
+    appendVarintField(model, {FIELD_MODEL_IR, ONNX_IR_VERSION});
+    appendMessageField(model, FIELD_MODEL_GRAPH, graph);
+    appendMessageField(model, FIELD_MODEL_OPSET, opset);
+
+    std::ofstream stream(path, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(model.data()), static_cast<std::streamsize>(model.size()));
+    require(stream.good(), "write synthetic ONNX model");
+    return path;
+}
+
+std::filesystem::path writeSyntheticBatchModel(const std::filesystem::path& path, SyntheticBatchModelSpec spec) {
+    // Ordre volontairement permuté pour l'image B afin de vérifier l'offset keypointCount + triple[2].
+    const std::vector<int64_t> keypoints = {
+        SYNTHETIC_KP_A0_X, SYNTHETIC_KP_A0_Y, SYNTHETIC_KP_A1_X, SYNTHETIC_KP_A0_Y,
+        SYNTHETIC_KP_A0_X, SYNTHETIC_KP_A1_Y, SYNTHETIC_KP_A1_X, SYNTHETIC_KP_A1_Y,
+        SYNTHETIC_KP_B1_X, SYNTHETIC_KP_B1_Y, SYNTHETIC_KP_B0_X, SYNTHETIC_KP_B1_Y,
+        SYNTHETIC_KP_B1_X, SYNTHETIC_KP_B0_Y, SYNTHETIC_KP_B0_X, SYNTHETIC_KP_B0_Y,
+    };
+    const std::vector<int64_t> matches = {0, 0, 3, 0, 1, 2, 0, 2, 1, 0, 3, 0};
+    const std::vector<float> scores = {
+        SYNTHETIC_SCORE_HIGH_0, SYNTHETIC_SCORE_HIGH_1, SYNTHETIC_SCORE_HIGH_2, SYNTHETIC_SCORE_LOW};
+
+    ByteBuffer graph;
+    appendIdentityBatchNodes(graph, "batch_test");
+    appendKeypointsInitializer(graph, spec.keypointsType, keypoints);
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("matches_init", ONNX_TYPE_INT64, {4, 3}, matches));
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("scores_init", ONNX_TYPE_FLOAT, {4}, scores));
+    appendMessageField(graph, FIELD_GRAPH_INPUT, encodeValueInfo("images", ONNX_TYPE_FLOAT, {2, spec.channels, -1, -1}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("keypoints", spec.keypointsType, {2, 4, 2}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("matches", ONNX_TYPE_INT64, {4, 3}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("mscores", ONNX_TYPE_FLOAT, {4}));
+    return writeOnnxGraphModel(path, graph);
+}
+
+std::pair<cv::Mat, cv::Mat> makeShiftedRgbStrips(const Fixtures& fixtures) {
+    constexpr int STRIP_SIZE = 64;
+    constexpr int SHIFT_X = 4;
+    constexpr int SHIFT_Y = 2;
+    cv::Mat source8Bit;
+    fixtures.source.convertTo(source8Bit, CV_8U, 1.0 / DEPTH_SCALE);
+    cv::Mat rgb;
+    cv::cvtColor(source8Bit, rgb, cv::COLOR_GRAY2RGB);
+    return {rgb(cv::Rect(0, 0, STRIP_SIZE, STRIP_SIZE)).clone(),
+            rgb(cv::Rect(SHIFT_X, SHIFT_Y, STRIP_SIZE, STRIP_SIZE)).clone()};
+}
+
+void verifySyntheticBatchModel(const std::filesystem::path& modelPath, const cv::Mat& stripA, const cv::Mat& stripB) {
+    constexpr float EXPECTED_DX = 4.f;
+    constexpr float EXPECTED_DY = 2.f;
+    constexpr float TOLERANCE = 0.5f;
+    LightGlueNs::LightGlueMatcherClass matcher(Json{{"model_path", modelPath.string()}});
+    DataNs::Matches matches;
+    ASSERT_TRUE(matcher.match(stripA, stripB, {}, matches));
+    ASSERT_EQ(matches.pointsInA.size(), 3U);
+    ASSERT_EQ(matches.pointsInB.size(), 3U);
+    ASSERT_EQ(matches.confidenceScores.size(), 3U);
+    EXPECT_LT(std::abs(matches.translationX - EXPECTED_DX), TOLERANCE);
+    EXPECT_LT(std::abs(matches.translationY - EXPECTED_DY), TOLERANCE);
+}
+
+}   // namespace
+
+TEST(LightGlueStepTest, BatchModelSupportsInt64AndFloatKeypoints) {
+    Fixtures fixtures;
+    const auto [stripA, stripB] = makeShiftedRgbStrips(fixtures);
+
+    const auto superpointV2 = writeSyntheticBatchModel(
+        fixtures.directory / "superpoint_v2_int64.onnx", {1, ONNX_TYPE_INT64});
+    verifySyntheticBatchModel(superpointV2, stripA, stripB);
+
+    const auto diskV2 = writeSyntheticBatchModel(
+        fixtures.directory / "disk_v2_int64.onnx", {3, ONNX_TYPE_INT64});
+    verifySyntheticBatchModel(diskV2, stripA, stripB);
+
+    const auto alikedV3 = writeSyntheticBatchModel(
+        fixtures.directory / "aliked_v3_float.onnx", {3, ONNX_TYPE_FLOAT});
+    verifySyntheticBatchModel(alikedV3, stripA, stripB);
+
+    const auto invalidModel = writeSyntheticBatchModel(
+        fixtures.directory / "invalid_int32.onnx", {3, ONNX_TYPE_INT32});
+    LightGlueNs::LightGlueMatcherClass invalidMatcher(Json{{"model_path", invalidModel.string()}});
+    DataNs::Matches ignored;
+    EXPECT_THROW(invalidMatcher.match(stripA, stripB, {}, ignored), std::runtime_error);
+}
+
+namespace {
+
+constexpr int SYNTHETIC_STRIP_SIZE = 64;
+constexpr std::size_t DEFAULT_TOP_CAP = 150U;
+constexpr std::size_t ABOVE_CAP_VALID_COUNT = 180U;
+constexpr std::size_t BELOW_MIN_CONF_COUNT = 10U;
+constexpr std::size_t SUB_CAP_COUNT = 10U;
+constexpr std::size_t CUSTOM_CAP_COUNT = 25U;
+constexpr std::size_t VALID_WITH_OUTLIERS_COUNT = 160U;
+constexpr std::size_t OUT_OF_BOUNDS_HIGH_SCORE_COUNT = 20U;
+constexpr float SUB_CAP_SCORE = 0.80f;
+constexpr float BELOW_DEFAULT_SCORE = 0.50f;
+constexpr float BASE_VALID_SCORE = 0.61f;
+constexpr float SCORE_STEP = 0.002f;
+constexpr float OUT_OF_BOUNDS_SCORE = 0.99f;
+constexpr float TIED_SCORE = 0.855f;
+constexpr float INVALID_COORD_HIGH = 80.0f;
+constexpr float TEST_COORD_X_OFFSET = 10.0f;
+constexpr float TEST_COORD_Y_OFFSET = 12.0f;
+constexpr float SUBPIXEL_MATCH_OFFSET = 0.5f;
+constexpr double FRACTIONAL_MAX_MATCHES = 1.5;
+constexpr std::size_t SYNTHETIC_GRID_STRIDE = 50U;
+constexpr int UNIFORM_PIXEL_VALUE = 128;
+
+struct SyntheticMatchEntry {
+    float ax;
+    float ay;
+    float bx;
+    float by;
+    float score;
+};
+
+struct PackedBatchTensors {
+    std::vector<float> keypoints;
+    std::vector<int64_t> matches;
+    std::vector<float> scores;
+};
+
+PackedBatchTensors packCustomBatchTensors(const std::vector<SyntheticMatchEntry>& entries) {
+    const std::size_t count = entries.size();
+    PackedBatchTensors packed;
+    packed.keypoints.assign(2U * count * 2U, 0.f);
+    packed.matches.reserve(count * 3U);
+    packed.scores.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const std::size_t offsetA = index * 2U;
+        const std::size_t offsetB = (count + index) * 2U;
+        packed.keypoints[offsetA] = entries[index].ax;
+        packed.keypoints[offsetA + 1U] = entries[index].ay;
+        packed.keypoints[offsetB] = entries[index].bx;
+        packed.keypoints[offsetB + 1U] = entries[index].by;
+        packed.matches.push_back(0);
+        packed.matches.push_back(static_cast<int64_t>(index));
+        packed.matches.push_back(static_cast<int64_t>(index));
+        packed.scores.push_back(entries[index].score);
+    }
+    return packed;
+}
+
+std::filesystem::path writeCustomBatchModel(const std::filesystem::path& path,
+                                            const std::vector<SyntheticMatchEntry>& entries) {
+    const int64_t count = static_cast<int64_t>(entries.size());
+    const PackedBatchTensors packed = packCustomBatchTensors(entries);
+
+    ByteBuffer graph;
+    appendIdentityBatchNodes(graph, "custom_batch_test");
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("kpts_init", ONNX_TYPE_FLOAT, {2, count, 2}, packed.keypoints));
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("matches_init", ONNX_TYPE_INT64, {count, 3}, packed.matches));
+    appendMessageField(graph, FIELD_GRAPH_INITIALIZER, encodeTensor("scores_init", ONNX_TYPE_FLOAT, {count}, packed.scores));
+    appendMessageField(graph, FIELD_GRAPH_INPUT, encodeValueInfo("images", ONNX_TYPE_FLOAT, {2, 1, -1, -1}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("keypoints", ONNX_TYPE_FLOAT, {2, count, 2}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("matches", ONNX_TYPE_INT64, {count, 3}));
+    appendMessageField(graph, FIELD_GRAPH_OUTPUT, encodeValueInfo("mscores", ONNX_TYPE_FLOAT, {count}));
+    return writeOnnxGraphModel(path, graph);
+}
+
+std::pair<cv::Mat, cv::Mat> makeUniformStrips() {
+    cv::Mat stripA(SYNTHETIC_STRIP_SIZE, SYNTHETIC_STRIP_SIZE, CV_8UC1, cv::Scalar(UNIFORM_PIXEL_VALUE));
+    cv::Mat stripB(SYNTHETIC_STRIP_SIZE, SYNTHETIC_STRIP_SIZE, CV_8UC1, cv::Scalar(UNIFORM_PIXEL_VALUE));
+    return {stripA, stripB};
+}
+
+}   // namespace
+
+TEST(LightGlueStepTest, DefaultMinConfidenceIsZeroPointSixAndCapsAtTop150) {
+    EXPECT_FLOAT_EQ(StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE, 0.6f);
+
+    Fixtures fixtures;
+    const auto [stripA, stripB] = makeUniformStrips();
+
+    // 1) < 150 correspondances en ordre croissant : toutes conservées et triées par confiance décroissante.
+    std::vector<SyntheticMatchEntry> subCapEntries;
+    for (std::size_t i = 0; i < SUB_CAP_COUNT; ++i) {
+        const float coord = TEST_COORD_X_OFFSET + static_cast<float>(i);
+        const float score = BASE_VALID_SCORE + static_cast<float>(i) * SCORE_STEP;
+        subCapEntries.push_back({coord, TEST_COORD_Y_OFFSET, coord - 1.0f, TEST_COORD_Y_OFFSET, score});
+    }
+    const auto subCapModel = writeCustomBatchModel(fixtures.directory / "sub_cap.onnx", subCapEntries);
+    LightGlueNs::LightGlueMatcherClass subCapMatcher(Json{{"model_path", subCapModel.string()}});
+    DataNs::Matches subCapMatches;
+    ASSERT_TRUE(subCapMatcher.match(stripA, stripB, {}, subCapMatches));
+    ASSERT_EQ(subCapMatches.pointsInA.size(), SUB_CAP_COUNT);
+    ASSERT_EQ(subCapMatches.pointsInB.size(), SUB_CAP_COUNT);
+    ASSERT_EQ(subCapMatches.confidenceScores.size(), SUB_CAP_COUNT);
+    for (std::size_t i = 1; i < subCapMatches.confidenceScores.size(); ++i) {
+        EXPECT_GE(subCapMatches.confidenceScores[i - 1U], subCapMatches.confidenceScores[i]);
+    }
+    EXPECT_FLOAT_EQ(subCapMatches.confidenceScores.front(),
+                    BASE_VALID_SCORE + static_cast<float>(SUB_CAP_COUNT - 1U) * SCORE_STEP);
+    EXPECT_FLOAT_EQ(subCapMatches.pointsInA.front().x,
+                    TEST_COORD_X_OFFSET + static_cast<float>(SUB_CAP_COUNT - 1U));
+
+    // 2) > 150 correspondances au-dessus de 0.6 (180 valides + 10 sous 0.6) : Top-150 décroissant + ordre déterministe.
+    std::vector<SyntheticMatchEntry> aboveCapEntries;
+    for (std::size_t i = 0; i < BELOW_MIN_CONF_COUNT; ++i) {
+        const float coord = TEST_COORD_X_OFFSET + static_cast<float>(i);
+        aboveCapEntries.push_back({coord, TEST_COORD_Y_OFFSET, coord, TEST_COORD_Y_OFFSET, BELOW_DEFAULT_SCORE});
+    }
+    for (std::size_t i = 0; i < ABOVE_CAP_VALID_COUNT; ++i) {
+        const std::size_t colIndex = i % SYNTHETIC_GRID_STRIDE;
+        const std::size_t rowIndex = i / SYNTHETIC_GRID_STRIDE;
+        const float xA = 1.0f + static_cast<float>(colIndex);
+        const float yA = 1.0f + static_cast<float>(rowIndex);
+        // Inclut une paire d'égalités pour vérifier la stabilité déterministe (indices 100 et 101 à TIED_SCORE).
+        const float score = (i == 100U || i == 101U) ? TIED_SCORE : BASE_VALID_SCORE + static_cast<float>(i) * SCORE_STEP;
+        aboveCapEntries.push_back({xA, yA, xA + SUBPIXEL_MATCH_OFFSET, yA + SUBPIXEL_MATCH_OFFSET, score});
+    }
+    const auto aboveCapModel = writeCustomBatchModel(fixtures.directory / "above_cap.onnx", aboveCapEntries);
+    LightGlueNs::LightGlueMatcherClass defaultCapMatcher(Json{{"model_path", aboveCapModel.string()}});
+    DataNs::Matches topMatches;
+    ASSERT_TRUE(defaultCapMatcher.match(stripA, stripB, {}, topMatches));
+    ASSERT_EQ(topMatches.pointsInA.size(), DEFAULT_TOP_CAP);
+    ASSERT_EQ(topMatches.pointsInB.size(), DEFAULT_TOP_CAP);
+    ASSERT_EQ(topMatches.confidenceScores.size(), DEFAULT_TOP_CAP);
+    for (std::size_t i = 1; i < topMatches.confidenceScores.size(); ++i) {
+        EXPECT_GE(topMatches.confidenceScores[i - 1U], topMatches.confidenceScores[i]);
+        EXPECT_GE(topMatches.confidenceScores[i], StepsNs::LightGlueInput::DEFAULT_MIN_CONFIDENCE);
+    }
+    // Vérifie synchronisation pointsInA / pointsInB / confidenceScores et élimination des 30 moins bons (>= 0.6).
+    EXPECT_FLOAT_EQ(topMatches.confidenceScores.front(),
+                    BASE_VALID_SCORE + static_cast<float>(ABOVE_CAP_VALID_COUNT - 1U) * SCORE_STEP);
+    EXPECT_FLOAT_EQ(topMatches.pointsInB.front().x, topMatches.pointsInA.front().x + 0.5f);
+    EXPECT_GT(topMatches.confidenceScores.back(),
+              BASE_VALID_SCORE + static_cast<float>(ABOVE_CAP_VALID_COUNT - DEFAULT_TOP_CAP - 1U) * SCORE_STEP);
+
+    // Vérifie que l'ordre d'origine est préservé sur les égalités (index 100 avant 101 -> xA = 1.0f avant 2.0f).
+    std::vector<float> tiedAx;
+    for (std::size_t i = 0; i < topMatches.confidenceScores.size(); ++i) {
+        if (topMatches.confidenceScores[i] == TIED_SCORE) {
+            tiedAx.push_back(topMatches.pointsInA[i].x);
+        }
+    }
+    ASSERT_EQ(tiedAx.size(), 2U);
+    EXPECT_FLOAT_EQ(tiedAx[0], 1.0f);
+    EXPECT_FLOAT_EQ(tiedAx[1], 2.0f);
+
+    // 3) max_matches configurable (25, et 0 = illimité) et rejet des valeurs invalides.
+    LightGlueNs::LightGlueMatcherClass customCapMatcher(
+        Json{{"model_path", aboveCapModel.string()}, {"max_matches", CUSTOM_CAP_COUNT}});
+    DataNs::Matches customCapMatches;
+    ASSERT_TRUE(customCapMatcher.match(stripA, stripB, {}, customCapMatches));
+    EXPECT_EQ(customCapMatches.pointsInA.size(), CUSTOM_CAP_COUNT);
+
+    LightGlueNs::LightGlueMatcherClass unlimitedMatcher(
+        Json{{"model_path", aboveCapModel.string()}, {"max_matches", 0}});
+    DataNs::Matches unlimitedMatches;
+    ASSERT_TRUE(unlimitedMatcher.match(stripA, stripB, {}, unlimitedMatches));
+    ASSERT_EQ(unlimitedMatches.pointsInA.size(), ABOVE_CAP_VALID_COUNT);
+    for (std::size_t i = 1; i < unlimitedMatches.confidenceScores.size(); ++i) {
+        EXPECT_GE(unlimitedMatches.confidenceScores[i - 1U], unlimitedMatches.confidenceScores[i]);
+    }
+
+    EXPECT_THROW(LightGlueNs::LightGlueMatcherClass(Json{{"model_path", aboveCapModel.string()}, {"max_matches", -1}}),
+                 std::invalid_argument);
+    EXPECT_THROW(LightGlueNs::LightGlueMatcherClass(
+                     Json{{"model_path", aboveCapModel.string()}, {"max_matches", FRACTIONAL_MAX_MATCHES}}),
+                 std::invalid_argument);
+}
+
+TEST(LightGlueStepTest, InvalidRestoredPointsDoNotEvictValidTopMatches) {
+    Fixtures fixtures;
+    const auto [stripA, stripB] = makeUniformStrips();
+
+    std::vector<SyntheticMatchEntry> entries;
+    // 20 points hors bornes (restorePoint() produira NaN) avec score très élevé 0.99.
+    for (std::size_t i = 0; i < OUT_OF_BOUNDS_HIGH_SCORE_COUNT; ++i) {
+        entries.push_back({INVALID_COORD_HIGH, INVALID_COORD_HIGH, TEST_COORD_X_OFFSET, TEST_COORD_Y_OFFSET, OUT_OF_BOUNDS_SCORE});
+    }
+    // 160 points valides entre 0.61 et ~0.93.
+    for (std::size_t i = 0; i < VALID_WITH_OUTLIERS_COUNT; ++i) {
+        const std::size_t colIndex = i % SYNTHETIC_GRID_STRIDE;
+        const std::size_t rowIndex = i / SYNTHETIC_GRID_STRIDE;
+        const float xA = 1.0f + static_cast<float>(colIndex);
+        const float yA = 1.0f + static_cast<float>(rowIndex);
+        entries.push_back({xA, yA, xA + 1.0f, yA, BASE_VALID_SCORE + static_cast<float>(i) * SCORE_STEP});
+    }
+
+    const auto modelPath = writeCustomBatchModel(fixtures.directory / "nan_eviction.onnx", entries);
+    LightGlueNs::LightGlueMatcherClass matcher(Json{{"model_path", modelPath.string()}});
+    DataNs::Matches matches;
+    ASSERT_TRUE(matcher.match(stripA, stripB, {}, matches));
+    ASSERT_EQ(matches.pointsInA.size(), DEFAULT_TOP_CAP);
+    for (std::size_t i = 0; i < matches.pointsInA.size(); ++i) {
+        EXPECT_TRUE(std::isfinite(matches.pointsInA[i].x));
+        EXPECT_TRUE(std::isfinite(matches.pointsInA[i].y));
+        EXPECT_TRUE(std::isfinite(matches.pointsInB[i].x));
+        EXPECT_TRUE(std::isfinite(matches.pointsInB[i].y));
+        EXPECT_LT(matches.confidenceScores[i], OUT_OF_BOUNDS_SCORE);
+    }
+}
+
+namespace {
+
+class RecordingFallbackMatcherClass : public StitchingNs::FeatureMatcherClass {
+public:
+    struct CapturedCall {
+        cv::Size sizeA;
+        cv::Size sizeB;
+    };
+
+    explicit RecordingFallbackMatcherClass(std::shared_ptr<std::vector<CapturedCall>> calls)
+        : captured(std::move(calls)) {}
+
+    bool match(const cv::Mat& imageA, const cv::Mat& imageB, const DataNs::PairContext& /*context*/,
+               DataNs::Matches& matches) override {
+        captured->push_back({imageA.size(), imageB.size()});
+        for (int i = 0; i < 4; ++i) {
+            matches.pointsInA.emplace_back(POINT_A + static_cast<float>(i), POINT_A);
+            matches.pointsInB.emplace_back(POINT_B + static_cast<float>(i), POINT_B);
+            matches.confidenceScores.push_back(SUB_CAP_SCORE);
+        }
+        matches.translationX = LOCAL_TRANSLATION;
+        matches.translationY = LOCAL_TRANSLATION;
+        return true;
+    }
+
+private:
+    std::shared_ptr<std::vector<CapturedCall>> captured;
+};
+
+}   // namespace
+
+TEST(LightGlueStepTest, FallsBackToNominalBandWhenOverlapEstimationFailsWithDifferentTileSizes) {
+    constexpr int EXTRA_WIDTH = 1;
+    constexpr int EXTRA_HEIGHT = 3;
+    Fixtures fixtures;
+    const cv::Mat blankA(TILE_HEIGHT, TILE_WIDTH, CV_16U, cv::Scalar(BLANK_PIXEL));
+    const cv::Mat blankB(TILE_HEIGHT + EXTRA_HEIGHT, TILE_WIDTH + EXTRA_WIDTH, CV_16U, cv::Scalar(BLANK_PIXEL));
+    const auto pathA = fixtures.directory / "diff_a.tif";
+    const auto pathB = fixtures.directory / "diff_b.tif";
+    ASSERT_TRUE(cv::imwrite(pathA.string(), blankA));
+    ASSERT_TRUE(cv::imwrite(pathB.string(), blankB));
+
+    auto tileA = std::make_shared<DataNs::TileClass>(0, pathA, std::filesystem::path(), blankA.cols, blankA.rows, blankA.type());
+    auto tileB = std::make_shared<DataNs::TileClass>(1, pathB, std::filesystem::path(), blankB.cols, blankB.rows, blankB.type());
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+
+    auto recordedCalls = std::make_shared<std::vector<RecordingFallbackMatcherClass::CapturedCall>>();
+    StepsNs::LightGlueStepClass step({"fixture.onnx"}, [recordedCalls](const Json&) {
+        return std::make_unique<RecordingFallbackMatcherClass>(recordedCalls);
+    });
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    step.setDataStore(data);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(recordedCalls->size(), 1U);
+    EXPECT_EQ(recordedCalls->at(0).sizeA, recordedCalls->at(0).sizeB);
+    EXPECT_GE(recordedCalls->at(0).sizeA.width,
+              OVERLAP_WIDTH + static_cast<int>(std::floor(StepsNs::NOMINAL_FALLBACK_MARGIN_FRACTION * TILE_WIDTH)));
+    ASSERT_EQ(step.getOutput().value.size(), 1U);
+    EXPECT_EQ(step.getOutput().value[0].featureMatches.pointsInA.size(), 4U);
+}
+
+TEST(LightGlueStepTest, ForwardsMaxMatchesAtLeastMinMatchesAndInvalidatesCache) {
+    constexpr int SMALL_MIN_MATCHES = 4;
+    constexpr int THRESHOLD_MIN_MATCHES = 150;
+    constexpr int LARGE_MIN_MATCHES = 200;
+
+    Fixtures fixtures;
+    auto state = std::make_shared<State>();
+    state->score = SUB_CAP_SCORE;
+    StepsNs::LightGlueStepClass step({"fixture.onnx", SMALL_MIN_MATCHES}, factory(state));
+    StepNs::DataStoreClass data;
+    data.replace("tiles", fixtures.grid());
+    step.setDataStore(data);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(state->creations, 1);
+    EXPECT_EQ(state->lastMaxMatches, LightGlueNs::DEFAULT_MAXIMUM_MATCHES);
+
+    Json config = step.getConfigJson();
+    for (auto& parameter : config.at("parameters")) {
+        if (parameter.value("name", "") == "minMatches") parameter["value"] = THRESHOLD_MIN_MATCHES;
+    }
+    step.importConfig(config);
+    step.execute();
+    EXPECT_EQ(state->creations, 1);
+    EXPECT_EQ(state->lastMaxMatches, LightGlueNs::DEFAULT_MAXIMUM_MATCHES);
+
+    for (auto& parameter : config.at("parameters")) {
+        if (parameter.value("name", "") == "minMatches") parameter["value"] = LARGE_MIN_MATCHES;
+    }
+    step.importConfig(config);
+    step.execute();
+    EXPECT_EQ(state->creations, 2);
+    EXPECT_EQ(state->lastMaxMatches, static_cast<std::size_t>(LARGE_MIN_MATCHES));
 }

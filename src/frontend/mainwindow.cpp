@@ -537,9 +537,13 @@ void MainWindow::setupPipelineConnections()
         refreshManualCorrectionState();
     });
     connect(pipelineRunner, &PipelineRunnerClass::runFinished,
-            this, &MainWindow::updateActiveUndoStack);
+            this, [this]() {
+                allowMissingOverlapsForNextRun = false;
+                updateActiveUndoStack();
+            });
     connect(pipelineRunner, &PipelineRunnerClass::runCancelled,
             this, [this]() {
+                allowMissingOverlapsForNextRun = false;
                 pendingResumeScriptJson.clear();
                 continuingFromValidatedCheckpoint = false;
                 updateActiveUndoStack();
@@ -980,6 +984,82 @@ std::pair<int, int> pairIssueCounts(const QVector<FrontendUtils::PairAlignmentIn
         }
     }
     return {dubiousCount, failedCount};
+}
+
+bool stepAllowsMissingOverlaps(const nlohmann::json &step)
+{
+    if (!step.contains("parameters") || !step["parameters"].is_array())
+        return false;
+    for (const auto &param : step["parameters"]) {
+        if (param.value("name", std::string{}) == "allowMissingOverlaps" &&
+            param.contains("value") && param["value"].is_boolean()) {
+            return param["value"].get<bool>();
+        }
+    }
+    return false;
+}
+
+bool scriptAllowsMissingOverlaps(const nlohmann::json &script)
+{
+    if (!script.is_object() || !script.contains("pipeline") || !script["pipeline"].is_object())
+        return false;
+    const auto &pipeline = script["pipeline"];
+    if (!pipeline.contains("steps") || !pipeline["steps"].is_array())
+        return false;
+    for (const auto &step : pipeline["steps"]) {
+        if (step.value("name", std::string{}) == "overlap-estimation")
+            return stepAllowsMissingOverlaps(step);
+    }
+    return false;
+}
+
+bool pendingScriptAllowsMissingOverlaps(const QString &scriptJson)
+{
+    if (scriptJson.isEmpty())
+        return false;
+    try {
+        return scriptAllowsMissingOverlaps(nlohmann::json::parse(scriptJson.toStdString()));
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+void setStepAllowMissingOverlaps(nlohmann::json &step, bool allowMissing)
+{
+    if (!step.contains("parameters") || !step["parameters"].is_array())
+        return;
+    for (auto &param : step["parameters"]) {
+        if (param.value("name", std::string{}) == "allowMissingOverlaps") {
+            param["value"] = allowMissing;
+            return;
+        }
+    }
+}
+
+nlohmann::json scriptWithAllowMissingOverlaps(nlohmann::json script, bool allowMissing)
+{
+    if (!script.is_object() || !script.contains("pipeline") || !script["pipeline"].is_object())
+        return script;
+    auto &pipeline = script["pipeline"];
+    if (!pipeline.contains("steps") || !pipeline["steps"].is_array())
+        return script;
+    for (auto &step : pipeline["steps"]) {
+        if (step.value("name", std::string{}) == "overlap-estimation") {
+            setStepAllowMissingOverlaps(step, allowMissing);
+            break;
+        }
+    }
+    return script;
+}
+
+int findPipelineStepNumber(const std::vector<FrontendUtils::PipelineStepInfo> &steps,
+                           const std::string &technicalName)
+{
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        if (steps[index].technicalName == technicalName)
+            return static_cast<int>(index) + 1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -1619,8 +1699,12 @@ void MainWindow::applyLoadedProject(const QString &path)
         bool hasValidatedCheckpoint = false;
         if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
             try {
-                const auto currentScript = nlohmann::json::parse(generatePipelineScript(1).toStdString());
-                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, projectData.backendScript);
+                const nlohmann::json &savedReference =
+                    summary.backendScript.is_object() ? summary.backendScript : projectData.backendScript;
+                const auto currentScript = scriptWithAllowMissingOverlaps(
+                    nlohmann::json::parse(generatePipelineScript(1).toStdString()),
+                    scriptAllowsMissingOverlaps(savedReference));
+                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, savedReference);
             } catch (const std::exception &exception) {
                 workspaceUI->appendLog(tr("Validation préalable du calcul sauvegardé impossible : %1")
                     .arg(QString::fromUtf8(exception.what())));
@@ -1740,6 +1824,7 @@ void MainWindow::deleteRecentProject(const QString &path)
 
 void MainWindow::closeProject()
 {
+    allowMissingOverlapsForNextRun = false;
     // Plus rien ne doit écrire dans le cache du projet : il va être vidé.
     projectGrid->stopBackgroundPyramidGeneration();
     if (pipelineRunner->isPaused())
@@ -2088,7 +2173,10 @@ bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
         return false;
 
     try {
-        if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
+        const auto savedJson = nlohmann::json::parse(savedScript.toStdString());
+        const auto alignedCurrent = scriptWithAllowMissingOverlaps(
+            currentScript, scriptAllowsMissingOverlaps(savedJson));
+        if (samePipelineConfiguration(alignedCurrent, savedJson)) {
             resumeLoadedProject(savedScript, false);
             return true;
         }
@@ -2106,6 +2194,9 @@ bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
 void MainWindow::handleGridValidation(bool valid, int activeTileCount,
                                       const QStringList &errors)
 {
+    allowMissingOverlapsForNextRun = pendingScriptAllowsMissingOverlaps(pendingResumeScriptJson);
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
+
     nlohmann::json currentScript;
     if (!finalizeGridValidation(valid, activeTileCount, errors, true, &currentScript))
         return;
@@ -2285,6 +2376,7 @@ FrontendNs::ProjectSetup MainWindow::buildCurrentProjectSetup() const
     // « Automatique » coché : 0, chaque step applique sa propre règle (5 % de la tuile, 10 % pour overlap-estimation)
     setup.railMargin = gridState.automaticUncertainty ? 0.0 : qMax(0.0, gridState.uncertaintyMargin);
     setup.pipelineChoices = gridState.pipelineChoices;   // méthodes de l'onglet Chaîne
+    setup.allowMissingOverlaps = allowMissingOverlapsForNextRun;
     setup.lightGlueModelPath = FrontendUtils::lightGlueModelPath();   // absolu : le script ne dépend pas du dossier courant
 
     for (int index = 0; index < gridState.gridRows * gridState.gridColumns; ++index) {
@@ -2362,6 +2454,7 @@ void MainWindow::requestRun(int firstStep)
 
 void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
 {
+    allowMissingOverlapsForNextRun = false;
     if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
@@ -2466,6 +2559,13 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
             return;
     }
 
+    const int overlapStepNumber = findPipelineStepNumber(steps, "overlap-estimation");
+    allowMissingOverlapsForNextRun =
+        overlapStepNumber > 0 &&
+        (firstStep > overlapStepNumber || reuseCheckpoints) &&
+        scriptAllowsMissingOverlaps(resultsConfiguration.script);
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
+
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(firstStep);
@@ -2510,11 +2610,35 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
         ? QString()
         : FrontendUtils::stepDisplayName(stepTechnicalName.toStdString());
 
+    const bool isMissingOverlaps =
+        stepTechnicalName == QLatin1String("overlap-estimation") &&
+        explanation.contains(QStringLiteral("le recouvrement n'a pas été trouvé"), Qt::CaseInsensitive);
+    QString continueWarning;
+    if (isMissingOverlaps) {
+        const FrontendNs::PipelineChoices &currentChoices = projectGrid->state().pipelineChoices;
+        const bool hasOverlapStep =
+            findPipelineStepNumber(FrontendUtils::pipelineSteps(currentChoices), "overlap-estimation") > 0;
+        if (currentChoices.matchingStep == "lightglue") {
+            continueWarning = hasOverlapStep
+                ? tr("En continuant, les recouvrements déjà mesurés sont conservés et LightGlue "
+                     "tentera d'apparier les paires manquantes à partir du recouvrement nominal de la "
+                     "grille (calcul un peu plus long sur ces paires).")
+                : tr("En continuant avec le réglage actuel de la grille, LightGlue tentera d'apparier "
+                     "les paires à partir du recouvrement nominal (sans estimation préalable du recouvrement).");
+        } else {
+            continueWarning = tr("Avertissement : avec cette méthode d'appariement, l'absence d'estimation de "
+                                 "recouvrement sur ces paires risque de faire échouer l'appariement ou de fausser "
+                                 "l'assemblage. Vérifiez attentivement le résultat dans l'onglet Alignement.");
+        }
+    }
+
     const DialogHelpers::PipelineErrorInfo info{
         stepNumber,
         stepLabel,
         explanation,
-        !m_pairs.isEmpty()
+        !m_pairs.isEmpty(),
+        isMissingOverlaps,
+        continueWarning
     };
 
     const DialogHelpers::PipelineErrorAction action = DialogHelpers::showPipelineErrorDialog(this, info);
@@ -2524,7 +2648,47 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
         workspaceUI->logPanel()->setFocus();
     } else if (action == DialogHelpers::PipelineErrorAction::OpenAlignment) {
         setMode(kModePair);
+    } else if (action == DialogHelpers::PipelineErrorAction::ContinueWithNominalOverlap) {
+        continueAfterMissingOverlaps();
     }
+}
+
+void MainWindow::continueAfterMissingOverlaps()
+{
+    if (!pipelineRunner || pipelineRunner->isBusy() || pipelineRunner->isPaused())
+        return;
+
+    const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+    const int overlapStepNumber = findPipelineStepNumber(steps, "overlap-estimation");
+    int startStepNumber = overlapStepNumber;
+    if (overlapStepNumber <= 0) {
+        if (steps.size() < 2 || steps[0].technicalName != "import") {
+            updateStatus(tr("Impossible de poursuivre : la chaîne actuelle ne contient pas d'étape de reprise valide."));
+            return;
+        }
+        startStepNumber = 2;
+    }
+
+    allowMissingOverlapsForNextRun = overlapStepNumber > 0;
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
+    QString scriptJson;
+    try {
+        scriptJson = generatePipelineScript(startStepNumber);
+    } catch (const std::exception &exception) {
+        QMessageBox::critical(this, tr("Erreur de configuration"),
+            tr("Pipeline invalide : %1").arg(exception.what()));
+        return;
+    }
+    if (scriptJson.isEmpty())
+        return;
+
+    const QString startStepName =
+        QString::fromStdString(steps[static_cast<std::size_t>(startStepNumber - 1)].technicalName);
+    pendingResumeScriptJson.clear();
+    setRunScript(scriptJson);
+    pipelineRunner->setStartFromStepName(startStepName);
+    continuingFromValidatedCheckpoint = false;
+    pipelineRunner->startRun(startStepNumber, false);
 }
 
 void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)
@@ -3100,6 +3264,7 @@ bool MainWindow::finalMosaicMatchesChoices() const
 void MainWindow::applyGridChange(const QString &description, const std::function<void()> &operation,
                                  bool invalidatesResults, int mergeId)
 {
+    allowMissingOverlapsForNextRun = false;
     if (m_restoringUndoState) {
         if (operation)
             operation();

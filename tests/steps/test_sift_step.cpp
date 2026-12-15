@@ -1,10 +1,12 @@
 #include "algorithms/stitching/match_refinement.h"
 #include "algorithms/stitching/overlap_estimation/overlap_estimator.h"
+#include "algorithms/stitching/phase_correlation/phase_correlation_types.h"
 #include "algorithms/stitching/robust_normalization.h"
 #include "algorithms/stitching/sift/sift_matcher.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/artwork_mask.h"
 #include "core/step/data_store.h"
+#include "steps/matching_step_utils.h"
 #include "steps/overlap_estimation_step.h"
 #include "steps/sift_step.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -619,4 +621,84 @@ TEST(SiftStepTest, PyramidDetectionAndFullResRefinement) {
     ASSERT_EQ(pairs.size(), 1U);
     EXPECT_NEAR(pairs[0].featureMatches.translationX, static_cast<float>(SHIFT_X), STRICT_TOLERANCE);
     EXPECT_NEAR(pairs[0].featureMatches.translationY, static_cast<float>(SHIFT_Y), STRICT_TOLERANCE);
+}
+
+TEST(SiftStepTest, FallsBackToNominalBandWhenOverlapEstimationFails) {
+    constexpr int EXTRA_WIDTH = 1;
+    constexpr int EXTRA_HEIGHT = 3;
+    constexpr int PATCH_X = 240;
+    constexpr int PATCH_Y = 120;
+    constexpr int PATCH_SIZE = 120;
+    constexpr int BG_PIXEL = 0;
+    constexpr double STRICT_VALID_FRACTION = 0.8;
+
+    Directory dir;
+    cv::Mat fullCanvas(TILE_WIDTH + EXTRA_HEIGHT, TILE_SHIFT + TILE_WIDTH + EXTRA_WIDTH, CV_8UC1, cv::Scalar(BG_PIXEL));
+    cv::Mat patch(PATCH_SIZE, PATCH_SIZE, CV_8UC1);
+    cv::RNG random(TEXTURE_SEED);
+    random.fill(patch, cv::RNG::UNIFORM, TEXTURE_MINIMUM, TEXTURE_MAXIMUM);
+    cv::GaussianBlur(patch, patch, cv::Size(3, 3), TEXTURE_SIGMA);
+    patch.copyTo(fullCanvas(cv::Rect(PATCH_X, PATCH_Y, PATCH_SIZE, PATCH_SIZE)));
+
+    const cv::Mat imageA = fullCanvas(cv::Rect(0, 0, TILE_WIDTH, TILE_WIDTH)).clone();
+    const cv::Mat imageB = fullCanvas(cv::Rect(TILE_SHIFT, 0, TILE_WIDTH + EXTRA_WIDTH, TILE_WIDTH + EXTRA_HEIGHT)).clone();
+    const auto pathA = dir.path / "sift_fallback_a.tif";
+    const auto pathB = dir.path / "sift_fallback_b.tif";
+    ASSERT_TRUE(cv::imwrite(pathA.string(), imageA));
+    ASSERT_TRUE(cv::imwrite(pathB.string(), imageB));
+
+    // Vérifie que l'estimateur interne échoue bien (trop de fond noir) et déclenche le fallback nominal.
+    PhaseCorrelationNs::Parameters estimatorParams;
+    estimatorParams.minimumValidFraction = STRICT_VALID_FRACTION;
+    OverlapEstimationNs::OverlapEstimatorClass estimator(estimatorParams);
+    ASSERT_FALSE(estimator.estimate(imageA, imageB, {DataNs::Direction::Right, TEST_OVERLAP, std::nullopt}).has_value());
+
+    auto tileA = std::make_shared<DataNs::TileClass>(
+        TILE_ID_A, pathA, std::filesystem::path{}, imageA.cols, imageA.rows, imageA.type());
+    auto tileB = std::make_shared<DataNs::TileClass>(
+        TILE_ID_B, pathB, std::filesystem::path{}, imageB.cols, imageB.rows, imageB.type());
+    tileA->setNeighbours(nullptr, tileB.get(), nullptr, nullptr);
+    tileB->setNeighbours(tileA.get(), nullptr, nullptr, nullptr);
+
+    StepNs::DataStoreClass data;
+    data.replace("tiles", DataNs::TileList{tileA, tileB});
+    StepsNs::SiftStepClass step(parameters());
+    step.setDataStore(data);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    ASSERT_EQ(step.getOutput().value.size(), 1U);
+    checkTranslation(step.getOutput().value.front(), EXPECTED_SHIFT, 0.f);
+}
+
+TEST(SiftStep, NominalFallbackKeepsNonEmptyEqualBandsWhenTinyOverlapRoundsToZero) {
+    constexpr int SMALL_TILE = 384;
+    constexpr int UNEQUAL_B_WIDTH = 350;
+    constexpr int UNEQUAL_A_HEIGHT = 300;
+    constexpr int UNEQUAL_B_HEIGHT = 280;
+    constexpr float TINY_OVERLAP = 0.001f;
+    constexpr int EXPECTED_MIN_BAND = 38;
+
+    const cv::Size equalSize(SMALL_TILE, SMALL_TILE);
+    const auto cropRight = StepsNs::computeNominalFallbackCrop({DataNs::Direction::Right, equalSize, TINY_OVERLAP, 0.0});
+    const auto [rightA, rightB] = StepsNs::computeMatchingAreas(equalSize, equalSize, cropRight);
+    EXPECT_FALSE(rightA.empty());
+    EXPECT_FALSE(rightB.empty());
+    EXPECT_EQ(rightA.size(), rightB.size());
+    EXPECT_GE(rightA.width, EXPECTED_MIN_BAND);
+
+    const auto cropBottom =
+        StepsNs::computeNominalFallbackCrop({DataNs::Direction::Bottom, equalSize, TINY_OVERLAP, 0.0});
+    const auto [bottomA, bottomB] = StepsNs::computeMatchingAreas(equalSize, equalSize, cropBottom);
+    EXPECT_FALSE(bottomA.empty());
+    EXPECT_FALSE(bottomB.empty());
+    EXPECT_EQ(bottomA.size(), bottomB.size());
+    EXPECT_GE(bottomA.height, EXPECTED_MIN_BAND);
+
+    const cv::Size sizeA(SMALL_TILE, UNEQUAL_A_HEIGHT);
+    const cv::Size sizeB(UNEQUAL_B_WIDTH, UNEQUAL_B_HEIGHT);
+    const auto cropUnequal = StepsNs::computeNominalFallbackCrop({DataNs::Direction::Right, sizeA, TINY_OVERLAP, 0.0});
+    const auto [unequalA, unequalB] = StepsNs::computeMatchingAreas(sizeA, sizeB, cropUnequal);
+    EXPECT_FALSE(unequalA.empty());
+    EXPECT_FALSE(unequalB.empty());
+    EXPECT_EQ(unequalA.size(), unequalB.size());
+    EXPECT_GE(unequalA.width, EXPECTED_MIN_BAND);
 }

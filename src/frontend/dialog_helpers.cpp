@@ -38,7 +38,8 @@ QString translate(const char *text)
 }
 
 constexpr int ERROR_ICON_SIZE_PX = 32;
-constexpr int ERROR_DIALOG_MIN_WIDTH_PX = 460;
+constexpr int ERROR_DIALOG_MIN_WIDTH_PX = 540;
+constexpr int ERROR_DIALOG_CONTINUE_MIN_WIDTH_PX = 680;
 constexpr int INVALIDATION_DIALOG_MIN_WIDTH_PX = 540;
 constexpr int RESTART_DIALOG_MIN_WIDTH_PX = 420;
 constexpr int DIALOG_BUTTON_SPACING_PX = 8;
@@ -75,12 +76,26 @@ QWidget *buildPipelineErrorBody(QWidget *parent, const DialogHelpers::PipelineEr
     auto *explanation = new QLabel(info.explanation, body);
     explanation->setWordWrap(true);
 
+    QLabel *warningLabel = nullptr;
+    if (!info.continueWarning.isEmpty()) {
+        warningLabel = new QLabel(info.continueWarning, body);
+        warningLabel->setWordWrap(true);
+        const bool isRiskWarning = info.continueWarning.startsWith(QStringLiteral("Avertissement"));
+        warningLabel->setStyleSheet(isRiskWarning
+            ? QStringLiteral("QLabel { background:#2e2418; border:1px solid #8a6432; border-radius:4px;"
+                             " color:#f2cf94; padding:8px 10px; }")
+            : QStringLiteral("QLabel { background:#23272e; border:1px solid #3f4754; border-radius:4px;"
+                             " color:#d7dee8; padding:8px 10px; }"));
+    }
+
     auto *journalHint = FrontendUtils::mutedLabel(
         translate("Consultez le panneau Journal pour obtenir les détails techniques complets."), body);
     journalHint->setWordWrap(true);
 
     textColumn->addWidget(heading);
     textColumn->addWidget(explanation);
+    if (warningLabel)
+        textColumn->addWidget(warningLabel);
     textColumn->addWidget(journalHint);
     row->addLayout(textColumn, 1); // Ajouté en deuxième, donc à droite. 1 = stretchfactor (s'étire pour prendre tout l'espace)
     return body;
@@ -550,27 +565,26 @@ void DialogHelpers::showCreditsDialog(QWidget *parent)
 DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
     QWidget *parent, const PipelineErrorInfo &info)
 {
-    // Config. de la boîte de dialogue
     QDialog dialog(parent);
     dialog.setWindowTitle(translate("Échec du pipeline"));
-    dialog.setMinimumWidth(ERROR_DIALOG_MIN_WIDTH_PX);
+    dialog.setMinimumWidth(info.canContinueWithNominalOverlap
+        ? ERROR_DIALOG_CONTINUE_MIN_WIDTH_PX
+        : ERROR_DIALOG_MIN_WIDTH_PX);
 
-    // Construction du contenu
     auto *layout = new QVBoxLayout(&dialog);
-    layout->setSpacing(14);
+    layout->setContentsMargins(18, 18, 18, 16);
+    layout->setSpacing(16);
     layout->addWidget(buildPipelineErrorBody(&dialog, info));
 
-    // Création des boutons d'action (Afficher journal, Voir alignement, Fermer)
-    auto *buttons = new QDialogButtonBox(&dialog);
-    auto *logButton = buttons->addButton(translate("Afficher le journal"), QDialogButtonBox::ActionRole);
-    QPushButton *alignmentButton = info.canOpenAlignment
-        ? buttons->addButton(translate("Voir l'alignement"), QDialogButtonBox::ActionRole)
-        : nullptr; // Uniquement si des paires ont été remontées
-    auto *closeButton = buttons->addButton(translate("Fermer"), QDialogButtonBox::RejectRole);
-    closeButton->setDefault(true);
-    layout->addWidget(buttons);
+    // Disposition explicite : action destructive ou outils à gauche, action principale / poursuite à droite.
+    auto *buttonsRow = new QHBoxLayout;
+    buttonsRow->setSpacing(DIALOG_BUTTON_SPACING_PX);
 
-    // Capture du choix et exécution modale
+    auto *logButton = FrontendUtils::makeButton(translate("Afficher le journal"), &dialog);
+    QPushButton *alignmentButton = info.canOpenAlignment
+        ? FrontendUtils::makeButton(translate("Voir l'alignement"), &dialog)
+        : nullptr;
+
     PipelineErrorAction chosenAction = PipelineErrorAction::Close;
     QObject::connect(logButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
         chosenAction = PipelineErrorAction::OpenLog;
@@ -582,8 +596,42 @@ DialogHelpers::PipelineErrorAction DialogHelpers::showPipelineErrorDialog(
             dialog.accept();
         });
     }
-    QObject::connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::reject);
 
+    if (info.canContinueWithNominalOverlap) {
+        auto *stopButton = new QPushButton(translate("Arrêter l'assemblage"), &dialog);
+        stopButton->setCursor(Qt::PointingHandCursor);
+        stopButton->setStyleSheet(QStringLiteral(
+            "QPushButton { background:transparent; border:1px solid #a83838; color:#e68a8a;"
+            " padding:5px 14px; border-radius:4px; }"
+            "QPushButton:hover { background:#a83838; border-color:#c94c4c; color:#ffffff; }"
+            "QPushButton:pressed { background:#8f2e2e; }"));
+        auto *continueButton = FrontendUtils::makeButton(translate("Continuer quand même"), &dialog, true);
+        continueButton->setDefault(true);
+        QObject::connect(stopButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+        QObject::connect(continueButton, &QPushButton::clicked, &dialog, [&dialog, &chosenAction]() {
+            chosenAction = PipelineErrorAction::ContinueWithNominalOverlap;
+            dialog.accept();
+        });
+
+        buttonsRow->addWidget(stopButton);
+        buttonsRow->addStretch(1);
+        buttonsRow->addWidget(logButton);
+        if (alignmentButton)
+            buttonsRow->addWidget(alignmentButton);
+        buttonsRow->addWidget(continueButton);
+    } else {
+        auto *closeButton = FrontendUtils::makeButton(translate("Fermer"), &dialog);
+        closeButton->setDefault(true);
+        QObject::connect(closeButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+
+        buttonsRow->addWidget(logButton);
+        if (alignmentButton)
+            buttonsRow->addWidget(alignmentButton);
+        buttonsRow->addStretch(1);
+        buttonsRow->addWidget(closeButton);
+    }
+
+    layout->addLayout(buttonsRow);
     dialog.exec();
     return chosenAction;
 }

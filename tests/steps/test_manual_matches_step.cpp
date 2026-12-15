@@ -5,25 +5,39 @@
 
 #include "steps/manual_matches_step.h"
 
+#include "algorithms/stitching/match_refinement.h"
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/step/data_store.h"
 #include "steps/absolute_pos_step.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/core/base.hpp>
 #include <opencv2/core/hal/interface.h>
+#include <opencv2/core/mat.hpp>
+#include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -327,4 +341,293 @@ TEST(ManualMatchesStep, CheckpointWrittenBeforePairSourcesIsInvalid) {
     manifest.erase("formatVersion");
     std::ofstream(manifestPath) << manifest.dump();
     EXPECT_FALSE(checkpoint.valid(0, step));
+}
+
+namespace {
+
+    constexpr int CANVAS_SEED = 424242;
+    constexpr double COARSE_BLUR_SIGMA = 10.0;
+    constexpr double FINE_BLUR_SIGMA = 2.2;
+    constexpr double COARSE_WEIGHT = 0.65;
+    constexpr double FINE_WEIGHT = 0.35;
+    constexpr double NORM_MIN = 30.0;
+    constexpr double NORM_MAX = 225.0;
+    constexpr int CIRCLE_OFFSET_X = 40;
+    constexpr int CIRCLE_OFFSET_Y = 25;
+    constexpr int CIRCLE_RADIUS = 14;
+    constexpr double CIRCLE_VALUE = 240.0;
+    constexpr int RECT_OFFSET_X = 18;
+    constexpr int RECT_OFFSET_Y = 10;
+    constexpr int RECT_WIDTH = 26;
+    constexpr int RECT_HEIGHT = 18;
+    constexpr double RECT_VALUE = 20.0;
+    constexpr double DEPTH_16_SCALE = 257.0;
+    constexpr double GREEN_SCALE = 0.92;
+    constexpr double GREEN_OFFSET = 1200.0;
+    constexpr double BLUE_SCALE = 0.85;
+    constexpr double BLUE_OFFSET = 2400.0;
+    constexpr int CANVAS_SIZE_LARGE = 1200;
+    constexpr int CROP_SIZE_LARGE = 760;
+    constexpr int CANVAS_SIZE_MEDIUM = 1100;
+    constexpr int CROP_SIZE_MEDIUM = 700;
+    constexpr int STRIPES_SIZE = 600;
+    constexpr double STRIPE_MIDPOINT = 127.5;
+    constexpr double STRIPE_AMPLITUDE = 100.0;
+    constexpr double TWO_PI = 2.0 * 3.14159265358979323846;
+    constexpr double STRIPE_PERIOD = 16.0;
+
+    cv::Mat convertCanvasToType(const cv::Mat& combined, int matType) {
+        if (matType == CV_8UC1) {
+            cv::Mat out;
+            combined.convertTo(out, CV_8UC1);
+            return out;
+        }
+        cv::Mat gray16;
+        combined.convertTo(gray16, CV_16UC1, DEPTH_16_SCALE);
+        cv::Mat rgb16;
+        std::vector<cv::Mat> channels{
+            gray16,
+            gray16 * GREEN_SCALE + GREEN_OFFSET,
+            gray16 * BLUE_SCALE + BLUE_OFFSET,
+        };
+        cv::merge(channels, rgb16);
+        return rgb16;
+    }
+
+    cv::Mat makeTexturedCanvas(cv::Size size, int matType) {
+        cv::Mat base(size, CV_32FC1);
+        cv::RNG rng(CANVAS_SEED);
+        rng.fill(base, cv::RNG::UNIFORM, 0.0f, 1.0f);
+
+        cv::Mat coarse;
+        cv::Mat fine;
+        cv::GaussianBlur(base, coarse, cv::Size(0, 0), COARSE_BLUR_SIGMA);
+        cv::GaussianBlur(base, fine, cv::Size(0, 0), FINE_BLUR_SIGMA);
+        cv::Mat combined = COARSE_WEIGHT * coarse + FINE_WEIGHT * fine;
+        cv::normalize(combined, combined, NORM_MIN, NORM_MAX, cv::NORM_MINMAX);
+
+        // Ajoute quelques repères asymétriques à fort contraste pour un pic d'unicité net à grande et petite échelle.
+        cv::circle(combined, cv::Point(size.width / 2 - CIRCLE_OFFSET_X, size.height / 2 - CIRCLE_OFFSET_Y),
+                   CIRCLE_RADIUS, cv::Scalar(CIRCLE_VALUE), -1);
+        cv::rectangle(combined,
+                      cv::Rect(size.width / 2 + RECT_OFFSET_X, size.height / 2 + RECT_OFFSET_Y, RECT_WIDTH, RECT_HEIGHT),
+                      cv::Scalar(RECT_VALUE), -1);
+        return convertCanvasToType(combined, matType);
+    }
+
+    std::pair<cv::Mat, cv::Mat> extractShiftedPair(const cv::Mat& canvas, int cropSize, cv::Point2d shift) {
+        constexpr double ORIGIN = 180.0;
+        const cv::Matx23d mapA(1.0, 0.0, ORIGIN, 0.0, 1.0, ORIGIN);
+        const cv::Matx23d mapB(1.0, 0.0, ORIGIN + shift.x, 0.0, 1.0, ORIGIN + shift.y);
+        cv::Mat imageA;
+        cv::Mat imageB;
+        cv::warpAffine(canvas, imageA, mapA, cv::Size(cropSize, cropSize), cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);
+        cv::warpAffine(canvas, imageB, mapB, cv::Size(cropSize, cropSize), cv::INTER_CUBIC | cv::WARP_INVERSE_MAP);
+        return {imageA, imageB};
+    }
+
+}
+
+TEST(ManualPointRefinement, RecoversLargeShiftWithSubpixelAccuracy) {
+    constexpr double TRUE_DX = 42.35;
+    constexpr double TRUE_DY = -27.25;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const cv::Point2f pointA(380.0F, 380.0F);
+    const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
+                                static_cast<float>(pointA.y - TRUE_DY));
+    const cv::Point2f impreciseClickB(expectedB.x + 65.0F, expectedB.y - 48.0F);
+
+    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, {pointA, impreciseClickB});
+    ASSERT_TRUE(result.refined);
+    EXPECT_FLOAT_EQ(result.pointA.x, pointA.x);
+    EXPECT_FLOAT_EQ(result.pointA.y, pointA.y);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+    EXPECT_GE(result.nccScore, 0.65);
+}
+
+TEST(ManualPointRefinement, WorksOn16BitRgbImages) {
+    constexpr double TRUE_DX = -18.4;
+    constexpr double TRUE_DY = 24.6;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_MEDIUM, CANVAS_SIZE_MEDIUM), CV_16UC3);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_MEDIUM, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const cv::Point2f pointA(350.0F, 350.0F);
+    const cv::Point2f impreciseClickB(static_cast<float>(pointA.x - TRUE_DX + 14.0),
+                                      static_cast<float>(pointA.y - TRUE_DY - 11.0));
+
+    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, {pointA, impreciseClickB});
+    ASSERT_TRUE(result.refined);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+}
+
+TEST(ManualPointRefinement, LeavesFlatRegionUntouched) {
+    const cv::Mat flatA(600, 600, CV_8UC1, cv::Scalar(128));
+    const cv::Mat flatB(600, 600, CV_8UC1, cv::Scalar(128));
+    const cv::Point2f pointA(300.0F, 300.0F);
+    const cv::Point2f clickB(312.5F, 289.25F);
+
+    const auto result = StitchingNs::refineManualPointFromImages(flatA, flatB, {pointA, clickB});
+    EXPECT_FALSE(result.refined);
+    EXPECT_FLOAT_EQ(result.pointB.x, clickB.x);
+    EXPECT_FLOAT_EQ(result.pointB.y, clickB.y);
+}
+
+TEST(ManualPointRefinement, RejectsPeriodicStripes) {
+    cv::Mat stripes(STRIPES_SIZE, STRIPES_SIZE, CV_8UC1);
+    for (int y = 0; y < stripes.rows; ++y) {
+        auto* row = stripes.ptr<std::uint8_t>(y);
+        for (int x = 0; x < stripes.cols; ++x) {
+            row[x] = static_cast<std::uint8_t>(
+                STRIPE_MIDPOINT + STRIPE_AMPLITUDE * std::sin(TWO_PI * x / STRIPE_PERIOD));
+        }
+    }
+    const cv::Point2f pointA(300.0F, 300.0F);
+    const cv::Point2f clickB(304.0F, 300.0F);
+
+    const auto result = StitchingNs::refineManualPointFromImages(stripes, stripes, {pointA, clickB});
+    EXPECT_FALSE(result.refined);
+    EXPECT_FLOAT_EQ(result.pointB.x, clickB.x);
+    EXPECT_FLOAT_EQ(result.pointB.y, clickB.y);
+}
+
+TEST(ManualMatchesStep, RefinesImpreciseClickOnRealTilesOnlyWhenEnabled) {
+    TestDirectory directory;
+    constexpr double TRUE_DX = 35.0;
+    constexpr double TRUE_DY = -22.0;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const std::filesystem::path pathA = directory.path / "tile_0.tif";
+    const std::filesystem::path pathB = directory.path / "tile_1.tif";
+    ASSERT_TRUE(cv::imwrite(pathA.string(), imageA));
+    ASSERT_TRUE(cv::imwrite(pathB.string(), imageB));
+
+    auto tile0 = std::make_shared<DataNs::TileClass>(0, pathA, std::filesystem::path(), imageA.cols, imageA.rows, CV_8UC1);
+    auto tile1 = std::make_shared<DataNs::TileClass>(1, pathB, std::filesystem::path(), imageB.cols, imageB.rows, CV_8UC1);
+    tile0->setGridPosition(0, 0);
+    tile1->setGridPosition(0, 1);
+    tile0->setNeighbours(nullptr, tile1.get(), nullptr, nullptr);
+    tile1->setNeighbours(tile0.get(), nullptr, nullptr, nullptr);
+
+    const float clickAX = 380.0F;
+    const float clickAY = 380.0F;
+    const float impreciseBX = static_cast<float>(clickAX - TRUE_DX + 38.0);
+    const float impreciseBY = static_cast<float>(clickAY - TRUE_DY - 24.0);
+    const Json corrections = Json::array({{{"tileIdA", 0},
+                                           {"tileIdB", 1},
+                                           {"pointsInA", {{clickAX, clickAY}}},
+                                           {"pointsInB", {{impreciseBX, impreciseBY}}}}});
+
+    {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", DataNs::TileList{tile0, tile1});
+        store.replace("matches", std::vector<DataNs::PairMatches>{});
+        StepsNs::ManualMatchesStepClass stepRaw(StepsNs::ManualMatchesInput{corrections, false});
+        stepRaw.setDataStore(store);
+        ASSERT_TRUE(stepRaw.execute()) << stepRaw.getResult().dump();
+        const auto& pair = store.get<std::vector<DataNs::PairMatches>>("matches").at(0);
+        EXPECT_NEAR(pair.featureMatches.pointsInB.at(0).x, impreciseBX, TOLERANCE);
+        EXPECT_NEAR(pair.featureMatches.pointsInB.at(0).y, impreciseBY, TOLERANCE);
+    }
+
+    {
+        StepNs::DataStoreClass store;
+        store.replace("tiles", DataNs::TileList{tile0, tile1});
+        store.replace("matches", std::vector<DataNs::PairMatches>{});
+        StepsNs::ManualMatchesStepClass stepRefined(StepsNs::ManualMatchesInput{corrections, true});
+        stepRefined.setDataStore(store);
+        ASSERT_TRUE(stepRefined.execute()) << stepRefined.getResult().dump();
+        const auto& pair = store.get<std::vector<DataNs::PairMatches>>("matches").at(0);
+        EXPECT_NEAR(pair.featureMatches.translationX, TRUE_DX, 0.5);
+        EXPECT_NEAR(pair.featureMatches.translationY, TRUE_DY, 0.5);
+        EXPECT_EQ(stepRefined.getResult().at("correctedPairs").at(0).at("refinedPoints").get<std::size_t>(), 1U);
+    }
+}
+
+TEST(ManualPointRefinement, ClampsHugeSearchRadiusWithoutOverflow) {
+    constexpr double TRUE_DX = 42.35;
+    constexpr double TRUE_DY = -27.25;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const cv::Point2f pointA(380.0F, 380.0F);
+    const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
+                                static_cast<float>(pointA.y - TRUE_DY));
+    const cv::Point2f impreciseClickB(expectedB.x + 65.0F, expectedB.y - 48.0F);
+
+    const auto result = StitchingNs::refineManualPointFromImages(
+        imageA, imageB, {pointA, impreciseClickB}, std::numeric_limits<int>::max());
+    ASSERT_TRUE(result.refined);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+}
+
+TEST(ManualPointRefinement, RefinesUsingTiledTiffAndSplitPyramidCache) {
+    TestDirectory directory;
+    constexpr double TRUE_DX = 36.25;
+    constexpr double TRUE_DY = -24.75;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const std::filesystem::path sourceA = directory.path / "tiled_a.tif";
+    const std::filesystem::path sourceB = directory.path / "tiled_b.tif";
+    std::string error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(imageA, sourceA, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(imageB, sourceB, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::probeSource(sourceA).servesRegionsCheaply);
+    ASSERT_TRUE(IONs::probeSource(sourceB).servesRegionsCheaply);
+
+    const std::filesystem::path cacheDir = directory.path / "cache";
+    IONs::PyramidCacheEntry entryA;
+    IONs::PyramidCacheEntry entryB;
+    ASSERT_TRUE(IONs::preparePyramidCache(sourceA, cacheDir, entryA, error)) << error;
+    ASSERT_TRUE(IONs::preparePyramidCache(sourceB, cacheDir, entryB, error)) << error;
+    ASSERT_TRUE(entryA.levelZeroInSource);
+    ASSERT_TRUE(entryB.levelZeroInSource);
+
+    const cv::Point2f pointA(380.0F, 380.0F);
+    const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
+                                static_cast<float>(pointA.y - TRUE_DY));
+    // Décalage > MANUAL_FINE_SEARCH_RADIUS_PX pour forcer la passe grossière (cache) puis fine (source niveau 0).
+    const cv::Point2f impreciseClickB(expectedB.x + 54.0F, expectedB.y - 38.0F);
+
+    const auto result = StitchingNs::refineManualPointFromTiles(
+        {sourceA, entryA.pyramidPath}, {sourceB, entryB.pyramidPath}, {pointA, impreciseClickB});
+    ASSERT_TRUE(result.refined);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+    EXPECT_GE(result.nccScore, 0.65);
+}
+
+TEST(ManualPointRefinement, CanRefineCheaplyRequiresPyramidOrTiledSource) {
+    constexpr int SAMPLE_PIXEL = 128;
+    TestDirectory directory;
+    const cv::Mat sample(TILE_HEIGHT, TILE_WIDTH, CV_8UC1, cv::Scalar(SAMPLE_PIXEL));
+    const std::filesystem::path pngA = directory.path / "a.png";
+    const std::filesystem::path pngB = directory.path / "b.png";
+    ASSERT_TRUE(cv::imwrite(pngA.string(), sample));
+    ASSERT_TRUE(cv::imwrite(pngB.string(), sample));
+
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply({pngA, {}}, {pngB, {}}));
+
+    const std::filesystem::path tiledA = directory.path / "tiled_a.tif";
+    const std::filesystem::path tiledB = directory.path / "tiled_b.tif";
+    std::string error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(sample, tiledA, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(sample, tiledB, error, {{}, 1})) << error;
+
+    EXPECT_TRUE(StitchingNs::canRefineManualPointCheaply({tiledA, {}}, {tiledB, {}}));
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply({tiledA, {}}, {pngB, {}}));
+
+    const std::filesystem::path cacheDir = directory.path / "cache";
+    IONs::PyramidCacheEntry entryA;
+    IONs::PyramidCacheEntry entryB;
+    ASSERT_TRUE(IONs::preparePyramidCache(pngA, cacheDir, entryA, error)) << error;
+    ASSERT_TRUE(IONs::preparePyramidCache(pngB, cacheDir, entryB, error)) << error;
+    EXPECT_TRUE(StitchingNs::canRefineManualPointCheaply(
+        {pngA, entryA.pyramidPath}, {pngB, entryB.pyramidPath}));
 }

@@ -68,6 +68,8 @@ private:
     void cancelPointPickingByUser();
     void revertCurrentPickingSession();
     void refreshPickingUi();
+    void updateRefineStatus(bool refined, double shiftX, double shiftY, double nccScore);
+    void clearRefineStatus();
     void rebuildPickedPointsList(const QVector<QPointF> &pointsInA, const QVector<QPointF> &pointsInB);
     void showManualAdjustmentDialog();
     QString shortPairLabel(const FrontendUtils::PairAlignmentInfo &pair) const;
@@ -94,6 +96,8 @@ private:
     QWidget *m_actionsBar = nullptr;
     QWidget *m_pickingBar = nullptr;
     QLabel *m_pickingHintLabel = nullptr;
+    QCheckBox *m_autoRefineCheckBox = nullptr;
+    QLabel *m_refineStatusLabel = nullptr;
     QListWidget *m_pickedPointsList = nullptr;
     QPushButton *m_finishPickingButton = nullptr;
     QPushButton *m_undoPointButton = nullptr;

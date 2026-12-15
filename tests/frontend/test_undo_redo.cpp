@@ -1409,6 +1409,54 @@ TEST_F(UndoRedoTestFixture, ClearingProjectCacheDisablesExportAndResetsFinalMosa
     EXPECT_EQ(projectUndoStack()->count(), 0);
 }
 
+TEST_F(UndoRedoTestFixture, ManualPointRefinementStatusSurvivesCorrectionSubmission)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModePair);
+    QApplication::processEvents();
+
+    auto *correctBtn = alignmentTab()->findChild<QPushButton *>(QStringLiteral("correctPairButton"));
+    if (!correctBtn) {
+        for (QPushButton *btn : alignmentTab()->findChildren<QPushButton *>()) {
+            if (btn->text().contains(QStringLiteral("Corriger"))) {
+                correctBtn = btn;
+                break;
+            }
+        }
+    }
+    ASSERT_NE(correctBtn, nullptr);
+    correctBtn->click();
+    QApplication::processEvents();
+    ASSERT_TRUE(canvas()->isPickingPoints());
+
+    auto *refineLabel = alignmentTab()->findChild<QLabel *>(QStringLiteral("refineStatusLabel"));
+    ASSERT_NE(refineLabel, nullptr);
+    EXPECT_FALSE(refineLabel->isVisible());
+
+    ArtworkCanvas::PointPickingState placed;
+    placed.pointsInA = {QPointF(10.0, 20.0)};
+    placed.pointsInB = {QPointF(12.0, 21.0)};
+    canvas()->setPointPickingState(placed);
+    emit canvas()->manualPointRefined(true, 1.5, -0.5, 0.92);
+    QApplication::processEvents();
+
+    EXPECT_TRUE(refineLabel->isVisible());
+    EXPECT_TRUE(refineLabel->text().contains(QStringLiteral("Point recalé automatiquement")));
+    EXPECT_TRUE(ui()->statusLabel()->text().contains(QStringLiteral("Point recalé automatiquement")));
+
+    emit canvas()->manualPointRefined(false, 0.0, 0.0, 0.2);
+    QApplication::processEvents();
+    EXPECT_TRUE(refineLabel->isVisible());
+    EXPECT_TRUE(refineLabel->text().contains(QStringLiteral("Recalage automatique incertain")));
+    EXPECT_TRUE(ui()->statusLabel()->text().contains(QStringLiteral("Recalage automatique incertain")));
+
+    emit canvas()->manualPointRefined(false, 0.0, 0.0, -1.0);
+    QApplication::processEvents();
+    EXPECT_TRUE(refineLabel->isVisible());
+    EXPECT_TRUE(refineLabel->text().contains(QStringLiteral("cache pyramidal indisponible")));
+    EXPECT_TRUE(ui()->statusLabel()->text().contains(QStringLiteral("cache pyramidal indisponible")));
+}
+
 int main(int argc, char **argv)
 {
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
