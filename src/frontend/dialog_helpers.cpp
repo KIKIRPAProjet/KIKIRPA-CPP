@@ -24,7 +24,11 @@
 #include <QStringList>
 #include <QStyle>
 #include <QTimer>
+#include <QTextBlock>
 #include <QTextBrowser>
+#include <QTextCursor>
+#include <QTextFormat>
+#include <QUrl>
 #include <QTextDocument>
 #include <QTransform>
 #include <QVBoxLayout>
@@ -39,6 +43,40 @@ namespace
 QString translate(const char *text)
 {
     return QCoreApplication::translate("DialogHelpers", text);
+}
+
+// Le lecteur Markdown de Qt ne crée pas les ancres GitHub des titres du guide.
+void addGuideAnchors(QTextDocument &document)
+{
+    for (QTextBlock block = document.begin(); block.isValid(); block = block.next()) {
+        if (block.blockFormat().headingLevel() != 2 || block.text().isEmpty())
+            continue;
+        QString id;
+        for (const QChar ch : block.text().toLower()) {
+            if (ch.isLetterOrNumber() || ch == QLatin1Char('-'))
+                id += ch;
+            else if (ch.isSpace())
+                id += QLatin1Char('-');
+        }
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+        QTextCharFormat anchor;
+        anchor.setAnchor(true);
+        anchor.setAnchorNames({id});
+        cursor.mergeCharFormat(anchor);
+    }
+}
+
+void displayGuide(QTextBrowser *browser, const QString &markdown)
+{
+    browser->setOpenLinks(false);
+    browser->document()->setMarkdown(markdown,
+                                     QTextDocument::MarkdownDialectGitHub);
+    addGuideAnchors(*browser->document());
+    QObject::connect(browser, &QTextBrowser::anchorClicked, browser, [browser](const QUrl &url) {
+        if (url.isRelative() && url.path().isEmpty() && url.hasFragment())
+            browser->scrollToAnchor(url.fragment(QUrl::FullyDecoded));
+    });
 }
 
 constexpr int ERROR_ICON_SIZE_PX = 32;
@@ -567,9 +605,7 @@ void DialogHelpers::showUserGuideDialog(QWidget *parent)
     auto *layout = new QVBoxLayout(&dialog);
     auto *browser = new QTextBrowser(&dialog);
     browser->setObjectName(QStringLiteral("userGuideBrowser"));
-    browser->setOpenExternalLinks(true);
-    browser->document()->setMarkdown(QString::fromUtf8(guideFile.readAll()),
-                                     QTextDocument::MarkdownDialectGitHub);
+    displayGuide(browser, QString::fromUtf8(guideFile.readAll()));
     layout->addWidget(browser, 1);
 
     auto *buttons = new QDialogButtonBox(&dialog);

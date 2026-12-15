@@ -1,6 +1,6 @@
-# KIK-IRPA Assemblage — guide utilisateur
+# Polyptik — guide utilisateur
 
-Ce guide explique comment préparer des tuiles photographiques, les assembler et enregistrer le résultat.
+Ce guide explique comment préparer des tuiles photographiques, les assembler et enregistrer le résultat. Pour retrouver ce guide dans Polyptik, ouvrez **Aide > Guide utilisateur…** et cliquez sur une rubrique du sommaire.
 
 > Les textes des boutons cités ci-dessous sont ceux de l'interface en français. Ils peuvent légèrement varier d'une version à l'autre.
 
@@ -24,7 +24,7 @@ Ce guide explique comment préparer des tuiles photographiques, les assembler et
 
 ### Ce qu'il vous faut
 
-- L'application KIK-IRPA Assemblage fournie ou installée par votre organisation.
+- L'application Polyptik fournie ou installée par votre organisation.
 - Les fichiers image source des tuiles, au format TIFF (`.tif` ou `.tiff`).
 - Un dossier de destination où vous avez le droit d'enregistrer les fichiers du projet et l'image assemblée.
 - Suffisamment d'espace libre sur le disque : les photos haute résolution et le résultat assemblé peuvent être volumineux.
@@ -57,12 +57,12 @@ Dans un projet, l'écran est organisé en plusieurs zones :
 - **Au centre** : la grille ou l'image affichée.
 - **À droite** : le panneau latéral. Son contenu change selon le mode sélectionné.
 - **À gauche de l'image**, lorsqu'une barre d'outils est affichée : les outils de déplacement, de zoom, de sélection, de point, de mesure et, dans l'image finale, de recadrage.
-- **Juste sous l'image** : les commandes de zoom et, selon le mode, les commandes **Vue d'ensemble**, **Provenance des tuiles** et **Ligne de couture**.
+- **Sous l'image**, les boutons **−** et **+** permettent de régler le zoom. Le pourcentage indique le niveau actuel.
 - **Le Journal** : les informations, avertissements et erreurs produits pendant le travail.
 
 Les cinq modes disponibles sont **Projet**, **Tuiles**, **Alignement**, **Ligne de couture** et **Image finale**. Certains modes ne deviennent accessibles qu'après le calcul de l'étape nécessaire.
 
-Pour afficher ou masquer le panneau latéral, cliquez sur le bouton **Paramètres** sous la barre de menus, choisissez **Affichage > Panneaux > Panneau latéral** dans la barre de menus, ou appuyez sur **Tab**. Le panneau droit contient des onglets comme **Grille**, **Chaîne**, **Paire**, **Calques** et **Vérification** ; il n'a pas d'onglet **Affichage**. Dans les modes concernés, les boutons **Vue d'ensemble**, **Provenance des tuiles** et **Ligne de couture** se trouvent dans la rangée de commandes juste sous l'image. Le zoom est indiqué près des boutons **−** et **+** de cette même rangée.
+Pour afficher ou masquer le panneau latéral, cliquez sur le bouton **Paramètres** sous la barre de menus, choisissez **Affichage > Panneaux > Panneau latéral** dans la barre de menus, ou appuyez sur **Tab**. Les onglets du panneau droit changent selon le mode. En mode **Alignement**, ouvrez l'onglet **Affichage** et cliquez sur **Vue d'ensemble** pour revenir à l'ensemble des tuiles.
 
 Raccourcis utiles :
 
@@ -83,15 +83,15 @@ Les commandes **Annuler** et **Rétablir**, lorsqu'elles sont disponibles, se tr
 1. À l'accueil, cliquez sur **+ Nouveau projet…**.
 2. Saisissez un nom facile à reconnaître, par exemple `Eglise_Nef_2025`, puis confirmez.
 3. Un projet vide s'ouvre. L'importation des tuiles se fait ensuite dans le mode **Tuiles**.
-4. Enregistrez le projet avec **Ctrl+S**. Lors du premier enregistrement, choisissez un dossier facile à retrouver et conservez le nom proposé avec l'extension `.kikproj`.
-5. Laissez les TIFF source dans leur dossier d'origine ; le fichier `.kikproj` ne contient pas une nouvelle copie de vos photographies.
+4. Enregistrez le projet avec **Ctrl+S**. Lors du premier enregistrement, choisissez un dossier facile à retrouver et conservez le nom proposé avec l'extension `.projPolyptik`.
+5. Laissez les TIFF source dans leur dossier d'origine ; le fichier `.projPolyptik` ne contient pas une nouvelle copie de vos photographies.
 
 Enregistrez régulièrement, surtout après avoir modifié la grille ou les paramètres d'assemblage.
 
 ### Ouvrir un projet existant
 
 1. À l'accueil, cliquez sur **Importer un projet…**, ou utilisez **Fichier > Ouvrir un projet…**.
-2. Sélectionnez le fichier `.kikproj` (certains anciens projets peuvent être des fichiers `.json`).
+2. Sélectionnez votre fichier `.projPolyptik` ou `.json`. Pour ouvrir un ancien projet `.kikproj`, choisissez **Tous les fichiers** dans la liste des formats.
 3. L'écran suivant résume l'état des résultats enregistrés.
 4. Choisissez :
    - **Ouvrir** pour ouvrir le projet sans reprendre automatiquement un calcul interrompu.
@@ -108,7 +108,7 @@ Si l'application indique que des images sont absentes, les fichiers source ont p
 4. Choisissez le dossier qui contient les fichiers TIFF à assembler.
 5. Vérifiez la grille affichée au centre : chaque case doit contenir la tuile attendue.
 
-Seuls les fichiers TIFF sont acceptés comme tuiles. Lors de l'importation, les fichiers peuvent être placés automatiquement à partir de leurs noms. Pour un placement explicite par coordonnées, terminez le nom de chaque fichier par `_C<colonne>_R<ligne>` avant l'extension. Les coordonnées commencent à zéro :
+Seuls les fichiers TIFF sont acceptés comme tuiles. Lors du premier import dans une grille vide, les fichiers peuvent être placés automatiquement à partir de leurs noms. Pour un placement explicite par coordonnées, terminez le nom de chaque fichier par `_C<colonne>_R<ligne>` avant l'extension. Les coordonnées commencent à zéro :
 
 ```text
 mur_C00_R00.tif   première colonne, première ligne
@@ -123,8 +123,12 @@ Le nom doit se terminer par ces coordonnées (à part l'extension). Les numéros
 Dans le panneau **Grille** :
 
 - **Lignes** et **Colonnes** définissent le nombre de cases. Les valeurs sont comprises entre 1 et 20.
-- Si vous changez ces valeurs après l'importation, vérifiez à nouveau l'ordre des tuiles. Les coordonnées `_C…_R…` présentes dans les noms permettent de retrouver les bonnes cases lorsque les coordonnées sont valides et tiennent dans la nouvelle grille.
-- Sélectionnez une case pour voir ou modifier la tuile correspondante. **Ajouter tuile…** permet de choisir un TIFF pour cette case ; **Supprimer tuile** retire la tuile de la grille, sans effacer le fichier source.
+- Après un changement de dimensions, vérifiez l'ordre des tuiles. Polyptik peut réutiliser les coordonnées des noms de fichiers si elles sont valides et uniques. Après un échange manuel ou un décalage des tuiles, la disposition personnalisée est prioritaire.
+- Sélectionnez une case et cliquez sur **Ajouter tuile…** pour y placer ou remplacer un TIFF.
+- Pour retirer une tuile sans supprimer le fichier source, faites un clic droit sur la tuile et choisissez une action.
+  - **Supprimer et décaler les suivantes** décale les cases suivantes dans l'ordre de prise de vue, y compris les cases vides. Les lignes vides en fin de grille peuvent disparaître. Le bouton **Supprimer tuile** et la touche **Suppr** ont le même effet.
+  - **Retirer de la case (laisser vide)** laisse les autres tuiles en place. Remplissez la case avant de lancer le calcul.
+- Vérifiez la confirmation avant de retirer la tuile. Les corrections manuelles des paires seront effacées. En cas d'erreur, utilisez immédiatement **Édition > Annuler**.
 - La grille doit contenir une tuile dans chaque case avant le calcul.
 
 Dans le groupe **Prise de vue** :
@@ -140,7 +144,7 @@ Dans le groupe **Prise de vue** :
 3. Cliquez sur **Valider la grille**. L'application contrôle les fichiers et les réglages, puis signale les problèmes à corriger.
 4. La validation est également faite automatiquement lorsque vous lancez le calcul.
 
-Une image de référence assemblée est facultative. Si vous en possédez une, **Importer une image de référence…** puis **Comparer à l'image de référence** peuvent aider à vérifier la disposition.
+Si vous disposez d'une vue complète de l'œuvre, cliquez sur **Importer une image de référence…**. Vous pourrez la superposer à la mosaïque dans **Image finale**.
 
 ## Régler la chaîne d'assemblage
 
@@ -179,6 +183,8 @@ Pendant le calcul :
 
 À mesure que les étapes aboutissent, les modes **Alignement**, **Ligne de couture** et **Image finale** deviennent disponibles. Si une étape échoue, lisez le message d'erreur dans le Journal avant de relancer.
 
+Si l'estimation du recouvrement échoue, vérifiez d'abord l'ordre des tuiles et les pourcentages de la grille. Si la fenêtre propose **Continuer quand même**, Polyptik conserve les recouvrements mesurés et utilise les valeurs de la grille pour rechercher des correspondances sur les paires restantes. Vérifiez ces paires dans **Alignement** avant d'exporter. Une mauvaise estimation peut entraîner un décalage.
+
 ## Contrôler et corriger l'alignement
 
 1. Après le calcul, passez au mode **Alignement**.
@@ -200,19 +206,23 @@ Lorsque les deux images de la paire sont disponibles :
 4. Continuez à ajouter des couples de points si nécessaire. Chaque point de A doit être suivi du point correspondant dans B.
 5. Cliquez sur **Terminer** pour finir la saisie des points correspondants.
 
-Le bouton **Retirer** retire le dernier point placé ; un clic droit sur un point en attente peut également le retirer. **Annuler** abandonne les modifications faites sur la paire de tuiles pendant cette session de saisie. Si vous avez corrigé une paire de tuiles, le bouton **Appliquer et recalculer** ou **Recalculer** relance le traitement pour mettre à jour les positions et l'image finale. Les corrections manuelles ne sont pas appliquées à l'image finale tant que ce recalcul n'a pas été effectué.
+Si la case **Recalage automatique du clic** est disponible et cochée, Polyptik cherche à affiner le point B près du clic. Vérifiez sa position sur le même détail que dans A. Si le recalage est incertain ou indisponible, le clic initial est conservé. Décochez cette option pour placer le point vous-même.
+
+Pour supprimer une paire de points, sélectionnez-la dans la liste et cliquez sur **Retirer** suivi de son numéro, ou appuyez sur **Suppr** dans l'image. Un clic droit sur un point en attente permet de le retirer. **Annuler** abandonne les modifications faites sur la paire de tuiles pendant cette session de saisie. Si vous avez corrigé une paire de tuiles, le bouton **Appliquer et recalculer** ou **Recalculer** relance le traitement pour mettre à jour les positions et l'image finale. Les corrections manuelles ne sont pas appliquées à l'image finale tant que ce recalcul n'a pas été effectué.
 
 Si les images nécessaires à la correction par points ne sont pas disponibles, l'application peut proposer une fenêtre de réglage manuel du décalage. Suivez les indications affichées dans cette fenêtre.
 
 ## Examiner les lignes de couture
 
 1. Sélectionnez le mode **Ligne de couture** après le calcul.
-2. Repérez la rangée de boutons située juste sous l'image, au centre de la fenêtre.
+2. Dans le panneau de droite, ouvrez l'onglet **Affichage**.
 3. Utilisez les boutons **Provenance des tuiles** et **Ligne de couture** pour afficher ou masquer :
    - la **provenance des tuiles**, qui colore les zones selon l'image dont elles proviennent ;
    - les **lignes de couture**, qui montrent les limites retenues entre les tuiles.
 
-Ces commandes changent uniquement ce que vous voyez à l'écran ; elles ne modifient pas les TIFF source. En mode **Alignement**, la rangée sous l'image contient également **Vue d'ensemble** lorsqu'une vue de paire est active.
+Ces commandes modifient uniquement l'affichage.
+
+Dans une zone commune à deux tuiles, Polyptik favorise les détails les plus nets pour déterminer quelle tuile conserver. Zoomez sur les contours fins ou les motifs répétitifs et alternez entre la provenance et l'image pour vérifier que les détails restent continus le long de la couture.
 
 ## Examiner, recadrer et exporter l'image finale
 
@@ -224,6 +234,13 @@ Ces commandes changent uniquement ce que vous voyez à l'écran ; elles ne modif
 4. Dans le panneau droit, l'onglet **Calques** permet de choisir les calques ou masques affichés. L'onglet **Vérification** présente les contrôles de qualité lorsqu'ils ont été calculés.
 
 Dans la barre d'outils à gauche, l'outil **Main (H)** sert à déplacer la vue. Les outils **Zoom (Z)**, **Sélection (V)**, **Point (P)** et **Mesure (I)** sont également accessibles selon le mode.
+### Caler l'image de référence
+
+1. Dans **Calques**, cochez **Image de référence**, puis **Déplacer la référence**.
+2. En dehors du mode de recadrage, maintenez le bouton gauche de la souris enfoncé et faites glisser la référence jusqu'à aligner un détail reconnaissable avec la mosaïque. Le bouton central déplace la vue entière.
+3. Vérifiez l'alignement sur un deuxième détail éloigné, puis décochez **Déplacer la référence**. **Recentrer la référence** rétablit sa position initiale.
+
+Ce déplacement sert à la comparaison et ne modifie pas les positions des tuiles.
 
 ### Recadrer l'image
 
@@ -253,7 +270,7 @@ Formats proposés :
 | **PSD 16 bits (Photoshop)** | Vous souhaitez ouvrir le résultat dans Photoshop avec des calques correspondant aux tuiles et aux lignes de couture. |
 | **PSB 16 bits (Photoshop, grand format)** | Vous travaillez avec une mosaïque très grande ; ce format est prévu pour les grands documents Photoshop. |
 
-Pour un TIFF, vous pouvez aussi régler la pyramide, le canal alpha du masque, l'aperçu JPEG et la compression. Pour une première utilisation, les valeurs proposées conviennent généralement. Un rapport d'assemblage HTML est proposé par défaut ; si vous le gardez, choisissez aussi où enregistrer le rapport lorsque la fenêtre correspondante s'ouvre.
+Pour un **TIFF 16 bits**, vous pouvez aussi régler la pyramide, le canal alpha du masque, l'aperçu JPEG et la compression. Ces options sont désactivées en **TIFF 8 bits**. Pour une première utilisation, les valeurs proposées conviennent généralement. Un rapport d'assemblage HTML est proposé par défaut ; si vous le gardez, choisissez aussi où enregistrer le rapport lorsque la fenêtre correspondante s'ouvre.
 
 L'export se fait en pleine résolution. Selon la taille des images, le fichier peut être très volumineux et l'opération prendre du temps. Si un nom de fichier ou un format ne correspond pas, l'application vous le signalera.
 
@@ -262,8 +279,8 @@ L'export se fait en pleine résolution. Selon la taille des images, le fichier p
 ### Enregistrer
 
 - Utilisez **Fichier > Enregistrer le projet** ou `Ctrl+S`.
-- Le projet est un fichier `.kikproj`. Enregistrez-le dans un endroit distinct du cache et facile à retrouver.
-- Si vous revenez à l'accueil ou quittez avec des changements non enregistrés, l'application vous demande si vous voulez les enregistrer. Choisissez **Enregistrer** pour les garder, **Ne pas enregistrer** pour les abandonner, ou **Annuler** pour rester dans le projet.
+- Le projet est un fichier `.projPolyptik`. Enregistrez-le dans un endroit distinct du cache et facile à retrouver.
+- Au retour à l'accueil, **Ne pas enregistrer** laisse les modifications en mémoire tant que le projet reste ouvert. Elles ne sont pas écrites sur disque. Choisissez **Enregistrer** pour les conserver après fermeture ou **Annuler** pour rester dans le projet.
 
 Le fichier du projet mémorise les réglages et l'organisation des tuiles, mais il dépend toujours des fichiers TIFF source à leur emplacement d'origine. Le fichier image exporté est un document séparé.
 
@@ -281,13 +298,13 @@ Annuler une action n'est pas la même chose qu'enregistrer : utilisez `Ctrl+S` p
 
 ### Journal
 
-Le **Journal** conserve les informations de traitement, les avertissements et les erreurs. Ouvrez-le depuis le menu **Affichage > Panneaux** si vous ne le voyez pas. En cas de problème, lisez les messages les plus récents et communiquez-les au support informatique. Le bouton **Effacer** supprime les entrées visibles du journal ; il ne corrige pas un problème de calcul.
+Le **Journal** conserve les informations de traitement, les avertissements et les erreurs. Ouvrez-le depuis le menu **Affichage > Panneaux** si vous ne le voyez pas. En cas de problème, lisez les messages les plus récents et communiquez-les au support informatique. Après confirmation, **Effacer** supprime toutes les entrées, y compris celles masquées par les filtres. Copiez les messages utiles avant de vider le journal.
 
 ### Cache
 
 Le cache contient des aperçus, des données intermédiaires, des points de reprise et parfois l'image finale de travail. Il permet de reprendre certains calculs sans tout recommencer.
 
-Le bouton **Libérer l'espace du cache** se trouve dans l'onglet **Grille**. Il supprime les données calculées du projet et peut rendre nécessaire un nouveau calcul complet. Il **ne supprime pas les TIFF source ni les images exportées**. N'utilisez cette commande que si vous avez besoin de récupérer de l'espace et que vous êtes prêt à recalculer.
+Le bouton **Libérer l'espace du cache** se trouve dans l'onglet **Grille**. Cette action efface les données de travail, les points de reprise et l'historique d'annulation. Relancez le calcul pour retrouver la mosaïque et pouvoir l'exporter. Il **ne supprime pas les TIFF source ni les images exportées**. N'utilisez cette commande que si vous avez besoin de récupérer de l'espace et que vous êtes prêt à recalculer.
 
 ## Résoudre les problèmes courants
 
