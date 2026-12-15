@@ -605,6 +605,20 @@ namespace StepsNs {
             return false;
         }
 
+        bool streamTiffToJpegWithFallback(const FsNs::path& tiffPath, JpegStreamPlan& plan,
+                                          const FsNs::path& temporaryPath, std::string& errorMessage) {
+            if (streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage)) return true;
+            if (plan.sourceLevel <= 0) return false;
+            std::error_code removeError;
+            FsNs::remove(temporaryPath, removeError);
+            errorMessage.clear();
+            plan.sourceLevel = 0;
+            plan.sourceRegion = plan.region;
+            plan.sourceScaleX = plan.scale;
+            plan.sourceScaleY = plan.scale;
+            return streamTiffToJpegFile(tiffPath, plan, temporaryPath, errorMessage);
+        }
+
         bool runJpegExport(const JpegExportRequest& request, JpegExportGeometry& geometry, std::string& errorMessage) {
             const IONs::PyramidalTiffReaderClass reader(request.tiffPath);
             JpegStreamPlan plan;
@@ -612,22 +626,11 @@ namespace StepsNs {
                 !ensureParentDirectory(request.outputPath, errorMessage)) {
                 return false;
             }
-
             const FsNs::path temporaryPath = IONs::makeTemporaryPath(request.outputPath);
             try {
-                bool encoded = streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage);
-                if (!encoded && plan.sourceLevel > 0) {
-                    std::error_code removeError;
-                    FsNs::remove(temporaryPath, removeError);
-                    errorMessage.clear();
-                    plan.sourceLevel = 0;
-                    plan.sourceRegion = plan.region;
-                    plan.sourceScaleX = plan.scale;
-                    plan.sourceScaleY = plan.scale;
-                    encoded = streamTiffToJpegFile(request.tiffPath, plan, temporaryPath, errorMessage);
-                }
                 const auto publish = request.replaceExisting ? IONs::replaceFile : IONs::renameWithoutReplacing;
-                if (!encoded || !publish(temporaryPath, request.outputPath, errorMessage)) {
+                if (!streamTiffToJpegWithFallback(request.tiffPath, plan, temporaryPath, errorMessage) ||
+                    !publish(temporaryPath, request.outputPath, errorMessage)) {
                     std::error_code removeError;
                     FsNs::remove(temporaryPath, removeError);
                     return false;
