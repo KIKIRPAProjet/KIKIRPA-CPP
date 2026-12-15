@@ -67,8 +67,10 @@ namespace SiftNs {
             settings.loweRatio = parameters.value("lowe_ratio", DEFAULT_LOWE_RATIO);
             settings.contrastThreshold = parameters.value("contrast_threshold", DEFAULT_CONTRAST_THRESHOLD);
             settings.claheClipLimit = parameters.value("clahe_clip_limit", DEFAULT_CLAHE_CLIP_LIMIT);
-            if (settings.maxFeatures <= 0 || settings.loweRatio <= 0.f || settings.loweRatio >= 1.f
-                || settings.contrastThreshold <= 0.0 || settings.claheClipLimit < 0.0) {
+            if (settings.maxFeatures <= 0 || !std::isfinite(settings.loweRatio) || settings.loweRatio <= 0.f ||
+                settings.loweRatio >= 1.f || !std::isfinite(settings.contrastThreshold) ||
+                settings.contrastThreshold <= 0.0 || !std::isfinite(settings.claheClipLimit) ||
+                settings.claheClipLimit < 0.0) {
                 throw std::invalid_argument(
                     "SIFT parameters must have max_features > 0, lowe_ratio between 0 and 1, "
                     "contrast_threshold > 0, and clahe_clip_limit >= 0");

@@ -6,6 +6,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <cmath>
 #include <stdexcept>
@@ -187,4 +188,37 @@ TEST(CostMap, SigmoidOnlyAppliesToNoiseNormalization) {
     cv::minMaxLoc(t, &lo, &hi);
     EXPECT_GE(lo, 0.0);
     EXPECT_LE(hi, 1.0);
+}
+
+TEST(CostMap, PercentileReturnsZerosWhenCeilingIsZero) {
+    const cv::Mat zeros = cv::Mat::zeros(8, 8, CV_32F);
+    const cv::Mat normalized = normalizeByPercentile(zeros, 99.0);
+    EXPECT_TRUE(cv::checkRange(normalized));
+    EXPECT_EQ(cv::countNonZero(normalized), 0);
+}
+
+TEST(CostMap, FourChannelRgbaOverlapsProduceFiniteCosts) {
+    constexpr int TEST_SIDE = 32;
+    constexpr double MIN_R = 100.0;
+    constexpr double MIN_G = 200.0;
+    constexpr double MIN_B = 300.0;
+    constexpr double MAX_R = 5000.0;
+    constexpr double MAX_G = 6000.0;
+    constexpr double MAX_B = 7000.0;
+    constexpr double OPAQUE_16BIT = 65535.0;
+    constexpr double HALF_ALPHA_16BIT = 12345.0;
+    cv::Mat rgbaA(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    cv::Mat rgbaB(TEST_SIDE, TEST_SIDE, CV_16UC4);
+    cv::randu(rgbaA, cv::Scalar(MIN_R, MIN_G, MIN_B, OPAQUE_16BIT), cv::Scalar(MAX_R, MAX_G, MAX_B, OPAQUE_16BIT));
+    cv::randu(rgbaB, cv::Scalar(MIN_R, MIN_G, MIN_B, HALF_ALPHA_16BIT),
+              cv::Scalar(MAX_R, MAX_G, MAX_B, HALF_ALPHA_16BIT));
+    cv::Mat rgbA;
+    cv::Mat rgbB;
+    cv::cvtColor(rgbaA, rgbA, cv::COLOR_RGBA2RGB);
+    cv::cvtColor(rgbaB, rgbB, cv::COLOR_RGBA2RGB);
+    const CostMaps rgbaMaps = computeCostMaps(rgbaA, rgbaB);
+    const CostMaps rgbMaps = computeCostMaps(rgbA, rgbB);
+    EXPECT_EQ(rgbaMaps.treated.size(), rgbaA.size());
+    EXPECT_TRUE(cv::checkRange(rgbaMaps.treated));
+    EXPECT_EQ(cv::countNonZero(rgbaMaps.treated != rgbMaps.treated), 0);
 }

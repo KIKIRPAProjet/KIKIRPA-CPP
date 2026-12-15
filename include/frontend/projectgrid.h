@@ -90,7 +90,7 @@ public:
     ~ProjectGrid() override;
 
     const State &state() const;
-    void setState(const State &state);
+    void setState(const State &state, bool scheduleMissingPyramids = false);
     void setReferenceOffset(const QPointF &offset) { gridState.referenceOffset = offset; }
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
@@ -144,6 +144,8 @@ public:
 signals:
     void pipelineChoicesChanged();
     void gridUpdated();
+    // Émis lors d'un simple changement de case sélectionnée (ne marque pas le projet comme modifié).
+    void selectionUpdated();
     // Émis lorsqu'une pyramide de cache vient d'être préparée : rafraîchit l'affichage des vignettes
     // sans marquer le document comme modifié.
     void pyramidCacheUpdated();

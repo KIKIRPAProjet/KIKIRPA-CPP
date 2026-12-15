@@ -18,12 +18,14 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -180,14 +182,22 @@ namespace StepsNs {
         // Agrandit un masque réduit de la tuile (plus proche voisin) sur la zone `area` de la mosaïque.
         cv::Mat projectMask(const cv::Mat& reduced, const PlacedTile& tile, const cv::Rect& area) {
             cv::Mat mask(area.size(), CV_8UC1);
+            std::vector<int> sourceCols(static_cast<std::size_t>(area.width));
+            const auto reducedCols = static_cast<std::int64_t>(reduced.cols);
+            const auto tileWidth = static_cast<std::int64_t>(tile.mosaicRect.width);
+            for (int column = 0; column < area.width; ++column) {
+                sourceCols[static_cast<std::size_t>(column)] = static_cast<int>(
+                    static_cast<std::int64_t>(area.x + column - tile.mosaicRect.x) * reducedCols / tileWidth);
+            }
+            const auto reducedRows = static_cast<std::int64_t>(reduced.rows);
+            const auto tileHeight = static_cast<std::int64_t>(tile.mosaicRect.height);
             for (int row = 0; row < area.height; ++row) {
-                const int sourceY = static_cast<int>(static_cast<std::int64_t>(area.y + row - tile.mosaicRect.y) *
-                                                     reduced.rows / tile.mosaicRect.height);
+                const int sourceY = static_cast<int>(
+                    static_cast<std::int64_t>(area.y + row - tile.mosaicRect.y) * reducedRows / tileHeight);
+                const auto* srcRow = reduced.ptr<unsigned char>(sourceY);
                 auto* destination = mask.ptr<unsigned char>(row);
                 for (int column = 0; column < area.width; ++column) {
-                    const int sourceX = static_cast<int>(static_cast<std::int64_t>(area.x + column - tile.mosaicRect.x) *
-                                                         reduced.cols / tile.mosaicRect.width);
-                    destination[column] = reduced.at<unsigned char>(sourceY, sourceX);
+                    destination[column] = srcRow[sourceCols[static_cast<std::size_t>(column)]];
                 }
             }
             return mask;
@@ -226,8 +236,14 @@ namespace StepsNs {
             total.cacheHitCount += reads.cacheHitCount;
         }
 
-        struct ReaderEntry {
+        struct TileReaderSlot {
             std::unique_ptr<IONs::CachedTiffReaderClass> reader;
+            std::mutex mutex;
+            std::atomic<std::size_t> cachedBytes{0};
+        };
+
+        struct ReaderEntry {
+            std::shared_ptr<TileReaderSlot> slot;
             std::list<std::size_t>::iterator recency;
         };
 
@@ -252,6 +268,8 @@ namespace StepsNs {
         std::vector<cv::Mat> outlineMasks;   // computeOutlineMask de chaque tuile ; vide sans masque d'œuvre
         std::list<std::size_t> recency;
         std::map<std::size_t, ReaderEntry> readers;
+        mutable std::mutex readersMutex;
+        mutable std::mutex statsMutex;
         FusionRenderStatistics statistics;
 
         Implementation(const FusionContext& initialContext, const FusionReaderOptions& initialOptions)
@@ -288,24 +306,31 @@ namespace StepsNs {
             return indices;
         }
 
-        ReaderEntry& getReader(std::size_t index) {
+        std::shared_ptr<TileReaderSlot> acquireReaderSlot(std::size_t index) {
+            std::lock_guard<std::mutex> lock(readersMutex);
             const auto found = readers.find(index);
             if (found != readers.end()) {
                 recency.splice(recency.begin(), recency, found->second.recency);
-                return found->second;
+                return found->second.slot;
             }
             if (readers.size() == options.maximumOpenReaders) {
                 const auto oldest = recency.back();
-                addReads(statistics, readers.at(oldest).reader->getStatistics());
+                const auto evictedSlot = readers.at(oldest).slot;
                 readers.erase(oldest);
                 recency.pop_back();
+                std::lock_guard<std::mutex> slotLock(evictedSlot->mutex);
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                addReads(statistics, evictedSlot->reader->getStatistics());
             }
             auto entry = openReader(index);
             recency.push_front(index);
             entry.recency = recency.begin();
             auto& inserted = readers.emplace(index, std::move(entry)).first->second;
-            statistics.peakOpenReaders = std::max(statistics.peakOpenReaders, readers.size());
-            return inserted;
+            {
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                statistics.peakOpenReaders = std::max(statistics.peakOpenReaders, readers.size());
+            }
+            return inserted.slot;
         }
 
         ReaderEntry openReader(std::size_t index) const {
@@ -313,46 +338,61 @@ namespace StepsNs {
             // Un cache sans niveau 0 ne peut pas remplacer la source : les bandes sont alors réutilisées en RAM.
             const auto& path = tile.levelZeroInSource ? tile.sourcePath : tile.tiffPath;
             ReaderEntry entry;
-            entry.reader = std::make_unique<IONs::CachedTiffReaderClass>(path, options.cacheBytesPerReader);
+            entry.slot = std::make_shared<TileReaderSlot>();
+            entry.slot->reader = std::make_unique<IONs::CachedTiffReaderClass>(path, options.cacheBytesPerReader);
             std::string error;
-            if (!entry.reader->open(error) || entry.reader->getSize() != tile.mosaicRect.size() ||
-                (!tile.levelZeroInSource && entry.reader->getLevelCount() != DataNs::LEVEL_COUNT))
+            if (!entry.slot->reader->open(error) || entry.slot->reader->getSize() != tile.mosaicRect.size() ||
+                (!tile.levelZeroInSource && entry.slot->reader->getLevelCount() != DataNs::LEVEL_COUNT))
                 throw std::runtime_error("fusion: invalid full-resolution reader for tile " + std::to_string(tile.tileId) + ": " + error);
-            entry.reader->reserveForRows(DataNs::BLOCK_SIZE);
+            entry.slot->reader->reserveForRows(DataNs::BLOCK_SIZE);
             return entry;
         }
 
         TileRegion readPixels(std::size_t index, const cv::Rect& area) {
             const auto& tile = context.tiles[index];
-            auto& entry = getReader(index);
+            const auto slot = acquireReaderSlot(index);
             const cv::Rect local(area.tl() - tile.mosaicRect.tl(), area.size());
             cv::Mat pixels;
             std::string error;
-            if (area.height > DataNs::BLOCK_SIZE) entry.reader->reserveForRows(area.height);
-            if (!entry.reader->readRegion(local, pixels, error))
-                throw std::runtime_error("fusion: cannot read tile " + std::to_string(tile.tileId) + ": " + error);
+            {
+                std::lock_guard<std::mutex> slotLock(slot->mutex);
+                if (area.height > DataNs::BLOCK_SIZE) slot->reader->reserveForRows(area.height);
+                if (!slot->reader->readRegion(local, pixels, error))
+                    throw std::runtime_error("fusion: cannot read tile " + std::to_string(tile.tileId) + ": " + error);
+                slot->cachedBytes.store(slot->reader->getStatistics().cacheBytes, std::memory_order_relaxed);
+            }
+            {
+                std::size_t currentBytes = 0;
+                {
+                    std::lock_guard<std::mutex> lock(readersMutex);
+                    for (const auto& live : readers)
+                        currentBytes += live.second.slot->cachedBytes.load(std::memory_order_relaxed);
+                }
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                statistics.peakCacheBytes = std::max(statistics.peakCacheBytes, currentBytes);
+            }
             TileRegion region;
             region.blackMask = DataNs::computeBlackMask(pixels);
             region.corrected = BrightnessEqualizationNs::OutputClass::correctRegionWithClipping(
                 pixels, {local.tl(), tile.mosaicRect.size()}, tile.gain, tile.fieldStrength);
             region.corrected.pixels = rgbChannels(region.corrected.pixels);
-            std::size_t currentBytes = 0;
-            for (const auto& live : readers) currentBytes += live.second.reader->getStatistics().cacheBytes;
-            statistics.peakCacheBytes = std::max(statistics.peakCacheBytes, currentBytes);
             return region;
         }
 
-        cv::Mat validArtwork(std::size_t index, const cv::Rect& area, const cv::Mat& blackMask) const {
-            cv::Mat valid = artworkMask(context.tiles[index], area);
+        cv::Mat validArtwork(std::size_t index, const cv::Rect& area, const cv::Mat& blackMask,
+                             const cv::Mat* precomputedArtwork = nullptr) const {
+            cv::Mat valid = precomputedArtwork ? precomputedArtwork->clone() : artworkMask(context.tiles[index], area);
             if (!outlineMasks[index].empty())
                 valid &= ~(blackMask & projectMask(outlineMasks[index], context.tiles[index], area));
             return valid;
         }
 
-        void copyPixels(std::size_t index, const cv::Rect& area, const cv::Mat& selected, RenderedBlock& rendered) {
+        // NOLINTNEXTLINE(readability-function-size) -- Copie pixels, masque d'écrêtage, provenance et masque valide.
+        void copyPixels(std::size_t index, const cv::Rect& area, const cv::Mat& selected, RenderedBlock& rendered,
+                        const cv::Mat* precomputedArtwork = nullptr) {
             if (!cv::countNonZero(selected)) return;
             const TileRegion region = readPixels(index, area);
-            const cv::Mat kept = selected & validArtwork(index, area, region.blackMask);
+            const cv::Mat kept = selected & validArtwork(index, area, region.blackMask, precomputedArtwork);
             const cv::Rect target(area.tl() - rendered.block.blockRect.tl(), area.size());
             region.corrected.pixels.copyTo(rendered.block.imageRgb(target), kept);
             region.corrected.clippedMask.copyTo(rendered.clipped(target), kept);
@@ -367,7 +407,8 @@ namespace StepsNs {
             const auto territory = territoryMask(tile, area);
             const cv::Rect target(area.tl() - rendered.block.blockRect.tl(), area.size());
             rendered.claimed(target) |= territory;
-            copyPixels(index, area, territory & artworkMask(tile, area), rendered);
+            const cv::Mat artwork = artworkMask(tile, area);
+            copyPixels(index, area, territory & artwork, rendered, &artwork);
         }
 
         void renderFallback(std::size_t index, RenderedBlock& rendered) {
@@ -376,11 +417,13 @@ namespace StepsNs {
             if (area.empty()) return;
             const cv::Rect target(area.tl() - rendered.block.blockRect.tl(), area.size());
             // Ne remplit que le territoire d'un propriétaire hors œuvre, pas les trous sans territoire.
-            const cv::Mat selected = rendered.claimed(target) & ~rendered.block.mask(target) & artworkMask(tile, area);
-            copyPixels(index, area, selected, rendered);
+            const cv::Mat artwork = artworkMask(tile, area);
+            const cv::Mat selected = rendered.claimed(target) & ~rendered.block.mask(target) & artwork;
+            copyPixels(index, area, selected, rendered, &artwork);
         }
 
         struct SeamLuminance {
+            cv::Rect area;
             cv::Mat values;
             cv::Mat valid;
         };
@@ -401,48 +444,68 @@ namespace StepsNs {
             cv::GaussianBlur(weights, weights, kernel, SEAM_LUMINANCE_SIGMA);
             cv::divide(luminance, weights, luminance);
             const cv::Rect crop(area.tl() - readArea.tl(), area.size());
-            return {luminance(crop), valid(crop)};
+            return {area, luminance(crop), valid(crop)};
         }
 
-        bool prepareSeamPair(const DataNs::CompositeBlock& block, std::size_t indexA, std::size_t indexB,
-                             SeamPairBuffers& pair) {
-            const auto& tileA = context.tiles[indexA];
-            const auto& tileB = context.tiles[indexB];
-            pair.overlap = tileA.mosaicRect & tileB.mosaicRect;
-            pair.area = block.blockRect & pair.overlap;
-            if (pair.area.empty()) return false;
-            pair.tileIdA = tileA.tileId;
-            pair.tileIdB = tileB.tileId;
-            const cv::Rect localArea(pair.area.tl() - block.blockRect.tl(), pair.area.size());
-            pair.localOrigin = localArea.tl();
-            pair.labels = block.provenance(localArea);
-            pair.validityMask = block.mask(localArea);
-            const cv::Mat ownerA = (pair.labels == pair.tileIdA) & pair.validityMask;
-            const cv::Mat ownerB = (pair.labels == pair.tileIdB) & pair.validityMask;
-            if (!computeSeamDistance({ownerA, ownerB}, pair.distanceA) ||
-                !computeSeamDistance({ownerB, ownerA}, pair.distanceB)) return false;
-
-            const auto luminanceA = readLowFrequencyLuminance(indexA, pair.area);
-            const auto luminanceB = readLowFrequencyLuminance(indexB, pair.area);
-            const cv::Mat common = luminanceA.valid & luminanceB.valid;
-            pair.validityMask = pair.validityMask & common;
-            cv::distanceTransform(common, pair.overlapDistance, cv::DIST_L2, cv::DIST_MASK_PRECISE);
-            pair.lowFrequencyA = luminanceA.values;
-            pair.lowFrequencyB = luminanceB.values;
-            return true;
-        }
-
+        // NOLINTNEXTLINE(readability-function-size) -- Recense les paires actives, met en cache les luminances et fond les coutures.
         void blendSeamLuminance(DataNs::CompositeBlock& block, const std::vector<std::size_t>& indices) {
+            struct ActivePair {
+                std::size_t indexA = 0;
+                std::size_t indexB = 0;
+                SeamPairBuffers pair;
+            };
+            std::vector<ActivePair> activePairs;
+            std::map<std::size_t, cv::Rect> tileAreas;
+
+            for (std::size_t first = 0; first < indices.size(); ++first) {
+                for (std::size_t second = first + 1; second < indices.size(); ++second) {
+                    const std::size_t indexA = indices[first];
+                    const std::size_t indexB = indices[second];
+                    const auto& tileA = context.tiles[indexA];
+                    const auto& tileB = context.tiles[indexB];
+                    SeamPairBuffers pair;
+                    pair.overlap = tileA.mosaicRect & tileB.mosaicRect;
+                    pair.area = block.blockRect & pair.overlap;
+                    if (pair.area.empty()) continue;
+                    pair.tileIdA = tileA.tileId;
+                    pair.tileIdB = tileB.tileId;
+                    const cv::Rect localArea(pair.area.tl() - block.blockRect.tl(), pair.area.size());
+                    pair.localOrigin = localArea.tl();
+                    pair.labels = block.provenance(localArea);
+                    pair.validityMask = block.mask(localArea);
+                    const cv::Mat ownerA = (pair.labels == pair.tileIdA) & pair.validityMask;
+                    const cv::Mat ownerB = (pair.labels == pair.tileIdB) & pair.validityMask;
+                    if (!computeSeamDistance({ownerA, ownerB}, pair.distanceA) ||
+                        !computeSeamDistance({ownerB, ownerA}, pair.distanceB)) continue;
+                    tileAreas[indexA] = tileAreas.count(indexA) ? (tileAreas[indexA] | pair.area) : pair.area;
+                    tileAreas[indexB] = tileAreas.count(indexB) ? (tileAreas[indexB] | pair.area) : pair.area;
+                    activePairs.push_back({indexA, indexB, std::move(pair)});
+                }
+            }
+            if (activePairs.empty()) return;
+
+            // Calcule la luminance basse fréquence une seule fois par tuile pour tout le bloc (évite 2-3x aux coins).
+            std::map<std::size_t, SeamLuminance> cachedLuminance;
+            for (const auto& [tileIndex, area] : tileAreas) {
+                cachedLuminance.emplace(tileIndex, readLowFrequencyLuminance(tileIndex, area));
+            }
+
             SeamBlendAccumulator accumulator{
                 cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
                 cv::Mat::zeros(block.blockRect.size(), CV_32FC1),
             };
-            for (std::size_t first = 0; first < indices.size(); ++first)
-                for (std::size_t second = first + 1; second < indices.size(); ++second) {
-                    SeamPairBuffers pair;
-                    if (prepareSeamPair(block, indices[first], indices[second], pair))
-                        accumulateSeamPair(pair, accumulator);
-                }
+            for (auto& active : activePairs) {
+                const auto& lumA = cachedLuminance.at(active.indexA);
+                const auto& lumB = cachedLuminance.at(active.indexB);
+                const cv::Rect cropA(active.pair.area.tl() - lumA.area.tl(), active.pair.area.size());
+                const cv::Rect cropB(active.pair.area.tl() - lumB.area.tl(), active.pair.area.size());
+                const cv::Mat common = lumA.valid(cropA) & lumB.valid(cropB);
+                active.pair.validityMask = active.pair.validityMask & common;
+                cv::distanceTransform(common, active.pair.overlapDistance, cv::DIST_L2, cv::DIST_MASK_PRECISE);
+                active.pair.lowFrequencyA = lumA.values(cropA);
+                active.pair.lowFrequencyB = lumB.values(cropB);
+                accumulateSeamPair(active.pair, accumulator);
+            }
             applySeamCorrections(block, accumulator);
         }
 
@@ -450,7 +513,10 @@ namespace StepsNs {
             RenderedBlock rendered{{cv::Mat::zeros(rectangle.size(), CV_16UC3), cv::Mat::zeros(rectangle.size(), CV_16UC1),
                                     cv::Mat::zeros(rectangle.size(), CV_8UC1), rectangle},
                                    cv::Mat::zeros(rectangle.size(), CV_8UC1), cv::Mat::zeros(rectangle.size(), CV_8UC1)};
-            statistics.tileVisitCount += indices.size();
+            {
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                statistics.tileVisitCount += indices.size();
+            }
             for (const auto index : indices) renderOwner(index, rendered);
             if (cv::countNonZero(cv::Mat(rendered.claimed & ~rendered.block.mask)))
                 for (const auto index : indices) renderFallback(index, rendered);
@@ -466,14 +532,27 @@ namespace StepsNs {
             auto rendered = compose(working, indices);
             if (coreCandidates.size() > 1) blendSeamLuminance(rendered.block, indices);
             const cv::Rect core(rectangle.tl() - working.tl(), rectangle.size());
-            statistics.validPixelCount += cv::countNonZero(rendered.block.mask(core));
-            statistics.clippedPixelCount += cv::countNonZero(rendered.clipped(core));
+            const auto validCount = static_cast<std::uint64_t>(cv::countNonZero(rendered.block.mask(core)));
+            const auto clippedCount = static_cast<std::uint64_t>(cv::countNonZero(rendered.clipped(core)));
+            {
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                statistics.validPixelCount += validCount;
+                statistics.clippedPixelCount += clippedCount;
+            }
             return working == rectangle ? std::move(rendered.block) : cropCompositeBlock(rendered.block, rectangle);
         }
 
         FusionRenderStatistics getStatistics() const {
-            auto total = statistics;
-            for (const auto& live : readers) addReads(total, live.second.reader->getStatistics());
+            FusionRenderStatistics total;
+            {
+                std::lock_guard<std::mutex> statsLock(statsMutex);
+                total = statistics;
+            }
+            std::lock_guard<std::mutex> lock(readersMutex);
+            for (const auto& live : readers) {
+                std::lock_guard<std::mutex> slotLock(live.second.slot->mutex);
+                addReads(total, live.second.slot->reader->getStatistics());
+            }
             return total;
         }
     };

@@ -27,40 +27,84 @@ namespace BrightnessEqualizationNs {
         constexpr double MAXIMUM_16_SIGNED_VALUE = 32767.0;
         constexpr double MAXIMUM_32_SIGNED_VALUE = 2147483647.0;
         constexpr int MAXIMUM_EFFECTIVE_BIT_DEPTH = 16;
-        constexpr int REDUCED_ROWS_PER_BAND = 8;
+        // Bande alignée sur BLOCK_SIZE (512 lignes) pour éviter de décompresser 8× chaque tuile TIFF.
+        constexpr int SOURCE_BAND_TARGET_ROWS = 512;
         constexpr double MASK_MAXIMUM = 255.0;
+        constexpr double FULL_VALIDITY_WEIGHT_THRESHOLD = 1.0 - 1e-5;
         constexpr double MINIMUM_BLUR_WEIGHT = 1e-12;
 
+        struct ValidityThresholds {
+            double lowThreshold = 0.0;
+            double highThreshold = 1.0;
+            double channelCeiling = 0.0;
+        };
+
+        template <typename Sample>
+        // NOLINTNEXTLINE(readability-function-size) -- Calcul parallèle mono-passe du masque de validité par type.
+        cv::Mat computeSourceValidityTyped(const cv::Mat& image, const ValidityThresholds& thresholds,
+                                           const cv::Mat& luminance) {
+            cv::Mat validMask(image.size(), CV_8U);
+            const int channels = image.channels();
+            const int colorChannels = std::min(channels, 3);
+            const int width = image.cols;
+            cv::parallel_for_(cv::Range(0, image.rows), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    const auto* pixels = image.ptr<Sample>(row);
+                    const auto* lum = luminance.ptr<float>(row);
+                    auto* dst = validMask.ptr<std::uint8_t>(row);
+                    for (int col = 0; col < width; ++col) {
+                        const double l = lum[col];
+                        bool valid = (l > thresholds.lowThreshold && l < thresholds.highThreshold);
+                        if (valid) {
+                            const int base = col * channels;
+                            for (int ch = 0; ch < colorChannels; ++ch) {
+                                if (!(static_cast<double>(pixels[base + ch]) < thresholds.channelCeiling)) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        dst[col] = valid ? static_cast<std::uint8_t>(MASK_MAXIMUM) : 0U;
+                    }
+                }
+            });
+            return validMask;
+        }
+
+        // NOLINTNEXTLINE(readability-function-size) -- Dispatch par profondeur OpenCV vers la version typée ou générique.
         cv::Mat sourceValidity(
             const cv::Mat& image,
             const Parameters& parameters,
             const cv::Mat& luminance) {
-            cv::Mat validMask =
-                (luminance > parameters.lowThreshold) &
-                (luminance < parameters.highThreshold);
-
             const double maximumValue =
                 image.depth() == CV_16U
                 ? static_cast<double>(
                     (std::uint32_t{ 1 } << parameters.effectiveBitDepth) - 1)
                 : PreparationClass::maximumValueOfDepth(image.depth());
-
-            // L'alpha ne participe pas à la détection de saturation.
+            const double channelCeiling = maximumValue * parameters.highThreshold;
+            const ValidityThresholds thresholds{parameters.lowThreshold, parameters.highThreshold, channelCeiling};
+            switch (image.depth()) {
+                case CV_8U:
+                    return computeSourceValidityTyped<std::uint8_t>(image, thresholds, luminance);
+                case CV_16U:
+                    return computeSourceValidityTyped<std::uint16_t>(image, thresholds, luminance);
+                case CV_32F:
+                    return computeSourceValidityTyped<float>(image, thresholds, luminance);
+                case CV_64F:
+                    return computeSourceValidityTyped<double>(image, thresholds, luminance);
+                default: break;
+            }
+            cv::Mat validMask =
+                (luminance > parameters.lowThreshold) &
+                (luminance < parameters.highThreshold);
             const int channelCount = std::min(image.channels(), 3);
             for (int channelIndex = 0; channelIndex < channelCount; ++channelIndex) {
                 cv::Mat channel;
                 cv::extractChannel(image, channel, channelIndex);
-
                 cv::Mat channelValid;
-                cv::compare(
-                    channel,
-                    maximumValue * parameters.highThreshold,
-                    channelValid,
-                    cv::CMP_LT);
-
+                cv::compare(channel, channelCeiling, channelValid, cv::CMP_LT);
                 cv::bitwise_and(validMask, channelValid, validMask);
             }
-
             return validMask;
         }
 
@@ -95,10 +139,13 @@ namespace BrightnessEqualizationNs {
     void PreparationClass::validateParameters(const Parameters& parameters) {
         // Vérifié une fois à la construction : une valeur hors domaine est une erreur de configuration,
         // pas un échec d'estimation, d'où l'exception plutôt qu'un résultat vide
-        if (parameters.reductionFactor < 1 || parameters.blurSigma < 0 || parameters.borderMargin < 0 ||
+        if (parameters.reductionFactor < 1 || !std::isfinite(parameters.blurSigma) || parameters.blurSigma < 0 ||
+            parameters.borderMargin < 0 ||
+            !std::isfinite(parameters.lowThreshold) || !std::isfinite(parameters.highThreshold) ||
             parameters.lowThreshold < 0 || parameters.highThreshold > 1 || parameters.lowThreshold >= parameters.highThreshold ||
             parameters.effectiveBitDepth < 1 || parameters.effectiveBitDepth > MAXIMUM_EFFECTIVE_BIT_DEPTH ||
-            parameters.iterationCount < 1 || parameters.huberThreshold <= 0 || parameters.gaugeWeight <= 0)
+            parameters.iterationCount < 1 || !std::isfinite(parameters.huberThreshold) || parameters.huberThreshold <= 0 ||
+            !std::isfinite(parameters.gaugeWeight) || parameters.gaugeWeight <= 0)
             throw std::invalid_argument("brightness equalization: invalid parameter (reductionFactor >= 1, "
                                         "iterationCount >= 1, blurSigma >= 0, borderMargin >= 0, "
                                         "0 <= lowThreshold < highThreshold <= 1, effectiveBitDepth in [1, 16], "
@@ -141,10 +188,13 @@ namespace BrightnessEqualizationNs {
         const double scaleY =
             fullSize.height / static_cast<double>(reducedSize.height);
 
+        const int reducedRowsPerBand = std::max(
+            1, static_cast<int>(std::floor(SOURCE_BAND_TARGET_ROWS / scaleY)));
+
         for (int firstRow = 0; firstRow < reducedSize.height;
-            firstRow += REDUCED_ROWS_PER_BAND) {
+            firstRow += reducedRowsPerBand) {
             const int endRow = std::min(
-                firstRow + REDUCED_ROWS_PER_BAND, reducedSize.height);
+                firstRow + reducedRowsPerBand, reducedSize.height);
             const int sourceTop =
                 static_cast<int>(std::floor(firstRow * scaleY));
             const int sourceBottom = std::min(
@@ -182,7 +232,7 @@ namespace BrightnessEqualizationNs {
 
             cv::Mat horizontalMask;
             cv::compare(
-                horizontalWeights, 1.0, horizontalMask, cv::CMP_GE);
+                horizontalWeights, FULL_VALIDITY_WEIGHT_THRESHOLD, horizontalMask, cv::CMP_GE);
 
             for (int row = firstRow; row < endRow; ++row) {
                 const double top = row * scaleY;

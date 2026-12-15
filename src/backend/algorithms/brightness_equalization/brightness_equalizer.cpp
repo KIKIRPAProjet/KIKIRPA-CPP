@@ -8,6 +8,7 @@
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -73,23 +74,30 @@ namespace BrightnessEqualizationNs {
 
     // NOLINTNEXTLINE(readability-function-size) -- orchestration des estimations A/B et de leur bilan.
     std::optional<EqualizationResult> BrightnessEqualizerClass::estimate(const std::vector<ReducedTile>& tiles,
-                                                                         const std::vector<NeighbourPair>& pairs) {
+                                                                         const std::vector<NeighbourPair>& pairs,
+                                                                         bool computeQualityReports) {
         failureReason = PreparationClass::validateInputs(tiles, pairs);
         if (!failureReason.empty()) return std::nullopt;
 
-        // 1. Échantillons de chaque paire : écarts log dans les recouvrements
+        // 1. Échantillons de chaque paire : écarts log dans les recouvrements (parallélisé par paire)
         EqualizationResult result;
+        std::vector<PairSamples> collected(pairs.size());
+        cv::parallel_for_(cv::Range(0, static_cast<int>(pairs.size())), [&](const cv::Range& range) {
+            for (int pairIndex = range.start; pairIndex < range.end; ++pairIndex) {
+                const auto idx = static_cast<std::size_t>(pairIndex);
+                collected[idx] = AlgorithmClass::collectSamples(
+                    tiles[pairs[idx].tileIndexA], tiles[pairs[idx].tileIndexB], pairs[idx], parameters);
+            }
+        });
         std::vector<PairSamples> pairSamples;
         pairSamples.reserve(pairs.size());
         for (std::size_t pairIndex = 0; pairIndex < pairs.size(); ++pairIndex) {
-            auto samples = AlgorithmClass::collectSamples(tiles[pairs[pairIndex].tileIndexA], tiles[pairs[pairIndex].tileIndexB],
-                                                          pairs[pairIndex], parameters);
-            if (samples.logDifferences.empty()) {
+            if (collected[pairIndex].logDifferences.empty()) {
                 result.emptyPairs.push_back(static_cast<int>(pairIndex));
                 continue;
             }
-            result.sampleCount += samples.logDifferences.size();
-            pairSamples.push_back(std::move(samples));
+            result.sampleCount += collected[pairIndex].logDifferences.size();
+            pairSamples.push_back(std::move(collected[pairIndex]));
         }
         if (pairSamples.empty()) {
             failureReason = OutputClass::describeNoSampleFailure(pairs.size());
@@ -104,26 +112,30 @@ namespace BrightnessEqualizationNs {
             failureReason = "brightness equalization: unable to solve the gain system";
             return std::nullopt;
         }
+        const Solution& solvedA = solutionA.value();
+        const Solution& solvedB = solutionB.value();
         result.gainsA.reserve(tiles.size());
         result.gainsB.reserve(tiles.size());
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex) {
-            result.gainsA.push_back(std::exp(solutionA->logGains[tileIndex]));
-            result.gainsB.push_back(std::exp(solutionB->logGains[tileIndex]));
+            result.gainsA.push_back(std::exp(solvedA.logGains[tileIndex]));
+            result.gainsB.push_back(std::exp(solvedB.logGains[tileIndex]));
         }
-        result.fieldStrength = solutionB->fieldStrength;
+        result.fieldStrength = solvedB.fieldStrength;
         std::vector<bool> isLinked(tileCount, false);
         for (const auto& samples : pairSamples) isLinked[samples.tileIndexA] = isLinked[samples.tileIndexB] = true;
         for (int tileIndex = 0; tileIndex < tileCount; ++tileIndex)
             if (!isLinked[tileIndex]) result.isolatedTiles.push_back(tileIndex);
         result.disconnectedComponents = findDisconnectedComponents(pairSamples, tileCount);
 
-        // 3. Bilan avant / A / B
-        AlgorithmClass::computeResiduals(pairSamples, {}, result.before);
-        AlgorithmClass::computeResiduals(pairSamples, *solutionA, result.afterA);
-        AlgorithmClass::computeResiduals(pairSamples, *solutionB, result.afterB);
-        AlgorithmClass::measureOverlaps(tiles, pairs, {}, result.before);
-        AlgorithmClass::measureOverlaps(tiles, pairs, *solutionA, result.afterA);
-        AlgorithmClass::measureOverlaps(tiles, pairs, *solutionB, result.afterB);
+        // 3. Bilan avant / A / B (optionnel : évite 6× warpAffine + GaussianBlur 51×51 dans le step pipeline)
+        if (computeQualityReports) {
+            AlgorithmClass::computeResiduals(pairSamples, {}, result.before);
+            AlgorithmClass::computeResiduals(pairSamples, solvedA, result.afterA);
+            AlgorithmClass::computeResiduals(pairSamples, solvedB, result.afterB);
+            AlgorithmClass::measureOverlaps(tiles, pairs, {}, result.before);
+            AlgorithmClass::measureOverlaps(tiles, pairs, solvedA, result.afterA);
+            AlgorithmClass::measureOverlaps(tiles, pairs, solvedB, result.afterB);
+        }
         return result;
     }
 

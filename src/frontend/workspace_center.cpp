@@ -3,6 +3,7 @@
 #include "mainwindow.h"
 #include "frontendutils.h"
 #include "artworkcanvas.h"
+#include "undo_commands.h"
 
 #include <algorithm>
 #include <QVBoxLayout>
@@ -12,6 +13,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QMessageBox>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QSignalBlocker>
@@ -45,33 +47,37 @@ void WorkspaceCenter::createProjectMode()
     auto *projectNameForm = new QFormLayout;
     m_projectNameEdit = new QLineEdit(m_projectInfoPanel);
     m_projectNameEdit->setObjectName(QStringLiteral("projectNameEdit"));
+    FrontendNs::installLineEditUndoForwarder(m_projectNameEdit);
 
-    auto *renameProject = FrontendUtils::makeButton(tr("Renommer"), m_projectInfoPanel);
-    renameProject->setEnabled(false);
+    m_renameProjectButton = FrontendUtils::makeButton(tr("Renommer"), m_projectInfoPanel);
+    m_renameProjectButton->setEnabled(false);
     auto *projectNameRow = new QHBoxLayout;
     projectNameRow->addWidget(m_projectNameEdit, 1);
-    projectNameRow->addWidget(renameProject);
+    projectNameRow->addWidget(m_renameProjectButton);
     projectNameForm->addRow(tr("Nom du projet"), projectNameRow);
 
-    auto performRename = [this, renameProject]() {
+    auto performRename = [this]() {
         const QString newName = m_projectNameEdit->text().trimmed();
         if (newName.isEmpty()) {
             QMessageBox::warning(m_mainWindow, tr("Nom invalide"),
                 tr("Le nom du projet ne peut pas être vide."));
             return;
         }
-        if (newName == m_mainWindow->projectName)
+        if (newName == m_mainWindow->projectName) {
+            m_projectNameEdit->clearFocus();
             return;
+        }
         m_mainWindow->renameProject(newName);
-        renameProject->setEnabled(false);
+        m_renameProjectButton->setEnabled(false);
+        m_projectNameEdit->clearFocus();
     };
 
-    connect(m_projectNameEdit, &QLineEdit::textChanged, this, [this, renameProject](const QString &text) {
+    connect(m_projectNameEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
         const QString trimmed = text.trimmed();
-        renameProject->setEnabled(!trimmed.isEmpty() && trimmed != m_mainWindow->projectName);
+        m_renameProjectButton->setEnabled(!trimmed.isEmpty() && trimmed != m_mainWindow->projectName);
     });
     connect(m_projectNameEdit, &QLineEdit::returnPressed, this, performRename);
-    connect(renameProject, &QPushButton::clicked, this, performRename);
+    connect(m_renameProjectButton, &QPushButton::clicked, this, performRename);
 
     projectInfoLayout->addLayout(projectNameForm);
 
@@ -227,10 +233,13 @@ void WorkspaceCenter::createCanvasAndControls()
 void WorkspaceCenter::setProjectNameText(const QString &projectName)
 {
     m_lastSyncedProjectName = projectName;
-    if (!m_projectNameEdit)
-        return;
-    const QSignalBlocker blocker(m_projectNameEdit);
-    m_projectNameEdit->setText(projectName);
+    if (m_projectNameEdit) {
+        const QSignalBlocker blocker(m_projectNameEdit);
+        m_projectNameEdit->setText(projectName);
+        m_projectNameEdit->setModified(false);
+    }
+    if (m_renameProjectButton)
+        m_renameProjectButton->setEnabled(false);
 }
 
 void WorkspaceCenter::updateProjectInfo(const QString &projectName, const ProjectGrid::State &gridState)
@@ -242,19 +251,7 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
     m_projectFolderLabel->setText(gridState.tileDirectory.isEmpty()
             ? tr("Dossier sélectionné : aucun dossier")
             : tr("Dossier sélectionné :\n%1").arg(gridState.tileDirectory));
-    
-    const QFileInfoList folderFiles = gridState.tileDirectory.isEmpty()
-            ? QFileInfoList()
-            : QDir(gridState.tileDirectory).entryInfoList(
-                  QDir::Files | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
-        
-    int validFiles = 0;
-    for (const QFileInfo &file : folderFiles) {
-        const QString suffix = file.suffix().toLower();
-            if (suffix == QStringLiteral("tif") || suffix == QStringLiteral("tiff"))
-                ++validFiles;
-        }   
-    const bool allFilesValid = !folderFiles.isEmpty() && validFiles == folderFiles.size();
+
     // Un projet se crée maintenant sans tuiles : rien à juger tant qu'aucune n'est importée.
     if (gridState.tilePaths.isEmpty()) {
         m_projectFormatLabel->setText(tr("Format : aucune tuile importée pour le moment."));
@@ -262,12 +259,37 @@ void WorkspaceCenter::updateProjectInfo(const QString &projectName, const Projec
         return;
     }
 
+    int validFiles = 0;
+    int totalFiles = 0;
+    if (!gridState.tileDirectory.isEmpty()) {
+        const QFileInfo dirInfo(gridState.tileDirectory);
+        const qint64 mtimeMs = dirInfo.exists() ? dirInfo.lastModified().toMSecsSinceEpoch() : -1;
+        if (gridState.tileDirectory == m_cachedFolderPath && mtimeMs == m_cachedFolderMtimeMs) {
+            validFiles = m_cachedValidFiles;
+            totalFiles = m_cachedTotalFiles;
+        } else {
+            const QFileInfoList folderFiles = QDir(gridState.tileDirectory).entryInfoList(
+                QDir::Files | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase);
+            totalFiles = static_cast<int>(folderFiles.size());
+            for (const QFileInfo &file : folderFiles) {
+                const QString suffix = file.suffix().toLower();
+                if (suffix == QStringLiteral("tif") || suffix == QStringLiteral("tiff"))
+                    ++validFiles;
+            }
+            m_cachedFolderPath = gridState.tileDirectory;
+            m_cachedFolderMtimeMs = mtimeMs;
+            m_cachedValidFiles = validFiles;
+            m_cachedTotalFiles = totalFiles;
+        }
+    }
+    const bool allFilesValid = totalFiles > 0 && validFiles == totalFiles;
+
     m_projectFormatLabel->setText(allFilesValid
             ? tr("Format : tous les éléments sont au format TIFF compatible (%1 fichier(s)).")
                   .arg(validFiles)
             : tr("Format : %1 fichier(s) TIFF compatible(s) sur %2 ; certains éléments "
                 "ne sont pas au bon format.")
-                  .arg(validFiles).arg(folderFiles.size()));
+                  .arg(validFiles).arg(totalFiles));
 
     m_projectFormatLabel->setStyleSheet(allFilesValid
             ? QStringLiteral("color:#66c98a;")

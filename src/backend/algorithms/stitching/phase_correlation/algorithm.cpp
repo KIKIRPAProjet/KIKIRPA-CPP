@@ -10,10 +10,12 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -61,14 +63,22 @@ namespace PhaseCorrelationNs {
         }
 
         // spectrumA · conj(spectrumB) / |spectrumA · conj(spectrumB)| : seule la phase (donc la position) est conservée.
+        // NOLINTNEXTLINE(readability-function-size) -- Normalisation parallèle du spectre croisé complexe.
         cv::Mat normalizeCrossSpectrum(const cv::Mat& spectrumA, const cv::Mat& spectrumB) {
             cv::Mat crossSpectrum;
             cv::mulSpectrums(spectrumA, spectrumB, crossSpectrum, 0, /*conjB=*/true);
-            for (int row = 0; row < crossSpectrum.rows; ++row) {
-                auto* rowValues = crossSpectrum.ptr<cv::Vec2f>(row);
-                for (int column = 0; column < crossSpectrum.cols; ++column)
-                    rowValues[column] /= static_cast<float>(std::hypot(rowValues[column][0], rowValues[column][1]) + EPSILON);
-            }
+            cv::parallel_for_(cv::Range(0, crossSpectrum.rows), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    auto* rowValues = crossSpectrum.ptr<cv::Vec2f>(row);
+                    for (int column = 0; column < crossSpectrum.cols; ++column) {
+                        const double re = rowValues[column][0];
+                        const double im = rowValues[column][1];
+                        const auto invNorm = static_cast<float>(1.0 / (std::sqrt(re * re + im * im) + EPSILON));
+                        rowValues[column][0] *= invNorm;
+                        rowValues[column][1] *= invNorm;
+                    }
+                }
+            });
             return crossSpectrum;
         }
 
@@ -89,27 +99,37 @@ namespace PhaseCorrelationNs {
 
         // exp(-2π²σ²(u² + v²)) : multiplier le spectre par ce filtre floute la surface (σ = smoothingSigma px).
         // Deux canaux identiques, pour multiplier directement un spectre complexe.
+        // NOLINTNEXTLINE(readability-function-size) -- Précalcul séparable 1D + remplissage parallèle 2D du filtre gaussien.
         cv::Mat buildGaussianFilter(cv::Size size, double smoothingSigma) {
             cv::Mat gaussianFilter(size, CV_32FC2);
             const double exponentFactor = -2 * PI * PI * smoothingSigma * smoothingSigma;
-            for (int row = 0; row < size.height; ++row) {
-                auto* rowValues = gaussianFilter.ptr<cv::Vec2f>(row);
-                const double frequencyY = frequencyOf(row, size.height);
-                for (int column = 0; column < size.width; ++column) {
-                    const double frequencyX = frequencyOf(column, size.width);
-                    const auto attenuation =
-                        static_cast<float>(std::exp(exponentFactor * (frequencyY * frequencyY + frequencyX * frequencyX)));
-                    rowValues[column] = cv::Vec2f(attenuation, attenuation);
-                }
+            std::vector<double> expX(static_cast<std::size_t>(size.width));
+            for (int column = 0; column < size.width; ++column) {
+                const double frequencyX = frequencyOf(column, size.width);
+                expX[static_cast<std::size_t>(column)] = std::exp(exponentFactor * frequencyX * frequencyX);
             }
+            std::vector<double> expY(static_cast<std::size_t>(size.height));
+            for (int row = 0; row < size.height; ++row) {
+                const double frequencyY = frequencyOf(row, size.height);
+                expY[static_cast<std::size_t>(row)] = std::exp(exponentFactor * frequencyY * frequencyY);
+            }
+            cv::parallel_for_(cv::Range(0, size.height), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    auto* rowValues = gaussianFilter.ptr<cv::Vec2f>(row);
+                    const double factorY = expY[static_cast<std::size_t>(row)];
+                    for (int column = 0; column < size.width; ++column) {
+                        const auto attenuation = static_cast<float>(factorY * expX[static_cast<std::size_t>(column)]);
+                        rowValues[column] = cv::Vec2f(attenuation, attenuation);
+                    }
+                }
+            });
             return gaussianFilter;
         }
 
         // DFT inverse normalisée, partie réelle.
         cv::Mat inverseRealPart(const cv::Mat& spectrum) {
-            cv::Mat complexImage, realImage;
-            cv::idft(spectrum, complexImage, cv::DFT_SCALE);
-            cv::extractChannel(complexImage, realImage, 0);
+            cv::Mat realImage;
+            cv::idft(spectrum, realImage, cv::DFT_SCALE | cv::DFT_REAL_OUTPUT);
             return realImage;
         }
 
@@ -270,7 +290,8 @@ namespace PhaseCorrelationNs {
 
             double secondPeakHeight;
             cv::minMaxLoc(maskedSurface, nullptr, &secondPeakHeight);
-            return secondPeakHeight <= 0 ? std::numeric_limits<double>::infinity() : peakHeight / secondPeakHeight;
+            if (peakHeight <= 0.0F) return 0.0;
+            return secondPeakHeight <= 0.0 ? std::numeric_limits<double>::infinity() : peakHeight / secondPeakHeight;
         }
 
         // Coins texturés et espacés, assez loin des bords pour que patch + correction restent dans la zone.

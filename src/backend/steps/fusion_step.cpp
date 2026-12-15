@@ -19,6 +19,7 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <ios>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -277,28 +279,65 @@ namespace StepsNs {
                    writers.mask.open(mosaic.maskPath, mosaic.canvasSize, CV_8UC1, errorMessage);
         }
 
-        bool writeBlock(MosaicWriters& writers, const DataNs::CompositeBlock& block, std::string& errorMessage) {
-            const cv::Point origin = block.blockRect.tl();
-            return writers.image.writeBlock(origin, block.imageRgb, errorMessage) &&
-                   writers.provenance.writeBlock(origin, block.provenance, errorMessage) &&
-                   writers.mask.writeBlock(origin, block.mask, errorMessage);
-        }
-
         bool closeWriters(MosaicWriters& writers, std::string& errorMessage) {
             return writers.image.close(errorMessage) && writers.provenance.close(errorMessage) &&
                    writers.mask.close(errorMessage);
         }
 
-        // Un bloc à la fois : calculé, écrit dans les trois fichiers, puis libéré. Après un échec, les writers
-        // détruits suppriment leurs temporaires.
+        // Rendu par rangées de blocs (préserve le cache de bandes) et compression DEFLATE parallèle multi-cœurs.
+        // Après un échec, les writers détruits suppriment leurs temporaires.
+        // NOLINTNEXTLINE(readability-function-size) -- Rendu parallèle par lots horizontaux + écriture batch multi-cœurs.
         FusionRenderStatistics writeMosaic(const FusionContext& context, const DataNs::Mosaic& mosaic) {
             MosaicWriters writers;
             FusionRendererClass renderer(context);
             std::string errorMessage;
             bool isWritten = openWriters(writers, mosaic, errorMessage, context);
-            for (const cv::Rect& blockRect : blockRectangles(context.canvasSize)) {
-                if (!isWritten) break;
-                isWritten = writeBlock(writers, renderer.render(blockRect), errorMessage);
+            const std::vector<cv::Rect> blocks = blockRectangles(context.canvasSize);
+            constexpr std::size_t MAX_BATCH_BLOCKS = 16;
+
+            for (std::size_t index = 0; index < blocks.size() && isWritten;) {
+                // Ne regroupe dans un même lot que des blocs partageant la même ligne Y (même bande horizontale).
+                std::size_t count = 1;
+                while (count < MAX_BATCH_BLOCKS && index + count < blocks.size() &&
+                       blocks[index + count].y == blocks[index].y) {
+                    ++count;
+                }
+                std::vector<DataNs::CompositeBlock> rendered(count);
+                if (count == 1) {
+                    rendered[0] = renderer.render(blocks[index]);
+                } else {
+                    std::mutex errorMutex;
+                    std::exception_ptr firstError;
+                    cv::parallel_for_(cv::Range(0, static_cast<int>(count)), [&](const cv::Range& range) {
+                        for (int offset = range.start; offset < range.end; ++offset) {
+                            try {
+                                rendered[static_cast<std::size_t>(offset)] =
+                                    renderer.render(blocks[index + static_cast<std::size_t>(offset)]);
+                            } catch (...) {
+                                const std::lock_guard<std::mutex> lock(errorMutex);
+                                if (!firstError) firstError = std::current_exception();
+                            }
+                        }
+                    });
+                    if (firstError) std::rethrow_exception(firstError);
+                }
+
+                std::vector<cv::Point> origins(count);
+                std::vector<cv::Mat> imageBlocks(count);
+                std::vector<cv::Mat> provenanceBlocks(count);
+                std::vector<cv::Mat> maskBlocks(count);
+                for (std::size_t offset = 0; offset < count; ++offset) {
+                    origins[offset] = rendered[offset].blockRect.tl();
+                    imageBlocks[offset] = std::move(rendered[offset].imageRgb);
+                    provenanceBlocks[offset] = std::move(rendered[offset].provenance);
+                    maskBlocks[offset] = std::move(rendered[offset].mask);
+                }
+
+                // Écrit l'image (DEFLATE multi-thread) puis provenance et masque (très légers, également en batch).
+                isWritten = writers.image.writeBlocksBatch(origins, imageBlocks, errorMessage) &&
+                            writers.provenance.writeBlocksBatch(origins, provenanceBlocks, errorMessage) &&
+                            writers.mask.writeBlocksBatch(origins, maskBlocks, errorMessage);
+                index += count;
             }
             if (!isWritten || !closeWriters(writers, errorMessage))
                 throw std::runtime_error("fusion: cannot write the mosaic: " + errorMessage);

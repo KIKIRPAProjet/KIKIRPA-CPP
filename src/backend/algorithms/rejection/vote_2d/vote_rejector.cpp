@@ -183,16 +183,23 @@ VotePeak computeVoteMode(const ValidDeltas& deltas, const VoteParameters& votePa
     return extractVotePeak(votes, voteParams);
 }
 
-// Lit les paramètres du vote, bornés à leurs minima.
+// Lit les paramètres du vote, bornés à leurs minima (et repliés sur défaut si non finis).
 VoteParameters readVoteParameters(const Json& params) {
     VoteParameters voteParams;
     voteParams.minMatches = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minMatches", DEFAULT_MIN_MATCHES_COUNT));
     voteParams.minInliers = std::max(MINIMUM_GEOMETRIC_POINTS_COUNT, params.value("minInliers", DEFAULT_MIN_INLIERS_COUNT));
-    voteParams.thresholdPx = std::max(MINIMUM_REPROJECTION_THRESHOLD_PX,
-        params.value("seuil", params.value("ransacReprojThreshold", DEFAULT_REPROJECTION_THRESHOLD_PX)));
-    voteParams.cellSizePx = std::max(MINIMUM_GRID_CELL_SIZE_PX, params.value("case", DEFAULT_GRID_CELL_SIZE_PX));
-    voteParams.maxSecondPeakRatio = std::clamp(
-        params.value("maxSecondPeakRatio", DEFAULT_MAX_SECOND_PEAK_RATIO), 0.0, 1.0);
+    const double rawThreshold = params.value("seuil", params.value("ransacReprojThreshold", DEFAULT_REPROJECTION_THRESHOLD_PX));
+    voteParams.thresholdPx = std::isfinite(rawThreshold)
+        ? std::max(MINIMUM_REPROJECTION_THRESHOLD_PX, rawThreshold)
+        : DEFAULT_REPROJECTION_THRESHOLD_PX;
+    const double rawCellSize = params.value("case", DEFAULT_GRID_CELL_SIZE_PX);
+    voteParams.cellSizePx = std::isfinite(rawCellSize)
+        ? std::max(MINIMUM_GRID_CELL_SIZE_PX, rawCellSize)
+        : DEFAULT_GRID_CELL_SIZE_PX;
+    const double rawRatio = params.value("maxSecondPeakRatio", DEFAULT_MAX_SECOND_PEAK_RATIO);
+    voteParams.maxSecondPeakRatio = std::isfinite(rawRatio)
+        ? std::clamp(rawRatio, 0.0, 1.0)
+        : DEFAULT_MAX_SECOND_PEAK_RATIO;
     return voteParams;
 }
 

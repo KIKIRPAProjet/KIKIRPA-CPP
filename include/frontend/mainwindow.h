@@ -58,6 +58,8 @@ private:
     friend class WorkspaceCenter;
     friend class WorkspaceStatusBar;
     QString mosaicFilePath;
+    QString exportedMosaicFilePath;
+    QString m_exportedMosaicAssemblyId;
     // Données du rapport associées au dernier calcul terminé.
     QString m_assemblyReportJson;
     bool m_exportInProgress = false;
@@ -126,11 +128,20 @@ private:
         QImage originalMosaicPreview;
         QImage excludedMaskOverlay;
         bool excludedMaskVisible = false;
+        QVector<ImageLayer> imageLayers;
+        QRectF imageLayerBounds;
         QString mosaicFilePath;
+        QString exportedMosaicFilePath;
+        QString exportedMosaicAssemblyId;
         QString assemblyReportJson;
         bool pipelineResultsStale = false;
         bool exportVisible = false;
+        bool hasFinalMosaic = false;
         bool resultsNeedRecalculation = false;
+        int validResultStepCount = 0;
+        QString pendingResumeScriptJson;
+        bool savedLoadResume = false;
+        bool continuingFromValidatedCheckpoint = false;
         std::vector<FrontendNs::ManualCorrection> appliedManualCorrections;
         ProjectResultsConfiguration resultsConfiguration;
     };
@@ -139,6 +150,9 @@ private:
     void restoreProjectSnapshot(const ProjectGrid::State &gridState,
                                 const PipelineViewSnapshot &results,
                                 const QString &statusMessage);
+    void restoreGridOnlySnapshot(const ProjectGrid::State &gridState,
+                                 const QString &statusMessage,
+                                 bool reloadReference = false);
     // Vrai si une modification de la grille effacerait des résultats ou une reprise en attente.
     bool hasResultsToInvalidate() const;
     // Vrai si l'image finale affichée a été calculée avec les choix actuels du pipeline.
@@ -147,10 +161,10 @@ private:
     // efface les résultats (grille, tuiles), une confirmation est donc demandée s'il y en a. Faux pour un choix du
     // pipeline ou l'image de référence, qui les gardent.
     void applyGridChange(const QString &description, const std::function<void()> &operation,
-                         bool invalidatesResults = true);
+                         bool invalidatesResults = true, int mergeId = -1);
     void renameProject(const QString &newName);
-    void applyLayerVisibilityChange(const QString &description, bool seamVisible,
-                                    bool alignmentErrorVisible);
+    bool isPendingPickingCancelRedo() const { return m_redoPickingCancellation; }
+    void handleProjectCacheCleared();
     void recordCompletedPointPicking(int pairIndex, const FrontendUtils::PairAlignmentInfo &beforePair,
                                      const std::vector<FrontendNs::ManualCorrection> &beforeCorrections);
     void recordCancelledPointPicking(int pairIndex, const QVector<QPointF> &pointsInA,
@@ -164,8 +178,13 @@ private:
     QUndoStack *redoStack() const;
     void clearUndoHistory();
     void setupUndoConnections();
+    void refreshProjectModifiedState();
 
     bool m_restoringUndoState = false;
+    bool m_insideUndoableCommand = false;
+    bool m_insidePickingSessionEdit = false;
+    bool m_activePickingModified = false;
+    bool m_nonUndoableModified = false;
     // Permet aux tests unitaires de simuler la réponse sans ouvrir de boîte modale.
     std::function<bool(const QString &)> m_invalidationConfirmer;
     bool projectModified = false;

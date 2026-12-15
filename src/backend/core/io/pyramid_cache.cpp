@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,8 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <utility>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -198,13 +201,37 @@ namespace IONs {
             return createPyramidalTiledTiff(reducedLevel, entry.pyramidPath, errorMessage, reducedOptions);
         }
 
+        template <typename Sample>
+        // NOLINTNEXTLINE(readability-function-size) -- Permutation R<->B en place et parallèle sans copie mémoire.
+        void swapRedBlueInPlace(cv::Mat& image) {
+            const auto channels = static_cast<std::size_t>(image.channels());
+            const int width = image.cols;
+            cv::parallel_for_(cv::Range(0, image.rows), [&](const cv::Range& range) {
+                for (int row = range.start; row < range.end; ++row) {
+                    auto* pixels = image.ptr<Sample>(row);
+                    for (int column = 0; column < width; ++column) {
+                        const std::size_t base = static_cast<std::size_t>(column) * channels;
+                        std::swap(pixels[base], pixels[base + 2U]);
+                    }
+                }
+            });
+        }
+
         // Canaux dans l'ordre que le TIFF déclare : OpenCV lit en BGR (BGRA avec alpha), le writer déclare
         // PHOTOMETRIC_RGB. Sans cet échange, le fichier mentirait sur ses canaux et chaque lecteur devrait défaire
-        // l'erreur de son côté (dette T6/T7). En place : une seconde image pleine résolution ferait 578 Mio de plus
-        // sur une tuile du KIKIRPA, et l'échange est local à chaque pixel.
+        // l'erreur de son côté (dette T6/T7). Échange strictement en place (sans copie pleine résolution).
         void swapToDeclaredChannelOrder(cv::Mat& image) {
-            if (image.channels() == 3) cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
-            if (image.channels() == 4) cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
+            const int channels = image.channels();
+            if (image.empty() || (channels != 3 && channels != 4)) return;
+            if (image.depth() == CV_8U) {
+                swapRedBlueInPlace<std::uint8_t>(image);
+            } else if (image.depth() == CV_16U) {
+                swapRedBlueInPlace<std::uint16_t>(image);
+            } else if (channels == 3) {
+                cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
+            } else {
+                cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
+            }
         }
 
         // Orientation déclarée par la source ; TOPLEFT si ce n'est pas un TIFF ou si le tag manque. Les deux
@@ -269,6 +296,90 @@ namespace IONs {
             return image;
         }
 
+        // Chemin rapide en streaming pour les TIFF non tuilés, orientation TOPLEFT, hauteur paire et niveau 0 lu
+        // dans la source : lit par bandes de 64 lignes via libtiff (ordre RGB déjà déclaré, 0 swap BGR->RGB, 0
+        // allocation de 600 Mo en RAM) et construit directement le niveau 1 + le maximum observé en une seule passe.
+        // NOLINTNEXTLINE(readability-function-size) -- Validation des tags TIFF et lecture en streaming 64 lignes.
+        bool tryStreamReducedLevelFromTiff(const fs::path& sourcePath, PyramidCacheEntry& entry,
+                                           cv::Mat& reducedLevelOut) {
+            std::array<char, 2> magic{};
+            {
+                std::ifstream stream(sourcePath, std::ios::binary);
+                if (!stream.read(magic.data(), static_cast<std::streamsize>(magic.size())) ||
+                    magic[0] != magic[1] || (magic[0] != 'I' && magic[0] != 'M'))
+                    return false;
+            }
+            const std::unique_ptr<TIFF, decltype(&TIFFClose)> tiffFile(openTiff(sourcePath, "r"), &TIFFClose);
+            if (!tiffFile || TIFFIsTiled(tiffFile.get()) != 0) return false;
+
+            std::uint32_t width = 0, height = 0, rowsPerStrip = 0;
+            std::uint16_t samples = 1, bits = 0, planar = PLANARCONFIG_CONTIG, sampleFormat = SAMPLEFORMAT_UINT;
+            std::uint16_t orientation = ORIENTATION_TOPLEFT, photometric = PHOTOMETRIC_MINISBLACK;
+            if (!TIFFGetField(tiffFile.get(), TIFFTAG_IMAGEWIDTH, &width) ||
+                !TIFFGetField(tiffFile.get(), TIFFTAG_IMAGELENGTH, &height) ||
+                width < 2 || height < 2 || (width % 2) != 0 || (height % 2) != 0)
+                return false;
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_SAMPLESPERPIXEL, &samples);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_PLANARCONFIG, &planar);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_ORIENTATION, &orientation);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_PHOTOMETRIC, &photometric);
+            TIFFGetFieldDefaulted(tiffFile.get(), TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+
+            constexpr std::uint16_t BITS_8 = 8U;
+            constexpr std::uint16_t BITS_16 = 16U;
+            constexpr std::uint32_t MAX_STREAM_ROWS_PER_STRIP = 64U;
+            if (orientation != ORIENTATION_TOPLEFT || planar != PLANARCONFIG_CONTIG ||
+                sampleFormat != SAMPLEFORMAT_UINT || (bits != BITS_8 && bits != BITS_16) ||
+                (samples != 1 && samples != 3 && samples != 4))
+                return false;
+            if ((samples == 1 && photometric != PHOTOMETRIC_MINISBLACK) ||
+                (samples >= 3 && photometric != PHOTOMETRIC_RGB))
+                return false;
+
+            const int cvDepth = (bits == BITS_8) ? CV_8U : CV_16U;
+            const int cvType = CV_MAKETYPE(cvDepth, static_cast<int>(samples));
+            const int fullW = static_cast<int>(width);
+            const int fullH = static_cast<int>(height);
+            const int halfW = fullW / 2;
+            const int halfH = fullH / 2;
+            const tmsize_t scanlineBytes = TIFFScanlineSize(tiffFile.get());
+            const std::size_t expectedRowBytes =
+                static_cast<std::size_t>(fullW) * static_cast<std::size_t>(samples) * (bits / BITS_8);
+            if (scanlineBytes <= 0 || static_cast<std::size_t>(scanlineBytes) != expectedRowBytes)
+                return false;
+
+            // N'utilise TIFFReadScanline que pour les bandes raisonnablement fines (<= 64 lignes par bande).
+            if (rowsPerStrip == 0 || rowsPerStrip > MAX_STREAM_ROWS_PER_STRIP) return false;
+
+            constexpr int CHUNK_ROWS = 64;   // pair -> aligné sur 2 lignes pour INTER_AREA 2x2 exact
+            cv::Mat chunk(CHUNK_ROWS, fullW, cvType);
+            cv::Mat reduced(halfH, halfW, cvType);
+            double maxObserved = 0.0;
+
+            for (int row = 0; row < fullH; row += CHUNK_ROWS) {
+                const int rowsInChunk = std::min(CHUNK_ROWS, fullH - row);
+                for (int r = 0; r < rowsInChunk; ++r) {
+                    if (TIFFReadScanline(tiffFile.get(), chunk.ptr(r), static_cast<std::uint32_t>(row + r), 0) < 0)
+                        return false;
+                }
+                const cv::Mat activeChunk = (rowsInChunk == CHUNK_ROWS) ? chunk : chunk.rowRange(0, rowsInChunk);
+                const double chunkMax = computeObservedMaximum(activeChunk);
+                if (chunkMax > maxObserved) maxObserved = chunkMax;
+
+                cv::Mat dstSlice = reduced.rowRange(row / 2, (row + rowsInChunk) / 2);
+                cv::resize(activeChunk, dstSlice, dstSlice.size(), 0.0, 0.0, cv::INTER_AREA);
+            }
+
+            entry.width = fullW;
+            entry.height = fullH;
+            entry.type = cvType;
+            entry.observedMaximum = maxObserved;
+            reducedLevelOut = std::move(reduced);
+            return true;
+        }
+
         // Empreinte prise avant la lecture : si la source change pendant la conversion, la provenance écrite est
         // celle de l'ancienne version, et le cache sera refait au prochain passage.
         // Profil ICC de l'œuvre, reporté dans la pyramide écrite. Un échec de lecture des métadonnées n'est pas
@@ -279,11 +390,6 @@ namespace IONs {
             // La sonde décide, image par image, si le niveau 0 peut rester dans l'œuvre : voir
             // core/io/tile_pixel_reader.h.
             const SourceRegionSupport support = probeSource(sourcePath);
-            cv::Mat image = readSourceImage(sourcePath);   // RGB déclaré, orientation TIFF appliquée
-            if (image.empty()) {
-                errorMessage = "cannot read " + pathToUtf8(sourcePath);
-                return false;
-            }
 
             PyramidalTiffOptions options;
             double scaleX = 1.0;
@@ -291,12 +397,30 @@ namespace IONs {
             std::string metaError;
             PyramidalTiffReaderClass(sourcePath).readMetadata(options.iccProfile, scaleX, scaleY, metaError);
 
+            entry.reused = false;
+            entry.levelZeroInSource = support.servesRegionsCheaply;
+
+            cv::Mat streamedLevel1;
+            if (entry.levelZeroInSource && tryStreamReducedLevelFromTiff(sourcePath, entry, streamedLevel1)) {
+                std::error_code removeError;
+                fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
+                PyramidalTiffOptions reducedOptions = options;
+                reducedOptions.levelCount = DataNs::LEVEL_COUNT - 1;
+                if (!createPyramidalTiledTiff(streamedLevel1, entry.pyramidPath, errorMessage, reducedOptions))
+                    return false;
+                return writeProvenance(entry.pyramidPath, fingerprint, entry.observedMaximum, errorMessage);
+            }
+
+            cv::Mat image = readSourceImage(sourcePath);   // RGB déclaré, orientation TIFF appliquée
+            if (image.empty()) {
+                errorMessage = "cannot read " + pathToUtf8(sourcePath);
+                return false;
+            }
+
             entry.width = image.cols;
             entry.height = image.rows;
             entry.type = image.type();
             entry.observedMaximum = computeObservedMaximum(image);
-            entry.reused = false;
-            entry.levelZeroInSource = support.servesRegionsCheaply;
 
             std::error_code removeError;
             fs::remove(provenancePath(entry.pyramidPath), removeError);   // cache invalide pendant l'écriture
@@ -396,6 +520,37 @@ namespace IONs {
             return removedCount;
         }
 
+        template <typename Sample>
+        // NOLINTNEXTLINE(readability-function-size) -- Recherche parallèle du maximum observé hors canal alpha.
+        double computeObservedMaximumTyped(const cv::Mat& image, int colorChannels) {
+            const int channels = image.channels();
+            const int width = image.cols;
+            std::atomic<unsigned int> globalMax{0U};
+            cv::parallel_for_(cv::Range(0, image.rows), [&](const cv::Range& range) {
+                unsigned int localMax = 0U;
+                for (int row = range.start; row < range.end; ++row) {
+                    const auto* pixels = image.ptr<Sample>(row);
+                    if (channels == colorChannels) {
+                        const int count = width * channels;
+                        for (int index = 0; index < count; ++index)
+                            localMax = std::max(localMax, static_cast<unsigned int>(pixels[index]));
+                    } else {
+                        for (int column = 0; column < width; ++column) {
+                            const Sample* pixel = pixels + static_cast<std::size_t>(column) * channels;
+                            localMax = std::max(localMax, static_cast<unsigned int>(pixel[0]));
+                            localMax = std::max(localMax, static_cast<unsigned int>(pixel[1]));
+                            localMax = std::max(localMax, static_cast<unsigned int>(pixel[2]));
+                        }
+                    }
+                }
+                unsigned int previous = globalMax.load(std::memory_order_relaxed);
+                while (localMax > previous &&
+                       !globalMax.compare_exchange_weak(previous, localMax, std::memory_order_relaxed)) {
+                }
+            });
+            return static_cast<double>(globalMax.load(std::memory_order_relaxed));
+        }
+
         double computeObservedMaximum(const cv::Mat& image) {
             const int depth = image.depth();
             const int channels = image.channels();
@@ -404,20 +559,18 @@ namespace IONs {
                 (channels != 1 && channels != 3 && channels != 4))
                 throw std::invalid_argument(
                     "unsupported image type for intensity statistics");
+            if (image.empty()) return 0.0;
 
-            double maximum = 0.0;
-            const int imageChannels = std::min(channels, 3);
-
-            for (int channelIndex = 0; channelIndex < imageChannels; ++channelIndex) {
-                cv::Mat channel;
-                cv::extractChannel(image, channel, channelIndex);
-
-                double channelMaximum = 0.0;
-                cv::minMaxLoc(channel, nullptr, &channelMaximum);
-                maximum = std::max(maximum, channelMaximum);
+            if ((channels == 1 || channels == 3) && image.isContinuous()) {
+                double maximum = 0.0;
+                cv::minMaxLoc(image.reshape(1), nullptr, &maximum);
+                return maximum;
             }
 
-            return maximum;
+            const int imageChannels = std::min(channels, 3);
+            return depth == CV_8U
+                ? computeObservedMaximumTyped<std::uint8_t>(image, imageChannels)
+                : computeObservedMaximumTyped<std::uint16_t>(image, imageChannels);
         }
 
         bool readObservedMaximum(

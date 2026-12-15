@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -105,7 +106,11 @@ namespace MemoryNs {
     }
 
     MemoryScopeClass::~MemoryScopeClass() {
-        isSampling = false;
+        {
+            const std::lock_guard<std::mutex> lock(wakeMutex);
+            isSampling = false;
+        }
+        wakeCondition.notify_one();
         if (samplingThread.joinable()) samplingThread.join();
         try {
             // Une seule lecture finale, qui compte aussi pour le pic : sinon la RSS peut grimper entre deux lectures
@@ -126,10 +131,13 @@ namespace MemoryNs {
     }
 
     void MemoryScopeClass::sampleUntilStopped() {
+        std::unique_lock<std::mutex> lock(wakeMutex);
         while (isSampling) {
+            lock.unlock();
             if (const std::optional<MemoryUsage> usage = getCurrentUsage())
                 recordPeak(usage->rssBytes);
-            std::this_thread::sleep_for(SAMPLING_PERIOD);
+            lock.lock();
+            wakeCondition.wait_for(lock, SAMPLING_PERIOD, [this] { return !isSampling.load(); });
         }
     }
 

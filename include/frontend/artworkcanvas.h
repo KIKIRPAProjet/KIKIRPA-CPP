@@ -91,6 +91,7 @@ public:
     };
 
     explicit ArtworkCanvas(QWidget *parent = nullptr);
+    ~ArtworkCanvas() override;
 
     void setMode(int mode);
     void setZoom(qreal zoom);
@@ -107,6 +108,8 @@ public:
         globalImageLayerOpacity = 1.0;
         update();
     }
+    const QVector<ImageLayer> &imageLayersList() const { return imageLayers; }
+    const QRectF &imageLayerBoundsRect() const { return imageLayerBounds; }
     bool hasBrightnessCorrection() const;
     void setReferenceImage(const QImage &image) { m_referenceImage = image; update(); }
     void setReferenceMoveEnabled(bool enabled) { m_referenceMoveEnabled = enabled; }
@@ -356,7 +359,8 @@ private:
     void drawTileOutlines(QPainter &p, const QRectF &imageRect, const QTransform &toScreen);
     // Relit en arrière-plan la zone visible de `path` au niveau de pyramide adapté au zoom et la dessine sur `target`,
     // quand l'aperçu déjà dessiné (`previewWidth` pixels de large) est trop petit pour l'affichage.
-    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth);
+    void drawVisibleRegion(QPainter &p, const QString &path, const QRectF &target, int previewWidth,
+                           const QRectF &normalizedSourceRegion = QRectF(0.0, 0.0, 1.0, 1.0));
     // Mode Alignement avec les données du backend : toutes les tuiles à leur case et les points de toutes les paires,
     // ou, en mode superposé, la paire sélectionnée en grand.
     void drawPairView(QPainter &p);
@@ -387,10 +391,12 @@ private:
     // Taille et date du fichier, mémorisées (voir m_fileRevisions) : elles périment les clés de lecture.
     QString fileRevision(const QString &path) const;
     void forgetFileRevisions();
-    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey);
-    void requestViewport(const QString &path, const QPointF &origin, const QSize &size,
-                         qreal zoom, const QString &cacheKey);
+    void requestPreview(const QString &path, const QSize &size, const QString &cacheKey,
+                        const QString &revision = QString());
+    void requestViewport(const QString &path, const QString &sourcePath, const QPointF &origin, const QSize &size,
+                         qreal zoom, const QString &cacheKey, const QString &revision = QString());
     void drawCropOverlay(QPainter &painter, const QRect &imageRect);
+    QSize mosaicDisplaySize() const;
 
     // Navigation propre à la grille, indépendante du zoom des autres vues.
     void initializeGridNavigation();
@@ -503,15 +509,29 @@ private:
     quint64 m_pendingViewportGeneration = 0;
     QFutureWatcher<QImage> *m_previewWatcher = nullptr;
     QString m_pendingPreviewKey;
+    QString m_pendingPreviewPath;
+    QString m_pendingPreviewRevision;
     // Un ensemble, et non une seule clé : avec deux images illisibles, la seconde chassait la première, qui
     // repartait en lecture à chaque dessin. Vidé dès qu'une lecture réussit ou qu'une pyramide est publiée.
     QSet<QString> m_failedPreviewKeys;
     QFutureWatcher<FrontendUtils::PyramidalViewport> *m_viewportWatcher = nullptr;
     QString m_pendingViewportKey;
+    QString m_pendingViewportPath;
+    QString m_pendingViewportRevision;
     QSet<QString> m_failedViewportKeys;
+    // Dernier aperçu / viewport valide par chemin (même révision) : évite les flashs « Chargement… » ou flous
+    // pendant la lecture asynchrone d'un nouveau niveau de zoom ou d'un bloc voisin.
+    struct CachedPreview { QImage image; QString revision; };
+    struct CachedViewport { QImage image; QRectF fullResRegion; QString revision; };
+    QHash<QString, CachedPreview> m_lastPreviews;
+    QHash<QString, CachedViewport> m_lastViewports;
+    QHash<QString, QRectF> m_viewportRegions;
+    // Dimensions de imagePaths.first() mémorisées pour éviter QImageReader::size() dans contentRect().
+    mutable QString m_cachedFirstImagePath;
+    mutable QSize m_cachedFirstImageSize;
     // Pour chaque image : fichier lu (pyramide ou source) et tailles de ses niveaux, vides si illisible.
     // Les dimensions sont relues si la source ou le TIFF a changé, ou si une pyramide vient d'être publiée.
-    struct PyramidLevels { QString path; QVector<QSize> sizes; QString revision; };
+    struct PyramidLevels { QString path; QString sourcePath; QVector<QSize> sizes; QString revision; };
     QHash<QString, PyramidLevels> m_pyramidLevels;
 
     // Taille et date d'un fichier, relues au plus toutes les kFileRevisionTtlMs. Sans ce cache, chaque dessin

@@ -32,6 +32,7 @@ endif()
 # de fichiers TIFF tuilés et pyramidaux.
 find_package(TIFF REQUIRED)
 find_package(JPEG REQUIRED)
+find_package(ZLIB QUIET)
 
 # Recherche Qt 6 et ses modules nécessaires à l'interface graphique.
 #
