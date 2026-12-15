@@ -986,6 +986,43 @@ std::pair<int, int> pairIssueCounts(const QVector<FrontendUtils::PairAlignmentIn
     return {dubiousCount, failedCount};
 }
 
+bool stepAllowsMissingOverlaps(const nlohmann::json &step)
+{
+    if (!step.contains("parameters") || !step["parameters"].is_array())
+        return false;
+    for (const auto &param : step["parameters"]) {
+        if (param.value("name", std::string{}) == "allowMissingOverlaps" &&
+            param.contains("value") && param["value"].is_boolean()) {
+            return param["value"].get<bool>();
+        }
+    }
+    return false;
+}
+
+bool scriptAllowsMissingOverlaps(const nlohmann::json &script)
+{
+    if (!script.is_object() || !script.contains("pipeline") || !script["pipeline"].is_object())
+        return false;
+    const auto &pipeline = script["pipeline"];
+    if (!pipeline.contains("steps") || !pipeline["steps"].is_array())
+        return false;
+    for (const auto &step : pipeline["steps"]) {
+        if (step.value("name", std::string{}) == "overlap-estimation")
+            return stepAllowsMissingOverlaps(step);
+    }
+    return false;
+}
+
+int findPipelineStepNumber(const std::vector<FrontendUtils::PipelineStepInfo> &steps,
+                           const std::string &technicalName)
+{
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        if (steps[index].technicalName == technicalName)
+            return static_cast<int>(index) + 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 //met à jours les variables après modification manuelle
@@ -2473,6 +2510,13 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
             return;
     }
 
+    const int overlapStepNumber = findPipelineStepNumber(steps, "overlap-estimation");
+    allowMissingOverlapsForNextRun =
+        overlapStepNumber > 0 &&
+        (firstStep > overlapStepNumber || reuseCheckpoints) &&
+        scriptAllowsMissingOverlaps(resultsConfiguration.script);
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
+
     QString scriptJson;
     try {
         scriptJson = generatePipelineScript(firstStep);
@@ -2522,13 +2566,16 @@ void MainWindow::showPipelineError(int stepNumber, const QString &stepTechnicalN
         explanation.contains(QStringLiteral("le recouvrement n'a pas été trouvé"), Qt::CaseInsensitive);
     QString continueWarning;
     if (isMissingOverlaps) {
-        const std::string &matchingStep = !runScript.is_null() && !runPipelineChoices.matchingStep.empty()
-            ? runPipelineChoices.matchingStep
-            : projectGrid->state().pipelineChoices.matchingStep;
-        if (matchingStep == "lightglue") {
-            continueWarning = tr("En continuant, les recouvrements déjà mesurés sont conservés et LightGlue "
-                                 "tentera d'apparier les paires manquantes à partir du recouvrement nominal de la "
-                                 "grille (calcul un peu plus long sur ces paires).");
+        const FrontendNs::PipelineChoices &currentChoices = projectGrid->state().pipelineChoices;
+        const bool hasOverlapStep =
+            findPipelineStepNumber(FrontendUtils::pipelineSteps(currentChoices), "overlap-estimation") > 0;
+        if (currentChoices.matchingStep == "lightglue") {
+            continueWarning = hasOverlapStep
+                ? tr("En continuant, les recouvrements déjà mesurés sont conservés et LightGlue "
+                     "tentera d'apparier les paires manquantes à partir du recouvrement nominal de la "
+                     "grille (calcul un peu plus long sur ces paires).")
+                : tr("En continuant avec le réglage actuel de la grille, LightGlue tentera d'apparier "
+                     "les paires à partir du recouvrement nominal (sans estimation préalable du recouvrement).");
         } else {
             continueWarning = tr("Avertissement : avec cette méthode d'appariement, l'absence d'estimation de "
                                  "recouvrement sur ces paires risque de faire échouer l'appariement ou de fausser "
@@ -2563,35 +2610,36 @@ void MainWindow::continueAfterMissingOverlaps()
         return;
 
     const auto steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
-    int overlapStepNumber = 0;
-    for (std::size_t index = 0; index < steps.size(); ++index) {
-        if (steps[index].technicalName == "overlap-estimation") {
-            overlapStepNumber = static_cast<int>(index) + 1;
-            break;
+    const int overlapStepNumber = findPipelineStepNumber(steps, "overlap-estimation");
+    int startStepNumber = overlapStepNumber;
+    if (overlapStepNumber <= 0) {
+        if (steps.size() < 2 || steps[0].technicalName != "import") {
+            updateStatus(tr("Impossible de poursuivre : la chaîne actuelle ne contient pas d'étape de reprise valide."));
+            return;
         }
+        startStepNumber = 2;
     }
-    if (overlapStepNumber <= 0)
-        return;
 
-    allowMissingOverlapsForNextRun = true;
+    allowMissingOverlapsForNextRun = overlapStepNumber > 0;
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
     QString scriptJson;
     try {
-        scriptJson = generatePipelineScript(overlapStepNumber);
+        scriptJson = generatePipelineScript(startStepNumber);
     } catch (const std::exception &exception) {
-        allowMissingOverlapsForNextRun = false;
         QMessageBox::critical(this, tr("Erreur de configuration"),
             tr("Pipeline invalide : %1").arg(exception.what()));
         return;
     }
-    allowMissingOverlapsForNextRun = false;
     if (scriptJson.isEmpty())
         return;
 
+    const QString startStepName =
+        QString::fromStdString(steps[static_cast<std::size_t>(startStepNumber - 1)].technicalName);
     pendingResumeScriptJson.clear();
     setRunScript(scriptJson);
-    pipelineRunner->setStartFromStepName(QStringLiteral("overlap-estimation"));
+    pipelineRunner->setStartFromStepName(startStepName);
     continuingFromValidatedCheckpoint = false;
-    pipelineRunner->startRun(overlapStepNumber, false);
+    pipelineRunner->startRun(startStepNumber, false);
 }
 
 void MainWindow::runWhenPipelineIdle(const QString &waitMessage, const std::function<void()> &action)

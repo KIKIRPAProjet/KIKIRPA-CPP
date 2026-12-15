@@ -121,6 +121,7 @@ struct State {
     std::vector<cv::Mat> seenRegionsA;
     std::vector<cv::Mat> seenRegionsB;
     float lastMinConfidence = -1.f;
+    std::size_t lastMaxMatches = 0U;
 };
 class TestMatcherClass : public StitchingNs::FeatureMatcherClass {
     std::shared_ptr<State> state;
@@ -159,7 +160,9 @@ StepsNs::LightGlueStepClass::MatcherFactory factory(const std::shared_ptr<State>
     return [state](const Json& params) {
         require(params.at("model_path").is_string(), "adapter to matcher model_path");
         require(params.at("min_confidence").is_number(), "adapter to matcher min_confidence");
+        require(params.at("max_matches").is_number_integer(), "adapter to matcher max_matches");
         state->lastMinConfidence = params.at("min_confidence").get<float>();
+        state->lastMaxMatches = params.at("max_matches").get<std::size_t>();
         ++state->creations;
         return std::make_unique<TestMatcherClass>(state);
     };
@@ -884,19 +887,27 @@ TEST(LightGlueStepTest, DefaultMinConfidenceIsZeroPointSixAndCapsAtTop150) {
     Fixtures fixtures;
     const auto [stripA, stripB] = makeUniformStrips();
 
-    // 1) < 150 correspondances (10 points à 0.80, sous l'ancien défaut 0.9) : toutes conservées.
+    // 1) < 150 correspondances en ordre croissant : toutes conservées et triées par confiance décroissante.
     std::vector<SyntheticMatchEntry> subCapEntries;
     for (std::size_t i = 0; i < SUB_CAP_COUNT; ++i) {
         const float coord = TEST_COORD_X_OFFSET + static_cast<float>(i);
-        subCapEntries.push_back({coord, TEST_COORD_Y_OFFSET, coord - 1.0f, TEST_COORD_Y_OFFSET, SUB_CAP_SCORE});
+        const float score = BASE_VALID_SCORE + static_cast<float>(i) * SCORE_STEP;
+        subCapEntries.push_back({coord, TEST_COORD_Y_OFFSET, coord - 1.0f, TEST_COORD_Y_OFFSET, score});
     }
     const auto subCapModel = writeCustomBatchModel(fixtures.directory / "sub_cap.onnx", subCapEntries);
     LightGlueNs::LightGlueMatcherClass subCapMatcher(Json{{"model_path", subCapModel.string()}});
     DataNs::Matches subCapMatches;
     ASSERT_TRUE(subCapMatcher.match(stripA, stripB, {}, subCapMatches));
-    EXPECT_EQ(subCapMatches.pointsInA.size(), SUB_CAP_COUNT);
-    EXPECT_EQ(subCapMatches.pointsInB.size(), SUB_CAP_COUNT);
-    EXPECT_EQ(subCapMatches.confidenceScores.size(), SUB_CAP_COUNT);
+    ASSERT_EQ(subCapMatches.pointsInA.size(), SUB_CAP_COUNT);
+    ASSERT_EQ(subCapMatches.pointsInB.size(), SUB_CAP_COUNT);
+    ASSERT_EQ(subCapMatches.confidenceScores.size(), SUB_CAP_COUNT);
+    for (std::size_t i = 1; i < subCapMatches.confidenceScores.size(); ++i) {
+        EXPECT_GE(subCapMatches.confidenceScores[i - 1U], subCapMatches.confidenceScores[i]);
+    }
+    EXPECT_FLOAT_EQ(subCapMatches.confidenceScores.front(),
+                    BASE_VALID_SCORE + static_cast<float>(SUB_CAP_COUNT - 1U) * SCORE_STEP);
+    EXPECT_FLOAT_EQ(subCapMatches.pointsInA.front().x,
+                    TEST_COORD_X_OFFSET + static_cast<float>(SUB_CAP_COUNT - 1U));
 
     // 2) > 150 correspondances au-dessus de 0.6 (180 valides + 10 sous 0.6) : Top-150 décroissant + ordre déterministe.
     std::vector<SyntheticMatchEntry> aboveCapEntries;
@@ -953,7 +964,10 @@ TEST(LightGlueStepTest, DefaultMinConfidenceIsZeroPointSixAndCapsAtTop150) {
         Json{{"model_path", aboveCapModel.string()}, {"max_matches", 0}});
     DataNs::Matches unlimitedMatches;
     ASSERT_TRUE(unlimitedMatcher.match(stripA, stripB, {}, unlimitedMatches));
-    EXPECT_EQ(unlimitedMatches.pointsInA.size(), ABOVE_CAP_VALID_COUNT);
+    ASSERT_EQ(unlimitedMatches.pointsInA.size(), ABOVE_CAP_VALID_COUNT);
+    for (std::size_t i = 1; i < unlimitedMatches.confidenceScores.size(); ++i) {
+        EXPECT_GE(unlimitedMatches.confidenceScores[i - 1U], unlimitedMatches.confidenceScores[i]);
+    }
 
     EXPECT_THROW(LightGlueNs::LightGlueMatcherClass(Json{{"model_path", aboveCapModel.string()}, {"max_matches", -1}}),
                  std::invalid_argument);
@@ -1056,4 +1070,39 @@ TEST(LightGlueStepTest, FallsBackToNominalBandWhenOverlapEstimationFailsWithDiff
               OVERLAP_WIDTH + static_cast<int>(std::floor(StepsNs::NOMINAL_FALLBACK_MARGIN_FRACTION * TILE_WIDTH)));
     ASSERT_EQ(step.getOutput().value.size(), 1U);
     EXPECT_EQ(step.getOutput().value[0].featureMatches.pointsInA.size(), 4U);
+}
+
+TEST(LightGlueStepTest, ForwardsMaxMatchesAtLeastMinMatchesAndInvalidatesCache) {
+    constexpr int SMALL_MIN_MATCHES = 4;
+    constexpr int THRESHOLD_MIN_MATCHES = 150;
+    constexpr int LARGE_MIN_MATCHES = 200;
+
+    Fixtures fixtures;
+    auto state = std::make_shared<State>();
+    state->score = SUB_CAP_SCORE;
+    StepsNs::LightGlueStepClass step({"fixture.onnx", SMALL_MIN_MATCHES}, factory(state));
+    StepNs::DataStoreClass data;
+    data.replace("tiles", fixtures.grid());
+    step.setDataStore(data);
+
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    EXPECT_EQ(state->creations, 1);
+    EXPECT_EQ(state->lastMaxMatches, LightGlueNs::DEFAULT_MAXIMUM_MATCHES);
+
+    Json config = step.getConfigJson();
+    for (auto& parameter : config.at("parameters")) {
+        if (parameter.value("name", "") == "minMatches") parameter["value"] = THRESHOLD_MIN_MATCHES;
+    }
+    step.importConfig(config);
+    step.execute();
+    EXPECT_EQ(state->creations, 1);
+    EXPECT_EQ(state->lastMaxMatches, LightGlueNs::DEFAULT_MAXIMUM_MATCHES);
+
+    for (auto& parameter : config.at("parameters")) {
+        if (parameter.value("name", "") == "minMatches") parameter["value"] = LARGE_MIN_MATCHES;
+    }
+    step.importConfig(config);
+    step.execute();
+    EXPECT_EQ(state->creations, 2);
+    EXPECT_EQ(state->lastMaxMatches, static_cast<std::size_t>(LARGE_MIN_MATCHES));
 }

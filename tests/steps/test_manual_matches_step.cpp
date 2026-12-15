@@ -9,6 +9,9 @@
 #include "core/checkpoint/checkpoint.h"
 #include "core/data/algorithm_types.h"
 #include "core/data/tile.h"
+#include "core/io/pyramid_cache.h"
+#include "core/io/pyramidal_tiff_writer.h"
+#include "core/io/tile_pixel_reader.h"
 #include "core/step/data_store.h"
 #include "steps/absolute_pos_step.h"
 
@@ -30,6 +33,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -542,4 +546,59 @@ TEST(ManualMatchesStep, RefinesImpreciseClickOnRealTilesOnlyWhenEnabled) {
         EXPECT_NEAR(pair.featureMatches.translationY, TRUE_DY, 0.5);
         EXPECT_EQ(stepRefined.getResult().at("correctedPairs").at(0).at("refinedPoints").get<std::size_t>(), 1U);
     }
+}
+
+TEST(ManualPointRefinement, ClampsHugeSearchRadiusWithoutOverflow) {
+    constexpr double TRUE_DX = 42.35;
+    constexpr double TRUE_DY = -27.25;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const cv::Point2f pointA(380.0F, 380.0F);
+    const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
+                                static_cast<float>(pointA.y - TRUE_DY));
+    const cv::Point2f impreciseClickB(expectedB.x + 65.0F, expectedB.y - 48.0F);
+
+    const auto result = StitchingNs::refineManualPointFromImages(
+        imageA, imageB, {pointA, impreciseClickB}, std::numeric_limits<int>::max());
+    ASSERT_TRUE(result.refined);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+}
+
+TEST(ManualPointRefinement, RefinesUsingTiledTiffAndSplitPyramidCache) {
+    TestDirectory directory;
+    constexpr double TRUE_DX = 36.25;
+    constexpr double TRUE_DY = -24.75;
+    const cv::Mat canvas = makeTexturedCanvas(cv::Size(CANVAS_SIZE_LARGE, CANVAS_SIZE_LARGE), CV_8UC1);
+    const auto [imageA, imageB] = extractShiftedPair(canvas, CROP_SIZE_LARGE, cv::Point2d(TRUE_DX, TRUE_DY));
+
+    const std::filesystem::path sourceA = directory.path / "tiled_a.tif";
+    const std::filesystem::path sourceB = directory.path / "tiled_b.tif";
+    std::string error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(imageA, sourceA, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(imageB, sourceB, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::probeSource(sourceA).servesRegionsCheaply);
+    ASSERT_TRUE(IONs::probeSource(sourceB).servesRegionsCheaply);
+
+    const std::filesystem::path cacheDir = directory.path / "cache";
+    IONs::PyramidCacheEntry entryA;
+    IONs::PyramidCacheEntry entryB;
+    ASSERT_TRUE(IONs::preparePyramidCache(sourceA, cacheDir, entryA, error)) << error;
+    ASSERT_TRUE(IONs::preparePyramidCache(sourceB, cacheDir, entryB, error)) << error;
+    ASSERT_TRUE(entryA.levelZeroInSource);
+    ASSERT_TRUE(entryB.levelZeroInSource);
+
+    const cv::Point2f pointA(380.0F, 380.0F);
+    const cv::Point2f expectedB(static_cast<float>(pointA.x - TRUE_DX),
+                                static_cast<float>(pointA.y - TRUE_DY));
+    // Décalage > MANUAL_FINE_SEARCH_RADIUS_PX pour forcer la passe grossière (cache) puis fine (source niveau 0).
+    const cv::Point2f impreciseClickB(expectedB.x + 54.0F, expectedB.y - 38.0F);
+
+    const auto result = StitchingNs::refineManualPointFromTiles(
+        {sourceA, entryA.pyramidPath}, {sourceB, entryB.pyramidPath}, {pointA, impreciseClickB});
+    ASSERT_TRUE(result.refined);
+    EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
+    EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
+    EXPECT_GE(result.nccScore, 0.65);
 }

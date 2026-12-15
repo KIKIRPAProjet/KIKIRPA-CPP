@@ -46,7 +46,7 @@ métier : chemin non vide, minimum positif dans la plage `int`, recouvrement fin
 nul ou dans `(0, 1)`, `railMargin` fini et non négatif, `minConfidence` fini dans `[0, 1]`.
 L'ancien format `options` / `type` / `key` n'est plus accepté ; utiliser `parameters` / `valueType` /
 `name`. Les anciennes clés de script `model_path` et `min_matches` sont refusées. Les paramètres
-internes `model_path`, `min_confidence` et `max_matches` (défaut `150`, `0` = illimité) du matcher sont gérés par `LightGlueMatcherClass` (`model_path` et `min_confidence` sont traduits par le step).
+internes `model_path`, `min_confidence` et `max_matches` (défaut `150`, relevé à `minMatches` si `minMatches > 150`, `0` = illimité) du matcher sont gérés par `LightGlueMatcherClass` (`model_path`, `min_confidence` et `max_matches` sont traduits par le step).
 
 ## Entrées, bandes et coordonnées
 
@@ -82,7 +82,7 @@ contient les points, scores, identifiants et translations (`tileIdA`, `tileIdB`,
 Une paire en échec est ignorée et les autres sont traitées. Si aucune paire ne réussit, le step
 renvoie `false` et ajoute `error`. Une erreur globale (configuration, graphe, chargement du modèle)
 arrête le step. La sortie précédente est remplacée par une liste vide au début de chaque exécution.
-Le modèle est réutilisé tant que `modelPath` et `minConfidence` restent inchangés. Un objet step n'est pas partagé entre
+Le modèle est réutilisé tant que `modelPath`, `minConfidence` et le plafond effectif `max_matches` restent inchangés. Un objet step n'est pas partagé entre
 plusieurs exécutions simultanées.
 
 ## Code commun avec SIFT

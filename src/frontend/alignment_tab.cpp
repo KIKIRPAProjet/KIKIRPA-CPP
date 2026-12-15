@@ -311,6 +311,12 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
            "(désactiver sur une zone très floue ou uniforme)."));
     pickingLayout->addWidget(m_autoRefineCheckBox);
 
+    m_refineStatusLabel = FrontendUtils::mutedLabel(QString(), m_pickingBar);
+    m_refineStatusLabel->setObjectName(QStringLiteral("refineStatusLabel"));
+    m_refineStatusLabel->setWordWrap(true);
+    m_refineStatusLabel->setVisible(false);
+    pickingLayout->addWidget(m_refineStatusLabel);
+
     m_pickedPointsList = new QListWidget(m_pickingBar);
     m_pickedPointsList->setObjectName(QStringLiteral("pickedPointsList"));
     m_pickedPointsList->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -352,6 +358,7 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
             m_canvas->removePickedPoint(selectedIndex);
     });
     connect(m_clearPointsButton, &QPushButton::clicked, this, [this]() {
+        clearRefineStatus();
         if (m_canvas)
             m_canvas->clearPickedPoints();
     });
@@ -361,29 +368,14 @@ void AlignmentTab::createDetails(QVBoxLayout *layout)
     });
     connect(m_cancelPickingButton, &QPushButton::clicked, this, &AlignmentTab::cancelPointPickingByUser);
     connect(m_autoRefineCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!checked)
+            clearRefineStatus();
         if (m_canvas)
             m_canvas->setAutoRefineManualPoints(checked);
     });
     if (m_canvas) {
         connect(m_canvas, &ArtworkCanvas::manualPointsChanged, this, &AlignmentTab::refreshPickingUi);
-        connect(m_canvas, &ArtworkCanvas::manualPointRefined, this,
-                [this](bool refined, double shiftX, double shiftY, double nccScore) {
-                    if (!m_mainWindow)
-                        return;
-                    if (refined) {
-                        const auto signedPx = [](double value) {
-                            return (value >= 0.0 ? QStringLiteral("+") : QString()) + formatPixels(value);
-                        };
-                        const QString correlation = QString::number(nccScore, 'f', 2).replace('.', ',');
-                        m_mainWindow->updateStatus(
-                            tr("Point recalé automatiquement (%1 ; %2 px, corrélation %3).")
-                                .arg(signedPx(shiftX), signedPx(shiftY), correlation));
-                    } else {
-                        m_mainWindow->updateStatus(
-                            tr("Recalage automatique incertain : clic brut conservé "
-                               "(zoomez ou glissez le point si besoin)."));
-                    }
-                });
+        connect(m_canvas, &ArtworkCanvas::manualPointRefined, this, &AlignmentTab::updateRefineStatus);
         connect(m_canvas, &ArtworkCanvas::selectedManualPointChanged, this, [this](int selectedIndex) {
             if (m_pickedPointsList) {
                 const QSignalBlocker blocker(m_pickedPointsList);
@@ -669,6 +661,7 @@ void AlignmentTab::startInteractiveCorrection()
     m_syncedPointsInB = pointsInB;
     m_actionsBar->setVisible(false);
     m_pickingBar->setVisible(true);
+    clearRefineStatus();
     m_canvas->setAutoRefineManualPoints(m_autoRefineCheckBox && m_autoRefineCheckBox->isChecked());
     m_canvas->startPointPicking(pointsInA, pointsInB);
     refreshPickingUi();
@@ -771,6 +764,36 @@ void AlignmentTab::commitPointPickingIfNeeded(bool forceCommit)
                                                m_correctionsBeforeEditing);
 }
 
+void AlignmentTab::updateRefineStatus(bool refined, double shiftX, double shiftY, double nccScore)
+{
+    QString statusText;
+    if (refined) {
+        const auto signedPx = [](double value) {
+            return (value >= 0.0 ? QStringLiteral("+") : QString()) + formatPixels(value);
+        };
+        const QString correlation = QString::number(nccScore, 'f', 2).replace('.', ',');
+        statusText = tr("Point recalé automatiquement (%1 ; %2 px, corrélation %3).")
+                         .arg(signedPx(shiftX), signedPx(shiftY), correlation);
+    } else {
+        statusText = tr("Recalage automatique incertain : clic brut conservé "
+                        "(zoomez ou glissez le point si besoin).");
+    }
+    if (m_refineStatusLabel) {
+        m_refineStatusLabel->setText(statusText);
+        m_refineStatusLabel->setVisible(true);
+    }
+    if (m_mainWindow)
+        m_mainWindow->updateStatus(statusText);
+}
+
+void AlignmentTab::clearRefineStatus()
+{
+    if (!m_refineStatusLabel)
+        return;
+    m_refineStatusLabel->clear();
+    m_refineStatusLabel->setVisible(false);
+}
+
 void AlignmentTab::cancelPointPickingUi()
 {
     m_modifiedDuringSession = false;
@@ -778,6 +801,7 @@ void AlignmentTab::cancelPointPickingUi()
     m_initialPointsInB.clear();
     m_syncedPointsInA.clear();
     m_syncedPointsInB.clear();
+    clearRefineStatus();
     if (m_canvas)
         m_canvas->stopPointPicking();
     if (m_pickingBar)

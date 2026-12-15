@@ -7,6 +7,7 @@
 #include "steps/manual_pairs_aware.h"
 
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
@@ -52,12 +53,13 @@ namespace StepsNs {
 
         private:
             LightGlueInput readInput() const;
-            void loadMatcher(const std::string& modelPath, float minConfidence);
+            void loadMatcher(const std::string& modelPath, float minConfidence, std::size_t maxMatches);
 
             MatcherFactory factory;
             std::unique_ptr<StitchingNs::FeatureMatcherClass> matcher;
             std::string loadedModel;
             float loadedMinConfidence = LightGlueInput::DEFAULT_MIN_CONFIDENCE;
+            std::size_t loadedMaxMatches = 0U;
             LightGlueOutput output;
     };
 

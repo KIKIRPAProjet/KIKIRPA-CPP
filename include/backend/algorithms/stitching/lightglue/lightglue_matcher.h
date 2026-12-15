@@ -7,11 +7,15 @@
 #include <nlohmann/json_fwd.hpp>
 #include <opencv2/core/mat.hpp>
 
+#include <cstddef>
 #include <memory>
 
 namespace LightGlueNs {
 
     using Json = nlohmann::json;
+
+    // Plafond par défaut des correspondances retenues par paire (0 = illimité).
+    inline constexpr std::size_t DEFAULT_MAXIMUM_MATCHES = 150U;
 
     // Appariement par un modèle LightGlue exporté en ONNX (modèles batchés v2.0 SuperPoint/DISK ou v3.0 RACO/ALIKED,
     // ou modèles à deux entrées v0.x), sur des bandes de recouvrement déjà découpées. Le SDK ONNX reste privé à ce module.

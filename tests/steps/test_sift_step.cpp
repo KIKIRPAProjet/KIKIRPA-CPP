@@ -6,6 +6,7 @@
 #include "core/data/algorithm_types.h"
 #include "core/data/artwork_mask.h"
 #include "core/step/data_store.h"
+#include "steps/matching_step_utils.h"
 #include "steps/overlap_estimation_step.h"
 #include "steps/sift_step.h"
 #include "core/pipeline/pipeline_builder.h"
@@ -666,4 +667,38 @@ TEST(SiftStepTest, FallsBackToNominalBandWhenOverlapEstimationFails) {
     ASSERT_TRUE(step.execute()) << step.getResult().dump();
     ASSERT_EQ(step.getOutput().value.size(), 1U);
     checkTranslation(step.getOutput().value.front(), EXPECTED_SHIFT, 0.f);
+}
+
+TEST(SiftStep, NominalFallbackKeepsNonEmptyEqualBandsWhenTinyOverlapRoundsToZero) {
+    constexpr int SMALL_TILE = 384;
+    constexpr int UNEQUAL_B_WIDTH = 350;
+    constexpr int UNEQUAL_A_HEIGHT = 300;
+    constexpr int UNEQUAL_B_HEIGHT = 280;
+    constexpr float TINY_OVERLAP = 0.001f;
+    constexpr int EXPECTED_MIN_BAND = 38;
+
+    const cv::Size equalSize(SMALL_TILE, SMALL_TILE);
+    const auto cropRight = StepsNs::computeNominalFallbackCrop({DataNs::Direction::Right, equalSize, TINY_OVERLAP, 0.0});
+    const auto [rightA, rightB] = StepsNs::computeMatchingAreas(equalSize, equalSize, cropRight);
+    EXPECT_FALSE(rightA.empty());
+    EXPECT_FALSE(rightB.empty());
+    EXPECT_EQ(rightA.size(), rightB.size());
+    EXPECT_GE(rightA.width, EXPECTED_MIN_BAND);
+
+    const auto cropBottom =
+        StepsNs::computeNominalFallbackCrop({DataNs::Direction::Bottom, equalSize, TINY_OVERLAP, 0.0});
+    const auto [bottomA, bottomB] = StepsNs::computeMatchingAreas(equalSize, equalSize, cropBottom);
+    EXPECT_FALSE(bottomA.empty());
+    EXPECT_FALSE(bottomB.empty());
+    EXPECT_EQ(bottomA.size(), bottomB.size());
+    EXPECT_GE(bottomA.height, EXPECTED_MIN_BAND);
+
+    const cv::Size sizeA(SMALL_TILE, UNEQUAL_A_HEIGHT);
+    const cv::Size sizeB(UNEQUAL_B_WIDTH, UNEQUAL_B_HEIGHT);
+    const auto cropUnequal = StepsNs::computeNominalFallbackCrop({DataNs::Direction::Right, sizeA, TINY_OVERLAP, 0.0});
+    const auto [unequalA, unequalB] = StepsNs::computeMatchingAreas(sizeA, sizeB, cropUnequal);
+    EXPECT_FALSE(unequalA.empty());
+    EXPECT_FALSE(unequalB.empty());
+    EXPECT_EQ(unequalA.size(), unequalB.size());
+    EXPECT_GE(unequalA.width, EXPECTED_MIN_BAND);
 }

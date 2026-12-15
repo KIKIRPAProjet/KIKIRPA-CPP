@@ -60,9 +60,6 @@ namespace LightGlueNs {
         // Seuil par défaut ; réglable via le paramètre JSON "min_confidence".
         constexpr float DEFAULT_MINIMUM_CONFIDENCE_SCORE = 0.6f;
 
-        // Plafond par défaut des correspondances retenues par paire ; réglable via "max_matches" (0 = illimité).
-        constexpr std::size_t DEFAULT_MAXIMUM_MATCHES = 150U;
-
         // RACO/ALIKED+LightGlue exige des dimensions multiples de 32, même sans réduction. Cette contrainte reste
         // valide pour SuperPoint/DISK.
         constexpr int MAXIMUM_EDGE = 3200;
@@ -505,14 +502,14 @@ namespace LightGlueNs {
             matches.confidenceScores = std::move(trimmed.confidenceScores);
         }
 
-        // Ne garde que les `maxMatches` meilleures correspondances (triées par confiance décroissante), en
-        // privilégiant les points valides pour qu'un NaN de restorePoint() n'évince jamais un point valide.
+        // Trie les correspondances par confiance décroissante (en privilégiant les points valides pour qu'un NaN
+        // de restorePoint() n'évince jamais un point valide) puis ne conserve que les `maxMatches` meilleures.
         void keepTopMatchesByConfidence(DataNs::Matches& matches, std::size_t maxMatches) {
             const std::size_t count = matches.pointsInA.size();
-            if (maxMatches == 0 || count <= maxMatches ||
-                matches.pointsInB.size() != count || matches.confidenceScores.size() != count) {
+            if (count <= 1 || matches.pointsInB.size() != count || matches.confidenceScores.size() != count) {
                 return;
             }
+            const std::size_t keepCount = (maxMatches == 0) ? count : std::min(count, maxMatches);
             std::vector<std::size_t> order(count);
             std::iota(order.begin(), order.end(), std::size_t{0});
             const auto isBetter = [&matches](std::size_t left, std::size_t right) {
@@ -524,9 +521,13 @@ namespace LightGlueNs {
                 }
                 return left < right;
             };
-            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(maxMatches),
-                              order.end(), isBetter);
-            reorderMatchesByIndices(matches, order, maxMatches);
+            if (keepCount < count) {
+                std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keepCount),
+                                  order.end(), isBetter);
+            } else {
+                std::sort(order.begin(), order.end(), isBetter);
+            }
+            reorderMatchesByIndices(matches, order, keepCount);
         }
 
         double computeReductionScale(const MatchExtractionContext& extraction) {

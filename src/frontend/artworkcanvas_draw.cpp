@@ -993,10 +993,12 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
     if (m_pendingPointInA.has_value() && placementB.rect.contains(scenePos)) {
         const QPointF pointA = *m_pendingPointInA;
         QPointF pointB = clampToTile(placementB.unmap(scenePos), currentPair.tileSizeB);
+        bool hasRefinement = false;
+        StitchingNs::ManualPointRefinementResult refinement;
         if (m_autoRefineManualPoints && !currentPair.imagePathA.isEmpty() && !currentPair.imagePathB.isEmpty()) {
             const QString pyramidA = FrontendUtils::findPyramidPathForSource(currentPair.imagePathA);
             const QString pyramidB = FrontendUtils::findPyramidPathForSource(currentPair.imagePathB);
-            const auto refinement = StitchingNs::refineManualPointFromTiles(
+            refinement = StitchingNs::refineManualPointFromTiles(
                 {IONs::pathFromUtf8(currentPair.imagePathA.toStdString()),
                  pyramidA.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramidA.toStdString())},
                 {IONs::pathFromUtf8(currentPair.imagePathB.toStdString()),
@@ -1006,7 +1008,7 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
             if (refinement.refined) {
                 pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
             }
-            emit manualPointRefined(refinement.refined, refinement.shiftX, refinement.shiftY, refinement.nccScore);
+            hasRefinement = true;
         }
         m_manualPointsA.append(pointA);
         m_manualPointsB.append(pointB);
@@ -1016,6 +1018,9 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         update();
         if (after != before) {
             emit pointPickingEdited(tr("Placer un point dans B"), before, after);
+        }
+        if (hasRefinement) {
+            emit manualPointRefined(refinement.refined, refinement.shiftX, refinement.shiftY, refinement.nccScore);
         }
         return true;
     }

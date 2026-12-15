@@ -2,12 +2,14 @@
 // Tests unitaires dédiés à l'alerte d'échec du pipeline :
 // libellés des étapes, signal pipelineFailed / runFailed avec explication lisible,
 // absence de faux positifs (succès, annulation) et comportement de DialogHelpers::showPipelineErrorDialog.
+#include "assembly_tab.h"
 #include "dialog_helpers.h"
 #include "frontendutils.h"
 #include "logpanel.h"
 #include "mainwindow.h"
 #include "pipeline_runner.h"
 #include "pipeline_worker.h"
+#include "projectgrid.h"
 
 #include "core/io/unicode_path.h"
 
@@ -17,15 +19,18 @@
 #include <opencv2/core/hal/interface.h>
 #include <opencv2/imgproc.hpp>
 
+#include <QtCore/QByteArray>
 #include <QtCore/QEventLoop>
 #include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
+#include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 #include <QtCore/qglobal.h>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QLabel>
+#include <QtWidgets/QListWidget>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QStackedWidget>
 
@@ -585,6 +590,211 @@ TEST(PipelineErrorDialogTest, MainWindowAdaptsContinueWarningByMatchingMethodAnd
     triggerOverlapError("sift", missingMsg, true, QStringLiteral("risque de faire échouer"));
     triggerOverlapError("phase-correlation", missingMsg, true, QStringLiteral("onglet Alignement"));
     triggerOverlapError("lightglue", QStringLiteral("Erreur fatale de lecture disque."), false, QString());
+}
+
+TEST(PipelineErrorDialogTest, ContinueAfterMissingOverlapsTracksCurrentChoicesAndPreservesCheckpoint) {
+    struct ScopedTempEnv {
+        fs::path root;
+        ScopedTempEnv() {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            root = fs::temp_directory_path() / ("kikirpa-error-continue-test-" + std::to_string(stamp));
+            fs::create_directories(root / "tiles");
+            qputenv("KIKIRPA_WORK_DIRECTORY", QByteArray::fromStdString(IONs::pathToUtf8(root / "work")));
+        }
+        ~ScopedTempEnv() {
+            QThreadPool::globalInstance()->waitForDone();
+            std::error_code ec;
+            fs::remove_all(root, ec);
+        }
+    } env;
+
+    struct ScopedLightGlueModelStub {
+        fs::path path = FrontendUtils::lightGlueModelPath();
+        bool createdFile = false;
+        bool createdDir = false;
+        ScopedLightGlueModelStub() {
+            if (!fs::exists(path)) {
+                createdDir = !fs::exists(path.parent_path()) && fs::create_directories(path.parent_path());
+                std::ofstream out(path);
+                out << "stub";
+                createdFile = out.good();
+            }
+        }
+        ~ScopedLightGlueModelStub() {
+            std::error_code ec;
+            if (createdFile) fs::remove(path, ec);
+            if (createdDir) fs::remove(path.parent_path(), ec);
+        }
+    } modelStub;
+
+    writeUniformTiles(env.root / "tiles");
+    const QString tileDir = QString::fromStdString(IONs::pathToUtf8(env.root / "tiles"));
+    const QString path0 = QString::fromStdString(IONs::pathToUtf8(env.root / "tiles" / "img_C00_R00.tif"));
+    const QString path1 = QString::fromStdString(IONs::pathToUtf8(env.root / "tiles" / "img_C01_R00.tif"));
+
+    MainWindow window;
+    auto* runner = window.findChild<PipelineRunnerClass*>();
+    auto* grid = window.findChild<ProjectGrid*>();
+    auto* assemblyTab = window.findChild<AssemblyTab*>();
+    ASSERT_NE(runner, nullptr);
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(assemblyTab, nullptr);
+
+    ProjectGrid::State state = grid->state();
+    state.tileDirectory = tileDir;
+    state.tilePaths = {path0, path1};
+    state.gridRows = 1;
+    state.gridColumns = 2;
+    state.gridTiles = {{path0, false}, {path1, false}};
+    state.gridValidated = true;
+    state.pipelineChoices.estimateOverlap = true;
+    state.pipelineChoices.matchingStep = "lightglue";
+    grid->setState(state);
+
+    const auto waitForRunIdle = [&]() {
+        if (!runner->isBusy()) return;
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(runner, &PipelineRunnerClass::runFinished, &loop, &QEventLoop::quit);
+        QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(ASYNC_WAIT_TIMEOUT_MS);
+        loop.exec();
+        ASSERT_FALSE(runner->isBusy());
+    };
+
+    const auto runScriptHasAllowMissing = [&]() -> bool {
+        const Json parsed = Json::parse(runner->getScriptJson().toStdString());
+        for (const auto& step : parsed.at("pipeline").at("steps")) {
+            if (step.value("name", std::string{}) != "overlap-estimation") continue;
+            for (const auto& param : step.at("parameters")) {
+                if (param.value("name", std::string{}) == "allowMissingOverlaps") {
+                    return param.at("value").get<bool>();
+                }
+            }
+        }
+        return false;
+    };
+
+    const QString missingMsg = QStringLiteral("Le recouvrement n'a pas été trouvé pour certaines paires de tuiles.");
+
+    // 1) Clic sur « Continuer quand même » avec LightGlue : enregistre allowMissingOverlaps=true.
+    // Déconnecte temporairement la boîte d'erreur pour les échecs techniques du worker sans checkpoint d'import.
+    {
+        bool watchdogTriggered = false;
+        executeModalWithWatchdog(
+            [&]() {
+                emit runner->runFailed(2, QStringLiteral("overlap-estimation"), missingMsg);
+                return 0;
+            },
+            [&](QDialog* dialog) {
+                QPushButton* continueBtn = findButtonByText(dialog, QStringLiteral("Continuer quand même"));
+                ASSERT_NE(continueBtn, nullptr);
+                // Coupe le popup pour l'échec attendu de reprise sans checkpoint d'import juste après.
+                QObject::disconnect(runner, &PipelineRunnerClass::runFailed, nullptr, nullptr);
+                continueBtn->click();
+            },
+            watchdogTriggered);
+        EXPECT_FALSE(watchdogTriggered);
+        waitForRunIdle();
+        EXPECT_EQ(runner->getStartFromStepName(), QStringLiteral("overlap-estimation"));
+        EXPECT_TRUE(runScriptHasAllowMissing());
+    }
+
+    // 2) Changement de LightGlue -> SIFT pendant/après le run : l'avertissement reflète SIFT (et non l'ancien run).
+    auto choices = grid->state().pipelineChoices;
+    choices.matchingStep = "sift";
+    grid->setPipelineChoices(choices);
+    {
+        QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                         [&](int stepNum, const QString& stepName, const QString& explanation) {
+                             QMetaObject::invokeMethod(&window, "showPipelineError", Qt::DirectConnection,
+                                                       Q_ARG(int, stepNum), Q_ARG(QString, stepName),
+                                                       Q_ARG(QString, explanation));
+                         });
+        QString labelsText;
+        bool watchdogTriggered = false;
+        executeModalWithWatchdog(
+            [&]() {
+                emit runner->runFailed(2, QStringLiteral("overlap-estimation"), missingMsg);
+                return 0;
+            },
+            [&](QDialog* dialog) {
+                labelsText = collectLabelTexts(dialog).join(QLatin1Char('\n'));
+                QPushButton* stopBtn = findButtonByText(dialog, QStringLiteral("Arrêter l'assemblage"));
+                ASSERT_NE(stopBtn, nullptr);
+                stopBtn->click();
+            },
+            watchdogTriggered);
+        EXPECT_FALSE(watchdogTriggered);
+        EXPECT_TRUE(labelsText.contains(QStringLiteral("risque de faire échouer"))) << labelsText.toStdString();
+    }
+
+    // 3) Relance aval (après overlap-estimation) : préserve allowMissingOverlaps=true pour garder le checkpoint valide.
+    {
+        auto* stepList = assemblyTab->findChild<QListWidget*>();
+        ASSERT_NE(stepList, nullptr);
+        ASSERT_GE(stepList->count(), 3);
+        QObject::disconnect(runner, &PipelineRunnerClass::runFailed, nullptr, nullptr);
+        bool watchdogTriggered = false;
+        executeModalWithWatchdog(
+            [&]() {
+                emit stepList->itemDoubleClicked(stepList->item(2));
+                return 0;
+            },
+            [&](QDialog* dialog) {
+                QPushButton* launchBtn = findButtonByText(dialog, QStringLiteral("Lancer"));
+                ASSERT_NE(launchBtn, nullptr);
+                launchBtn->click();
+            },
+            watchdogTriggered);
+        EXPECT_FALSE(watchdogTriggered);
+        waitForRunIdle();
+        EXPECT_EQ(runner->getStartFromStepName(), QStringLiteral("sift"));
+        EXPECT_TRUE(runScriptHasAllowMissing());
+    }
+
+    // 4) Relance depuis l'étape 1 (import) : remet allowMissingOverlaps à false pour un calcul neuf.
+    {
+        auto* stepList = assemblyTab->findChild<QListWidget*>();
+        ASSERT_NE(stepList, nullptr);
+        emit stepList->itemDoubleClicked(stepList->item(0));
+        waitForRunIdle();
+        EXPECT_EQ(runner->getStartFromStepName(), QStringLiteral("import"));
+        EXPECT_FALSE(runScriptHasAllowMissing());
+    }
+
+    // 5) Opérateur bascule sur « Réglage de la grille » (sans overlap-estimation) puis clique « Continuer quand même » :
+    // le handler ne doit pas ignorer silencieusement l'action mais lancer depuis l'étape d'appariement.
+    choices = grid->state().pipelineChoices;
+    choices.estimateOverlap = false;
+    choices.matchingStep = "sift";
+    grid->setPipelineChoices(choices);
+    {
+        QObject::connect(runner, &PipelineRunnerClass::runFailed, &window,
+                         [&](int stepNum, const QString& stepName, const QString& explanation) {
+                             QMetaObject::invokeMethod(&window, "showPipelineError", Qt::DirectConnection,
+                                                       Q_ARG(int, stepNum), Q_ARG(QString, stepName),
+                                                       Q_ARG(QString, explanation));
+                         });
+        bool watchdogTriggered = false;
+        executeModalWithWatchdog(
+            [&]() {
+                emit runner->runFailed(2, QStringLiteral("overlap-estimation"), missingMsg);
+                return 0;
+            },
+            [&](QDialog* dialog) {
+                QPushButton* continueBtn = findButtonByText(dialog, QStringLiteral("Continuer quand même"));
+                ASSERT_NE(continueBtn, nullptr);
+                QObject::disconnect(runner, &PipelineRunnerClass::runFailed, nullptr, nullptr);
+                continueBtn->click();
+            },
+            watchdogTriggered);
+        EXPECT_FALSE(watchdogTriggered);
+        waitForRunIdle();
+        EXPECT_EQ(runner->firstStep(), 2);
+        EXPECT_EQ(runner->getStartFromStepName(), QStringLiteral("sift"));
+    }
 }
 
 int main(int argc, char** argv) {

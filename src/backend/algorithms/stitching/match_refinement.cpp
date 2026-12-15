@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -316,6 +317,16 @@ namespace StitchingNs {
             return 0;
         }
 
+        cv::Rect buildClampedSearchRect(cv::Point center, std::int64_t halfX, std::int64_t halfY, cv::Size bounds) {
+            const auto maxW = static_cast<std::int64_t>(bounds.width);
+            const auto maxH = static_cast<std::int64_t>(bounds.height);
+            const std::int64_t x0 = std::clamp(static_cast<std::int64_t>(center.x) - halfX, std::int64_t{0}, maxW);
+            const std::int64_t y0 = std::clamp(static_cast<std::int64_t>(center.y) - halfY, std::int64_t{0}, maxH);
+            const std::int64_t x1 = std::clamp(static_cast<std::int64_t>(center.x) + halfX, x0, maxW);
+            const std::int64_t y1 = std::clamp(static_cast<std::int64_t>(center.y) + halfY, y0, maxH);
+            return {static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1 - x0), static_cast<int>(y1 - y0)};
+        }
+
         bool loadCoarseFromPyramid(const ManualSource& source, int level,
                                    const CoarsePatchRequest& request, CoarsePatch& out) {
             int levelWidth = 0;
@@ -335,12 +346,13 @@ namespace StitchingNs {
             if (!request.isSearch) {
                 out.rectInScaled = buildSymmetricPatchRect(center, request.desiredHalfScaled, {levelWidth, levelHeight});
             } else {
-                const int radX = static_cast<int>(std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleX));
-                const int radY = static_cast<int>(std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleY));
-                const cv::Rect raw(center.x - request.desiredHalfScaled - radX,
-                                   center.y - request.desiredHalfScaled - radY,
-                                   2 * (request.desiredHalfScaled + radX), 2 * (request.desiredHalfScaled + radY));
-                out.rectInScaled = raw & cv::Rect(0, 0, levelWidth, levelHeight);
+                const auto radX = static_cast<std::int64_t>(
+                    std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleX));
+                const auto radY = static_cast<std::int64_t>(
+                    std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleY));
+                out.rectInScaled = buildClampedSearchRect(
+                    center, static_cast<std::int64_t>(request.desiredHalfScaled) + radX,
+                    static_cast<std::int64_t>(request.desiredHalfScaled) + radY, {levelWidth, levelHeight});
             }
             if (out.rectInScaled.empty()) return false;
             return source.reader->readRegion(level, out.rectInScaled, out.patch, error) && !out.patch.empty();
@@ -349,12 +361,11 @@ namespace StitchingNs {
         cv::Rect computeDownscaleCrop(cv::Size fullSize, const CoarsePatchRequest& request) {
             const cv::Point center(static_cast<int>(std::lround(request.fullPoint.x)),
                                    static_cast<int>(std::lround(request.fullPoint.y)));
-            const int desiredHalfFull = request.desiredHalfScaled * MANUAL_COARSE_TARGET_SCALE +
-                                        (request.isSearch ? request.searchRadiusFull : 0);
-            if (!request.isSearch) return buildSymmetricPatchRect(center, desiredHalfFull, fullSize);
-            return cv::Rect(center.x - desiredHalfFull, center.y - desiredHalfFull,
-                            2 * desiredHalfFull, 2 * desiredHalfFull) &
-                   cv::Rect(0, 0, fullSize.width, fullSize.height);
+            const std::int64_t baseHalfFull =
+                static_cast<std::int64_t>(request.desiredHalfScaled) * MANUAL_COARSE_TARGET_SCALE;
+            if (!request.isSearch) return buildSymmetricPatchRect(center, static_cast<int>(baseHalfFull), fullSize);
+            const std::int64_t desiredHalfFull = baseHalfFull + static_cast<std::int64_t>(request.searchRadiusFull);
+            return buildClampedSearchRect(center, desiredHalfFull, desiredHalfFull, fullSize);
         }
 
         bool loadCoarseByDownscaling(const ManualSource& source, const CoarsePatchRequest& request, CoarsePatch& out) {
@@ -431,7 +442,9 @@ namespace StitchingNs {
                                                       const TemplateMatchResult& match, int maxSearchRadiusPx) {
             const double shiftX = static_cast<double>(refinedB.x) - static_cast<double>(points.pointB.x);
             const double shiftY = static_cast<double>(refinedB.y) - static_cast<double>(points.pointB.y);
-            if (std::hypot(shiftX, shiftY) > static_cast<double>(maxSearchRadiusPx + MANUAL_FINE_SEARCH_RADIUS_PX)) {
+            const double maxAllowedDistance =
+                static_cast<double>(maxSearchRadiusPx) + static_cast<double>(MANUAL_FINE_SEARCH_RADIUS_PX);
+            if (std::hypot(shiftX, shiftY) > maxAllowedDistance) {
                 return {false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             }
             return {true, points.pointA, refinedB, shiftX, shiftY, match.nccScore};
@@ -481,11 +494,12 @@ namespace StitchingNs {
                 !isPointInside(points.pointB, sources.sourceB.fullSize)) {
                 return {false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             }
+            const int effectiveRadius = std::min(maxSearchRadiusPx, MANUAL_MAX_SEARCH_RADIUS_PX);
             cv::Point2f candidateB = points.pointB;
-            if (maxSearchRadiusPx > MANUAL_FINE_SEARCH_RADIUS_PX) {
-                candidateB = runCoarsePass(sources, points, maxSearchRadiusPx);
+            if (effectiveRadius > MANUAL_FINE_SEARCH_RADIUS_PX) {
+                candidateB = runCoarsePass(sources, points, effectiveRadius);
             }
-            return runFinePass(sources, points, candidateB, maxSearchRadiusPx);
+            return runFinePass(sources, points, candidateB, effectiveRadius);
         }
 
         bool isRegularFileQuiet(const std::filesystem::path& filePath) {
@@ -510,8 +524,12 @@ namespace StitchingNs {
             const ManualPointRefinementResult fallback{false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             const bool hasPyramidA = !tileA.pyramid.empty();
             const bool hasPyramidB = !tileB.pyramid.empty();
-            const IONs::TilePixelReaderClass readerA(tileA.source, tileA.pyramid, !hasPyramidA);
-            const IONs::TilePixelReaderClass readerB(tileB.source, tileB.pyramid, !hasPyramidB);
+            const IONs::TilePixelReaderClass readerA =
+                hasPyramidA ? IONs::TilePixelReaderClass(tileA.source, tileA.pyramid)
+                            : IONs::TilePixelReaderClass(tileA.source, tileA.pyramid, true);
+            const IONs::TilePixelReaderClass readerB =
+                hasPyramidB ? IONs::TilePixelReaderClass(tileB.source, tileB.pyramid)
+                            : IONs::TilePixelReaderClass(tileB.source, tileB.pyramid, true);
             int widthA = 0;
             int heightA = 0;
             int widthB = 0;

@@ -281,7 +281,8 @@ namespace StepsNs {
     MatchingCrop computeNominalFallbackCrop(const NominalFallbackSpec& spec) {
         const bool isVertical = spec.direction == DataNs::Direction::Top || spec.direction == DataNs::Direction::Bottom;
         const double axisLength = static_cast<double>(isVertical ? spec.sizeA.height : spec.sizeA.width);
-        const double nominalShift = axisLength * (1.0 - static_cast<double>(spec.overlap));
+        const double maxSeedShift = std::max(0.0, axisLength - 1.0);
+        const double nominalShift = std::clamp(axisLength * (1.0 - static_cast<double>(spec.overlap)), 0.0, maxSeedShift);
         const cv::Point2d nominalTranslation = isVertical ? cv::Point2d(0.0, nominalShift) : cv::Point2d(nominalShift, 0.0);
         const double fallbackMargin = std::max(spec.baseMargin, NOMINAL_FALLBACK_MARGIN_FRACTION * axisLength);
         return {nominalTranslation, fallbackMargin};

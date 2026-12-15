@@ -18,6 +18,7 @@ namespace StitchingNs {
 
     constexpr int REFINEMENT_WINDOW_SIZE = 32;
     constexpr int MANUAL_DEFAULT_SEARCH_RADIUS_PX = 160;
+    constexpr int MANUAL_MAX_SEARCH_RADIUS_PX = 4096;
 
     // Résultat du recalage automatique d'un point manuel posé dans B à partir d'un point fixe dans A.
     struct ManualPointRefinementResult {

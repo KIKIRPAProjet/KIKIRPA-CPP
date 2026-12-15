@@ -13,7 +13,9 @@
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -71,13 +73,19 @@ namespace StepsNs {
         return input;
     }
 
-    void LightGlueStepClass::loadMatcher(const std::string& modelPath, float minConfidence) {
-        if (matcher && loadedModel == modelPath && loadedMinConfidence == minConfidence) return;
-        auto nextMatcher = factory(nlohmann::json{{"model_path", modelPath}, {"min_confidence", minConfidence}});
+    void LightGlueStepClass::loadMatcher(const std::string& modelPath, float minConfidence, std::size_t maxMatches) {
+        if (matcher && loadedModel == modelPath && loadedMinConfidence == minConfidence &&
+            loadedMaxMatches == maxMatches) {
+            return;
+        }
+        auto nextMatcher = factory(nlohmann::json{{"model_path", modelPath},
+                                                  {"min_confidence", minConfidence},
+                                                  {"max_matches", maxMatches}});
         if (!nextMatcher) throw std::runtime_error("matcher factory returned null");
         matcher = std::move(nextMatcher);
         loadedModel = modelPath;
         loadedMinConfidence = minConfidence;
+        loadedMaxMatches = maxMatches;
     }
 
     bool LightGlueStepClass::execute() {
@@ -88,7 +96,9 @@ namespace StepsNs {
             dataStore->replace(output.key, std::vector<DataNs::PairMatches>{});
             const auto input = readInput();
             const auto pairs = collectPairs(dataStore->get<DataNs::TileList>("tiles"));
-            loadMatcher(input.modelPath, input.minConfidence);
+            const std::size_t maxMatches =
+                std::max(LightGlueNs::DEFAULT_MAXIMUM_MATCHES, static_cast<std::size_t>(input.minMatches));
+            loadMatcher(input.modelPath, input.minConfidence, maxMatches);
             PhaseCorrelationNs::Parameters firstPassParameters;
             firstPassParameters.railMargin = input.railMargin;
             OverlapEstimationNs::OverlapEstimatorClass estimator(firstPassParameters);
