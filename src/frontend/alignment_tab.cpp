@@ -774,6 +774,8 @@ void AlignmentTab::updateRefineStatus(bool refined, double shiftX, double shiftY
         const QString correlation = QString::number(nccScore, 'f', 2).replace('.', ',');
         statusText = tr("Point recalé automatiquement (%1 ; %2 px, corrélation %3).")
                          .arg(signedPx(shiftX), signedPx(shiftY), correlation);
+    } else if (nccScore < 0.0) {
+        statusText = tr("Recalage automatique ignoré (cache pyramidal indisponible) : clic brut conservé.");
     } else {
         statusText = tr("Recalage automatique incertain : clic brut conservé "
                         "(zoomez ou glissez le point si besoin).");

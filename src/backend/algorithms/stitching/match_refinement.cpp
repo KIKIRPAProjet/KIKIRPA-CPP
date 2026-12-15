@@ -597,6 +597,16 @@ namespace StitchingNs {
         }
     }
 
+    bool canRefineManualPointCheaply(const ManualTileSource& tileA, const ManualTileSource& tileB) {
+        const ManualTileSource resolvedA = resolveExistingTileSource(tileA);
+        const ManualTileSource resolvedB = resolveExistingTileSource(tileB);
+        if ((resolvedA.source.empty() && resolvedA.pyramid.empty()) ||
+            (resolvedB.source.empty() && resolvedB.pyramid.empty())) {
+            return false;
+        }
+        return servesRegionsCheaply(resolvedA) && servesRegionsCheaply(resolvedB);
+    }
+
     ManualPointRefinementResult refineManualPointFromTiles(const ManualTileSource& tileA,
                                                            const ManualTileSource& tileB,
                                                            ManualPointPair points, int maxSearchRadiusPx) {

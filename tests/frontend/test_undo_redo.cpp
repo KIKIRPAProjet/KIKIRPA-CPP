@@ -1449,6 +1449,12 @@ TEST_F(UndoRedoTestFixture, ManualPointRefinementStatusSurvivesCorrectionSubmiss
     EXPECT_TRUE(refineLabel->isVisible());
     EXPECT_TRUE(refineLabel->text().contains(QStringLiteral("Recalage automatique incertain")));
     EXPECT_TRUE(ui()->statusLabel()->text().contains(QStringLiteral("Recalage automatique incertain")));
+
+    emit canvas()->manualPointRefined(false, 0.0, 0.0, -1.0);
+    QApplication::processEvents();
+    EXPECT_TRUE(refineLabel->isVisible());
+    EXPECT_TRUE(refineLabel->text().contains(QStringLiteral("cache pyramidal indisponible")));
+    EXPECT_TRUE(ui()->statusLabel()->text().contains(QStringLiteral("cache pyramidal indisponible")));
 }
 
 int main(int argc, char **argv)

@@ -602,3 +602,32 @@ TEST(ManualPointRefinement, RefinesUsingTiledTiffAndSplitPyramidCache) {
     EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
     EXPECT_GE(result.nccScore, 0.65);
 }
+
+TEST(ManualPointRefinement, CanRefineCheaplyRequiresPyramidOrTiledSource) {
+    constexpr int SAMPLE_PIXEL = 128;
+    TestDirectory directory;
+    const cv::Mat sample(TILE_HEIGHT, TILE_WIDTH, CV_8UC1, cv::Scalar(SAMPLE_PIXEL));
+    const std::filesystem::path pngA = directory.path / "a.png";
+    const std::filesystem::path pngB = directory.path / "b.png";
+    ASSERT_TRUE(cv::imwrite(pngA.string(), sample));
+    ASSERT_TRUE(cv::imwrite(pngB.string(), sample));
+
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply({pngA, {}}, {pngB, {}}));
+
+    const std::filesystem::path tiledA = directory.path / "tiled_a.tif";
+    const std::filesystem::path tiledB = directory.path / "tiled_b.tif";
+    std::string error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(sample, tiledA, error, {{}, 1})) << error;
+    ASSERT_TRUE(IONs::createPyramidalTiledTiff(sample, tiledB, error, {{}, 1})) << error;
+
+    EXPECT_TRUE(StitchingNs::canRefineManualPointCheaply({tiledA, {}}, {tiledB, {}}));
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply({tiledA, {}}, {pngB, {}}));
+
+    const std::filesystem::path cacheDir = directory.path / "cache";
+    IONs::PyramidCacheEntry entryA;
+    IONs::PyramidCacheEntry entryB;
+    ASSERT_TRUE(IONs::preparePyramidCache(pngA, cacheDir, entryA, error)) << error;
+    ASSERT_TRUE(IONs::preparePyramidCache(pngB, cacheDir, entryB, error)) << error;
+    EXPECT_TRUE(StitchingNs::canRefineManualPointCheaply(
+        {pngA, entryA.pyramidPath}, {pngB, entryB.pyramidPath}));
+}

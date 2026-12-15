@@ -1013,6 +1013,45 @@ bool scriptAllowsMissingOverlaps(const nlohmann::json &script)
     return false;
 }
 
+bool pendingScriptAllowsMissingOverlaps(const QString &scriptJson)
+{
+    if (scriptJson.isEmpty())
+        return false;
+    try {
+        return scriptAllowsMissingOverlaps(nlohmann::json::parse(scriptJson.toStdString()));
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+void setStepAllowMissingOverlaps(nlohmann::json &step, bool allowMissing)
+{
+    if (!step.contains("parameters") || !step["parameters"].is_array())
+        return;
+    for (auto &param : step["parameters"]) {
+        if (param.value("name", std::string{}) == "allowMissingOverlaps") {
+            param["value"] = allowMissing;
+            return;
+        }
+    }
+}
+
+nlohmann::json scriptWithAllowMissingOverlaps(nlohmann::json script, bool allowMissing)
+{
+    if (!script.is_object() || !script.contains("pipeline") || !script["pipeline"].is_object())
+        return script;
+    auto &pipeline = script["pipeline"];
+    if (!pipeline.contains("steps") || !pipeline["steps"].is_array())
+        return script;
+    for (auto &step : pipeline["steps"]) {
+        if (step.value("name", std::string{}) == "overlap-estimation") {
+            setStepAllowMissingOverlaps(step, allowMissing);
+            break;
+        }
+    }
+    return script;
+}
+
 int findPipelineStepNumber(const std::vector<FrontendUtils::PipelineStepInfo> &steps,
                            const std::string &technicalName)
 {
@@ -1660,8 +1699,12 @@ void MainWindow::applyLoadedProject(const QString &path)
         bool hasValidatedCheckpoint = false;
         if (summary.upToDateSteps.contains(QStringLiteral("absolute-pos"))) {
             try {
-                const auto currentScript = nlohmann::json::parse(generatePipelineScript(1).toStdString());
-                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, projectData.backendScript);
+                const nlohmann::json &savedReference =
+                    summary.backendScript.is_object() ? summary.backendScript : projectData.backendScript;
+                const auto currentScript = scriptWithAllowMissingOverlaps(
+                    nlohmann::json::parse(generatePipelineScript(1).toStdString()),
+                    scriptAllowsMissingOverlaps(savedReference));
+                hasValidatedCheckpoint = samePipelineConfiguration(currentScript, savedReference);
             } catch (const std::exception &exception) {
                 workspaceUI->appendLog(tr("Validation préalable du calcul sauvegardé impossible : %1")
                     .arg(QString::fromUtf8(exception.what())));
@@ -2130,7 +2173,10 @@ bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
         return false;
 
     try {
-        if (samePipelineConfiguration(currentScript, nlohmann::json::parse(savedScript.toStdString()))) {
+        const auto savedJson = nlohmann::json::parse(savedScript.toStdString());
+        const auto alignedCurrent = scriptWithAllowMissingOverlaps(
+            currentScript, scriptAllowsMissingOverlaps(savedJson));
+        if (samePipelineConfiguration(alignedCurrent, savedJson)) {
             resumeLoadedProject(savedScript, false);
             return true;
         }
@@ -2148,6 +2194,9 @@ bool MainWindow::tryResumePendingProject(const nlohmann::json &currentScript)
 void MainWindow::handleGridValidation(bool valid, int activeTileCount,
                                       const QStringList &errors)
 {
+    allowMissingOverlapsForNextRun = pendingScriptAllowsMissingOverlaps(pendingResumeScriptJson);
+    const auto resetAllowMissing = qScopeGuard([this]() { allowMissingOverlapsForNextRun = false; });
+
     nlohmann::json currentScript;
     if (!finalizeGridValidation(valid, activeTileCount, errors, true, &currentScript))
         return;

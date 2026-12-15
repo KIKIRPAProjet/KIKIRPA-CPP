@@ -62,6 +62,13 @@ QString readFileRevision(const QString &path)
         .arg(static_cast<qlonglong>(modified.time_since_epoch().count()));
 }
 
+StitchingNs::ManualTileSource makeManualTileSource(const QString &imagePath)
+{
+    const QString pyramid = FrontendUtils::findPyramidPathForSource(imagePath);
+    return {IONs::pathFromUtf8(imagePath.toStdString()),
+            pyramid.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramid.toStdString())};
+}
+
 QSize boundedViewportSize(const QSize &requested)
 {
     if (requested.width() <= 0 || requested.height() <= 0)
@@ -996,17 +1003,20 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         bool hasRefinement = false;
         StitchingNs::ManualPointRefinementResult refinement;
         if (m_autoRefineManualPoints && !currentPair.imagePathA.isEmpty() && !currentPair.imagePathB.isEmpty()) {
-            const QString pyramidA = FrontendUtils::findPyramidPathForSource(currentPair.imagePathA);
-            const QString pyramidB = FrontendUtils::findPyramidPathForSource(currentPair.imagePathB);
-            refinement = StitchingNs::refineManualPointFromTiles(
-                {IONs::pathFromUtf8(currentPair.imagePathA.toStdString()),
-                 pyramidA.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramidA.toStdString())},
-                {IONs::pathFromUtf8(currentPair.imagePathB.toStdString()),
-                 pyramidB.isEmpty() ? std::filesystem::path{} : IONs::pathFromUtf8(pyramidB.toStdString())},
-                {cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
-                 cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y()))});
-            if (refinement.refined) {
-                pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
+            const StitchingNs::ManualTileSource sourceA = makeManualTileSource(currentPair.imagePathA);
+            const StitchingNs::ManualTileSource sourceB = makeManualTileSource(currentPair.imagePathB);
+            if (StitchingNs::canRefineManualPointCheaply(sourceA, sourceB)) {
+                refinement = StitchingNs::refineManualPointFromTiles(
+                    sourceA, sourceB,
+                    {cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
+                     cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y()))});
+                if (refinement.refined) {
+                    pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
+                }
+            } else {
+                // Sans cache pyramidal ni source tuilée, éviter deux décodages pleine résolution sur le thread UI.
+                refinement.refined = false;
+                refinement.nccScore = -1.0;
             }
             hasRefinement = true;
         }

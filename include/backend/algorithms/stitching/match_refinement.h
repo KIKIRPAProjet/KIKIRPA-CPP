@@ -61,6 +61,9 @@ namespace StitchingNs {
                                                             ManualPointPair points,
                                                             int maxSearchRadiusPx = MANUAL_DEFAULT_SEARCH_RADIUS_PX);
 
+    // Vrai si les deux tuiles disposent d'un cache pyramidal ou d'une source lisible par région sans décodage complet.
+    bool canRefineManualPointCheaply(const ManualTileSource& tileA, const ManualTileSource& tileB);
+
     // Variante lisant uniquement les petites fenêtres nécessaires depuis le cache pyramidal et/ou l'image source
     // (sans charger les tuiles entières en mémoire). Retourne {false, ...} sans lever si la lecture échoue.
     ManualPointRefinementResult refineManualPointFromTiles(const ManualTileSource& tileA,
