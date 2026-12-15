@@ -187,7 +187,7 @@ namespace GraphCutNs {
         // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban
         // autour de la frontière grossière (et des bords de recouvrement multi-tuiles) retrouve la coupe exacte.
         // NOLINTNEXTLINE(readability-function-size)
-        void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
+        void cutPairMasks(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
                                const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
             const cv::Rect rectA(cornerA, maskA.size());
             const cv::Rect rectB(cornerB, maskB.size());
@@ -396,45 +396,23 @@ namespace GraphCutNs {
             return true;
         }
 
-        void prioritizePairSharpness(const std::vector<cv::UMat>& pairImages,
-                                     const std::vector<cv::Point>& pairCorners,
-                                     const std::vector<cv::UMat>& pairMasks,
-                                     const cv::Mat& eligibleMask) {
-            const cv::Mat imageA = pairImages[0].getMat(cv::ACCESS_READ);
-            const cv::Mat imageB = pairImages[1].getMat(cv::ACCESS_READ);
-            const cv::Rect tileRectA(pairCorners[0], imageA.size());
-            const cv::Rect tileRectB(pairCorners[1], imageB.size());
-            const cv::Rect overlap = tileRectA & tileRectB;
+        void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
+                               const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
+            const cv::Rect overlap = cv::Rect(cornerA, maskA.size()) & cv::Rect(cornerB, maskB.size());
             if (overlap.empty()) return;
 
-            const cv::Rect areaA = overlap - tileRectA.tl();
-            const cv::Rect areaB = overlap - tileRectB.tl();
-            const cv::Mat sharpnessAdvantage =
-                SeamlineSharpnessNs::computeSharpnessAdvantage(imageA(areaA), imageB(areaB));
-            cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_RW);
-            cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_RW);
+            // Seuls les pixels disponibles dans les deux tuiles avant la coupe peuvent changer de territoire.
+            const cv::Rect areaA = overlap - cornerA;
+            const cv::Rect areaB = overlap - cornerB;
+            cv::Mat eligibleMask;
+            cv::bitwise_and(maskA(areaA) > MASK_EMPTY, maskB(areaB) > MASK_EMPTY, eligibleMask);
+
+            cutPairMasks(imgA, cornerA, maskA, imgB, cornerB, maskB);
+
             cv::Mat maskAreaA = maskA(areaA);
             cv::Mat maskAreaB = maskB(areaB);
-            SeamlineSharpnessNs::applySharpnessPriority(
-                sharpnessAdvantage, maskAreaA, maskAreaB, eligibleMask);
-        }
-
-        cv::Mat capturePairEligibility(const std::vector<cv::UMat>& pairImages,
-                                       const std::vector<cv::Point>& pairCorners,
-                                       const std::vector<cv::UMat>& pairMasks) {
-            const cv::Rect tileRectA(pairCorners[0], pairImages[0].size());
-            const cv::Rect tileRectB(pairCorners[1], pairImages[1].size());
-            const cv::Rect overlap = tileRectA & tileRectB;
-            const cv::Rect areaA = overlap - tileRectA.tl();
-            const cv::Rect areaB = overlap - tileRectB.tl();
-            cv::Mat eligibleMask;
-            const cv::Mat maskA = pairMasks[0].getMat(cv::ACCESS_READ);
-            const cv::Mat maskB = pairMasks[1].getMat(cv::ACCESS_READ);
-            cv::Mat activeA, activeB;
-            cv::compare(maskA(areaA), MASK_EMPTY, activeA, cv::CMP_GT);
-            cv::compare(maskB(areaB), MASK_EMPTY, activeB, cv::CMP_GT);
-            cv::bitwise_and(activeA, activeB, eligibleMask);
-            return eligibleMask;
+            const cv::Mat advantage = SeamlineSharpnessNs::computeSharpnessAdvantage(imgA(areaA), imgB(areaB));
+            SeamlineSharpnessNs::applySharpnessPriority(advantage, maskAreaA, maskAreaB, eligibleMask);
         }
 
         // Exécute les coupes paire par paire par petits lots de paires mutuellement disjointes, avec parallélisme et
@@ -1361,7 +1339,9 @@ namespace GraphCutNs {
                 return skipPair("cannot read the full-resolution overlap of both tiles");
             if (transpose) { cv::transpose(imgA, imgA); cv::transpose(imgB, imgB); }
 
-            const DynamicProgrammingDijkstraNs::CostMaps costMaps = DynamicProgrammingDijkstraNs::computeCostMaps(imgA, imgB);
+            DynamicProgrammingDijkstraNs::CostMapParameters parameters;
+            parameters.firstImageOnLowSide = transpose ? delta.y >= 0.0F : delta.x >= 0.0F;
+            const auto costMaps = DynamicProgrammingDijkstraNs::computeCostMaps(imgA, imgB, parameters);
             imgA.release();
             imgB.release();
 

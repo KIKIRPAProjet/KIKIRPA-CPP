@@ -341,7 +341,7 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
         cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
-        addSharpnessTerritoryBias(treated, overlapA, overlapB, parameters.firstImageOnLowSide);
+        addSharpnessTerritoryBias(treated, effectiveA, effectiveB, parameters.firstImageOnLowSide);
         applyCenterRecall(treated, parameters);
 
         CostMaps maps;
