@@ -427,7 +427,7 @@ Les tests qui fabriquent des tuiles `tile_r00_c01.tif` doivent passer au format 
 |---|---|
 | `export` lisait `compositeBlocks` (`DataNs::CompositeBlockList`, blocs en mémoire dans le DataStore) | `export` lit `mosaic` (`DataNs::Mosaic` : chemins de trois TIFF tuilés et `canvasSize`) et copie `mosaic_image.tif` vers `<outputDirectory>/mosaic.tif` (#118) |
 | `CompositeBlockList` dans le DataStore | **supprimé** : `DataNs::CompositeBlock` reste, mais seulement comme bloc en mémoire le temps de l'écrire (`fusion`) |
-| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<cacheDirectory>/mosaic/` (ou `<Documents>/KIK-IRPA Assemblage/.cache/_default/mosaic/` par défaut) |
+| aucun producteur de mosaïque | step `fusion` (#119), sortie `mosaic`, fichiers dans `<cacheDirectory>/mosaic/` (ou `<Documents>/Polyptik/.cache/_default/mosaic/` par défaut) |
 
 Une branche qui produit ou lit des `CompositeBlocks` (par exemple l'ancienne #133, ou #69) doit repartir de `main`.
 
@@ -599,7 +599,7 @@ Une branche qui appelle le solveur de positions, ou qui comptait sur l'échec d'
 | Avant | Après |
 |---|---|
 | `intensity-correction` ne dépendait que de `tiles` et `matches`, et lisait le niveau 3 via `PhaseCorrelationStepClass::readPixels` | exige `"positions"` en entrée (`intensity_correction_step.cpp`), lit le niveau 0 par bandes via `TilePixelReaderClass::readRegion`, calcule la saturation avant réduction, échantillonne par réservoir (`maxSamplesPerPair`), résout par composante connexe et sérialise `disconnectedComponents` (#358) |
-| `fusion` utilisait `outputDirectory` | paramètre `cacheDirectory` (dossier de travail `<Documents>/KIK-IRPA Assemblage/.cache/`), lecteur `CachedTiffReaderClass`, préservation ICC et résolution TIFF (#204, #331) |
+| `fusion` utilisait `outputDirectory` | paramètre `cacheDirectory` (dossier de travail `<Documents>/Polyptik/.cache/`), lecteur `CachedTiffReaderClass`, préservation ICC et résolution TIFF (#204, #331) |
 | `sift` et `lightglue` sans `minConfidence` ni affinage | `sift` pyramidal (`chooseDetectionLevel`) + affinage pleine résolution ; `lightglue` expose `minConfidence` et affine en pleine résolution (#355) |
 | pas de saisie manuelle ni d'export 8 bits / JPEG | step `manual-matches`, export `export` non destructif avec `filename` et `.jpg`/`.jpeg`, et `exportTiffRegionToEightBitTiff` (#364) |
 | SVG du logo dans `Logo/` | SVG déplacés dans `resources/logo/` |
@@ -621,3 +621,14 @@ Un audit a relevé du code qu'aucun step, aucune fenêtre ni aucun test n'appela
 | `DataNs::BlockId`, `TileClass::getBlockAt` (`tile.h`) | — |
 | outils Zoom, Sélection, Point et Mesure de la barre latérale (`left_toolbar.cpp`) | Barre latérale et outils associés (`left_toolbar.cpp`, `left_toolbar.h`) | Barre supprimée. L'outil Recadrer est désormais intégré aux commandes du mode Image finale. Le déplacement de la vue reste disponible directement dans le canvas. || — : aucun code ne réagissait à leur choix. Restent Main et Recadrer ; `LeftToolbar::kCropToolIndex` vaut 1, et la barre ne s'affiche plus qu'en mode Image finale |
 | lien explicite `opencv_dnn` (`cmake/backend.cmake`) | `${OpenCV_LIBS}`, qui contient déjà `opencv_dnn` : `dnn` est un composant exigé par `find_package(OpenCV …)` |
+
+## 20. Le logiciel s'appelle Polyptik (14/12/2026)
+
+Seul le nom affiché du logiciel change : il reste destiné au KIK-IRPA, dont les mentions (institution, cahier des charges, notebooks, dépôt GitHub) ne bougent pas. Les identifiants du code et du build gardent leur nom (`kikirpa_backend`, `kikirpa_frontend`, `KIKIRPA_WORK_DIRECTORY`, `KIKIRPA_VCPKG_ROOT`, exécutable `stitching`).
+
+| Avant | Après |
+|---|---|
+| fichier de projet `.kikproj` | `.projPolyptik` ; un ancien `.kikproj` ne s'ouvre plus que par « Tous les fichiers (*) » ou en le renommant |
+| titre « KIK-IRPA Assemblage », filtre « Projet KIK-IRPA », rapport « Rapport d’assemblage KIK-IRPA » | « Polyptik », « Projet Polyptik », « Rapport d’assemblage Polyptik » |
+| dossier de travail `<Documents>/KIK-IRPA Assemblage` (`IONs::WORK_DIRECTORY_NAME`) | `<Documents>/Polyptik` ; l'ancien dossier n'est ni lu ni déplacé |
+| réglages Qt (organisation `KIK-IRPA`, application `Assemblage` / `KIK-IRPA Assemblage`) | `Polyptik` / `Polyptik` : la liste des projets récents repart vide |

@@ -845,7 +845,7 @@ QString documentStartHtml() {
     return QStringLiteral("<!doctype html><html lang=\"fr\"><head>"
                           "<meta charset=\"utf-8\">"
                           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                          "<title>Rapport d’assemblage KIK-IRPA</title>"
+                          "<title>Rapport d’assemblage Polyptik</title>"
                           "<style>"
                           "body{font-family:Segoe UI,Arial,sans-serif;color:#24313b;"
                           "background:#f3f5f7;margin:0;padding:32px}"

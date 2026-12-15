@@ -1,6 +1,6 @@
 // tests/frontend/test_project_deletion.cpp
 // Suppression d'un projet depuis l'accueil (#383), telle que la fait la fenêtre principale après la confirmation de
-// HomePage : le .kikproj, son entrée récente et son cache de calcul partent ; les photos et les exports restent.
+// HomePage : le .projPolyptik, son entrée récente et son cache de calcul partent ; les photos et les exports restent.
 #include "frontendutils.h"
 #include "homepage.h"
 #include "mainwindow.h"
@@ -56,7 +56,7 @@ namespace {
 
     QSettings recentSettings() {
         return QSettings(QSettings::IniFormat, QSettings::UserScope,
-                         QStringLiteral("KIK-IRPA"), QStringLiteral("Assemblage"));
+                         QStringLiteral("Polyptik"), QStringLiteral("Polyptik"));
     }
 
     QStringList rememberedPaths() {
@@ -147,7 +147,7 @@ namespace {
 
                 photoPath = root.filePath(QStringLiteral("photos/img_C00_R00.tif"));
                 exportedPath = root.filePath(QStringLiteral("exports/mosaic.tif"));
-                projectPath = root.filePath(QStringLiteral("projets/retable.kikproj"));
+                projectPath = root.filePath(QStringLiteral("projets/retable.projPolyptik"));
                 cacheDirectory = fromPath(IONs::cacheDirectoryForKey(CACHE_KEY.toStdString()));
                 otherCacheDirectory = fromPath(IONs::cacheDirectoryForKey(OTHER_CACHE_KEY.toStdString()));
 
@@ -158,7 +158,7 @@ namespace {
                 writeFile(otherCacheDirectory + QStringLiteral("/pyramids/autre_pyramid.tif"), "autre pyramide");
                 ASSERT_TRUE(QDir().mkpath(QFileInfo(projectPath).absolutePath()));
 
-                // Le format réel du .kikproj : clé de cache, dossier des tuiles et dernier dossier d'export.
+                // Le format réel du .projPolyptik : clé de cache, dossier des tuiles et dernier dossier d'export.
                 ProjectGrid::State grid;
                 grid.tileDirectory = QFileInfo(photoPath).absolutePath();
                 grid.tilePaths = {photoPath};
@@ -225,7 +225,7 @@ TEST_F(ProjectDeletionTestClass, OpenProjectIsClosedBeforeItsCacheIsCleared) {
     QApplication::processEvents();
 
     EXPECT_EQ(noBoxExpected.unexpectedCount(), 0) << noBoxExpected.texts().join(QStringLiteral(" | ")).toStdString();
-    EXPECT_EQ(window.windowTitle(), QStringLiteral("KIK-IRPA Assemblage[*]"));
+    EXPECT_EQ(window.windowTitle(), QStringLiteral("Polyptik[*]"));
     EXPECT_FALSE(window.isWindowModified());
     EXPECT_EQ(homeCardCount(window), 0);   // ni carte récente, ni carte « Projet courant »
     EXPECT_FALSE(QFileInfo::exists(projectPath));
@@ -256,11 +256,11 @@ TEST_F(ProjectDeletionTestClass, OpenLegacyProjectClearsItsActiveCache) {
     expectPhotosExportsAndOtherCachesKept();
 }
 
-// Un .kikproj copié garde la clé de l'original : supprimer la copie ne vide pas le cache du projet ouvert.
+// Un .projPolyptik copié garde la clé de l'original : supprimer la copie ne vide pas le cache du projet ouvert.
 TEST_F(ProjectDeletionTestClass, CopyOfTheOpenProjectKeepsTheSharedCache) {
     MainWindow window;
     openProject(window, projectPath);
-    const QString copyPath = QFileInfo(projectPath).absolutePath() + QStringLiteral("/copie.kikproj");
+    const QString copyPath = QFileInfo(projectPath).absolutePath() + QStringLiteral("/copie.projPolyptik");
     ASSERT_TRUE(QFile::copy(projectPath, copyPath));
 
     const MessageBoxAnswererClass noBoxExpected;

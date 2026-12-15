@@ -253,7 +253,7 @@ private slots:
     void applyLoadedProject(const QString &path);
     void resumeLoadedProject(const QString &scriptJson, bool hasValidatedCheckpoint);
     void openCurrentProjectFromHome();
-    // Suppression confirmée depuis l'accueil : le .kikproj, son entrée récente et son cache de calcul. Les photos et
+    // Suppression confirmée depuis l'accueil : le .projPolyptik, son entrée récente et son cache de calcul. Les photos et
     // les exports ne sont jamais touchés. Le projet ouvert est fermé d'abord, et refusé si un calcul l'utilise.
     void deleteRecentProject(const QString &path);
     void handleTilesImported(const QString &directory, int importedCount);
