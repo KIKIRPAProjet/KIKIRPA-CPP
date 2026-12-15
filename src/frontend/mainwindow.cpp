@@ -448,10 +448,8 @@ void MainWindow::setupPipelineConnections()
     connect(projectGrid, &ProjectGrid::pyramidGenerationChanged, this, &MainWindow::tryStartDeferredRun);
     connect(pipelineRunner, &PipelineRunnerClass::runStarted,
             this, [this]() {
-                if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab()) {
-                    workspaceUI->rightPanel()->alignmentTab()->commitPointPickingIfNeeded(false);
+                if (workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab())
                     workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
-                }
                 refreshManualCorrectionState();
                 updateActiveUndoStack();
             });
@@ -2439,6 +2437,17 @@ void MainWindow::startPipeline(int firstStep, bool reuseCheckpoints)
     if (pipelineRunner->isBusy()) {
         updateStatus(tr("Une exécution du pipeline est déjà en cours."));
         return;
+    }
+
+    // Finalise toute saisie de points active avant la capture du script et la purge d'historique dans runDispatched.
+    if (workspaceUI && workspaceUI->rightPanel() && workspaceUI->rightPanel()->alignmentTab()) {
+        workspaceUI->rightPanel()->alignmentTab()->commitPointPickingIfNeeded(false);
+        workspaceUI->rightPanel()->alignmentTab()->cancelPointPickingUi();
+        steps = FrontendUtils::pipelineSteps(projectGrid->state().pipelineChoices);
+        if (firstStep > static_cast<int>(steps.size())) {
+            updateStatus(tr("Étape de relance invalide."));
+            return;
+        }
     }
 
     if (firstStep == 1 && !pendingResumeScriptJson.isEmpty()) {

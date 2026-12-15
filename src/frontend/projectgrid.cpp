@@ -403,6 +403,14 @@ bool hasMissingPyramidCache(const ProjectGrid::State &state)
     return false;
 }
 
+void waitForFutureIgnoringExceptions(QFutureWatcher<PyramidGenerationResult> &watcher)
+{
+    try {
+        watcher.waitForFinished();
+    } catch (...) {   // NOLINT(bugprone-empty-catch) : l'erreur éventuelle est journalisée une seule fois ailleurs.
+    }
+}
+
 }
 
 ProjectGrid::ProjectGrid(QObject *parent)
@@ -1159,11 +1167,7 @@ void ProjectGrid::stopBackgroundPyramidGeneration()
     // pyramidCancelRequested reste faux : ce n'est pas le calcul qui prend le relais, rien à annoncer au journal.
     if (pyramidTaskStarted && !pyramidWatcher.isFinished()) {
         pyramidWatcher.cancel();
-        try {
-            pyramidWatcher.waitForFinished();
-        } catch (...) {
-            // L'erreur éventuelle est journalisée une seule fois par handlePyramidGenerationFinished.
-        }
+        waitForFutureIgnoringExceptions(pyramidWatcher);
     }
     waitForCancelledPyramidTasks();
 }
@@ -1172,22 +1176,12 @@ void ProjectGrid::waitForCancelledPyramidTasks()
 {
     // Leur signal finished arrive plus tard par la boucle d'événements et les retire de la liste ; isGeneratingPyramids
     // les voit déjà finies.
-    for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers)) {
-        try {
-            retired->waitForFinished();
-        } catch (...) {
-            // Une tâche écartée ne doit jamais interrompre la fermeture ou le nettoyage du projet.
-        }
-    }
+    for (QFutureWatcher<PyramidGenerationResult> *retired : std::as_const(retiredPyramidWatchers))
+        waitForFutureIgnoringExceptions(*retired);
     // Annulée mais pas écartée : un projet sans pyramide à préparer laisse l'ancienne tâche dans pyramidWatcher.
     // Une préparation active (non annulée) continue.
-    if (pyramidTaskStarted && pyramidWatcher.isCanceled()) {
-        try {
-            pyramidWatcher.waitForFinished();
-        } catch (...) {
-            // L'exception éventuelle déjà stockée sur le future ne doit pas interrompre la fermeture du projet.
-        }
-    }
+    if (pyramidTaskStarted && pyramidWatcher.isCanceled())
+        waitForFutureIgnoringExceptions(pyramidWatcher);
 }
 
 // Une pyramide prête (ou en échec) : la grille se redessine avec elle, ou l'erreur part dans le Journal.

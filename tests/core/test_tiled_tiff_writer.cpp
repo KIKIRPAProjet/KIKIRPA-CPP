@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -154,20 +153,26 @@ namespace {
         return mask;
     }
 
+    cv::Vec3w boxAverageRgb16Pixel(const cv::Mat& source, cv::Point origin) {
+        cv::Vec3w averaged;
+        for (int ch = 0; ch < 3; ++ch) {
+            const std::uint32_t sum =
+                static_cast<std::uint32_t>(source.at<cv::Vec3w>(origin.y, origin.x)[ch]) +
+                source.at<cv::Vec3w>(origin.y, origin.x + 1)[ch] +
+                source.at<cv::Vec3w>(origin.y + 1, origin.x)[ch] +
+                source.at<cv::Vec3w>(origin.y + 1, origin.x + 1)[ch];
+            averaged[ch] = static_cast<std::uint16_t>((sum + 2U) / BOX_AREA);
+        }
+        return averaged;
+    }
+
     cv::Mat expectedBoxDownsampledRgb16(const cv::Mat& source) {
         const cv::Size halfSize(source.cols / 2, source.rows / 2);
         cv::Mat reduced(halfSize, CV_16UC3);
         for (int r = 0; r < halfSize.height; ++r) {
             auto* dst = reduced.ptr<cv::Vec3w>(r);
             for (int c = 0; c < halfSize.width; ++c) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    const std::uint32_t sum =
-                        static_cast<std::uint32_t>(source.at<cv::Vec3w>(r * 2, c * 2)[ch]) +
-                        source.at<cv::Vec3w>(r * 2, c * 2 + 1)[ch] +
-                        source.at<cv::Vec3w>(r * 2 + 1, c * 2)[ch] +
-                        source.at<cv::Vec3w>(r * 2 + 1, c * 2 + 1)[ch];
-                    dst[c][ch] = static_cast<std::uint16_t>((sum + 2U) / BOX_AREA);
-                }
+                dst[c] = boxAverageRgb16Pixel(source, {c * 2, r * 2});
             }
         }
         return reduced;
