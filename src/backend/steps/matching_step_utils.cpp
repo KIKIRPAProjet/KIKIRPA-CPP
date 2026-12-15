@@ -194,7 +194,7 @@ namespace StepsNs {
             const auto estimate = estimateMatchingOverlap(pair, pairContext, context.estimator, cache);
             const MatchingCrop crop = estimate
                 ? MatchingCrop{estimate->translationBInA, margin}
-                : computeNominalFallbackCrop(pair.direction, sizeA, pairContext.overlapFraction, margin);
+                : computeNominalFallbackCrop({pair.direction, sizeA, pairContext.overlapFraction, margin});
             if (cache.first.tileId == pair.tileA->getId() && cache.second.tileId == pair.tileB->getId())
                 return loadFromFullTiles(pair, crop, cache);
             return loadFromEstimatedTranslation(pair, crop, cache);
@@ -278,12 +278,12 @@ namespace StepsNs {
         return image;
     }
 
-    MatchingCrop computeNominalFallbackCrop(DataNs::Direction direction, cv::Size sizeA, float overlap, double baseMargin) {
-        const bool isVertical = direction == DataNs::Direction::Top || direction == DataNs::Direction::Bottom;
-        const double axisLength = static_cast<double>(isVertical ? sizeA.height : sizeA.width);
-        const double nominalShift = axisLength * (1.0 - static_cast<double>(overlap));
+    MatchingCrop computeNominalFallbackCrop(const NominalFallbackSpec& spec) {
+        const bool isVertical = spec.direction == DataNs::Direction::Top || spec.direction == DataNs::Direction::Bottom;
+        const double axisLength = static_cast<double>(isVertical ? spec.sizeA.height : spec.sizeA.width);
+        const double nominalShift = axisLength * (1.0 - static_cast<double>(spec.overlap));
         const cv::Point2d nominalTranslation = isVertical ? cv::Point2d(0.0, nominalShift) : cv::Point2d(nominalShift, 0.0);
-        const double fallbackMargin = std::max(baseMargin, NOMINAL_FALLBACK_MARGIN_FRACTION * axisLength);
+        const double fallbackMargin = std::max(spec.baseMargin, NOMINAL_FALLBACK_MARGIN_FRACTION * axisLength);
         return {nominalTranslation, fallbackMargin};
     }
 

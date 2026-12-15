@@ -40,21 +40,31 @@ namespace StitchingNs {
     void refineMatchesAtFullResolution(const cv::Mat& imageA, const cv::Mat& imageB,
                                        DataNs::Matches& matches, double scale);
 
+    // Paire de points manuels (point fixe dans A, point cliqué dans B à recaler).
+    struct ManualPointPair {
+        cv::Point2f pointA;
+        cv::Point2f pointB;
+    };
+
+    // Chemins disque d'une tuile pour la lecture fenêtrée (image source et cache pyramidal éventuel).
+    struct ManualTileSource {
+        std::filesystem::path source;
+        std::filesystem::path pyramid;
+    };
+
     // Recale un point saisi manuellement dans B par rapport au point fixe dans A, en deux passes gros->fin :
     // une passe grossière réduite pour absorber un clic imprécis (jusqu'à `maxSearchRadiusPx`), suivie d'un
     // affinage pleine résolution avec interpolation parabolique sous-pixel. Conserve `pointB` si la zone est
     // trop plate, ambiguë ou hors limites.
     ManualPointRefinementResult refineManualPointFromImages(const cv::Mat& imageA, const cv::Mat& imageB,
-                                                            cv::Point2f pointA, cv::Point2f pointB,
+                                                            ManualPointPair points,
                                                             int maxSearchRadiusPx = MANUAL_DEFAULT_SEARCH_RADIUS_PX);
 
     // Variante lisant uniquement les petites fenêtres nécessaires depuis le cache pyramidal et/ou l'image source
     // (sans charger les tuiles entières en mémoire). Retourne {false, ...} sans lever si la lecture échoue.
-    ManualPointRefinementResult refineManualPointFromTiles(const std::filesystem::path& sourceA,
-                                                           const std::filesystem::path& pyramidA,
-                                                           const std::filesystem::path& sourceB,
-                                                           const std::filesystem::path& pyramidB,
-                                                           cv::Point2f pointA, cv::Point2f pointB,
+    ManualPointRefinementResult refineManualPointFromTiles(const ManualTileSource& tileA,
+                                                           const ManualTileSource& tileB,
+                                                           ManualPointPair points,
                                                            int maxSearchRadiusPx = MANUAL_DEFAULT_SEARCH_RADIUS_PX);
 
 }

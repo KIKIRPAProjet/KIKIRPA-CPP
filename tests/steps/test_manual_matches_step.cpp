@@ -435,7 +435,7 @@ TEST(ManualPointRefinement, RecoversLargeShiftWithSubpixelAccuracy) {
                                 static_cast<float>(pointA.y - TRUE_DY));
     const cv::Point2f impreciseClickB(expectedB.x + 65.0F, expectedB.y - 48.0F);
 
-    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, pointA, impreciseClickB);
+    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, {pointA, impreciseClickB});
     ASSERT_TRUE(result.refined);
     EXPECT_FLOAT_EQ(result.pointA.x, pointA.x);
     EXPECT_FLOAT_EQ(result.pointA.y, pointA.y);
@@ -454,7 +454,7 @@ TEST(ManualPointRefinement, WorksOn16BitRgbImages) {
     const cv::Point2f impreciseClickB(static_cast<float>(pointA.x - TRUE_DX + 14.0),
                                       static_cast<float>(pointA.y - TRUE_DY - 11.0));
 
-    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, pointA, impreciseClickB);
+    const auto result = StitchingNs::refineManualPointFromImages(imageA, imageB, {pointA, impreciseClickB});
     ASSERT_TRUE(result.refined);
     EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
     EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
@@ -466,7 +466,7 @@ TEST(ManualPointRefinement, LeavesFlatRegionUntouched) {
     const cv::Point2f pointA(300.0F, 300.0F);
     const cv::Point2f clickB(312.5F, 289.25F);
 
-    const auto result = StitchingNs::refineManualPointFromImages(flatA, flatB, pointA, clickB);
+    const auto result = StitchingNs::refineManualPointFromImages(flatA, flatB, {pointA, clickB});
     EXPECT_FALSE(result.refined);
     EXPECT_FLOAT_EQ(result.pointB.x, clickB.x);
     EXPECT_FLOAT_EQ(result.pointB.y, clickB.y);
@@ -484,7 +484,7 @@ TEST(ManualPointRefinement, RejectsPeriodicStripes) {
     const cv::Point2f pointA(300.0F, 300.0F);
     const cv::Point2f clickB(304.0F, 300.0F);
 
-    const auto result = StitchingNs::refineManualPointFromImages(stripes, stripes, pointA, clickB);
+    const auto result = StitchingNs::refineManualPointFromImages(stripes, stripes, {pointA, clickB});
     EXPECT_FALSE(result.refined);
     EXPECT_FLOAT_EQ(result.pointB.x, clickB.x);
     EXPECT_FLOAT_EQ(result.pointB.y, clickB.y);

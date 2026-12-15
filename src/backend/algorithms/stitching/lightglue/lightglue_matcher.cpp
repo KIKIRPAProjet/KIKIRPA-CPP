@@ -488,6 +488,23 @@ namespace LightGlueNs {
                    std::isfinite(score) && score >= 0.f && score <= 1.f;
         }
 
+        void reorderMatchesByIndices(DataNs::Matches& matches, const std::vector<std::size_t>& order,
+                                     std::size_t count) {
+            DataNs::Matches trimmed;
+            trimmed.pointsInA.reserve(count);
+            trimmed.pointsInB.reserve(count);
+            trimmed.confidenceScores.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t sourceIndex = order[i];
+                trimmed.pointsInA.push_back(matches.pointsInA[sourceIndex]);
+                trimmed.pointsInB.push_back(matches.pointsInB[sourceIndex]);
+                trimmed.confidenceScores.push_back(matches.confidenceScores[sourceIndex]);
+            }
+            matches.pointsInA = std::move(trimmed.pointsInA);
+            matches.pointsInB = std::move(trimmed.pointsInB);
+            matches.confidenceScores = std::move(trimmed.confidenceScores);
+        }
+
         // Ne garde que les `maxMatches` meilleures correspondances (triées par confiance décroissante), en
         // privilégiant les points valides pour qu'un NaN de restorePoint() n'évince jamais un point valide.
         void keepTopMatchesByConfidence(DataNs::Matches& matches, std::size_t maxMatches) {
@@ -509,20 +526,7 @@ namespace LightGlueNs {
             };
             std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(maxMatches),
                               order.end(), isBetter);
-
-            DataNs::Matches trimmed;
-            trimmed.pointsInA.reserve(maxMatches);
-            trimmed.pointsInB.reserve(maxMatches);
-            trimmed.confidenceScores.reserve(maxMatches);
-            for (std::size_t i = 0; i < maxMatches; ++i) {
-                const std::size_t sourceIndex = order[i];
-                trimmed.pointsInA.push_back(matches.pointsInA[sourceIndex]);
-                trimmed.pointsInB.push_back(matches.pointsInB[sourceIndex]);
-                trimmed.confidenceScores.push_back(matches.confidenceScores[sourceIndex]);
-            }
-            matches.pointsInA = std::move(trimmed.pointsInA);
-            matches.pointsInB = std::move(trimmed.pointsInB);
-            matches.confidenceScores = std::move(trimmed.confidenceScores);
+            reorderMatchesByIndices(matches, order, maxMatches);
         }
 
         double computeReductionScale(const MatchExtractionContext& extraction) {

@@ -269,7 +269,7 @@ namespace StepsNs {
             const double margin = context.estimator.searchMargin(sizeA, pair.direction);
             const MatchingCrop crop = estimate
                 ? MatchingCrop{estimate->translationBInA, margin}
-                : computeNominalFallbackCrop(pair.direction, sizeA, overlap, margin);
+                : computeNominalFallbackCrop({pair.direction, sizeA, overlap, margin});
             return matchAtLevel(pair, {sizeA, sizeB, crop, cache}, context);
         }
 

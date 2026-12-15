@@ -101,24 +101,49 @@ namespace StitchingNs {
             return std::clamp(HALF_PIXEL * (left - right) / denominator, -HALF_PIXEL, HALF_PIXEL);
         }
 
+        struct TemplateMatchCriteria {
+            double minNcc;
+            int exclusionRadius;
+            double minSeparation;
+        };
+
+        struct CorrelationPeak {
+            cv::Point location;
+            double value;
+        };
+
+        struct TemplateMatchResult {
+            cv::Point2d peakTopLeft;
+            double nccScore = 0.0;
+        };
+
         // Rejette un pic ambigu lorsqu'un autre sommet hors du voisinage immédiat atteint presque la même corrélation.
-        bool hasDistinctPeakWithParams(const cv::Mat& correlation, cv::Point peakLocation, double peakValue,
-                                       int exclusionRadius, double minSeparation) {
+        bool hasDistinctPeakWithParams(const cv::Mat& correlation, CorrelationPeak peak,
+                                       const TemplateMatchCriteria& criteria) {
             cv::Mat mask(correlation.size(), CV_8UC1, cv::Scalar(MASK_ACTIVE));
-            const int exclusionSide = 2 * exclusionRadius + 1;
-            const cv::Rect exclusion(peakLocation.x - exclusionRadius,
-                                     peakLocation.y - exclusionRadius, exclusionSide, exclusionSide);
+            const int exclusionSide = 2 * criteria.exclusionRadius + 1;
+            const cv::Rect exclusion(peak.location.x - criteria.exclusionRadius,
+                                     peak.location.y - criteria.exclusionRadius, exclusionSide, exclusionSide);
             const cv::Rect clamped = exclusion & cv::Rect(0, 0, correlation.cols, correlation.rows);
             if (!clamped.empty()) mask(clamped).setTo(0);
             if (cv::countNonZero(mask) == 0) return true;
             double secondPeak = -1.0;
             cv::minMaxLoc(correlation, nullptr, &secondPeak, nullptr, nullptr, mask);
-            return !std::isfinite(secondPeak) || (peakValue - secondPeak) >= minSeparation;
+            return !std::isfinite(secondPeak) || (peak.value - secondPeak) >= criteria.minSeparation;
+        }
+
+        cv::Point2d interpolateSubpixelPeak(const cv::Mat& correlation, cv::Point peakLocation) {
+            const double subX = parabolicPeakOffset(correlation.at<float>(peakLocation.y, peakLocation.x - 1),
+                                                    correlation.at<float>(peakLocation.y, peakLocation.x),
+                                                    correlation.at<float>(peakLocation.y, peakLocation.x + 1));
+            const double subY = parabolicPeakOffset(correlation.at<float>(peakLocation.y - 1, peakLocation.x),
+                                                    correlation.at<float>(peakLocation.y, peakLocation.x),
+                                                    correlation.at<float>(peakLocation.y + 1, peakLocation.x));
+            return {static_cast<double>(peakLocation.x) + subX, static_cast<double>(peakLocation.y) + subY};
         }
 
         bool matchTemplateSubpixel(const cv::Mat& templatePatch, const cv::Mat& searchPatch,
-                                   double minNcc, int exclusionRadius, double minSeparation,
-                                   cv::Point2d& peakTopLeft, double& nccScore) {
+                                   const TemplateMatchCriteria& criteria, TemplateMatchResult& out) {
             if (templatePatch.empty() || searchPatch.empty() ||
                 searchPatch.cols < templatePatch.cols + MIN_CORRELATION_EXTENT - 1 ||
                 searchPatch.rows < templatePatch.rows + MIN_CORRELATION_EXTENT - 1) {
@@ -130,37 +155,28 @@ namespace StitchingNs {
             double maxCorrelation = 0.0;
             cv::Point maxLocation;
             cv::minMaxLoc(correlation, nullptr, &maxCorrelation, nullptr, &maxLocation);
-            if (!std::isfinite(maxCorrelation) || maxCorrelation < minNcc) return false;
+            if (!std::isfinite(maxCorrelation) || maxCorrelation < criteria.minNcc) return false;
             if (maxLocation.x <= 0 || maxLocation.x >= correlation.cols - 1 ||
                 maxLocation.y <= 0 || maxLocation.y >= correlation.rows - 1) {
                 return false;
             }
-            if (!hasDistinctPeakWithParams(correlation, maxLocation, maxCorrelation, exclusionRadius, minSeparation)) {
+            if (!hasDistinctPeakWithParams(correlation, {maxLocation, maxCorrelation}, criteria)) {
                 return false;
             }
-
-            const double subX = parabolicPeakOffset(correlation.at<float>(maxLocation.y, maxLocation.x - 1),
-                                                    correlation.at<float>(maxLocation.y, maxLocation.x),
-                                                    correlation.at<float>(maxLocation.y, maxLocation.x + 1));
-            const double subY = parabolicPeakOffset(correlation.at<float>(maxLocation.y - 1, maxLocation.x),
-                                                    correlation.at<float>(maxLocation.y, maxLocation.x),
-                                                    correlation.at<float>(maxLocation.y + 1, maxLocation.x));
-            peakTopLeft = {static_cast<double>(maxLocation.x) + subX,
-                           static_cast<double>(maxLocation.y) + subY};
-            nccScore = maxCorrelation;
+            out.peakTopLeft = interpolateSubpixelPeak(correlation, maxLocation);
+            out.nccScore = maxCorrelation;
             return true;
         }
 
         bool measureLocalShift(const cv::Mat& templatePatch, const cv::Mat& searchPatch,
                                int searchRadius, cv::Point2d& shift) {
-            cv::Point2d peakTopLeft;
-            double nccScore = 0.0;
-            if (!matchTemplateSubpixel(templatePatch, searchPatch, MIN_REFINEMENT_NCC,
-                                       PEAK_EXCLUSION_RADIUS, MIN_PEAK_SEPARATION, peakTopLeft, nccScore)) {
+            const TemplateMatchCriteria criteria{MIN_REFINEMENT_NCC, PEAK_EXCLUSION_RADIUS, MIN_PEAK_SEPARATION};
+            TemplateMatchResult match;
+            if (!matchTemplateSubpixel(templatePatch, searchPatch, criteria, match)) {
                 return false;
             }
-            shift = {peakTopLeft.x - static_cast<double>(searchRadius),
-                     peakTopLeft.y - static_cast<double>(searchRadius)};
+            shift = {match.peakTopLeft.x - static_cast<double>(searchRadius),
+                     match.peakTopLeft.y - static_cast<double>(searchRadius)};
             return true;
         }
 
@@ -262,11 +278,23 @@ namespace StitchingNs {
                    point.x <= static_cast<float>(size.width) && point.y <= static_cast<float>(size.height);
         }
 
-        cv::Rect buildSymmetricPatchRect(int centerX, int centerY, int desiredHalfW, int desiredHalfH, cv::Size bounds) {
-            const int halfW = std::min({desiredHalfW, centerX, bounds.width - centerX});
-            const int halfH = std::min({desiredHalfH, centerY, bounds.height - centerY});
+        struct ManualSourcePair {
+            const ManualSource& sourceA;
+            const ManualSource& sourceB;
+        };
+
+        struct CoarsePatchRequest {
+            cv::Point2f fullPoint;
+            int desiredHalfScaled = 0;
+            int searchRadiusFull = 0;
+            bool isSearch = false;
+        };
+
+        cv::Rect buildSymmetricPatchRect(cv::Point center, int desiredHalf, cv::Size bounds) {
+            const int halfW = std::min({desiredHalf, center.x, bounds.width - center.x});
+            const int halfH = std::min({desiredHalf, center.y, bounds.height - center.y});
             if (halfW <= 0 || halfH <= 0) return {};
-            return {centerX - halfW, centerY - halfH, 2 * halfW, 2 * halfH};
+            return {center.x - halfW, center.y - halfH, 2 * halfW, 2 * halfH};
         }
 
         int chooseCoarsePyramidLevel(const ManualSource& sourceA, const ManualSource& sourceB) {
@@ -288,8 +316,8 @@ namespace StitchingNs {
             return 0;
         }
 
-        bool loadCoarseFromPyramid(const ManualSource& source, int level, cv::Point2f fullPoint,
-                                   int desiredHalfScaled, int searchRadiusFull, bool isSearch, CoarsePatch& out) {
+        bool loadCoarseFromPyramid(const ManualSource& source, int level,
+                                   const CoarsePatchRequest& request, CoarsePatch& out) {
             int levelWidth = 0;
             int levelHeight = 0;
             std::string error;
@@ -300,41 +328,43 @@ namespace StitchingNs {
             out.fullOrigin = {0.0, 0.0};
             out.scaleX = static_cast<double>(source.fullSize.width) / static_cast<double>(levelWidth);
             out.scaleY = static_cast<double>(source.fullSize.height) / static_cast<double>(levelHeight);
-            out.scaledCenter = {static_cast<double>(fullPoint.x) / out.scaleX,
-                                static_cast<double>(fullPoint.y) / out.scaleY};
-            const int centerX = static_cast<int>(std::lround(out.scaledCenter.x));
-            const int centerY = static_cast<int>(std::lround(out.scaledCenter.y));
-            if (!isSearch) {
-                out.rectInScaled = buildSymmetricPatchRect(centerX, centerY, desiredHalfScaled,
-                                                           desiredHalfScaled, {levelWidth, levelHeight});
+            out.scaledCenter = {static_cast<double>(request.fullPoint.x) / out.scaleX,
+                                static_cast<double>(request.fullPoint.y) / out.scaleY};
+            const cv::Point center(static_cast<int>(std::lround(out.scaledCenter.x)),
+                                   static_cast<int>(std::lround(out.scaledCenter.y)));
+            if (!request.isSearch) {
+                out.rectInScaled = buildSymmetricPatchRect(center, request.desiredHalfScaled, {levelWidth, levelHeight});
             } else {
-                const int radX = static_cast<int>(std::ceil(static_cast<double>(searchRadiusFull) / out.scaleX));
-                const int radY = static_cast<int>(std::ceil(static_cast<double>(searchRadiusFull) / out.scaleY));
-                const cv::Rect raw(centerX - desiredHalfScaled - radX, centerY - desiredHalfScaled - radY,
-                                   2 * (desiredHalfScaled + radX), 2 * (desiredHalfScaled + radY));
+                const int radX = static_cast<int>(std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleX));
+                const int radY = static_cast<int>(std::ceil(static_cast<double>(request.searchRadiusFull) / out.scaleY));
+                const cv::Rect raw(center.x - request.desiredHalfScaled - radX,
+                                   center.y - request.desiredHalfScaled - radY,
+                                   2 * (request.desiredHalfScaled + radX), 2 * (request.desiredHalfScaled + radY));
                 out.rectInScaled = raw & cv::Rect(0, 0, levelWidth, levelHeight);
             }
             if (out.rectInScaled.empty()) return false;
             return source.reader->readRegion(level, out.rectInScaled, out.patch, error) && !out.patch.empty();
         }
 
-        bool loadCoarseByDownscaling(const ManualSource& source, cv::Point2f fullPoint,
-                                     int desiredHalfScaled, int searchRadiusFull, bool isSearch, CoarsePatch& out) {
-            const int centerX = static_cast<int>(std::lround(fullPoint.x));
-            const int centerY = static_cast<int>(std::lround(fullPoint.y));
-            const int extraFull = isSearch ? searchRadiusFull : 0;
-            const int desiredHalfFull = desiredHalfScaled * MANUAL_COARSE_TARGET_SCALE + extraFull;
-            const cv::Rect bounds(0, 0, source.fullSize.width, source.fullSize.height);
-            const cv::Rect crop = isSearch
-                ? (cv::Rect(centerX - desiredHalfFull, centerY - desiredHalfFull,
-                            2 * desiredHalfFull, 2 * desiredHalfFull) & bounds)
-                : buildSymmetricPatchRect(centerX, centerY, desiredHalfFull, desiredHalfFull, source.fullSize);
+        cv::Rect computeDownscaleCrop(cv::Size fullSize, const CoarsePatchRequest& request) {
+            const cv::Point center(static_cast<int>(std::lround(request.fullPoint.x)),
+                                   static_cast<int>(std::lround(request.fullPoint.y)));
+            const int desiredHalfFull = request.desiredHalfScaled * MANUAL_COARSE_TARGET_SCALE +
+                                        (request.isSearch ? request.searchRadiusFull : 0);
+            if (!request.isSearch) return buildSymmetricPatchRect(center, desiredHalfFull, fullSize);
+            return cv::Rect(center.x - desiredHalfFull, center.y - desiredHalfFull,
+                            2 * desiredHalfFull, 2 * desiredHalfFull) &
+                   cv::Rect(0, 0, fullSize.width, fullSize.height);
+        }
+
+        bool loadCoarseByDownscaling(const ManualSource& source, const CoarsePatchRequest& request, CoarsePatch& out) {
+            const cv::Rect crop = computeDownscaleCrop(source.fullSize, request);
+            cv::Mat fullPatch;
             if (crop.width < MANUAL_COARSE_MIN_WINDOW_SCALED * 2 ||
-                crop.height < MANUAL_COARSE_MIN_WINDOW_SCALED * 2) {
+                crop.height < MANUAL_COARSE_MIN_WINDOW_SCALED * 2 ||
+                !source.readLevelZeroPatch(crop, fullPatch)) {
                 return false;
             }
-            cv::Mat fullPatch;
-            if (!source.readLevelZeroPatch(crop, fullPatch)) return false;
             const cv::Size scaledSize(std::max(1, crop.width / MANUAL_COARSE_TARGET_SCALE),
                                       std::max(1, crop.height / MANUAL_COARSE_TARGET_SCALE));
             if (scaledSize.width < MANUAL_COARSE_MIN_WINDOW_SCALED ||
@@ -345,117 +375,158 @@ namespace StitchingNs {
             out.fullOrigin = {static_cast<double>(crop.x), static_cast<double>(crop.y)};
             out.scaleX = static_cast<double>(crop.width) / static_cast<double>(scaledSize.width);
             out.scaleY = static_cast<double>(crop.height) / static_cast<double>(scaledSize.height);
-            out.scaledCenter = {(static_cast<double>(fullPoint.x) - out.fullOrigin.x) / out.scaleX,
-                                (static_cast<double>(fullPoint.y) - out.fullOrigin.y) / out.scaleY};
+            out.scaledCenter = {(static_cast<double>(request.fullPoint.x) - out.fullOrigin.x) / out.scaleX,
+                                (static_cast<double>(request.fullPoint.y) - out.fullOrigin.y) / out.scaleY};
             out.rectInScaled = {0, 0, scaledSize.width, scaledSize.height};
             return true;
         }
 
-        cv::Point2f runCoarsePass(const ManualSource& sourceA, const ManualSource& sourceB,
-                                  cv::Point2f pointA, cv::Point2f pointB, int maxSearchRadiusPx) {
+        bool loadCoarsePatch(const ManualSource& source, int coarseLevel,
+                             const CoarsePatchRequest& request, CoarsePatch& out) {
+            return coarseLevel > 0 ? loadCoarseFromPyramid(source, coarseLevel, request, out)
+                                   : loadCoarseByDownscaling(source, request, out);
+        }
+
+        cv::Point2f runCoarsePass(const ManualSourcePair& sources, ManualPointPair points, int maxSearchRadiusPx) {
             constexpr int HALF_COARSE_WINDOW = MANUAL_COARSE_WINDOW_SCALED / 2;
-            const int coarseLevel = chooseCoarsePyramidLevel(sourceA, sourceB);
+            const int coarseLevel = chooseCoarsePyramidLevel(sources.sourceA, sources.sourceB);
             CoarsePatch patchA;
             CoarsePatch patchB;
-            const bool loadedA = coarseLevel > 0
-                ? loadCoarseFromPyramid(sourceA, coarseLevel, pointA, HALF_COARSE_WINDOW, 0, false, patchA)
-                : loadCoarseByDownscaling(sourceA, pointA, HALF_COARSE_WINDOW, 0, false, patchA);
-            if (!loadedA || patchA.patch.cols < MANUAL_COARSE_MIN_WINDOW_SCALED ||
-                patchA.patch.rows < MANUAL_COARSE_MIN_WINDOW_SCALED) {
-                return pointB;
+            const CoarsePatchRequest requestA{points.pointA, HALF_COARSE_WINDOW, 0, false};
+            const CoarsePatchRequest requestB{points.pointB, HALF_COARSE_WINDOW, maxSearchRadiusPx, true};
+            if (!loadCoarsePatch(sources.sourceA, coarseLevel, requestA, patchA) ||
+                patchA.patch.cols < MANUAL_COARSE_MIN_WINDOW_SCALED ||
+                patchA.patch.rows < MANUAL_COARSE_MIN_WINDOW_SCALED ||
+                !loadCoarsePatch(sources.sourceB, coarseLevel, requestB, patchB)) {
+                return points.pointB;
             }
-            const bool loadedB = coarseLevel > 0
-                ? loadCoarseFromPyramid(sourceB, coarseLevel, pointB, HALF_COARSE_WINDOW,
-                                        maxSearchRadiusPx, true, patchB)
-                : loadCoarseByDownscaling(sourceB, pointB, HALF_COARSE_WINDOW, maxSearchRadiusPx, true, patchB);
-            if (!loadedB) return pointB;
-
-            cv::Point2d peakTopLeft;
-            double nccScore = 0.0;
+            const TemplateMatchCriteria criteria{
+                MANUAL_COARSE_MIN_NCC, MANUAL_COARSE_PEAK_EXCLUSION, MANUAL_COARSE_MIN_SEPARATION};
+            TemplateMatchResult match;
             if (!matchTemplateSubpixel(convertToFloatGrey(patchA.patch), convertToFloatGrey(patchB.patch),
-                                       MANUAL_COARSE_MIN_NCC, MANUAL_COARSE_PEAK_EXCLUSION,
-                                       MANUAL_COARSE_MIN_SEPARATION, peakTopLeft, nccScore)) {
-                return pointB;
+                                       criteria, match)) {
+                return points.pointB;
             }
-            const cv::Point2d posInSearch = peakTopLeft +
+            const cv::Point2d posInSearch = match.peakTopLeft +
                 (patchA.scaledCenter - cv::Point2d(patchA.rectInScaled.x, patchA.rectInScaled.y));
             const cv::Point2d matchedScaledB =
                 cv::Point2d(patchB.rectInScaled.x, patchB.rectInScaled.y) + posInSearch;
             const cv::Point2f candidateB(
                 static_cast<float>(patchB.fullOrigin.x + matchedScaledB.x * patchB.scaleX),
                 static_cast<float>(patchB.fullOrigin.y + matchedScaledB.y * patchB.scaleY));
-            return isPointInside(candidateB, sourceB.fullSize) ? candidateB : pointB;
+            return isPointInside(candidateB, sources.sourceB.fullSize) ? candidateB : points.pointB;
         }
 
-        ManualPointRefinementResult refineManualPointCore(const ManualSource& sourceA, const ManualSource& sourceB,
-                                                          cv::Point2f pointA, cv::Point2f pointB,
-                                                          int maxSearchRadiusPx) {
-            ManualPointRefinementResult fallback{false, pointA, pointB, 0.0, 0.0, 0.0};
-            if (maxSearchRadiusPx <= 0 || !isPointInside(pointA, sourceA.fullSize) ||
-                !isPointInside(pointB, sourceB.fullSize)) {
-                return fallback;
-            }
+        cv::Rect buildFineSearchRect(cv::Point2f candidateB, cv::Size templateSize,
+                                     int fineRadius, cv::Size boundsB) {
+            const cv::Point centerB(static_cast<int>(std::lround(candidateB.x)),
+                                    static_cast<int>(std::lround(candidateB.y)));
+            return cv::Rect(centerB.x - templateSize.width / 2 - fineRadius,
+                            centerB.y - templateSize.height / 2 - fineRadius,
+                            templateSize.width + 2 * fineRadius, templateSize.height + 2 * fineRadius) &
+                   cv::Rect(0, 0, boundsB.width, boundsB.height);
+        }
 
-            cv::Point2f candidateB = pointB;
-            if (maxSearchRadiusPx > MANUAL_FINE_SEARCH_RADIUS_PX) {
-                candidateB = runCoarsePass(sourceA, sourceB, pointA, pointB, maxSearchRadiusPx);
+        ManualPointRefinementResult finalizeFineMatch(ManualPointPair points, cv::Point2f refinedB,
+                                                      const TemplateMatchResult& match, int maxSearchRadiusPx) {
+            const double shiftX = static_cast<double>(refinedB.x) - static_cast<double>(points.pointB.x);
+            const double shiftY = static_cast<double>(refinedB.y) - static_cast<double>(points.pointB.y);
+            if (std::hypot(shiftX, shiftY) > static_cast<double>(maxSearchRadiusPx + MANUAL_FINE_SEARCH_RADIUS_PX)) {
+                return {false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             }
+            return {true, points.pointA, refinedB, shiftX, shiftY, match.nccScore};
+        }
 
+        cv::Point2f computeFineRefinedPoint(cv::Point2f pointA, const cv::Rect& templateRectA,
+                                            cv::Point searchOriginB, cv::Point2d peakTopLeft) {
+            return {static_cast<float>(static_cast<double>(searchOriginB.x) + peakTopLeft.x +
+                                       static_cast<double>(pointA.x) - static_cast<double>(templateRectA.x)),
+                    static_cast<float>(static_cast<double>(searchOriginB.y) + peakTopLeft.y +
+                                       static_cast<double>(pointA.y) - static_cast<double>(templateRectA.y))};
+        }
+
+        ManualPointRefinementResult runFinePass(const ManualSourcePair& sources, ManualPointPair points,
+                                                cv::Point2f candidateB, int maxSearchRadiusPx) {
+            const ManualPointRefinementResult fallback{false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             const int fineRadius = std::min(MANUAL_FINE_SEARCH_RADIUS_PX, maxSearchRadiusPx);
-            const int iAx = static_cast<int>(std::lround(pointA.x));
-            const int iAy = static_cast<int>(std::lround(pointA.y));
+            const cv::Point centerA(static_cast<int>(std::lround(points.pointA.x)),
+                                    static_cast<int>(std::lround(points.pointA.y)));
             const cv::Rect templateRectA = buildSymmetricPatchRect(
-                iAx, iAy, MANUAL_FINE_WINDOW_SIZE / 2, MANUAL_FINE_WINDOW_SIZE / 2, sourceA.fullSize);
+                centerA, MANUAL_FINE_WINDOW_SIZE / 2, sources.sourceA.fullSize);
             if (templateRectA.width < MANUAL_FINE_MIN_WINDOW_SIZE ||
                 templateRectA.height < MANUAL_FINE_MIN_WINDOW_SIZE) {
                 return fallback;
             }
-
-            const int iBx = static_cast<int>(std::lround(candidateB.x));
-            const int iBy = static_cast<int>(std::lround(candidateB.y));
-            const int halfWA = templateRectA.width / 2;
-            const int halfHA = templateRectA.height / 2;
-            const cv::Rect searchRectB =
-                cv::Rect(iBx - halfWA - fineRadius, iBy - halfHA - fineRadius,
-                         templateRectA.width + 2 * fineRadius, templateRectA.height + 2 * fineRadius) &
-                cv::Rect(0, 0, sourceB.fullSize.width, sourceB.fullSize.height);
-
+            const cv::Rect searchRectB = buildFineSearchRect(
+                candidateB, templateRectA.size(), fineRadius, sources.sourceB.fullSize);
             cv::Mat patchA;
             cv::Mat patchB;
-            if (!sourceA.readLevelZeroPatch(templateRectA, patchA) ||
-                !sourceB.readLevelZeroPatch(searchRectB, patchB)) {
+            const TemplateMatchCriteria criteria{
+                MANUAL_FINE_MIN_NCC, MANUAL_FINE_PEAK_EXCLUSION, MANUAL_FINE_MIN_SEPARATION};
+            TemplateMatchResult match;
+            if (!sources.sourceA.readLevelZeroPatch(templateRectA, patchA) ||
+                !sources.sourceB.readLevelZeroPatch(searchRectB, patchB) ||
+                !matchTemplateSubpixel(convertToFloatGrey(patchA), convertToFloatGrey(patchB), criteria, match)) {
                 return fallback;
             }
+            const cv::Point2f refinedB = computeFineRefinedPoint(
+                points.pointA, templateRectA, searchRectB.tl(), match.peakTopLeft);
+            if (!isPointInside(refinedB, sources.sourceB.fullSize)) return fallback;
+            return finalizeFineMatch(points, refinedB, match, maxSearchRadiusPx);
+        }
 
-            cv::Point2d peakTopLeft;
-            double nccScore = 0.0;
-            if (!matchTemplateSubpixel(convertToFloatGrey(patchA), convertToFloatGrey(patchB),
-                                       MANUAL_FINE_MIN_NCC, MANUAL_FINE_PEAK_EXCLUSION,
-                                       MANUAL_FINE_MIN_SEPARATION, peakTopLeft, nccScore)) {
-                return fallback;
+        ManualPointRefinementResult refineManualPointCore(const ManualSourcePair& sources, ManualPointPair points,
+                                                          int maxSearchRadiusPx) {
+            if (maxSearchRadiusPx <= 0 || !isPointInside(points.pointA, sources.sourceA.fullSize) ||
+                !isPointInside(points.pointB, sources.sourceB.fullSize)) {
+                return {false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
             }
-
-            const double fracAx = static_cast<double>(pointA.x) - static_cast<double>(iAx);
-            const double fracAy = static_cast<double>(pointA.y) - static_cast<double>(iAy);
-            const cv::Point2f refinedB(
-                static_cast<float>(static_cast<double>(searchRectB.x) + peakTopLeft.x +
-                                   static_cast<double>(iAx - templateRectA.x) + fracAx),
-                static_cast<float>(static_cast<double>(searchRectB.y) + peakTopLeft.y +
-                                   static_cast<double>(iAy - templateRectA.y) + fracAy));
-            if (!isPointInside(refinedB, sourceB.fullSize)) return fallback;
-
-            const double shiftX = static_cast<double>(refinedB.x) - static_cast<double>(pointB.x);
-            const double shiftY = static_cast<double>(refinedB.y) - static_cast<double>(pointB.y);
-            if (std::hypot(shiftX, shiftY) > static_cast<double>(maxSearchRadiusPx + MANUAL_FINE_SEARCH_RADIUS_PX)) {
-                return fallback;
+            cv::Point2f candidateB = points.pointB;
+            if (maxSearchRadiusPx > MANUAL_FINE_SEARCH_RADIUS_PX) {
+                candidateB = runCoarsePass(sources, points, maxSearchRadiusPx);
             }
-            return {true, pointA, refinedB, shiftX, shiftY, nccScore};
+            return runFinePass(sources, points, candidateB, maxSearchRadiusPx);
         }
 
         bool isRegularFileQuiet(const std::filesystem::path& filePath) {
             if (filePath.empty()) return false;
             std::error_code error;
             return std::filesystem::is_regular_file(filePath, error);
+        }
+
+        ManualTileSource resolveExistingTileSource(const ManualTileSource& tile) {
+            return {isRegularFileQuiet(tile.source) ? tile.source : std::filesystem::path{},
+                    isRegularFileQuiet(tile.pyramid) ? tile.pyramid : std::filesystem::path{}};
+        }
+
+        bool servesRegionsCheaply(const ManualTileSource& tile) {
+            return !tile.pyramid.empty() ||
+                   (!tile.source.empty() && IONs::probeSource(tile.source).servesRegionsCheaply);
+        }
+
+        ManualPointRefinementResult refineManualPointViaReaders(const ManualTileSource& tileA,
+                                                                const ManualTileSource& tileB,
+                                                                ManualPointPair points, int maxSearchRadiusPx) {
+            const ManualPointRefinementResult fallback{false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
+            const bool hasPyramidA = !tileA.pyramid.empty();
+            const bool hasPyramidB = !tileB.pyramid.empty();
+            const IONs::TilePixelReaderClass readerA(tileA.source, tileA.pyramid, !hasPyramidA);
+            const IONs::TilePixelReaderClass readerB(tileB.source, tileB.pyramid, !hasPyramidB);
+            int widthA = 0;
+            int heightA = 0;
+            int widthB = 0;
+            int heightB = 0;
+            std::string error;
+            if (!readerA.getLevelDimensions(0, widthA, heightA, error) ||
+                !readerB.getLevelDimensions(0, widthB, heightB, error) ||
+                widthA <= 0 || heightA <= 0 || widthB <= 0 || heightB <= 0) {
+                return fallback;
+            }
+            const ManualSource tileSourceA{
+                {widthA, heightA}, nullptr, &readerA, hasPyramidA ? std::max(1, readerA.getLevelCount()) : 1};
+            const ManualSource tileSourceB{
+                {widthB, heightB}, nullptr, &readerB, hasPyramidB ? std::max(1, readerB.getLevelCount()) : 1};
+            return refineManualPointCore({tileSourceA, tileSourceB}, points, maxSearchRadiusPx);
         }
 
     }
@@ -494,73 +565,41 @@ namespace StitchingNs {
     }
 
     ManualPointRefinementResult refineManualPointFromImages(const cv::Mat& imageA, const cv::Mat& imageB,
-                                                            cv::Point2f pointA, cv::Point2f pointB,
-                                                            int maxSearchRadiusPx) {
-        ManualPointRefinementResult fallback{false, pointA, pointB, 0.0, 0.0, 0.0};
+                                                            ManualPointPair points, int maxSearchRadiusPx) {
+        const ManualPointRefinementResult fallback{false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
         if (imageA.empty() || imageB.empty()) return fallback;
         try {
             validateRefinementImage(imageA);
             validateRefinementImage(imageB);
             const ManualSource sourceA{imageA.size(), &imageA, nullptr, 1};
             const ManualSource sourceB{imageB.size(), &imageB, nullptr, 1};
-            return refineManualPointCore(sourceA, sourceB, pointA, pointB, maxSearchRadiusPx);
+            return refineManualPointCore({sourceA, sourceB}, points, maxSearchRadiusPx);
         } catch (...) {
             return fallback;
         }
     }
 
-    ManualPointRefinementResult refineManualPointFromTiles(const std::filesystem::path& sourceA,
-                                                           const std::filesystem::path& pyramidA,
-                                                           const std::filesystem::path& sourceB,
-                                                           const std::filesystem::path& pyramidB,
-                                                           cv::Point2f pointA, cv::Point2f pointB,
-                                                           int maxSearchRadiusPx) {
-        ManualPointRefinementResult fallback{false, pointA, pointB, 0.0, 0.0, 0.0};
-        if (maxSearchRadiusPx <= 0 || !std::isfinite(pointA.x) || !std::isfinite(pointA.y) ||
-            !std::isfinite(pointB.x) || !std::isfinite(pointB.y)) {
+    ManualPointRefinementResult refineManualPointFromTiles(const ManualTileSource& tileA,
+                                                           const ManualTileSource& tileB,
+                                                           ManualPointPair points, int maxSearchRadiusPx) {
+        const ManualPointRefinementResult fallback{false, points.pointA, points.pointB, 0.0, 0.0, 0.0};
+        if (maxSearchRadiusPx <= 0 || !std::isfinite(points.pointA.x) || !std::isfinite(points.pointA.y) ||
+            !std::isfinite(points.pointB.x) || !std::isfinite(points.pointB.y)) {
             return fallback;
         }
         try {
-            const bool hasSourceA = isRegularFileQuiet(sourceA);
-            const bool hasPyramidA = isRegularFileQuiet(pyramidA);
-            const bool hasSourceB = isRegularFileQuiet(sourceB);
-            const bool hasPyramidB = isRegularFileQuiet(pyramidB);
-            if ((!hasSourceA && !hasPyramidA) || (!hasSourceB && !hasPyramidB)) return fallback;
-
-            const bool cheapA = hasPyramidA || (hasSourceA && IONs::probeSource(sourceA).servesRegionsCheaply);
-            const bool cheapB = hasPyramidB || (hasSourceB && IONs::probeSource(sourceB).servesRegionsCheaply);
-            if (!cheapA || !cheapB) {
-                const cv::Mat fullA = IONs::readTileLevel(hasSourceA ? sourceA : std::filesystem::path{},
-                                                          hasPyramidA ? pyramidA : std::filesystem::path{}, 0);
-                const cv::Mat fullB = IONs::readTileLevel(hasSourceB ? sourceB : std::filesystem::path{},
-                                                          hasPyramidB ? pyramidB : std::filesystem::path{}, 0);
-                return refineManualPointFromImages(fullA, fullB, pointA, pointB, maxSearchRadiusPx);
-            }
-
-            const IONs::TilePixelReaderClass readerA(
-                hasSourceA ? sourceA : std::filesystem::path{},
-                hasPyramidA ? pyramidA : std::filesystem::path{},
-                !hasPyramidA);
-            const IONs::TilePixelReaderClass readerB(
-                hasSourceB ? sourceB : std::filesystem::path{},
-                hasPyramidB ? pyramidB : std::filesystem::path{},
-                !hasPyramidB);
-
-            int widthA = 0;
-            int heightA = 0;
-            int widthB = 0;
-            int heightB = 0;
-            std::string error;
-            if (!readerA.getLevelDimensions(0, widthA, heightA, error) ||
-                !readerB.getLevelDimensions(0, widthB, heightB, error) ||
-                widthA <= 0 || heightA <= 0 || widthB <= 0 || heightB <= 0) {
+            const ManualTileSource resolvedA = resolveExistingTileSource(tileA);
+            const ManualTileSource resolvedB = resolveExistingTileSource(tileB);
+            if ((resolvedA.source.empty() && resolvedA.pyramid.empty()) ||
+                (resolvedB.source.empty() && resolvedB.pyramid.empty())) {
                 return fallback;
             }
-            const ManualSource tileSourceA{
-                {widthA, heightA}, nullptr, &readerA, hasPyramidA ? std::max(1, readerA.getLevelCount()) : 1};
-            const ManualSource tileSourceB{
-                {widthB, heightB}, nullptr, &readerB, hasPyramidB ? std::max(1, readerB.getLevelCount()) : 1};
-            return refineManualPointCore(tileSourceA, tileSourceB, pointA, pointB, maxSearchRadiusPx);
+            if (!servesRegionsCheaply(resolvedA) || !servesRegionsCheaply(resolvedB)) {
+                const cv::Mat fullA = IONs::readTileLevel(resolvedA.source, resolvedA.pyramid, 0);
+                const cv::Mat fullB = IONs::readTileLevel(resolvedB.source, resolvedB.pyramid, 0);
+                return refineManualPointFromImages(fullA, fullB, points, maxSearchRadiusPx);
+            }
+            return refineManualPointViaReaders(resolvedA, resolvedB, points, maxSearchRadiusPx);
         } catch (...) {
             return fallback;
         }
