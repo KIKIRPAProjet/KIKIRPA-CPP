@@ -53,7 +53,7 @@ namespace StepsNs {
 
         private:
             LightGlueInput readInput() const;
-            void loadMatcher(const std::string& modelPath, float minConfidence, std::size_t maxMatches);
+            void loadMatcher(const LightGlueInput& input);
 
             MatcherFactory factory;
             std::unique_ptr<StitchingNs::FeatureMatcherClass> matcher;
