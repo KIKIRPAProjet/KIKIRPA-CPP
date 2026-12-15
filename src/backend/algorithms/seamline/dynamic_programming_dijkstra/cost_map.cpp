@@ -1,5 +1,6 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_map.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/base.hpp>
@@ -185,6 +186,16 @@ namespace DynamicProgrammingDijkstraNs {
             return textureFactor;
         }
 
+        void addSharpnessTerritoryBias(cv::Mat& treated, const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                       bool firstImageOnLowSide) {
+            const cv::Mat sharpnessAdvantage =
+                SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
+            const cv::Mat territoryBias =
+                SeamlineSharpnessNs::buildTerritoryBias(sharpnessAdvantage, firstImageOnLowSide);
+            cv::addWeighted(treated, 1.0, territoryBias,
+                            SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
+        }
+
         cv::Mat computeCombinedCost(const DifferenceTerms& terms, const OverlapPair& overlaps,
                                     const CostMapParameters& parameters) {
             cv::Mat weightedColor, weightedGradient, combined;
@@ -330,6 +341,7 @@ namespace DynamicProgrammingDijkstraNs {
         cv::Mat combined = computeCombinedCost(terms, overlaps, parameters);
         cv::Mat treated = applyTreatment(combined, parameters, isNoiseNormalization);
         combined.release();
+        addSharpnessTerritoryBias(treated, effectiveA, effectiveB, parameters.firstImageOnLowSide);
         applyCenterRecall(treated, parameters);
 
         CostMaps maps;

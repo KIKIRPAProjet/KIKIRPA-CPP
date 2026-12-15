@@ -1,6 +1,7 @@
 // src/backend/algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.cpp
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/hal/interface.h>
@@ -35,6 +36,23 @@ namespace DynamicProgrammingDijkstraNs {
                 case CV_32S: return std::numeric_limits<std::int32_t>::max();
                 default: return 1.0;
             }
+        }
+
+        void applySharpnessBias(cv::Mat& treated, const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                bool firstImageOnLowSide) {
+            const cv::Mat sharpnessAdvantage =
+                SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
+            const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(
+                sharpnessAdvantage, firstImageOnLowSide);
+            cv::addWeighted(treated, 1.0, territoryBias,
+                            SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
+        }
+
+        cv::Mat withoutAlpha(const cv::Mat& image) {
+            if (image.channels() != 4) return image;
+            cv::Mat rgb;
+            cv::cvtColor(image, rgb, cv::COLOR_RGBA2RGB);
+            return rgb;
         }
 
         // to_float01 puis passage en gris : CV_32F, valeurs dans [0, 1].
@@ -112,16 +130,26 @@ namespace DynamicProgrammingDijkstraNs {
     CostMaps computeGrainRobustCost(const cv::Mat& overlapA, const cv::Mat& overlapB, const CostMapParameters& parameters,
                                     double blurSigma) {
         // Flou en unités brutes : le grain du capteur ne guide plus le chemin. blurSigma règle la force du flou.
-        cv::Mat floatOverlapA, floatOverlapB;
-        overlapA.convertTo(floatOverlapA, CV_MAKETYPE(CV_32F, overlapA.channels()));
-        overlapB.convertTo(floatOverlapB, CV_MAKETYPE(CV_32F, overlapB.channels()));
-        cv::GaussianBlur(floatOverlapA, floatOverlapA, cv::Size(0, 0), blurSigma);
-        cv::GaussianBlur(floatOverlapB, floatOverlapB, cv::Size(0, 0), blurSigma);
-        return computeCostMaps(floatOverlapA, floatOverlapB, parameters);
+        // Keep 16-bit inputs in their nominal depth for noise normalization;
+        // other supported depths retain the existing float-filtering behavior.
+        cv::Mat blurInputA, blurInputB;
+        if (overlapA.depth() == CV_16U) {
+            blurInputA = overlapA;
+            blurInputB = overlapB;
+        }
+        else {
+            overlapA.convertTo(blurInputA, CV_MAKETYPE(CV_32F, overlapA.channels()));
+            overlapB.convertTo(blurInputB, CV_MAKETYPE(CV_32F, overlapB.channels()));
+        }
+        cv::Mat blurredA, blurredB;
+        cv::GaussianBlur(blurInputA, blurredA, cv::Size(0, 0), blurSigma);
+        cv::GaussianBlur(blurInputB, blurredB, cv::Size(0, 0), blurSigma);
+        return computeCostMaps(blurredA, blurredB, parameters);
     }
 
-    CostMaps computeLocalNormalizationCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
+    CostMaps computeLocalNormalizationCost(const cv::Mat& inputA, const cv::Mat& inputB,
                                            const CostMapParameters& parameters) {
+        const cv::Mat overlapA = withoutAlpha(inputA), overlapB = withoutAlpha(inputB);
         // Égalisation locale (moyenne et écart-type par fenêtre) : insensible aux variations d'éclairage.
         const cv::Mat greyA = convertToUnitGrey(overlapA), greyB = convertToUnitGrey(overlapB);
         const int windowSize = std::max(5, (std::min(greyA.rows, greyA.cols) / 8) | 1);   // taille du voisinage
@@ -144,6 +172,7 @@ namespace DynamicProgrammingDijkstraNs {
         maps.colorTerm = colorTerm;                            // CV_32F, écarts d'apparence
         gradientTerm.convertTo(maps.gradientTerm, CV_32F);     // variations d'intensité
         combined.convertTo(maps.treated, CV_32F);              // carte de coût finale, qui guide la couture
+        applySharpnessBias(maps.treated, overlapA, overlapB, parameters.firstImageOnLowSide);
         return maps;
     }
 

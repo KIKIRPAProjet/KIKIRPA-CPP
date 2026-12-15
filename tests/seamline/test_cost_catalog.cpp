@@ -1,5 +1,6 @@
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_catalog.h"
 #include "algorithms/seamline/dynamic_programming_dijkstra/cost_map.h"
+#include "algorithms/seamline/sharpness.h"
 
 #include <gtest/gtest.h>
 #include <opencv2/core/base.hpp>
@@ -8,6 +9,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <cstdint>
 #include <stdexcept>
@@ -128,7 +130,23 @@ TEST(CostCatalog, HighlightPenaltyAddsWeightOnSaturatedPixels) {
     EXPECT_NEAR(with.at<float>(0, 0) - base.at<float>(0, 0), 0.0, 1e-7);
 }
 
-TEST(CostCatalog, LocalNormIgnoresTreatmentAndStaysInUnitInterval) {
+TEST(CostCatalog, LocalNormalizationIgnoresAlphaWhenComputingSharpness) {
+    cv::Mat a, b;
+    randomPair(a, b);
+    cv::Mat rgbaA, rgbaB;
+    cv::cvtColor(a, rgbaA, cv::COLOR_RGB2RGBA);
+    cv::cvtColor(b, rgbaB, cv::COLOR_RGB2RGBA);
+    cv::Mat alpha(a.size(), CV_16U);
+    cv::randu(alpha, RANDOM_VALUE_MINIMUM, RANDOM_VALUE_MAXIMUM);
+    cv::insertChannel(alpha, rgbaA, 3);
+
+    const CostMapParameters parameters;
+    const auto rgb = computeCost(a, b, CostFunction::LocalNormalization, parameters);
+    const auto rgba = computeCost(rgbaA, rgbaB, CostFunction::LocalNormalization, parameters);
+    EXPECT_EQ(maxAbsDiff(rgb.treated, rgba.treated), 0.0);
+}
+
+TEST(CostCatalog, LocalNormIgnoresTreatmentAndAddsSharpnessPriority) {
     cv::Mat a, b;
     randomPair(a, b);
     CostMapParameters s, l;
@@ -139,7 +157,18 @@ TEST(CostCatalog, LocalNormIgnoresTreatmentAndStaysInUnitInterval) {
     double lo = 0.0, hi = 0.0;
     cv::minMaxLoc(ms, &lo, &hi);
     EXPECT_GE(lo, 0.0);
-    EXPECT_LE(hi, 1.0 + 1e-6);
+    EXPECT_LE(hi, 1.0 + SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT + 1e-6);
+}
+
+TEST(CostCatalog, LocalNormSharpnessPriorityReversesWithImageOrder) {
+    cv::Mat a, b;
+    randomPair(a, b);
+    CostMapParameters parameters;
+    parameters.treatment = "linear";
+
+    const cv::Mat forward = computeCost(a, b, CostFunction::LocalNormalization, parameters).treated;
+    const cv::Mat reverse = computeCost(b, a, CostFunction::LocalNormalization, parameters).treated;
+    EXPECT_GT(maxAbsDiff(forward, reverse), 1e-6);
 }
 
 TEST(CostCatalog, NamesMatchTheNotebook) {
