@@ -38,6 +38,23 @@ namespace DynamicProgrammingDijkstraNs {
             }
         }
 
+        void applySharpnessBias(cv::Mat& treated, const cv::Mat& overlapA, const cv::Mat& overlapB,
+                                bool firstImageOnLowSide) {
+            const cv::Mat sharpnessAdvantage =
+                SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
+            const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(
+                sharpnessAdvantage, firstImageOnLowSide);
+            cv::addWeighted(treated, 1.0, territoryBias,
+                            SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, treated);
+        }
+
+        cv::Mat withoutAlpha(const cv::Mat& image) {
+            if (image.channels() != 4) return image;
+            cv::Mat rgb;
+            cv::cvtColor(image, rgb, cv::COLOR_RGBA2RGB);
+            return rgb;
+        }
+
         // to_float01 puis passage en gris : CV_32F, valeurs dans [0, 1].
         cv::Mat convertToUnitGrey(const cv::Mat& image) {
             cv::Mat floatImage;
@@ -130,8 +147,9 @@ namespace DynamicProgrammingDijkstraNs {
         return computeCostMaps(blurredA, blurredB, parameters);
     }
 
-    CostMaps computeLocalNormalizationCost(const cv::Mat& overlapA, const cv::Mat& overlapB,
+    CostMaps computeLocalNormalizationCost(const cv::Mat& inputA, const cv::Mat& inputB,
                                            const CostMapParameters& parameters) {
+        const cv::Mat overlapA = withoutAlpha(inputA), overlapB = withoutAlpha(inputB);
         // Égalisation locale (moyenne et écart-type par fenêtre) : insensible aux variations d'éclairage.
         const cv::Mat greyA = convertToUnitGrey(overlapA), greyB = convertToUnitGrey(overlapB);
         const int windowSize = std::max(5, (std::min(greyA.rows, greyA.cols) / 8) | 1);   // taille du voisinage
@@ -154,12 +172,7 @@ namespace DynamicProgrammingDijkstraNs {
         maps.colorTerm = colorTerm;                            // CV_32F, écarts d'apparence
         gradientTerm.convertTo(maps.gradientTerm, CV_32F);     // variations d'intensité
         combined.convertTo(maps.treated, CV_32F);              // carte de coût finale, qui guide la couture
-        const cv::Mat sharpnessAdvantage =
-            SeamlineSharpnessNs::computeSharpnessAdvantage(overlapA, overlapB);
-        const cv::Mat territoryBias = SeamlineSharpnessNs::buildTerritoryBias(
-            sharpnessAdvantage, parameters.firstImageOnLowSide);
-        cv::addWeighted(maps.treated, 1.0, territoryBias,
-                        SeamlineSharpnessNs::DEFAULT_SHARPNESS_TERRITORY_WEIGHT, 0.0, maps.treated);
+        applySharpnessBias(maps.treated, overlapA, overlapB, parameters.firstImageOnLowSide);
         return maps;
     }
 

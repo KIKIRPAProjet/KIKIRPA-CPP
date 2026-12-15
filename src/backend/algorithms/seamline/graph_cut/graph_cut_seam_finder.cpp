@@ -182,15 +182,20 @@ namespace GraphCutNs {
             return {maxConcurrentPairs, std::max(remainingForCache, minBatchCacheBytes)};
         }
 
+        struct GraphCutTile {
+            const cv::Mat& image;
+            const cv::Point& corner;
+            cv::Mat& mask;
+        };
+
         // Exécute GraphCutSeamFinder sur la seule zone de recouvrement (+ bordure d'ancrage), puis recopie les
         // masques mis à jour. Pour les grands recouvrements (> 120 000 px), procède en deux passes grossier -> fin :
         // une coupe grossière sous-échantillonnée localise la couture, puis une coupe pleine échelle dans un ruban
         // autour de la frontière grossière (et des bords de recouvrement multi-tuiles) retrouve la coupe exacte.
         // NOLINTNEXTLINE(readability-function-size)
-        void cutPairMasks(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
-                               const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
-            const cv::Rect rectA(cornerA, maskA.size());
-            const cv::Rect rectB(cornerB, maskB.size());
+        void cutPairMasks(const GraphCutTile& a, const GraphCutTile& b) {
+            const cv::Rect rectA(a.corner, a.mask.size());
+            const cv::Rect rectB(b.corner, b.mask.size());
             const cv::Rect overlap = rectA & rectB;
             if (overlap.empty()) return;
 
@@ -205,10 +210,10 @@ namespace GraphCutNs {
             const cv::Rect localA(cropRectA.tl() - rectA.tl(), cropRectA.size());
             const cv::Rect localB(cropRectB.tl() - rectB.tl(), cropRectB.size());
 
-            cv::Mat subImgA = imgA(localA);
-            cv::Mat subImgB = imgB(localB);
-            cv::Mat subMaskA = maskA(localA).clone();
-            cv::Mat subMaskB = maskB(localB).clone();
+            cv::Mat subImgA = a.image(localA);
+            cv::Mat subImgB = b.image(localB);
+            cv::Mat subMaskA = a.mask(localA).clone();
+            cv::Mat subMaskB = b.mask(localB).clone();
 
             const auto runDirectCut = [](const cv::Mat& aImg, cv::Point aCorner, cv::Mat& aMask,
                                          const cv::Mat& bImg, cv::Point bCorner, cv::Mat& bMask) {
@@ -236,8 +241,8 @@ namespace GraphCutNs {
 
             if (overlapPixels <= COARSE_TO_FINE_THRESHOLD || minOverlapSide < MIN_COARSE_OVERLAP_SIDE) {
                 runDirectCut(subImgA, cropRectA.tl(), subMaskA, subImgB, cropRectB.tl(), subMaskB);
-                subMaskA.copyTo(maskA(localA));
-                subMaskB.copyTo(maskB(localB));
+                subMaskA.copyTo(a.mask(localA));
+                subMaskB.copyTo(b.mask(localB));
                 return;
             }
 
@@ -352,8 +357,8 @@ namespace GraphCutNs {
                 cv::Mat ovB = subMaskB(ovInB);
                 ovUpA.copyTo(ovA, coarseDecided);
                 ovUpB.copyTo(ovB, coarseDecided);
-                subMaskA.copyTo(maskA(localA));
-                subMaskB.copyTo(maskB(localB));
+                subMaskA.copyTo(a.mask(localA));
+                subMaskB.copyTo(b.mask(localB));
                 return;
             }
 
@@ -368,8 +373,8 @@ namespace GraphCutNs {
             ovUpB.copyTo(ovBandB, lockRegion);
 
             runDirectCut(subImgA, cropRectA.tl(), bandMaskA, subImgB, cropRectB.tl(), bandMaskB);
-            bandMaskA.copyTo(maskA(localA));
-            bandMaskB.copyTo(maskB(localB));
+            bandMaskA.copyTo(a.mask(localA));
+            bandMaskB.copyTo(b.mask(localB));
         }
 
         // Charge une tuile réduite en cv::Mat CPU (thread-safe).
@@ -396,22 +401,21 @@ namespace GraphCutNs {
             return true;
         }
 
-        void runGraphCutOnPair(const cv::Mat& imgA, const cv::Point& cornerA, cv::Mat& maskA,
-                               const cv::Mat& imgB, const cv::Point& cornerB, cv::Mat& maskB) {
-            const cv::Rect overlap = cv::Rect(cornerA, maskA.size()) & cv::Rect(cornerB, maskB.size());
+        void runGraphCutOnPair(const GraphCutTile& a, const GraphCutTile& b) {
+            const cv::Rect overlap = cv::Rect(a.corner, a.mask.size()) & cv::Rect(b.corner, b.mask.size());
             if (overlap.empty()) return;
 
             // Seuls les pixels disponibles dans les deux tuiles avant la coupe peuvent changer de territoire.
-            const cv::Rect areaA = overlap - cornerA;
-            const cv::Rect areaB = overlap - cornerB;
+            const cv::Rect areaA = overlap - a.corner;
+            const cv::Rect areaB = overlap - b.corner;
             cv::Mat eligibleMask;
-            cv::bitwise_and(maskA(areaA) > MASK_EMPTY, maskB(areaB) > MASK_EMPTY, eligibleMask);
+            cv::bitwise_and(a.mask(areaA) > MASK_EMPTY, b.mask(areaB) > MASK_EMPTY, eligibleMask);
 
-            cutPairMasks(imgA, cornerA, maskA, imgB, cornerB, maskB);
+            cutPairMasks(a, b);
 
-            cv::Mat maskAreaA = maskA(areaA);
-            cv::Mat maskAreaB = maskB(areaB);
-            const cv::Mat advantage = SeamlineSharpnessNs::computeSharpnessAdvantage(imgA(areaA), imgB(areaB));
+            cv::Mat maskAreaA = a.mask(areaA);
+            cv::Mat maskAreaB = b.mask(areaB);
+            const cv::Mat advantage = SeamlineSharpnessNs::computeSharpnessAdvantage(a.image(areaA), b.image(areaB));
             SeamlineSharpnessNs::applySharpnessPriority(advantage, maskAreaA, maskAreaB, eligibleMask);
         }
 
@@ -569,14 +573,14 @@ namespace GraphCutNs {
                 // Exécute les paires disjointes du lot en parallèle.
                 if (batch.size() == 1) {
                     const auto [a, b] = batch[0];
-                    runGraphCutOnPair(loadedImages[a], reducedTiles.corners[a], cpuMasks[a],
-                                      loadedImages[b], reducedTiles.corners[b], cpuMasks[b]);
+                    runGraphCutOnPair({loadedImages[a], reducedTiles.corners[a], cpuMasks[a]},
+                                      {loadedImages[b], reducedTiles.corners[b], cpuMasks[b]});
                 } else {
                     cv::parallel_for_(cv::Range(0, static_cast<int>(batch.size())), [&](const cv::Range& range) {
                         for (int k = range.start; k < range.end; ++k) {
                             const auto [a, b] = batch[static_cast<std::size_t>(k)];
-                            runGraphCutOnPair(loadedImages[a], reducedTiles.corners[a], cpuMasks[a],
-                                              loadedImages[b], reducedTiles.corners[b], cpuMasks[b]);
+                            runGraphCutOnPair({loadedImages[a], reducedTiles.corners[a], cpuMasks[a]},
+                                              {loadedImages[b], reducedTiles.corners[b], cpuMasks[b]});
                         }
                     });
                 }

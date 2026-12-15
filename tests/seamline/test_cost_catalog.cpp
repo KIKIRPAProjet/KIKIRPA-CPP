@@ -9,6 +9,7 @@
 #include <opencv2/core/mat.hpp>
 #include <opencv2/core/matx.hpp>
 #include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <cstdint>
 #include <stdexcept>
@@ -127,6 +128,22 @@ TEST(CostCatalog, HighlightPenaltyAddsWeightOnSaturatedPixels) {
     const cv::Mat with = computeCost(a, b, CostFunction::HighlightPenalty, p).treated;
     EXPECT_NEAR(with.at<float>(4, 4) - base.at<float>(4, 4), 1.0, 1e-5);
     EXPECT_NEAR(with.at<float>(0, 0) - base.at<float>(0, 0), 0.0, 1e-7);
+}
+
+TEST(CostCatalog, LocalNormalizationIgnoresAlphaWhenComputingSharpness) {
+    cv::Mat a, b;
+    randomPair(a, b);
+    cv::Mat rgbaA, rgbaB;
+    cv::cvtColor(a, rgbaA, cv::COLOR_RGB2RGBA);
+    cv::cvtColor(b, rgbaB, cv::COLOR_RGB2RGBA);
+    cv::Mat alpha(a.size(), CV_16U);
+    cv::randu(alpha, RANDOM_VALUE_MINIMUM, RANDOM_VALUE_MAXIMUM);
+    cv::insertChannel(alpha, rgbaA, 3);
+
+    const CostMapParameters parameters;
+    const auto rgb = computeCost(a, b, CostFunction::LocalNormalization, parameters);
+    const auto rgba = computeCost(rgbaA, rgbaB, CostFunction::LocalNormalization, parameters);
+    EXPECT_EQ(maxAbsDiff(rgb.treated, rgba.treated), 0.0);
 }
 
 TEST(CostCatalog, LocalNormIgnoresTreatmentAndAddsSharpnessPriority) {
