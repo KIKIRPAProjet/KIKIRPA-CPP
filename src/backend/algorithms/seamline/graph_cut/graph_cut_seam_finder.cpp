@@ -438,9 +438,9 @@ namespace GraphCutNs {
             return distance > minDistance;
         }
 
-        bool isAdjacentToAnchor(const cv::Mat& paddedAnchor, int x, int y) {
-            const int px = x + 1;
-            const int py = y + 1;
+        bool isAdjacentToAnchor(const cv::Mat& paddedAnchor, cv::Point position) {
+            const int px = position.x + 1;
+            const int py = position.y + 1;
             return paddedAnchor.at<uchar>(py - 1, px) != MASK_EMPTY ||
                    paddedAnchor.at<uchar>(py + 1, px) != MASK_EMPTY ||
                    paddedAnchor.at<uchar>(py, px - 1) != MASK_EMPTY ||
@@ -457,7 +457,7 @@ namespace GraphCutNs {
                 const auto* candRow = input.candidate.ptr<uchar>(y);
                 auto* keptRow = kept.ptr<uchar>(y);
                 for (int x = 0; x < input.candidate.cols; ++x) {
-                    if (candRow[x] == MASK_EMPTY || !isAdjacentToAnchor(input.paddedAnchor, x, y)) continue;
+                    if (candRow[x] == MASK_EMPTY || !isAdjacentToAnchor(input.paddedAnchor, {x, y})) continue;
                     keptRow[x] = MASK_FILLED;
                     queue.emplace(x, y);
                 }

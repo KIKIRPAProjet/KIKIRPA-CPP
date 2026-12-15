@@ -60,13 +60,18 @@ namespace SeamlineSharpnessNs {
             return std::max(1, windowSize);
         }
 
-        cv::Mat sanitizeAdvantage(const cv::Mat& sharpnessAdvantage, const cv::Mat& eligibleMask) {
-            cv::Mat clean(sharpnessAdvantage.size(), CV_32F, cv::Scalar(0.0F));
-            for (int y = 0; y < sharpnessAdvantage.rows; ++y) {
-                const float* srcRow = sharpnessAdvantage.ptr<float>(y);
-                const unsigned char* eligibleRow = eligibleMask.ptr<unsigned char>(y);
+        struct MaskedAdvantage {
+            const cv::Mat& advantage;
+            const cv::Mat& eligibleMask;
+        };
+
+        cv::Mat sanitizeAdvantage(const MaskedAdvantage& input) {
+            cv::Mat clean(input.advantage.size(), CV_32F, cv::Scalar(0.0F));
+            for (int y = 0; y < input.advantage.rows; ++y) {
+                const float* srcRow = input.advantage.ptr<float>(y);
+                const unsigned char* eligibleRow = input.eligibleMask.ptr<unsigned char>(y);
                 float* dstRow = clean.ptr<float>(y);
-                for (int x = 0; x < sharpnessAdvantage.cols; ++x) {
+                for (int x = 0; x < input.advantage.cols; ++x) {
                     if (eligibleRow[x] == MASK_BACKGROUND) continue;
                     const float value = srcRow[x];
                     if (std::isfinite(value)) dstRow[x] = value;
@@ -75,15 +80,20 @@ namespace SeamlineSharpnessNs {
             return clean;
         }
 
-        cv::Mat normalizeSmoothedAdvantage(const cv::Mat& numerator, const cv::Mat& denominator,
-                                           const cv::Mat& eligibleMask) {
-            cv::Mat smoothed(numerator.size(), CV_32F, cv::Scalar(0.0F));
-            for (int y = 0; y < numerator.rows; ++y) {
-                const float* numRow = numerator.ptr<float>(y);
-                const float* denRow = denominator.ptr<float>(y);
-                const unsigned char* eligibleRow = eligibleMask.ptr<unsigned char>(y);
+        struct SmoothedRatio {
+            const cv::Mat& numerator;
+            const cv::Mat& denominator;
+            const cv::Mat& eligibleMask;
+        };
+
+        cv::Mat normalizeSmoothedAdvantage(const SmoothedRatio& input) {
+            cv::Mat smoothed(input.numerator.size(), CV_32F, cv::Scalar(0.0F));
+            for (int y = 0; y < input.numerator.rows; ++y) {
+                const float* numRow = input.numerator.ptr<float>(y);
+                const float* denRow = input.denominator.ptr<float>(y);
+                const unsigned char* eligibleRow = input.eligibleMask.ptr<unsigned char>(y);
                 float* dstRow = smoothed.ptr<float>(y);
-                for (int x = 0; x < numerator.cols; ++x) {
+                for (int x = 0; x < input.numerator.cols; ++x) {
                     if (eligibleRow[x] != MASK_BACKGROUND && denRow[x] >= MINIMUM_SMOOTH_WEIGHT)
                         dstRow[x] = numRow[x] / denRow[x];
                 }
@@ -120,7 +130,7 @@ namespace SeamlineSharpnessNs {
     cv::Mat smoothSharpnessAdvantage(const cv::Mat& sharpnessAdvantage, const cv::Mat& eligibleMask) {
         CV_Assert(!sharpnessAdvantage.empty() && sharpnessAdvantage.type() == CV_32F &&
                   eligibleMask.type() == CV_8U && eligibleMask.size() == sharpnessAdvantage.size());
-        const cv::Mat clean = sanitizeAdvantage(sharpnessAdvantage, eligibleMask);
+        cv::Mat clean = sanitizeAdvantage({sharpnessAdvantage, eligibleMask});
         const int windowSize = computeMacroWindowSize(sharpnessAdvantage.size());
         if (windowSize <= 1) return clean;
 
@@ -131,7 +141,7 @@ namespace SeamlineSharpnessNs {
         const cv::Size kernel(windowSize, windowSize);
         cv::boxFilter(clean, numerator, CV_32F, kernel, cv::Point(-1, -1), false, cv::BORDER_CONSTANT);
         cv::boxFilter(weights, denominator, CV_32F, kernel, cv::Point(-1, -1), false, cv::BORDER_CONSTANT);
-        return normalizeSmoothedAdvantage(numerator, denominator, eligibleMask);
+        return normalizeSmoothedAdvantage({numerator, denominator, eligibleMask});
     }
 
     cv::Mat buildTerritoryBias(const cv::Mat& sharpnessAdvantage, bool aOwnsLowCoordinate) {
