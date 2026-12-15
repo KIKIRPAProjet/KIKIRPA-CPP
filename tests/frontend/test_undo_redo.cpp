@@ -329,6 +329,25 @@ TEST_F(UndoRedoTestFixture, TileRemovalAndSwapUndoRedo)
     EXPECT_EQ(grid()->state().gridTiles.at(1).path, path0);
 }
 
+TEST_F(UndoRedoTestFixture, CompactTileRemovalRestoresDimensionsAndPositionsOnUndoRedo)
+{
+    setMode(FrontendUtils::kModeGrid);
+    const ProjectGrid::State initial = grid()->state();
+    ASSERT_GE(initial.gridTiles.size(), 2);
+
+    grid()->setSelectedGridCell(0);
+    applyGridChange(QStringLiteral("Retirer et décaler"), [this]() { grid()->removeSelectedTile(true); });
+    EXPECT_EQ(grid()->state().gridTiles.at(0).path, initial.gridTiles.at(1).path);
+
+    triggerUndo();
+    EXPECT_EQ(grid()->state().gridRows, initial.gridRows);
+    EXPECT_EQ(grid()->state().gridColumns, initial.gridColumns);
+    EXPECT_EQ(grid()->state().gridTiles, initial.gridTiles);
+
+    triggerRedo();
+    EXPECT_EQ(grid()->state().gridTiles.at(0).path, initial.gridTiles.at(1).path);
+}
+
 TEST_F(UndoRedoTestFixture, RestoresExcludedMaskWhenUndoingTileSwap)
 {
     setMode(FrontendUtils::kModeGrid);

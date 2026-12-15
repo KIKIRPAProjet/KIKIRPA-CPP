@@ -25,6 +25,7 @@
 #include <functional>
 #include <optional>
 
+class QContextMenuEvent;
 class QHideEvent;
 class QKeyEvent;
 class QMouseEvent;
@@ -172,10 +173,10 @@ public:
     void setFusedMosaicVisible(bool visible) { fusedMosaicVisible = visible; update(); }
     void setGridState(int rows, int columns, const QVector<GridTile> &tiles,
                       int selectedCell);
-    void setGridCallbacks(std::function<void(int)> selectionChanged,
+        void setGridCallbacks(std::function<void(int)> selectionChanged,
                           std::function<void(int, int)> cellsSwapped,
                           std::function<void(int)> cellDoubleClicked = nullptr,
-                          std::function<void()> cellDeleteRequested = nullptr);
+                          std::function<void(bool)> cellDeleteRequested = nullptr);
     void setPyramidLoading(bool loading)
     {
         m_pyramidLoading = loading;
@@ -337,6 +338,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
     void paintEvent(QPaintEvent *) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
@@ -448,7 +450,7 @@ private:
     std::function<void(int)> selectionChangedCallback;
     std::function<void(int, int)> cellsSwappedCallback;
     std::function<void(int)> cellDoubleClickedCallback;
-    std::function<void()> cellDeleteRequestedCallback;
+    std::function<void(bool)> cellDeleteRequestedCallback;
     int gridRows = 3;
     int gridColumns = 2;
     int selectedGridCell = 0;

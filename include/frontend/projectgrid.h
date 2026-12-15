@@ -58,6 +58,7 @@ public:
         double uncertaintyMargin = 0.0;
         bool automaticUncertainty = true;
         bool gridValidated = false;
+        bool customTileOrder = false;
         FrontendNs::PipelineChoices pipelineChoices;   // méthodes choisies dans l'onglet Chaîne, enregistrées avec le projet
 
         bool operator==(const State &other) const
@@ -77,6 +78,7 @@ public:
                    && qFuzzyCompare(1.0 + uncertaintyMargin, 1.0 + other.uncertaintyMargin)
                    && automaticUncertainty == other.automaticUncertainty
                    && gridValidated == other.gridValidated
+                   && customTileOrder == other.customTileOrder
                    && pipelineChoices == other.pipelineChoices;
         }
 
@@ -124,7 +126,7 @@ public:
     void setPipelineChoices(const FrontendNs::PipelineChoices &choices);
     void toggleSelectedCellEmpty();
     void addTileToSelectedCell(const QString &path);
-    void removeSelectedTile();
+    void removeSelectedTile(bool compact = false);
     // Prépare en arrière-plan les TIFF pyramidaux manquants des tuiles actives de la grille, ou annonce la réutilisation des caches déjà valides.
     void startBackgroundPyramidGeneration();
     // Arrête la préparation des pyramides en arrière-plan après l'image en cours, par exemple quand le calcul démarre :

@@ -59,12 +59,21 @@ TEST_F(ProjectSerializerTestClass, RoundTripsModeScriptAndChainChoices) {
     EXPECT_EQ(loaded.gridState.pipelineChoices, state.pipelineChoices);
 }
 
+TEST_F(ProjectSerializerTestClass, RoundTripsCustomTileOrder) {
+    state.customTileOrder = true;
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Grille"), {}, {}, 0, state));
+    ProjectData loaded;
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_TRUE(loaded.gridState.customTileOrder);
+}
+
 TEST_F(ProjectSerializerTestClass, LoadsLegacyProjectWithoutScriptOrMode) {
     writeJson(projectPath(), {{"project_name", "Ancien projet"}, {"grid_rows", 3}});
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
     EXPECT_EQ(loaded.projectName, QStringLiteral("Ancien projet"));
     EXPECT_EQ(loaded.mode, 0);
+    EXPECT_FALSE(loaded.gridState.customTileOrder);
     EXPECT_TRUE(loaded.backendScript.is_null());
     EXPECT_FALSE(ProjectSerializer::summarize(loaded).canResume);
 }
