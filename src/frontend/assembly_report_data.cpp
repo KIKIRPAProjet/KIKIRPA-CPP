@@ -116,39 +116,27 @@ Json collectMosaic(const StepNs::DataStoreClass &store) {
     return result;
 }
 
-Json contourJson(const std::vector<cv::Point> &contour) {
-    Json points = Json::array();
-    for (const auto &point : contour)
-        points.push_back({point.x, point.y});
-    return points;
-}
-
 double contourArea(const std::vector<cv::Point> &contour) {
     return contour.size() >= 3 ? std::abs(cv::contourArea(contour)) : 0.0;
 }
 
+// Résumé seulement : les points des contours, par dizaines de milliers, sont déjà dans le checkpoint des coutures.
 Json territoryJson(const DataNs::TileTerritory &territory, int tileId) {
-    Json contours = Json::array();
     double area = 0.0;
     std::size_t holeCount = 0;
     for (std::size_t index = 0; index < territory.polygons.size(); ++index) {
-        const auto &polygon = territory.polygons[index];
-        area += contourArea(polygon);
-        Json holes = Json::array();
-        if (index < territory.holes.size()) {
-            for (const auto &hole : territory.holes[index]) {
-                holes.push_back(contourJson(hole));
-                ++holeCount;
-                area -= contourArea(hole);
-            }
+        area += contourArea(territory.polygons[index]);
+        if (index >= territory.holes.size())
+            continue;
+        for (const auto &hole : territory.holes[index]) {
+            ++holeCount;
+            area -= contourArea(hole);
         }
-        contours.push_back({{"outer", contourJson(polygon)}, {"holes", holes}});
     }
     return {{"tileId", tileId},
             {"polygonCount", territory.polygons.size()},
             {"holeCount", holeCount},
-            {"geometricArea", std::max(0.0, area)},
-            {"contours", contours}};
+            {"geometricArea", std::max(0.0, area)}};
 }
 
 Json collectTerritories(const StepNs::DataStoreClass &store) {
