@@ -96,4 +96,45 @@ TEST(SeamlineSharpness, DenoisesBeforeEstimatingSharpness) {
                           infraredDetail16, infraredNoise)).val[0], 0.0);
 }
 
+TEST(SeamlineSharpness, SmoothSharpnessAdvantageSuppressesIsolatedSpeckles) {
+    constexpr int SIZE = 120;
+    constexpr int PATCH = 5;
+    constexpr int STEP = 12;
+    cv::Mat advantage(SIZE, SIZE, CV_32F, cv::Scalar(0.0F));
+    int count = 0;
+    for (int y = 0; y + PATCH <= SIZE; y += STEP) {
+        for (int x = 0; x + PATCH <= SIZE; x += STEP) {
+            const float sign = (count++ % 2 == 0) ? 0.8F : -0.8F;
+            advantage(cv::Rect(x, y, PATCH, PATCH)).setTo(sign);
+        }
+    }
+    const cv::Mat eligible(SIZE, SIZE, CV_8U, cv::Scalar(255));
+    const cv::Mat smoothed = SeamlineSharpnessNs::smoothSharpnessAdvantage(advantage, eligible);
+    double minVal = 0.0;
+    double maxVal = 0.0;
+    cv::minMaxLoc(smoothed, &minVal, &maxVal);
+    EXPECT_LT(std::abs(minVal), 0.2);
+    EXPECT_LT(std::abs(maxVal), 0.2);
+
+    cv::Mat maskA(SIZE, SIZE, CV_8U, cv::Scalar(0));
+    cv::Mat maskB(SIZE, SIZE, CV_8U, cv::Scalar(0));
+    maskA.colRange(0, SIZE / 2).setTo(255);
+    maskB.colRange(SIZE / 2, SIZE).setTo(255);
+    const cv::Mat expectedA = maskA.clone();
+    const cv::Mat expectedB = maskB.clone();
+    SeamlineSharpnessNs::applySharpnessPriority(advantage, maskA, maskB, eligible);
+    EXPECT_EQ(cv::countNonZero(maskA != expectedA), 0);
+    EXPECT_EQ(cv::countNonZero(maskB != expectedB), 0);
+}
+
+TEST(SeamlineSharpness, SmoothSharpnessAdvantagePreservesCoherentFocusDifference) {
+    const cv::Mat focused = makeCheckerboard(120, 5, 100.0F, 200.0F);
+    cv::Mat blurred;
+    cv::GaussianBlur(focused, blurred, cv::Size(0, 0), 2.0);
+    const cv::Mat advantage = SeamlineSharpnessNs::computeSharpnessAdvantage(focused, blurred);
+    const cv::Mat eligible(focused.size(), CV_8U, cv::Scalar(255));
+    const cv::Mat smoothed = SeamlineSharpnessNs::smoothSharpnessAdvantage(advantage, eligible);
+    EXPECT_GT(smoothed.at<float>(60, 60), 0.25F);
+}
+
 // NOLINTEND(readability-magic-numbers,bugprone-easily-swappable-parameters)

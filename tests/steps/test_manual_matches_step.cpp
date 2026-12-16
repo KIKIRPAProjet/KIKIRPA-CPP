@@ -12,6 +12,9 @@
 #include "core/io/pyramid_cache.h"
 #include "core/io/pyramidal_tiff_writer.h"
 #include "core/io/tile_pixel_reader.h"
+#include "core/io/unicode_path.h"
+#include <tiff.h>
+#include <tiffio.h>
 #include "core/step/data_store.h"
 #include "steps/absolute_pos_step.h"
 
@@ -595,12 +598,49 @@ TEST(ManualPointRefinement, RefinesUsingTiledTiffAndSplitPyramidCache) {
     // Décalage > MANUAL_FINE_SEARCH_RADIUS_PX pour forcer la passe grossière (cache) puis fine (source niveau 0).
     const cv::Point2f impreciseClickB(expectedB.x + 54.0F, expectedB.y - 38.0F);
 
-    const auto result = StitchingNs::refineManualPointFromTiles(
+    const auto result = StitchingNs::refineInteractivePoint(
         {sourceA, entryA.pyramidPath}, {sourceB, entryB.pyramidPath}, {pointA, impreciseClickB});
     ASSERT_TRUE(result.refined);
     EXPECT_NEAR(result.pointA.x - result.pointB.x, TRUE_DX, 0.5);
     EXPECT_NEAR(result.pointA.y - result.pointB.y, TRUE_DY, 0.5);
     EXPECT_GE(result.nccScore, 0.65);
+}
+
+namespace {
+void writeLargeBlockTiff(const std::filesystem::path& path) {
+    constexpr int SIDE = 2048;
+    constexpr int CHANNELS = 3;
+    constexpr int BITS = 16;
+    const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(path, "w"), &TIFFClose);
+    ASSERT_NE(file, nullptr);
+    TIFFSetField(file.get(), TIFFTAG_IMAGEWIDTH, SIDE);
+    TIFFSetField(file.get(), TIFFTAG_IMAGELENGTH, SIDE);
+    TIFFSetField(file.get(), TIFFTAG_TILEWIDTH, SIDE);
+    TIFFSetField(file.get(), TIFFTAG_TILELENGTH, SIDE);
+    TIFFSetField(file.get(), TIFFTAG_SAMPLESPERPIXEL, CHANNELS);
+    TIFFSetField(file.get(), TIFFTAG_BITSPERSAMPLE, BITS);
+    TIFFSetField(file.get(), TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField(file.get(), TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    TIFFSetField(file.get(), TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+    std::vector<std::uint16_t> pixels(static_cast<std::size_t>(SIDE) * SIDE * CHANNELS);
+    ASSERT_GT(TIFFWriteTile(file.get(), pixels.data(), 0, 0, 0, 0), 0);
+}
+}
+
+TEST(ManualPointRefinement, OversizedCompressedBlockKeepsOriginalClick) {
+    TestDirectory directory;
+    const auto path = directory.path / "large_block.tif";
+    ASSERT_NO_FATAL_FAILURE(writeLargeBlockTiff(path));
+    ASSERT_TRUE(IONs::probeSource(path).servesRegionsCheaply);
+    const StitchingNs::ManualTileSource tile{path, {}};
+    const StitchingNs::ManualTileSource cache{{}, path};
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply(cache, cache));
+    EXPECT_FALSE(StitchingNs::canRefineManualPointCheaply(tile, tile));
+    const StitchingNs::ManualPointPair points{{100.0F, 100.0F}, {100.0F + 1.0F, 100.0F}};
+    const auto result = StitchingNs::refineInteractivePoint(tile, tile, points);
+    EXPECT_FALSE(result.refined);
+    EXPECT_EQ(result.pointB, points.pointB);
+    EXPECT_LT(result.nccScore, 0.0);
 }
 
 TEST(ManualPointRefinement, CanRefineCheaplyRequiresPyramidOrTiledSource) {

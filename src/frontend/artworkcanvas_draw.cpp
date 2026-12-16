@@ -1005,19 +1005,12 @@ bool ArtworkCanvas::handlePointPickingClick(const QPointF &scenePos)
         if (m_autoRefineManualPoints && !currentPair.imagePathA.isEmpty() && !currentPair.imagePathB.isEmpty()) {
             const StitchingNs::ManualTileSource sourceA = makeManualTileSource(currentPair.imagePathA);
             const StitchingNs::ManualTileSource sourceB = makeManualTileSource(currentPair.imagePathB);
-            if (StitchingNs::canRefineManualPointCheaply(sourceA, sourceB)) {
-                refinement = StitchingNs::refineManualPointFromTiles(
-                    sourceA, sourceB,
-                    {cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
-                     cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y()))});
-                if (refinement.refined) {
-                    pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
-                }
-            } else {
-                // Sans cache pyramidal ni source tuilée, éviter deux décodages pleine résolution sur le thread UI.
-                refinement.refined = false;
-                refinement.nccScore = -1.0;
-            }
+            refinement = StitchingNs::refineInteractivePoint(
+                sourceA, sourceB,
+                {cv::Point2f(static_cast<float>(pointA.x()), static_cast<float>(pointA.y())),
+                 cv::Point2f(static_cast<float>(pointB.x()), static_cast<float>(pointB.y()))});
+            if (refinement.refined)
+                pointB = clampToTile(QPointF(refinement.pointB.x, refinement.pointB.y), currentPair.tileSizeB);
             hasRefinement = true;
         }
         m_manualPointsA.append(pointA);

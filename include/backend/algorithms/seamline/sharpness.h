@@ -11,6 +11,11 @@ namespace SeamlineSharpnessNs {
     // focus detail while suppressing isolated pixel noise.
     cv::Mat computeSharpnessAdvantage(const cv::Mat& imageA, const cv::Mat& imageB);
 
+    // Smooth local sharpness advantage over eligible overlap pixels at a macroscopic
+    // scale so isolated micro-contrast, specular or noise speckles cancel out.
+    cv::Mat smoothSharpnessAdvantage(const cv::Mat& sharpnessAdvantage,
+                                     const cv::Mat& eligibleMask);
+
     // Bias a seam along its traversal axis so the sharper source keeps more overlap.
     // aOwnsLowCoordinate describes whether A is on the left/top side of that axis.
     // The returned map is non-negative and has the same size as the inputs.

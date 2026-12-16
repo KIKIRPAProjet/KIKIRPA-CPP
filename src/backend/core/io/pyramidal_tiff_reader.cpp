@@ -617,6 +617,22 @@ namespace IONs {
         return success;
     }
 
+    bool PyramidalTiffReaderClass::regionBlocksFit(std::uint64_t maxBytes, bool allLevels) const {
+        const std::unique_ptr<TIFF, decltype(&TIFFClose)> file(IONs::openTiff(tiffPath, "r"), &TIFFClose);
+        if (!file) return false;
+        const int levels = allLevels ? levelCountOfOpenFile(file.get()) : 1;
+        std::string error;
+        for (int level = 0; level < levels; ++level) {
+            if (!selectLevel(file.get(), level, error)) return false;
+            const bool tiled = TIFFIsTiled(file.get()) != 0;
+            // Une bande brute accessible par décalage ne nécessite pas de tampon de bande entière.
+            if (!tiled && canReadRowsByOffset(file.get())) continue;
+            const auto bytes = tiled ? TIFFTileSize64(file.get()) : TIFFStripSize64(file.get());
+            if (bytes == 0 || bytes > maxBytes) return false;
+        }
+        return levels > 0;
+    }
+
     int PyramidalTiffReaderClass::getLevelCount() const {
         TIFF* tiffFile = IONs::openTiff(tiffPath, "r");
         if (tiffFile == nullptr) return 0;

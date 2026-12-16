@@ -63,6 +63,11 @@ namespace GraphCutNs {
         constexpr double REFINEMENT_HALF_WIDTH_SMALL = 4.0;
         constexpr int REFINEMENT_SOBEL_MARGIN = 2;
         constexpr int MAX_REFINEMENT_PIXELS = 8000000;
+        constexpr float SHARPNESS_LOCK_THRESHOLD = 0.25F;
+        constexpr int MIN_SHARPNESS_OVERLAP_SIDE = 12;
+        constexpr int MIN_SEAM_MARGIN = 2;
+        constexpr int MAX_SEAM_MARGIN = 24;
+        constexpr int SEAM_MARGIN_DIVISOR = 6;
         constexpr long long MAX_SMALL_MAP_PIXELS = 16000000;
         constexpr double SCALE_16S_TO_16U = 2.0;          // comme toUnsigned16Bit du prétraitement
         constexpr double MAX_16BIT_VALUE = 65535.0;       // flottants 0–1 → 16 bits non signés
@@ -401,22 +406,135 @@ namespace GraphCutNs {
             return true;
         }
 
-        void runGraphCutOnPair(const GraphCutTile& a, const GraphCutTile& b) {
-            const cv::Rect overlap = cv::Rect(a.corner, a.mask.size()) & cv::Rect(b.corner, b.mask.size());
-            if (overlap.empty()) return;
+        struct PairAnchorMasks {
+            cv::Mat pureA;
+            cv::Mat pureB;
+        };
 
-            // Seuls les pixels disponibles dans les deux tuiles avant la coupe peuvent changer de territoire.
+        void copyMaskIntoPadded(const cv::Mat& tileMask, const cv::Point& tileCorner, const cv::Rect& padded,
+                                cv::Mat& paddedOut) {
+            const cv::Rect rect(tileCorner, tileMask.size());
+            const cv::Rect clipped = rect & padded;
+            if (clipped.empty()) return;
+            const cv::Rect srcRect(clipped.tl() - rect.tl(), clipped.size());
+            const cv::Rect dstRect(clipped.tl() - padded.tl(), clipped.size());
+            paddedOut(dstRect).setTo(MASK_FILLED, tileMask(srcRect) > MASK_EMPTY);
+        }
+
+        PairAnchorMasks buildPairAnchors(const GraphCutTile& a, const GraphCutTile& b, const cv::Rect& overlap) {
+            const cv::Rect padded(overlap.x - 1, overlap.y - 1, overlap.width + 2, overlap.height + 2);
+            cv::Mat inA = cv::Mat::zeros(padded.size(), CV_8U);
+            cv::Mat inB = cv::Mat::zeros(padded.size(), CV_8U);
+            copyMaskIntoPadded(a.mask, a.corner, padded, inA);
+            copyMaskIntoPadded(b.mask, b.corner, padded, inB);
+            return {inA & ~inB, inB & ~inA};
+        }
+
+        cv::Mat maskBeyondDistance(const cv::Mat& obstacle, float minDistance) {
+            if (cv::countNonZero(obstacle) == 0) return {obstacle.size(), CV_8U, cv::Scalar(MASK_FILLED)};
+            const cv::Mat freeSpace = (obstacle == MASK_EMPTY);
+            cv::Mat distance;
+            cv::distanceTransform(freeSpace, distance, cv::DIST_L2, cv::DIST_MASK_3);
+            return distance > minDistance;
+        }
+
+        bool isAdjacentToAnchor(const cv::Mat& paddedAnchor, cv::Point position) {
+            const int px = position.x + 1;
+            const int py = position.y + 1;
+            return paddedAnchor.at<uchar>(py - 1, px) != MASK_EMPTY ||
+                   paddedAnchor.at<uchar>(py + 1, px) != MASK_EMPTY ||
+                   paddedAnchor.at<uchar>(py, px - 1) != MASK_EMPTY ||
+                   paddedAnchor.at<uchar>(py, px + 1) != MASK_EMPTY;
+        }
+
+        struct ConnectedRegionInput {
+            const cv::Mat& candidate;
+            const cv::Mat& paddedAnchor;
+        };
+
+        void seedAnchorNeighbors(const ConnectedRegionInput& input, cv::Mat& kept, std::queue<cv::Point>& queue) {
+            for (int y = 0; y < input.candidate.rows; ++y) {
+                const auto* candRow = input.candidate.ptr<uchar>(y);
+                auto* keptRow = kept.ptr<uchar>(y);
+                for (int x = 0; x < input.candidate.cols; ++x) {
+                    if (candRow[x] == MASK_EMPTY || !isAdjacentToAnchor(input.paddedAnchor, {x, y})) continue;
+                    keptRow[x] = MASK_FILLED;
+                    queue.emplace(x, y);
+                }
+            }
+        }
+
+        void floodConnectedMask(const cv::Mat& candidate, cv::Mat& kept, std::queue<cv::Point>& queue) {
+            constexpr std::array<std::array<int, 2>, 4> DIRS{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+            while (!queue.empty()) {
+                const cv::Point cur = queue.front();
+                queue.pop();
+                for (const auto& dir : DIRS) {
+                    const int nx = cur.x + dir[0];
+                    const int ny = cur.y + dir[1];
+                    if (nx < 0 || nx >= candidate.cols || ny < 0 || ny >= candidate.rows) continue;
+                    if (candidate.at<uchar>(ny, nx) == MASK_EMPTY || kept.at<uchar>(ny, nx) != MASK_EMPTY) continue;
+                    kept.at<uchar>(ny, nx) = MASK_FILLED;
+                    queue.emplace(nx, ny);
+                }
+            }
+        }
+
+        cv::Mat keepComponentsTouchingAnchor(const ConnectedRegionInput& input) {
+            cv::Mat kept = cv::Mat::zeros(input.candidate.size(), CV_8U);
+            std::queue<cv::Point> queue;
+            seedAnchorNeighbors(input, kept, queue);
+            floodConnectedMask(input.candidate, kept, queue);
+            return kept;
+        }
+
+        struct SharpnessLockRequest {
+            const cv::Mat& rawFavor;
+            const cv::Mat& rawOpposite;
+            const cv::Mat& paddedSelfAnchor;
+            const cv::Mat& paddedOtherAnchor;
+            float seamMargin = 0.0F;
+        };
+
+        cv::Mat buildSharpnessLockMask(const SharpnessLockRequest& request) {
+            if (cv::countNonZero(request.rawFavor) == 0) return {};
+            const cv::Rect inner(1, 1, request.rawFavor.cols, request.rawFavor.rows);
+            cv::Mat safe = request.rawFavor & maskBeyondDistance(request.paddedOtherAnchor, request.seamMargin)(inner);
+            if (cv::countNonZero(request.rawOpposite) > 0)
+                safe &= maskBeyondDistance(request.rawOpposite, request.seamMargin);
+            return keepComponentsTouchingAnchor({safe, request.paddedSelfAnchor});
+        }
+
+        void applySharpnessPriorBeforeCut(const GraphCutTile& a, const GraphCutTile& b, const cv::Rect& overlap) {
+            const int minSide = std::min(overlap.width, overlap.height);
+            if (minSide < MIN_SHARPNESS_OVERLAP_SIDE) return;
             const cv::Rect areaA = overlap - a.corner;
             const cv::Rect areaB = overlap - b.corner;
             cv::Mat eligibleMask;
             cv::bitwise_and(a.mask(areaA) > MASK_EMPTY, b.mask(areaB) > MASK_EMPTY, eligibleMask);
+            if (cv::countNonZero(eligibleMask) == 0) return;
 
-            cutPairMasks(a, b);
-
-            cv::Mat maskAreaA = a.mask(areaA);
-            cv::Mat maskAreaB = b.mask(areaB);
             const cv::Mat advantage = SeamlineSharpnessNs::computeSharpnessAdvantage(a.image(areaA), b.image(areaB));
-            SeamlineSharpnessNs::applySharpnessPriority(advantage, maskAreaA, maskAreaB, eligibleMask);
+            const cv::Mat smoothed = SeamlineSharpnessNs::smoothSharpnessAdvantage(advantage, eligibleMask);
+            const cv::Mat rawFavorA = (smoothed > SHARPNESS_LOCK_THRESHOLD) & eligibleMask;
+            const cv::Mat rawFavorB = (smoothed < -SHARPNESS_LOCK_THRESHOLD) & eligibleMask;
+            if (cv::countNonZero(rawFavorA) == 0 && cv::countNonZero(rawFavorB) == 0) return;
+
+            const PairAnchorMasks anchors = buildPairAnchors(a, b, overlap);
+            if (cv::countNonZero(anchors.pureA) == 0 || cv::countNonZero(anchors.pureB) == 0) return;
+            const auto seamMargin = static_cast<float>(
+                std::min(MAX_SEAM_MARGIN, std::max(MIN_SEAM_MARGIN, minSide / SEAM_MARGIN_DIVISOR)));
+            const cv::Mat lockA = buildSharpnessLockMask({rawFavorA, rawFavorB, anchors.pureA, anchors.pureB, seamMargin});
+            const cv::Mat lockB = buildSharpnessLockMask({rawFavorB, rawFavorA, anchors.pureB, anchors.pureA, seamMargin});
+            if (!lockA.empty()) b.mask(areaB).setTo(MASK_EMPTY, lockA);
+            if (!lockB.empty()) a.mask(areaA).setTo(MASK_EMPTY, lockB);
+        }
+
+        void runGraphCutOnPair(const GraphCutTile& a, const GraphCutTile& b) {
+            const cv::Rect overlap = cv::Rect(a.corner, a.mask.size()) & cv::Rect(b.corner, b.mask.size());
+            if (overlap.empty()) return;
+            applySharpnessPriorBeforeCut(a, b, overlap);
+            cutPairMasks(a, b);
         }
 
         // Exécute les coupes paire par paire par petits lots de paires mutuellement disjointes, avec parallélisme et
