@@ -1,4 +1,4 @@
-# Polyptik — guide utilisateur
+# Polyptik : guide utilisateur
 
 Ce guide explique comment préparer des tuiles photographiques, les assembler et enregistrer le résultat. Pour retrouver ce guide dans Polyptik, ouvrez **Aide > Guide utilisateur…** et cliquez sur une rubrique du sommaire.
 
