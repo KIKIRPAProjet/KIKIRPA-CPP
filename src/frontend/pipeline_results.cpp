@@ -505,7 +505,7 @@ namespace FrontendNs {
             const char *keyword;
             const char *sentence;
         };
-        constexpr std::array<ReasonText, 20> REASON_TEXTS = {{
+        constexpr std::array<ReasonText, 21> REASON_TEXTS = {{
             {"position nominale", QT_TRANSLATE_NOOP("PairOperatorText", "Une des deux tuiles est placée à sa position nominale : aucune paire fiable ne la relie aux autres. Ajoutez des correspondances manuelles pour la replacer.")},
             {"correction manuelle en conflit", QT_TRANSLATE_NOOP("PairOperatorText", "Cette correction manuelle contredit une autre correction manuelle : la position retenue est un compromis entre les deux.")},
             {"positionnement global", QT_TRANSLATE_NOOP("PairOperatorText", "Ce décalage contredit celui des autres paires : il a été écarté du placement des tuiles.")},
@@ -525,6 +525,7 @@ namespace FrontendNs {
             {"points locaux en désaccord", QT_TRANSLATE_NOOP("PairOperatorText", "Les points de contrôle ne sont pas d'accord avec le décalage mesuré.")},
             {"score de confiance faible", QT_TRANSLATE_NOOP("PairOperatorText", "Les points trouvés sont peu sûrs.")},
             {"peu de points", QT_TRANSLATE_NOOP("PairOperatorText", "Peu de points communs ont été trouvés.")},
+            {"insufficient valid correspondences", QT_TRANSLATE_NOOP("PairOperatorText", "Trop peu de points communs ont été trouvés.")},
             {"nombre de points insuffisant", QT_TRANSLATE_NOOP("PairOperatorText", "Trop peu de points communs ont été trouvés.")},
         }};
 
@@ -532,9 +533,8 @@ namespace FrontendNs {
 
         // Phrase de la raison connue, sinon celle par défaut de l'état.
         QString reasonSentence(const PairAlignmentInfo &pair) {
-            for (const ReasonText &reason : REASON_TEXTS)
-                if (pair.statusReason.contains(QString::fromUtf8(reason.keyword), Qt::CaseInsensitive))
-                    return translatedReason(reason.sentence);
+            QString known = knownReasonSentence(pair.statusReason);
+            if (!known.isEmpty()) return known;
             if (pair.status == PairStatus::Failed) return QObject::tr("Ces deux tuiles n'ont pas pu être reliées.");
             if (pair.status == PairStatus::Dubious) return QObject::tr("La mesure de cette paire est incertaine.");
             return {};
@@ -550,6 +550,13 @@ namespace FrontendNs {
             return lines.join(QLatin1Char('\n'));
         }
 
+    }
+
+    QString knownReasonSentence(const QString &technicalReason) {
+        for (const ReasonText &reason : REASON_TEXTS)
+            if (technicalReason.contains(QString::fromUtf8(reason.keyword), Qt::CaseInsensitive))
+                return translatedReason(reason.sentence);
+        return {};
     }
 
     PairOperatorText describePairForOperator(const PairAlignmentInfo &pair) {

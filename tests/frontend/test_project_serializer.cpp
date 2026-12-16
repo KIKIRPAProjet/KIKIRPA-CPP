@@ -16,6 +16,9 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 
+#include <string>
+#include <vector>
+
 namespace {
 
 class ProjectSerializerTestClass : public ::testing::Test {
@@ -236,11 +239,10 @@ TEST_F(ProjectSerializerTestClass, BindingDropsAScriptWithMalformedRunMetadata) 
 
 
 namespace {
-QString renderReport(const nlohmann::json& report, const QRect& crop = {}) {
+QString renderReport(const nlohmann::json& report) {
     FrontendNs::AssemblyReportExport info;
     info.projectName = QStringLiteral("<Projet & étude>");
     info.imageFile = QStringLiteral("sortie.tif");
-    info.crop = crop;
     return FrontendNs::buildAssemblyReportHtml(QString::fromStdString(report.dump()), info);
 }
 
@@ -301,59 +303,154 @@ TEST_F(ProjectSerializerTestClass, UnknownHistoryVersionSurvivesSaveAndReload) {
         history);
 }
 
+namespace {
+nlohmann::json reportStep(const char *name, const nlohmann::json &result) {
+    return {{"configuration", {{"name", name}}}, {"result", result}};
+}
+
+// Grille de 10 colonnes ; les fichiers s'appellent photo0.tif, photo1.tif, etc.
+nlohmann::json reportWithTiles(int tileCount, const std::vector<nlohmann::json> &steps) {
+    nlohmann::json tiles = nlohmann::json::array();
+    for (int id = 0; id < tileCount; ++id)
+        tiles.push_back({{"id", id}, {"source", "C:/photos/photo" + std::to_string(id) + ".tif"},
+                         {"row", id / 10}, {"column", id % 10}});
+    return {{"schemaVersion", 1}, {"tiles", tiles}, {"steps", steps}};
+}
+}
+
 TEST(AssemblyReportTest, EscapesHtmlAndDoesNotInventMissingMeasurements) {
-    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}},
-        {"softwareBuild", "<script>alert(1)</script>"}});
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {{{"id", 0}, {"source", "<script>.tif"}}}},
+        {"steps", {reportStep("overlap-estimation", nlohmann::json::object()),
+                   reportStep("sift", nlohmann::json::object())}}});
     EXPECT_TRUE(html.contains(QStringLiteral("&lt;Projet &amp; étude&gt;")));
+    EXPECT_TRUE(html.contains(QStringLiteral("&lt;script&gt;.tif")));
     EXPECT_FALSE(html.contains(QStringLiteral("<script>")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Non disponible")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Mesures non disponibles")));
+    EXPECT_EQ(html.count(QStringLiteral("<td>Non disponible</td>")), 3);   // dimensions, recouvrement, appariement
 }
 
-TEST(AssemblyReportTest, ExportCoordinatesUseRecordedPlacementAndCrop) {
-    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}},
-        {"positions", {{{"tileId", 0}, {"x", 0.0}, {"y", 0.0}, {"rotationRadians", 0.0}}}},
-        {"mosaicPlacements", {{{"tileId", 0}, {"x", 0}, {"y", 11}}}}}, QRect(3, 5, 80, 90));
-    EXPECT_TRUE(html.contains(QStringLiteral("<td>0</td><td>11</td><td>-3</td><td>6</td>")));
-    EXPECT_TRUE(html.contains(QStringLiteral("80 × 90 pixels")));
+// Une œuvre de 200 tuiles, avec un historique enregistré avant l'allègement (contours complets).
+TEST(AssemblyReportTest, StaysShortForALargeArtworkWithRecordedContours) {
+    nlohmann::json confidence = nlohmann::json::array();
+    nlohmann::json warnings = nlohmann::json::array();
+    for (int id = 0; id + 1 < 200; ++id) {
+        confidence.push_back({{"idA", id}, {"idB", id + 1}, {"etat", "ambigu"}});
+        warnings.push_back("seam between tiles " + std::to_string(id) + " kept its reduced-grid outline");
+    }
+    auto report = reportWithTiles(200, {reportStep("phase-correlation", {{"pairs", 199}, {"confidence", confidence}}),
+                                        reportStep("graphcut", {{"warnings", warnings}})});
+    report["territories"] = {{{"tileId", 0}, {"contours", nlohmann::json(50000, {12345, 67890})}}};
+
+    const auto html = renderReport(report);
+
+    EXPECT_LT(html.size(), 30000);
+    EXPECT_FALSE(html.contains(QStringLiteral("12345")));
+    EXPECT_TRUE(html.contains(QStringLiteral("199 paires de tuiles à l’alignement incertain")));
+    EXPECT_TRUE(html.contains(QStringLiteral("et 191 autres")));
+    EXPECT_TRUE(html.contains(QStringLiteral("199 coutures au tracé simplifié")));
+    EXPECT_FALSE(html.contains(QStringLiteral("seam between")));
 }
 
-TEST(AssemblyReportTest, EmptyTileParameterDoesNotClaimZeroImportedTiles) {
-    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", {reportTile()}}, {"steps", {
-        {{"configuration", {{"name", "import"}, {"parameters", {{{"name", "tiles"}, {"value", nlohmann::json::array()}}}}}},
-         {"result", {{"tiles", 1}}}}}}});
-    EXPECT_TRUE(html.contains(QStringLiteral("Liste explicite non fournie")));
-    EXPECT_FALSE(html.contains(QStringLiteral("0 tuiles —")));
+TEST(AssemblyReportTest, SaysWhenNothingNeedsChecking) {
+    const auto html = renderReport(reportWithTiles(2, {reportStep("phase-correlation",
+        {{"pairs", 1}, {"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", "fiable"}}}}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral("aucun problème")));
+    EXPECT_FALSE(html.contains(QStringLiteral("Points à vérifier")));
+    EXPECT_TRUE(html.contains(QStringLiteral("1 paire alignée sur 1")));
 }
 
-TEST(AssemblyReportTest, ManualCorrectionIsDistinctFromInitialAutomaticConfidence) {
-    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
-        {{"configuration", {{"name", "phase-correlation"}}}, {"result", {{"confidence", {
-            {{"idA", 0}, {"idB", 1}, {"etat", "rejete"}, {"ncc", 0.1}}}}}}},
-        {{"configuration", {{"name", "manual-matches"}}}, {"result", {{"correctedPairs", {
-            {{"idA", 1}, {"idB", 0}, {"added", false}}}}}}}}}});
-    EXPECT_TRUE(html.contains(QStringLiteral("appariement automatique initial")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Rejetée")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Corrigée manuellement")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Modification d’une liaison")));
+TEST(AssemblyReportTest, NamesTilesByTheirFileAndCountsAFailedPairOnce) {
+    const auto html = renderReport(reportWithTiles(2, {reportStep("phase-correlation",
+        {{"pairs", 0}, {"failures", {{{"idA", 0}, {"idB", 1}, {"reason", "no peak"}}}},
+         {"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", "rejete"}}}}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral("1 paire de tuiles sans alignement direct : photo0 – photo1.")));
+    EXPECT_TRUE(html.contains(QStringLiteral("0 paire alignée sur 1")));
 }
 
-TEST(AssemblyReportTest, CacheParametersAppearOnlyInAppendix) {
-    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
-        {{"configuration", {{"name", "fusion"}, {"parameters", {{{"name", "cacheDirectory"}, {"value", "private-cache"}}}}}},
-         {"result", nlohmann::json::object()}}}}});
-    const auto appendix = html.indexOf(QStringLiteral("<h2>Annexe technique</h2>"));
-    ASSERT_GE(appendix, 0);
-    EXPECT_FALSE(html.left(appendix).contains(QStringLiteral("private-cache")));
-    EXPECT_TRUE(html.mid(appendix).contains(QStringLiteral("private-cache")));
-    EXPECT_FALSE(html.contains(QStringLiteral("<tbody></tbody>")));
+TEST(AssemblyReportTest, GroupsFailedPairsByReasonInFrench) {
+    const auto failure = [](int idA, const std::string &reason) {
+        return nlohmann::json{{"idA", idA}, {"idB", idA + 1}, {"reason", reason}};
+    };
+    const auto html = renderReport(reportWithTiles(4, {
+        reportStep("sift", {{"pairs", 2}, {"failures", nlohmann::json::array({failure(0, "<new> reason")})}}),
+        reportStep("vote-2d", {{"failures", nlohmann::json::array({
+            failure(1, "insufficient valid correspondences or inliers"),
+            failure(2, "insufficient valid correspondences or inliers")})}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral(
+        "2 paires de tuiles sans alignement direct : photo1 – photo2, photo2 – photo3. Trop peu de points communs")));
+    EXPECT_TRUE(html.contains(QStringLiteral("photo0 – photo1. &lt;new&gt; reason")));
+    EXPECT_FALSE(html.contains(QStringLiteral("insufficient")));
 }
 
-TEST(AssemblyReportTest, InvalidSnapshotProducesUnavailableNotice) {
+// Une raison inconnue avec une mesure diffère à chaque paire : elle ne doit pas rallonger le rapport sans fin.
+TEST(AssemblyReportTest, LimitsTheNumberOfDistinctFailureReasons) {
+    nlohmann::json failures = nlohmann::json::array();
+    for (int id = 0; id + 1 < 200; ++id)
+        failures.push_back({{"idA", id}, {"idB", id + 1}, {"reason", "measure " + std::to_string(id)}});
+    const auto html = renderReport(reportWithTiles(200, {reportStep("sift", {{"pairs", 0}, {"failures", failures}})}));
+    EXPECT_EQ(html.count(QStringLiteral("sans alignement direct")), 9);
+    EXPECT_TRUE(html.contains(QStringLiteral("191 paires de tuiles sans alignement direct")));
+}
+
+TEST(AssemblyReportTest, DistinguishesTilesWithTheSameFileName) {
+    const nlohmann::json tiles = {{{"id", 0}, {"source", "C:/recto/photo.tif"}, {"row", 0}, {"column", 0}},
+                                  {{"id", 1}, {"source", "C:/verso/photo.tif"}, {"row", 0}, {"column", 1}}};
+    // Séparateurs du système : sous Windows, l'avertissement peut citer le fichier avec des « \ », pas sous Linux.
+    const std::string warnedFile = QDir::toNativeSeparators(QStringLiteral("C:/verso/photo.tif")).toStdString();
+    const nlohmann::json warnings =
+        nlohmann::json::array({{{"file", warnedFile}, {"reason", "no ICC profile: colors may be wrong"}}});
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", tiles},
+        {"steps", nlohmann::json::array({reportStep("fusion", {{"warnings", warnings}})})}});
+    EXPECT_TRUE(html.contains(QStringLiteral("inexactes : photo (ligne 1, colonne 2).")));
+    EXPECT_FALSE(html.contains(QStringLiteral("photo (ligne 1, colonne 1)")));
+}
+
+TEST(AssemblyReportTest, ManuallyCorrectedPairIsNoLongerAnIssue) {
+    const auto html = renderReport(reportWithTiles(2, {
+        reportStep("phase-correlation", {{"pairs", 0}, {"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", "rejete"}}}}}),
+        reportStep("manual-matches", {{"correctedPairs", {{{"idA", 1}, {"idB", 0}, {"added", true}}}}})}));
+    EXPECT_FALSE(html.contains(QStringLiteral("sans alignement direct")));
+    EXPECT_TRUE(html.contains(QStringLiteral("<td>1 paire : photo0 – photo1</td>")));
+}
+
+TEST(AssemblyReportTest, GroupsWarningsByReasonAndKeepsUnknownOnes) {
+    const auto html = renderReport(reportWithTiles(3, {reportStep("fusion", {
+        {"rendering", {{"intensityClippedPixelRate", 0.025}}},
+        {"warnings", {
+            {{"file", "C:/photos/photo0.tif"}, {"reason", "no ICC profile: colors are read with the mosaic profile"}},
+            {{"file", "C:/photos/photo2.tif"}, {"reason", "no ICC profile: colors are read with the mosaic profile"}},
+            {{"file", "C:/cache/mosaic_image.tif"}, {"reason", "intensity correction clips highlights: 1 of 40 pixels"}},
+            {{"file", "C:/photos/photo1.tif"}, {"reason", "<new> reason"}}}}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral("les couleurs peuvent être inexactes : photo0, photo2.")));
+    EXPECT_TRUE(html.contains(QStringLiteral("correction de luminosité : 2,50 % des pixels.")));
+    EXPECT_TRUE(html.contains(QStringLiteral("&lt;new&gt; reason : photo1.")));
+}
+
+TEST(AssemblyReportTest, ShowsQualityVerdictsOnlyWhenTheAuditCompleted) {
+    nlohmann::json quality = {{"status", "completed"},
+        {"coverage", {{"verdict", "ok"}, {"measured", true}, {"validPercent", 100.0}}},
+        {"positioning", {{"verdict", "echec"}, {"measured", true}, {"maxResidualPx", 8.03}}},
+        {"seams", {{"verdict", "a_verifier"}, {"measured", true}, {"problematicSeams", {{{"tileIdA", 0}}}}}},
+        {"saturation", {{"verdict", "a_verifier"}, {"measured", false}}}};
+    const auto html = renderReport(reportWithTiles(1, {reportStep("final-verification", {{"quality", quality}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral("à revoir : positionnement (échec), coutures.")));
+    EXPECT_FALSE(html.contains(QStringLiteral("aucun problème")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Correct (100,00 % de l’œuvre)")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Échec (écart maximal de 8,0 px)")));
+    EXPECT_TRUE(html.contains(QStringLiteral("À vérifier (1 tronçon visible)")));
+    EXPECT_TRUE(html.contains(QStringLiteral("Non mesuré")));
+
+    quality["status"] = "not_computed";
+    EXPECT_FALSE(renderReport(reportWithTiles(1, {reportStep("final-verification", {{"quality", quality}})}))
+                     .contains(QStringLiteral("Contrôle qualité")));
+}
+
+TEST(AssemblyReportTest, InvalidSnapshotStillDescribesTheExportedImage) {
     FrontendNs::AssemblyReportExport info;
+    info.imageFile = QStringLiteral("export.jpg");
     const auto html = FrontendNs::buildAssemblyReportHtml(QStringLiteral("broken"), info);
     EXPECT_TRUE(html.contains(QStringLiteral("Données de traitement non disponibles")));
-    EXPECT_FALSE(html.contains(QStringLiteral("<h2>Synthèse du calcul</h2>")));
+    EXPECT_TRUE(html.contains(QStringLiteral("export.jpg")));
+    EXPECT_FALSE(html.contains(QStringLiteral("aucun problème")));
 }
 
 TEST(AssemblyReportTest, NonTiffExportsDoNotDisplayATiffReadError) {
@@ -365,43 +462,22 @@ TEST(AssemblyReportTest, NonTiffExportsDoNotDisplayATiffReadError) {
         EXPECT_TRUE(info.tiffMetadata.isEmpty());
         const auto html = FrontendNs::buildAssemblyReportHtml({}, info);
         EXPECT_TRUE(html.contains(file));
-        EXPECT_FALSE(html.contains(QStringLiteral("Caractéristiques du TIFF exporté")));
+        EXPECT_FALSE(html.contains(QStringLiteral("Caractéristiques du TIFF")));
     }
 
     info.imageFile = QStringLiteral("missing.TIFF");
     info.tiffMetadata = FrontendNs::readReportTiffMetadata(info.imageFile);
     EXPECT_TRUE(info.tiffMetadata.contains(QStringLiteral("error")));
-    EXPECT_TRUE(FrontendNs::buildAssemblyReportHtml({}, info).contains(
-        QStringLiteral("Caractéristiques du TIFF exporté")));
-}
-
-TEST(AssemblyReportTest, ShowsDifferentLabelsForImportAndExportFormatsAndSurfacesWarnings) {
-    const auto format = [](const char *name, const char *value) {
-        return nlohmann::json{{"name", name}, {"parameters", {{{"name", "format"}, {"value", value}}}}};
-    };
-    const auto html = renderReport({{"schemaVersion", 1}, {"steps", {
-        {{"configuration", format("import", "tile_{row}_{column}.tif")}},
-        {{"configuration", format("export", "tiff")}},
-        {{"configuration", {{"name", "fusion"}}}, {"result", {{"warnings", {
-            {{"file", "<tuile>.tif"}, {"reason", "ICC différent"}}}}}}}
-    }}});
-    const auto summary = html.left(html.indexOf(QStringLiteral("<h2>Annexe technique</h2>")));
-    EXPECT_TRUE(summary.contains(QStringLiteral("Motif des noms de fichiers")));
-    EXPECT_TRUE(summary.contains(QStringLiteral("Format de sortie")));
-    EXPECT_TRUE(summary.contains(QStringLiteral("&lt;tuile&gt;.tif : ICC différent")));
+    EXPECT_TRUE(FrontendNs::buildAssemblyReportHtml({}, info).contains(QStringLiteral("Lecture impossible")));
 }
 
 TEST(AssemblyReportTest, ResizedExportDistinguishesWrittenSizeFromSourceCrop) {
-    const nlohmann::json report = {{"schemaVersion", 1}, {"tiles", {reportTile()}},
-        {"mosaicPlacements", {{{"tileId", 0}, {"x", 20}, {"y", 30}}}}};
     FrontendNs::AssemblyReportExport info;
-    info.crop = QRect(10, 10, 80, 90);
+    info.crop = QRect(10, 20, 80, 90);
     info.writtenSize = QSize(40, 45);
-    info.exportScale = 0.5;
-    const auto html = FrontendNs::buildAssemblyReportHtml(QString::fromStdString(report.dump()), info);
-    EXPECT_TRUE(html.contains(QStringLiteral("Dimensions du recadrage source : 80 × 90 pixels")));
-    EXPECT_TRUE(html.contains(QStringLiteral("Dimensions exportées : 40 × 45 pixels")));
-    EXPECT_TRUE(html.contains(QStringLiteral("<td>20</td><td>30</td><td>5</td><td>10</td>")));
+    const auto html = FrontendNs::buildAssemblyReportHtml({}, info);
+    EXPECT_TRUE(html.contains(QStringLiteral("<td>40 × 45 pixels</td>")));
+    EXPECT_TRUE(html.contains(QStringLiteral("80 × 90 pixels, à partir de X = 10 et Y = 20 dans la mosaïque")));
 }
 
 TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
@@ -427,33 +503,6 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
                                       QStringLiteral(R"({"schemaVersion":999})")}) {
         EXPECT_EQ(FrontendNs::matchAssemblyReport(unverified, path), FrontendNs::AssemblyReportMatch::Unverified);
     }
-}
-
-TEST(AssemblyReportTest, FormatsAutoVote2DThresholdsCleanly) {
-    const auto makeReport = [](double seuil, double cellSize) {
-        return nlohmann::json{
-            {"schemaVersion", 1},
-            {"steps", nlohmann::json::array({
-                {{"configuration", {
-                    {"name", "vote-2d"},
-                    {"parameters", nlohmann::json::array({
-                        {{"name", "seuil"}, {"value", seuil}},
-                        {{"name", "case"}, {"value", cellSize}}
-                    })}
-                }}}
-            })}
-        };
-    };
-
-    const auto autoHtml = renderReport(makeReport(0.0, 0.0));
-    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Seuil de tolérance (px)")));
-    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Taille de cellule (px)")));
-    EXPECT_TRUE(autoHtml.contains(QStringLiteral("Automatique (adapté à la taille des tuiles)")));
-
-    const auto explicitHtml = renderReport(makeReport(2.5, 1.5));
-    EXPECT_TRUE(explicitHtml.contains(QStringLiteral("<td>Seuil de tolérance (px)</td><td>2.5</td>")));
-    EXPECT_TRUE(explicitHtml.contains(QStringLiteral("<td>Taille de cellule (px)</td><td>1.5</td>")));
-    EXPECT_FALSE(explicitHtml.contains(QStringLiteral("Automatique (adapté à la taille des tuiles)")));
 }
 
 TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {

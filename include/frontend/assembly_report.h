@@ -20,7 +20,6 @@ namespace FrontendNs {
         // Vide si aucun recadrage n'a été appliqué.
         QRect crop;
         QSize writtenSize;
-        double exportScale = 1.0;
         QJsonObject tiffMetadata;
     };
 
@@ -35,7 +34,8 @@ namespace FrontendNs {
     // Lit les caractéristiques du fichier exporté sans charger ses pixels.
     QJsonObject readReportTiffMetadata(const QString& imagePath);
 
-    // Produit un document autonome, sans dépendance réseau.
+    // Produit un résumé lisible d'une page ou deux, autonome et sans dépendance réseau. Sa longueur ne suit pas la
+    // taille de l'œuvre : les mesures détaillées restent dans l'historique du projet (snapshotJson).
     // Toutes les données variables sont échappées avant insertion dans le HTML.
     QString buildAssemblyReportHtml(
         const QString& snapshotJson,

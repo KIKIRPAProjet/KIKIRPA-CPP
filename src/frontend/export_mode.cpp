@@ -701,7 +701,6 @@ void MainWindow::showExportDialog()
                 if (!exportResult.jpegGeometry.writtenSize.empty()) {
                     reportExport.writtenSize = QSize(exportResult.jpegGeometry.writtenSize.width,
                                                       exportResult.jpegGeometry.writtenSize.height);
-                    reportExport.exportScale = exportResult.jpegGeometry.scale;
                 }
                 reportExport.tiffMetadata =
                     FrontendNs::readReportTiffMetadata(fileInfo.absoluteFilePath());

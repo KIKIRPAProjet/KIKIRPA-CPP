@@ -270,7 +270,7 @@ Formats proposés :
 | **PSD 16 bits (Photoshop)** | Vous souhaitez ouvrir le résultat dans Photoshop avec des calques correspondant aux tuiles et aux lignes de couture. |
 | **PSB 16 bits (Photoshop, grand format)** | Vous travaillez avec une mosaïque très grande ; ce format est prévu pour les grands documents Photoshop. |
 
-Pour un **TIFF 16 bits**, vous pouvez aussi régler la pyramide, le canal alpha du masque, l'aperçu JPEG et la compression. Ces options sont désactivées en **TIFF 8 bits**. Pour une première utilisation, les valeurs proposées conviennent généralement. Un rapport d'assemblage HTML est proposé par défaut ; si vous le gardez, choisissez aussi où enregistrer le rapport lorsque la fenêtre correspondante s'ouvre.
+Pour un **TIFF 16 bits**, vous pouvez aussi régler la pyramide, le canal alpha du masque, l'aperçu JPEG et la compression. Ces options sont désactivées en **TIFF 8 bits**. Pour une première utilisation, les valeurs proposées conviennent généralement. Un rapport d'assemblage HTML est proposé par défaut : une page qui résume les points à vérifier, l'image exportée et les traitements appliqués ; si vous le gardez, choisissez aussi où enregistrer le rapport lorsque la fenêtre correspondante s'ouvre.
 
 L'export se fait en pleine résolution. Selon la taille des images, le fichier peut être très volumineux et l'opération prendre du temps. Si un nom de fichier ou un format ne correspond pas, l'application vous le signalera.
 

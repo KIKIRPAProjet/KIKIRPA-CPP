@@ -100,6 +100,9 @@ namespace FrontendNs {
     // `corrections` sans la correction de la paire (tileIdA, tileIdB), dans un sens ou l'autre.
     std::vector<ManualCorrection> withoutCorrection(std::vector<ManualCorrection> corrections, int tileIdA, int tileIdB);
 
+    // Phrase en français d'une raison donnée par un step (ou par l'interface) ; vide si elle n'est pas reconnue.
+    QString knownReasonSentence(const QString &technicalReason);
+
     // Texte de la paire pour l'opérateur : la raison des steps (phase-correlation, contrôle de confiance, interface) est
     // reconnue par mots-clés et reformulée ; une raison inconnue est reprise telle quelle.
     PairOperatorText describePairForOperator(const FrontendUtils::PairAlignmentInfo &pair);
