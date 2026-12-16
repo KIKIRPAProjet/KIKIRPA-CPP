@@ -394,8 +394,10 @@ TEST(AssemblyReportTest, LimitsTheNumberOfDistinctFailureReasons) {
 TEST(AssemblyReportTest, DistinguishesTilesWithTheSameFileName) {
     const nlohmann::json tiles = {{{"id", 0}, {"source", "C:/recto/photo.tif"}, {"row", 0}, {"column", 0}},
                                   {{"id", 1}, {"source", "C:/verso/photo.tif"}, {"row", 0}, {"column", 1}}};
-    const nlohmann::json warnings = nlohmann::json::array(
-        {{{"file", "C:\\verso\\photo.tif"}, {"reason", "no ICC profile: colors may be wrong"}}});
+    // Séparateurs du système : sous Windows, l'avertissement peut citer le fichier avec des « \ », pas sous Linux.
+    const std::string warnedFile = QDir::toNativeSeparators(QStringLiteral("C:/verso/photo.tif")).toStdString();
+    const nlohmann::json warnings =
+        nlohmann::json::array({{{"file", warnedFile}, {"reason", "no ICC profile: colors may be wrong"}}});
     const auto html = renderReport({{"schemaVersion", 1}, {"tiles", tiles},
         {"steps", nlohmann::json::array({reportStep("fusion", {{"warnings", warnings}})})}});
     EXPECT_TRUE(html.contains(QStringLiteral("inexactes : photo (ligne 1, colonne 2).")));
