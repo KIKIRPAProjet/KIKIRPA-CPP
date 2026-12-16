@@ -2,6 +2,7 @@
 #include "algorithms/stitching/match_refinement.h"
 
 #include "core/data/algorithm_types.h"
+#include "core/io/pyramidal_tiff_reader.h"
 #include "core/io/tile_pixel_reader.h"
 
 #include <opencv2/core.hpp>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -518,6 +520,19 @@ namespace StitchingNs {
                    (!tile.source.empty() && IONs::probeSource(tile.source).servesRegionsCheaply);
         }
 
+        bool supportsInteractiveRead(const ManualTileSource& tile) {
+            constexpr std::uint64_t MAX_BLOCK_BYTES = 16ULL * 1024ULL * 1024ULL;
+            if (!tile.pyramid.empty()) {
+                const IONs::PyramidalTiffReaderClass cache(tile.pyramid);
+                if (!cache.regionBlocksFit(MAX_BLOCK_BYTES, true)) return false;
+                // Un cache complet remplace la source. Un cache partiel garde le niveau 0 dans la source.
+                if (!IONs::TilePixelReaderClass(tile.source, tile.pyramid).readsLevelZeroFromSource())
+                    return true;
+            }
+            return IONs::probeSource(tile.source).servesRegionsCheaply &&
+                   IONs::PyramidalTiffReaderClass(tile.source).regionBlocksFit(MAX_BLOCK_BYTES, false);
+        }
+
         ManualPointRefinementResult refineManualPointViaReaders(const ManualTileSource& tileA,
                                                                 const ManualTileSource& tileB,
                                                                 ManualPointPair points, int maxSearchRadiusPx) {
@@ -604,7 +619,21 @@ namespace StitchingNs {
             (resolvedB.source.empty() && resolvedB.pyramid.empty())) {
             return false;
         }
-        return servesRegionsCheaply(resolvedA) && servesRegionsCheaply(resolvedB);
+        return supportsInteractiveRead(resolvedA) && supportsInteractiveRead(resolvedB);
+    }
+
+    ManualPointRefinementResult refineInteractivePoint(const ManualTileSource& tileA,
+                                                       const ManualTileSource& tileB, ManualPointPair points) {
+        const ManualPointRefinementResult skipped{false, points.pointA, points.pointB, 0.0, 0.0, -1.0};
+        try {
+            const auto a = resolveExistingTileSource(tileA);
+            const auto b = resolveExistingTileSource(tileB);
+            if (!supportsInteractiveRead(a) || !supportsInteractiveRead(b)) return skipped;
+            // Aucun repli sur le décodage intégral dans le gestionnaire de clic.
+            return refineManualPointViaReaders(a, b, points, MANUAL_DEFAULT_SEARCH_RADIUS_PX);
+        } catch (const std::exception&) {
+            return skipped;
+        }
     }
 
     ManualPointRefinementResult refineManualPointFromTiles(const ManualTileSource& tileA,

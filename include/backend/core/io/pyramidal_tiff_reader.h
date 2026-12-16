@@ -55,6 +55,9 @@ namespace IONs {
             // Nombre total de niveaux dans la pyramide (1 si non pyramidal).
             int getLevelCount() const;
 
+            // Inspecte les tailles décompressées sans lire les pixels.
+            bool regionBlocksFit(std::uint64_t maxBytes, bool allLevels) const;
+
             // Dimensions des niveaux présents dans le TIFF, du niveau 0 aux niveaux réduits.
             bool readPyramidDimensions(
                 std::vector<cv::Size>& dimensions,

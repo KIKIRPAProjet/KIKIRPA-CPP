@@ -61,7 +61,11 @@ namespace StitchingNs {
                                                             ManualPointPair points,
                                                             int maxSearchRadiusPx = MANUAL_DEFAULT_SEARCH_RADIUS_PX);
 
-    // Vrai si les deux tuiles disposent d'un cache pyramidal ou d'une source lisible par région sans décodage complet.
+    // Le clic initial est conservé avec un score négatif si la lecture interactive est trop coûteuse.
+    ManualPointRefinementResult refineInteractivePoint(const ManualTileSource& tileA,
+                                                       const ManualTileSource& tileB, ManualPointPair points);
+
+    // Les deux tuiles doivent permettre une lecture régionale à mémoire bornée.
     bool canRefineManualPointCheaply(const ManualTileSource& tileA, const ManualTileSource& tileB);
 
     // Variante lisant uniquement les petites fenêtres nécessaires depuis le cache pyramidal et/ou l'image source
