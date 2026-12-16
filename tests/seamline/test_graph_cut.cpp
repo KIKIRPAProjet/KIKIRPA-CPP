@@ -1444,4 +1444,106 @@ TEST_F(GraphCutSeamFinderTest, CoarseToFineMultiTileIntersectionPreservesExactTi
     EXPECT_EQ(cv::countNonZero(labels(defectCore) == 0), 0);
 }
 
+TEST_F(GraphCutSeamFinderTest, NoisyRakingLightOverlapProducesCleanSingleSeamWithoutIslands) {
+    constexpr int W = 800;
+    constexpr int H = 600;
+    constexpr int STEP_X = 480;
+    cv::Mat base(H, STEP_X + W, CV_16UC3, cv::Scalar(5000, 4000, 3000));
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < base.cols; ++x) {
+            const int wave = ((x / 16 + y / 16) % 2 == 0) ? 1200 : 0;
+            base.at<cv::Vec3w>(y, x) = cv::Vec3w(static_cast<ushort>(5000 + wave),
+                                                 static_cast<ushort>(4000 + wave),
+                                                 static_cast<ushort>(3000 + wave));
+        }
+    }
+
+    cv::Mat tileA = base(cv::Rect(0, 0, W, H)).clone();
+    cv::Mat tileB = base(cv::Rect(STEP_X, 0, W, H)).clone();
+    // Ajoute des micro-reflets/bruits alternés opposés sur A et B (lumière rasante sur texture sombre).
+    int speckleIndex = 0;
+    for (int y = 16; y + 12 < H; y += 32) {
+        for (int ox = 16; ox + 12 < W - STEP_X; ox += 32) {
+            cv::Mat& target = (speckleIndex++ % 2 == 0) ? tileA : tileB;
+            const int localX = (&target == &tileA) ? (STEP_X + ox) : ox;
+            target(cv::Rect(localX, y, 8, 8)).setTo(cv::Scalar(32000, 28000, 20000));
+        }
+    }
+
+    const std::string pathA = (tileDirectory / "raking_A.tif").string();
+    const std::string pathB = (tileDirectory / "raking_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    for (double scale : {0.25, 1.0}) {
+        StepsNs::GraphCutInput input;
+        input.tilePaths = {pathA, pathB};
+        input.positions = {{0, {0.0, 0.0}, 0.0}, {1, {static_cast<double>(STEP_X), 0.0}, 0.0}};
+        input.scale = scale;
+
+        StepsNs::GraphCutStepClass step(input);
+        ASSERT_TRUE(step.execute()) << step.getResult().dump();
+        const auto& territories = step.getOutput().territories;
+        ASSERT_EQ(territories.size(), 2u);
+        for (const auto& territory : territories) {
+            ASSERT_EQ(territory.polygons.size(), 1u) << "scale=" << scale;
+            ASSERT_EQ(territory.holes.size(), 1u) << "scale=" << scale;
+            EXPECT_TRUE(territory.holes[0].empty()) << "scale=" << scale;
+        }
+
+        GraphCutNs::GraphCutSeamFinderClass verifier;
+        const auto check = verifier.verifyTiling(territories, {cv::Rect(0, 0, W, H), cv::Rect(STEP_X, 0, W, H)});
+        EXPECT_TRUE(check.isExactTiling) << "scale=" << scale;
+        EXPECT_EQ(check.overlapPixelCount, 0) << "scale=" << scale;
+        EXPECT_EQ(check.gapPixelCount, 0) << "scale=" << scale;
+        EXPECT_EQ(check.differentPixelCount, 0) << "scale=" << scale;
+
+        if (scale < 1.0) {
+            EXPECT_EQ(step.getResult().value("refinedSeams", 0), 1);
+            EXPECT_EQ(step.getResult().value("skippedSeams", -1), 0);
+        }
+    }
+}
+
+TEST_F(GraphCutSeamFinderTest, BlurredNeighborShiftsGraphCutTerritoryToSharperTileWithoutHoles) {
+    constexpr int W = 600;
+    constexpr int H = 400;
+    constexpr int STEP_X = 360;
+    constexpr int OVERLAP_W = W - STEP_X;
+    cv::Mat fullSharp(H, STEP_X + W, CV_16UC3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < fullSharp.cols; ++x) {
+            const ushort val = ((x / 6 + y / 6) % 2 == 0) ? 15000 : 45000;
+            fullSharp.at<cv::Vec3w>(y, x) = cv::Vec3w(val, val, val);
+        }
+    }
+    cv::Mat tileA = fullSharp(cv::Rect(0, 0, W, H)).clone();
+    cv::Mat tileB = fullSharp(cv::Rect(STEP_X, 0, W, H)).clone();
+    cv::GaussianBlur(tileB, tileB, cv::Size(0, 0), 2.5);
+
+    const std::string pathA = (tileDirectory / "sharp_A.tif").string();
+    const std::string pathB = (tileDirectory / "blur_B.tif").string();
+    ASSERT_TRUE(cv::imwrite(pathA, tileA));
+    ASSERT_TRUE(cv::imwrite(pathB, tileB));
+
+    StepsNs::GraphCutInput input;
+    input.tilePaths = {pathA, pathB};
+    input.positions = {{0, {0.0, 0.0}, 0.0}, {1, {static_cast<double>(STEP_X), 0.0}, 0.0}};
+    input.scale = 1.0;
+
+    StepsNs::GraphCutStepClass step(input);
+    ASSERT_TRUE(step.execute()) << step.getResult().dump();
+    const auto& territories = step.getOutput().territories;
+    ASSERT_EQ(territories.size(), 2u);
+    for (const auto& territory : territories) {
+        ASSERT_EQ(territory.polygons.size(), 1u);
+        ASSERT_EQ(territory.holes.size(), 1u);
+        EXPECT_TRUE(territory.holes[0].empty());
+    }
+
+    const cv::Mat labels = rasterizeTerritories(territories, cv::Size(STEP_X + W, H));
+    const int ownedByA = cv::countNonZero(labels(cv::Rect(STEP_X, 0, OVERLAP_W, H)) == 0);
+    EXPECT_GT(ownedByA, (OVERLAP_W * H * 7) / 10);
+}
+
 // NOLINTEND(readability-magic-numbers,readability-function-size,misc-include-cleaner)
