@@ -2,8 +2,10 @@
 #include "assembly_report.h"
 #include "core/io/unicode_path.h"
 #include "frontendutils.h"
+#include "pipeline_results.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -27,6 +29,7 @@
 #include <QtCore/qstringliteral.h>
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -41,9 +44,15 @@ constexpr qsizetype MAXIMUM_LISTED_NAMES = 8;
 constexpr double MINIMUM_SHOWN_PERCENT = 0.01;
 constexpr double PERCENT = 100.0;
 
-using TileNames = QMap<int, QString>;
 using TilePair = std::pair<int, int>; // identifiants rangés : le sens de la paire n'importe pas
 using TilePairs = std::set<TilePair>;
+using FailedPairs = std::map<TilePair, QString>; // raison donnée par la première étape en échec
+
+// Nom court et sans ambiguïté de chaque tuile, retrouvé par son identifiant ou par le chemin cité dans un avertissement.
+struct TileNames {
+    QMap<int, QString> byId;
+    QMap<QString, QString> byPath;
+};
 
 struct ReportStep {
     QString name;
@@ -54,7 +63,7 @@ using ReportSteps = std::vector<ReportStep>;
 
 // État final des paires, une fois toutes les étapes passées : une paire corrigée à la main n'est plus un problème.
 struct PairFindings {
-    TilePairs unmatched;
+    FailedPairs unmatched;
     TilePairs uncertain;
     TilePairs setAside;
     TilePairs corrected;
@@ -128,21 +137,33 @@ QJsonObject stepResult(const ReportSteps &steps, const QString &name) {
     return found == steps.end() ? QJsonObject() : found->result;
 }
 
-QString sourceBaseName(const QJsonObject &tile) {
-    return QFileInfo(tile.value(QStringLiteral("source")).toString()).completeBaseName();
+QString sourcePath(const QJsonObject &tile) {
+    return QDir::fromNativeSeparators(tile.value(QStringLiteral("source")).toString());
 }
 
+// Deux tuiles peuvent porter le même nom (autre dossier, .tif et .tiff) : leur place dans la grille les distingue.
 TileNames readTileNames(const QJsonObject &report) {
+    const auto tiles = report.value(QStringLiteral("tiles")).toArray();
+    QMap<QString, int> occurrences;
+    for (const auto &value : tiles)
+        ++occurrences[QFileInfo(sourcePath(value.toObject())).completeBaseName().toLower()];
     TileNames names;
-    for (const auto &value : report.value(QStringLiteral("tiles")).toArray()) {
+    for (const auto &value : tiles) {
         const auto tile = value.toObject();
-        names.insert(tile.value(QStringLiteral("id")).toInt(), sourceBaseName(tile));
+        const QString path = sourcePath(tile);
+        QString name = QFileInfo(path).completeBaseName();
+        if (occurrences.value(name.toLower()) > 1)
+            name += QStringLiteral(" (ligne %1, colonne %2)")
+                        .arg(tile.value(QStringLiteral("row")).toInt() + 1)
+                        .arg(tile.value(QStringLiteral("column")).toInt() + 1);
+        names.byId.insert(tile.value(QStringLiteral("id")).toInt(), name);
+        names.byPath.insert(path, name);
     }
     return names;
 }
 
 QString tileName(const TileNames &names, int tileId) {
-    return names.value(tileId, QStringLiteral("tuile %1").arg(tileId));
+    return names.byId.value(tileId, QStringLiteral("tuile %1").arg(tileId));
 }
 
 QString pairList(const TileNames &names, const TilePairs &pairs) {
@@ -152,15 +173,25 @@ QString pairList(const TileNames &names, const TilePairs &pairs) {
     return listed(texts);
 }
 
-void insertPair(TilePairs &pairs, const QJsonObject &pair) {
+TilePair readPair(const QJsonObject &pair) {
     const int idA = pair.value(QStringLiteral("idA")).toInt();
     const int idB = pair.value(QStringLiteral("idB")).toInt();
-    pairs.insert({std::min(idA, idB), std::max(idA, idB)});
+    return {std::min(idA, idB), std::max(idA, idB)};
 }
 
 void insertPairs(TilePairs &pairs, const QJsonObject &result, const QString &key) {
     for (const auto &value : result.value(key).toArray())
-        insertPair(pairs, value.toObject());
+        pairs.insert(readPair(value.toObject()));
+}
+
+// Phrase de l'interface si la raison est connue, sinon la raison telle quelle.
+void insertFailures(FailedPairs &pairs, const QJsonObject &result) {
+    for (const auto &value : result.value(QStringLiteral("failures")).toArray()) {
+        const auto failure = value.toObject();
+        const QString reason = failure.value(QStringLiteral("reason")).toString();
+        const QString sentence = FrontendNs::knownReasonSentence(reason);
+        pairs.emplace(readPair(failure), sentence.isEmpty() ? reason : sentence);
+    }
 }
 
 void removePairs(TilePairs &pairs, const TilePairs &removed) {
@@ -174,9 +205,9 @@ void insertVerdicts(PairFindings &findings, const QJsonObject &result) {
         const auto pair = value.toObject();
         const auto state = pair.value(QStringLiteral("etat")).toString();
         if (state == QStringLiteral("rejete"))
-            insertPair(findings.unmatched, pair);
+            findings.unmatched.emplace(readPair(pair), QString());
         else if (state != QStringLiteral("fiable"))
-            insertPair(findings.uncertain, pair);
+            findings.uncertain.insert(readPair(pair));
     }
 }
 
@@ -186,15 +217,17 @@ void readPairFindings(const ReportSteps &steps, PairFindings &findings) {
     for (const auto &step : steps) {
         if (step.name == QStringLiteral("overlap-estimation"))
             continue;
+        insertFailures(findings.unmatched, step.result); // avant les verdicts, qui n'ont pas de raison
         insertVerdicts(findings, step.result);
-        insertPairs(findings.unmatched, step.result, QStringLiteral("failures"));
         insertPairs(findings.setAside, step.result, QStringLiteral("rejectedPairs"));
         insertPairs(findings.corrected, step.result, QStringLiteral("correctedPairs"));
         insertPairs(findings.conflicting, step.result, QStringLiteral("manualPairsInConflict"));
     }
-    removePairs(findings.unmatched, findings.corrected);
+    for (const auto &pair : findings.corrected)
+        findings.unmatched.erase(pair);
+    for (const auto &failure : findings.unmatched)
+        findings.uncertain.erase(failure.first);
     removePairs(findings.uncertain, findings.corrected);
-    removePairs(findings.uncertain, findings.unmatched);
     removePairs(findings.uncertain, findings.setAside);
 }
 
@@ -209,6 +242,26 @@ void addPairIssue(QStringList &issues, const TileNames &names, const TilePairs &
                   QStringLiteral("."));
 }
 
+// Une ligne par raison. Une raison inconnue peut contenir une mesure, donc différer à chaque paire : au-delà de
+// MAXIMUM_LISTED_NAMES raisons, les paires restantes sont réunies sur une dernière ligne, sans raison.
+void addFailureIssues(QStringList &issues, const TileNames &names, const FailedPairs &failures) {
+    std::map<QString, TilePairs> pairsByReason;
+    for (const auto &failure : failures)
+        pairsByReason[failure.second].insert(failure.first);
+    TilePairs remaining;
+    qsizetype shownCount = 0;
+    for (const auto &entry : pairsByReason) {
+        if (entry.first.isEmpty() || shownCount == MAXIMUM_LISTED_NAMES) {
+            remaining.insert(entry.second.begin(), entry.second.end());
+            continue;
+        }
+        addPairIssue(issues, names, entry.second, QStringLiteral("sans alignement direct"));
+        issues.last() += QStringLiteral(" ") + entry.first;
+        ++shownCount;
+    }
+    addPairIssue(issues, names, remaining, QStringLiteral("sans alignement direct"));
+}
+
 void addTileIssue(QStringList &issues, const QStringList &tiles, const QString &description) {
     if (tiles.isEmpty())
         return;
@@ -219,7 +272,7 @@ void addTileIssue(QStringList &issues, const QStringList &tiles, const QString &
 void addPositioningIssues(QStringList &issues, const ReportSteps &steps, const TileNames &names) {
     PairFindings findings;
     readPairFindings(steps, findings);
-    addPairIssue(issues, names, findings.unmatched, QStringLiteral("sans alignement direct"));
+    addFailureIssues(issues, names, findings.unmatched);
     addPairIssue(issues, names, findings.uncertain, QStringLiteral("à l’alignement incertain"));
     addPairIssue(issues, names, findings.setAside, QStringLiteral("en contradiction avec les autres mesures"));
     addPairIssue(issues, names, findings.conflicting,
@@ -232,14 +285,15 @@ void addPositioningIssues(QStringList &issues, const ReportSteps &steps, const T
 }
 
 // isolatedTiles donne ici des rangs dans la liste des tuiles, et non des identifiants.
-void addIntensityIssues(QStringList &issues, const ReportSteps &steps, const QJsonObject &report) {
+void addIntensityIssues(QStringList &issues, const ReportSteps &steps, const QJsonObject &report,
+                        const TileNames &names) {
     const auto tiles = report.value(QStringLiteral("tiles")).toArray();
     const auto result = stepResult(steps, QStringLiteral("intensity-correction"));
     QStringList isolated;
     for (const auto &value : result.value(QStringLiteral("isolatedTiles")).toArray()) {
         const int index = value.toInt(-1);
         if (index >= 0 && index < tiles.size())
-            isolated.append(sourceBaseName(tiles.at(index).toObject()));
+            isolated.append(tileName(names, tiles.at(index).toObject().value(QStringLiteral("id")).toInt()));
     }
     addTileIssue(issues, isolated, QStringLiteral("dont la luminosité n’a pas pu être égalisée"));
 }
@@ -284,22 +338,49 @@ QString warningText(const QString &reason, const QJsonObject &result) {
 
 // Une ligne par raison, suivie des tuiles concernées ; le fichier cité peut aussi être la mosaïque, qui n'est pas listée.
 void addWarningIssues(QStringList &issues, const QJsonObject &result, const TileNames &names) {
-    const QStringList tiles = names.values();
     QMap<QString, QStringList> tilesByText;
     for (const auto &entry : result.value(QStringLiteral("warnings")).toArray()) {
         const auto warning = entry.toObject();
         const QString text = warningText(warning.value(QStringLiteral("reason")).toString(entry.toString()), result);
         if (text.isEmpty())
             continue;
-        const QString file = QFileInfo(warning.value(QStringLiteral("file")).toString()).completeBaseName();
-        QStringList &files = tilesByText[text];
-        if (tiles.contains(file))
-            files.append(file);
+        const QString path = QDir::fromNativeSeparators(warning.value(QStringLiteral("file")).toString());
+        QStringList &tiles = tilesByText[text];
+        if (names.byPath.contains(path))
+            tiles.append(names.byPath.value(path));
     }
     for (auto it = tilesByText.cbegin(); it != tilesByText.cend(); ++it)
         issues.append(it.value().isEmpty() ? it.key() + QStringLiteral(".")
                                            : it.key() + QStringLiteral(" : ") + listed(it.value()) +
                                                  QStringLiteral("."));
+}
+
+QJsonObject completedQuality(const ReportSteps &steps) {
+    const auto quality =
+        stepResult(steps, QStringLiteral("final-verification")).value(QStringLiteral("quality")).toObject();
+    return quality.value(QStringLiteral("status")).toString() == QStringLiteral("completed") ? quality : QJsonObject();
+}
+
+constexpr std::pair<const char *, const char *> QUALITY_CRITERIA[] = {{"coverage", "couverture"},
+                                                                      {"positioning", "positionnement"},
+                                                                      {"seams", "coutures"},
+                                                                      {"saturation", "saturation"}};
+
+// Un critère non mesuré n'est pas un problème constaté : le tableau du contrôle qualité le dit.
+void addQualityIssues(QStringList &issues, const ReportSteps &steps) {
+    const auto quality = completedQuality(steps);
+    QStringList criteria;
+    for (const auto &entry : QUALITY_CRITERIA) {
+        const auto criterion = quality.value(QString::fromUtf8(entry.first)).toObject();
+        const auto verdict = criterion.value(QStringLiteral("verdict")).toString();
+        if (!criterion.value(QStringLiteral("measured")).toBool() || verdict == QStringLiteral("ok"))
+            continue;
+        criteria.append(QString::fromUtf8(entry.second) +
+                        (verdict == QStringLiteral("echec") ? QStringLiteral(" (échec)") : QString()));
+    }
+    if (!criteria.isEmpty())
+        issues.append(QStringLiteral("Contrôle qualité de la mosaïque à revoir : ") +
+                      criteria.join(QStringLiteral(", ")) + QStringLiteral("."));
 }
 
 QStringList collectIssues(const QJsonObject &report, const ReportSteps &steps, const TileNames &names) {
@@ -309,8 +390,9 @@ QStringList collectIssues(const QJsonObject &report, const ReportSteps &steps, c
         if (!error.isEmpty())
             issues.append(FrontendUtils::stepDisplayName(step.name.toStdString()) + QStringLiteral(" : ") + error);
     }
+    addQualityIssues(issues, steps);
     addPositioningIssues(issues, steps, names);
-    addIntensityIssues(issues, steps, report);
+    addIntensityIssues(issues, steps, report, names);
     addSeamIssues(issues, steps);
     for (const auto &step : steps)
         if (step.name != QStringLiteral("graphcut")) // déjà résumé par addSeamIssues
@@ -343,9 +425,8 @@ QString verdictText(const QJsonObject &criterion, const QString &measure) {
 }
 
 QString qualityHtml(const ReportSteps &steps) {
-    const auto quality =
-        stepResult(steps, QStringLiteral("final-verification")).value(QStringLiteral("quality")).toObject();
-    if (quality.value(QStringLiteral("status")).toString() != QStringLiteral("completed"))
+    const auto quality = completedQuality(steps);
+    if (quality.isEmpty())
         return {};
     const auto coverage = quality.value(QStringLiteral("coverage")).toObject();
     const auto positioning = quality.value(QStringLiteral("positioning")).toObject();
@@ -364,7 +445,7 @@ QString qualityHtml(const ReportSteps &steps) {
                  verdictText(seams, counted(visibleSeams, QStringLiteral("tronçon visible"),
                                             QStringLiteral("tronçons visibles")))) +
         tableRow(QStringLiteral("Saturation"), verdictText(saturation, saturated + QStringLiteral(" des pixels")));
-    return section(QStringLiteral("Contrôle qualité"), rows);
+    return section(QStringLiteral("Contrôle qualité de la mosaïque"), rows);
 }
 
 // --- Traitements ---

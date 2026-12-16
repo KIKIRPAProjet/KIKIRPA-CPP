@@ -366,6 +366,42 @@ TEST(AssemblyReportTest, NamesTilesByTheirFileAndCountsAFailedPairOnce) {
     EXPECT_TRUE(html.contains(QStringLiteral("0 paire alignée sur 1")));
 }
 
+TEST(AssemblyReportTest, GroupsFailedPairsByReasonInFrench) {
+    const auto failure = [](int idA, const std::string &reason) {
+        return nlohmann::json{{"idA", idA}, {"idB", idA + 1}, {"reason", reason}};
+    };
+    const auto html = renderReport(reportWithTiles(4, {
+        reportStep("sift", {{"pairs", 2}, {"failures", nlohmann::json::array({failure(0, "<new> reason")})}}),
+        reportStep("vote-2d", {{"failures", nlohmann::json::array({
+            failure(1, "insufficient valid correspondences or inliers"),
+            failure(2, "insufficient valid correspondences or inliers")})}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral(
+        "2 paires de tuiles sans alignement direct : photo1 – photo2, photo2 – photo3. Trop peu de points communs")));
+    EXPECT_TRUE(html.contains(QStringLiteral("photo0 – photo1. &lt;new&gt; reason")));
+    EXPECT_FALSE(html.contains(QStringLiteral("insufficient")));
+}
+
+// Une raison inconnue avec une mesure diffère à chaque paire : elle ne doit pas rallonger le rapport sans fin.
+TEST(AssemblyReportTest, LimitsTheNumberOfDistinctFailureReasons) {
+    nlohmann::json failures = nlohmann::json::array();
+    for (int id = 0; id + 1 < 200; ++id)
+        failures.push_back({{"idA", id}, {"idB", id + 1}, {"reason", "measure " + std::to_string(id)}});
+    const auto html = renderReport(reportWithTiles(200, {reportStep("sift", {{"pairs", 0}, {"failures", failures}})}));
+    EXPECT_EQ(html.count(QStringLiteral("sans alignement direct")), 9);
+    EXPECT_TRUE(html.contains(QStringLiteral("191 paires de tuiles sans alignement direct")));
+}
+
+TEST(AssemblyReportTest, DistinguishesTilesWithTheSameFileName) {
+    const nlohmann::json tiles = {{{"id", 0}, {"source", "C:/recto/photo.tif"}, {"row", 0}, {"column", 0}},
+                                  {{"id", 1}, {"source", "C:/verso/photo.tif"}, {"row", 0}, {"column", 1}}};
+    const nlohmann::json warnings = nlohmann::json::array(
+        {{{"file", "C:\\verso\\photo.tif"}, {"reason", "no ICC profile: colors may be wrong"}}});
+    const auto html = renderReport({{"schemaVersion", 1}, {"tiles", tiles},
+        {"steps", nlohmann::json::array({reportStep("fusion", {{"warnings", warnings}})})}});
+    EXPECT_TRUE(html.contains(QStringLiteral("inexactes : photo (ligne 1, colonne 2).")));
+    EXPECT_FALSE(html.contains(QStringLiteral("photo (ligne 1, colonne 1)")));
+}
+
 TEST(AssemblyReportTest, ManuallyCorrectedPairIsNoLongerAnIssue) {
     const auto html = renderReport(reportWithTiles(2, {
         reportStep("phase-correlation", {{"pairs", 0}, {"confidence", {{{"idA", 0}, {"idB", 1}, {"etat", "rejete"}}}}}),
@@ -394,6 +430,8 @@ TEST(AssemblyReportTest, ShowsQualityVerdictsOnlyWhenTheAuditCompleted) {
         {"seams", {{"verdict", "a_verifier"}, {"measured", true}, {"problematicSeams", {{{"tileIdA", 0}}}}}},
         {"saturation", {{"verdict", "a_verifier"}, {"measured", false}}}};
     const auto html = renderReport(reportWithTiles(1, {reportStep("final-verification", {{"quality", quality}})}));
+    EXPECT_TRUE(html.contains(QStringLiteral("à revoir : positionnement (échec), coutures.")));
+    EXPECT_FALSE(html.contains(QStringLiteral("aucun problème")));
     EXPECT_TRUE(html.contains(QStringLiteral("Correct (100,00 % de l’œuvre)")));
     EXPECT_TRUE(html.contains(QStringLiteral("Échec (écart maximal de 8,0 px)")));
     EXPECT_TRUE(html.contains(QStringLiteral("À vérifier (1 tronçon visible)")));
