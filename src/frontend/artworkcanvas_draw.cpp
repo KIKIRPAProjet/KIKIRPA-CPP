@@ -559,12 +559,16 @@ bool ArtworkCanvas::drawMosaicPreview(QPainter& p, bool withSeams)
 void ArtworkCanvas::drawMosaicOverlays(QPainter &p, const QRectF &imageRect, const QSize &previewSize)
 {
     if (referenceVisible && !m_referenceImage.isNull()) {
-        const QSizeF referenceSize = QSizeF(m_referenceImage.size()).scaled(imageRect.size(), Qt::KeepAspectRatio);
+        // Le calage (échelle et déplacement) est propre au mode Image finale. L'échelle garde le centre de la
+        // référence en place : elle se règle sans défaire le déplacement.
+        const bool usesCalibration = modeValue == FrontendUtils::kModeExport;
+        const QSizeF referenceSize = QSizeF(m_referenceImage.size()).scaled(imageRect.size(), Qt::KeepAspectRatio)
+                                     * (usesCalibration ? m_referenceScale : 1.0);
         const QRectF referenceRect(imageRect.center() - QPointF(referenceSize.width(), referenceSize.height()) / 2.0,
                                    referenceSize);
         p.save();
         p.setOpacity(0.45);
-        if (modeValue == FrontendUtils::kModeExport)
+        if (usesCalibration)
             p.translate(m_referenceOffset + m_referenceDragDelta);
         p.drawImage(referenceRect, m_referenceImage);
         p.restore();
@@ -760,14 +764,19 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
     if (bounds.isEmpty()) return false;
 
     // Dans le cadre de la mosaïque, à sa taille réelle : le zoom et « Ajuster » valent pour les deux vues.
-    QRectF area(mosaicDisplayedRect());
+    // Après un recadrage, ce cadre est celui de la mosaïque entière, dont seule la zone gardée est dessinée.
+    const QRectF displayedRect(mosaicDisplayedRect());
+    QRectF area = mosaicSourceDisplayRect(displayedRect);
     if (area.isEmpty())
         area = rect().adjusted(PREVIEW_MARGIN, PREVIEW_MARGIN, -PREVIEW_MARGIN, -PREVIEW_MARGIN);
     const qreal scale = qMin(area.width() / bounds.width(), area.height() / bounds.height());
     const QSizeF size = bounds.size() * scale;
     const QRectF frame(area.center() - QPointF(size.width(), size.height()) / 2, size);
     p.save();
-    p.setClipRect(frame);
+    if (m_isCropped && !displayedRect.isEmpty())
+        p.setClipRect(displayedRect, Qt::IntersectClip);
+    p.save();
+    p.setClipRect(frame, Qt::IntersectClip);
     for (const ImageLayer &layer : imageLayers) {
         if (!layer.visible || layer.image.isNull()) continue;
         const QRectF target(frame.topLeft() + (layer.worldRect.topLeft() - bounds.topLeft()) * scale,
@@ -781,6 +790,7 @@ bool ArtworkCanvas::drawAssemblyLayers(QPainter &p)
     p.restore();
     drawMosaicOverlays(p, frame, m_originalMosaicPreview.size());
     if (seamVisible) drawSeamLines(p, frame);
+    p.restore();
     return true;
 }
 

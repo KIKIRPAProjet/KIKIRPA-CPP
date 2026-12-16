@@ -38,7 +38,9 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPointF>
+#include <QPolygonF>
 #include <QPushButton>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStyle>
 #include <QStyleOptionSpinBox>
@@ -748,6 +750,71 @@ TEST_F(UndoRedoTestFixture, ReferenceDragZoomAndResetUndoRedo)
     checkMarkers({0, 20}, {-30, 20});
 }
 
+// Une référence de taille différente se met à l'échelle de la mosaïque, avant comme après un recadrage.
+TEST_F(UndoRedoTestFixture, ReferenceScaleResizesReferenceWithUndoRedo)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QImage mosaic(200, 200, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    canvas()->setMosaicPreview(mosaic);
+    QImage reference(50, 50, QImage::Format_RGB32);
+    reference.fill(Qt::red);
+    canvas()->setReferenceImage(reference);
+    canvas()->setZoom(100);
+
+    auto *scale = masksTab()->findChild<QDoubleSpinBox *>(QStringLiteral("referenceScaleSpin"));
+    ASSERT_NE(scale, nullptr);
+    EXPECT_TRUE(scale->parentWidget()->isHidden());
+    canvas()->setReferenceVisible(true);
+    EXPECT_FALSE(scale->parentWidget()->isHidden());
+    EXPECT_EQ(scale->value(), 100.0);
+
+    const auto isReferenceAt = [&](int offsetX) {
+        const QImage frame = canvas()->grab().toImage();
+        const QColor color = frame.pixelColor(frame.width() / 2 + offsetX, frame.height() / 2);
+        return color.red() > color.green() + 50;
+    };
+    // À 100 %, la référence remplit la mosaïque (demi-côté de 100 px).
+    EXPECT_TRUE(isReferenceAt(95));
+    EXPECT_FALSE(isReferenceAt(105));
+
+    const int historySize = projectUndoStack()->count();
+    scale->setValue(80.0);
+    scale->setValue(50.0);
+    EXPECT_EQ(grid()->state().referenceScale, 0.5);
+    EXPECT_EQ(projectUndoStack()->count(), historySize + 1);   // réglages successifs fusionnés
+    EXPECT_TRUE(isReferenceAt(45));
+    EXPECT_FALSE(isReferenceAt(55));
+
+    // Le déplacement reste en pixels de la mosaïque, quelle que soit l'échelle.
+    canvas()->setReferenceOffset(QPointF(40, 0));
+    EXPECT_TRUE(isReferenceAt(85));
+    EXPECT_FALSE(isReferenceAt(95));
+    canvas()->setReferenceOffset({});
+
+    triggerUndo();
+    EXPECT_EQ(scale->value(), 100.0);
+    EXPECT_EQ(grid()->state().referenceScale, 1.0);
+    EXPECT_TRUE(isReferenceAt(95));
+    triggerRedo();
+    EXPECT_EQ(scale->value(), 50.0);
+    EXPECT_FALSE(isReferenceAt(55));
+
+    // Recadrage sur la moitié droite : la référence garde sa place sur l'œuvre, son bord droit à 50 px du centre de
+    // la mosaïque, donc au centre de la zone gardée.
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(mosaicDisplayedRect().adjusted(100, 0, 0, 0));
+    canvas()->applyCrop();
+    canvas()->setZoom(100);
+    ASSERT_EQ(mosaicDisplayedRect().size(), QSize(100, 200));
+    EXPECT_TRUE(isReferenceAt(-5));
+    EXPECT_FALSE(isReferenceAt(5));
+    scale->setValue(80.0);
+    EXPECT_TRUE(isReferenceAt(25));
+    EXPECT_FALSE(isReferenceAt(35));
+}
+
 TEST_F(UndoRedoTestFixture, PreloadedAutoPointsUndoRestoresAutomaticPair)
 {
     setupSampleResults();
@@ -1324,6 +1391,90 @@ TEST_F(UndoRedoTestFixture, AppliedCropRendersCroppedPixelsInExportMode)
     const QColor centerColor = rendered.pixelColor(rendered.rect().center());
     EXPECT_GT(centerColor.blue(), 200);
     EXPECT_LT(centerColor.red(), 50);
+}
+
+// Les réglages de l'onglet Calques (opacité, coutures, luminosité) agissent aussi sur l'image recadrée, et les
+// calques y restent à leur place : le recadrage garde la moitié centrale, la limite des deux tuiles au milieu.
+TEST_F(UndoRedoTestFixture, LayerControlsStillWorkAfterCrop)
+{
+    setupSampleResults();
+    setMode(FrontendUtils::kModeExport);
+    QImage mosaic(200, 100, QImage::Format_RGB32);
+    mosaic.fill(Qt::black);
+    canvas()->setMosaicPreview(mosaic);
+
+    const auto makeLayer = [](const QString &id, const QColor &color, qreal left) {
+        ImageLayer layer;
+        layer.id = id;
+        layer.name = id;
+        layer.image = QImage(100, 100, QImage::Format_RGB32);
+        layer.image.fill(color);
+        layer.correctedImage = QImage(100, 100, QImage::Format_RGB32);
+        layer.correctedImage.fill(Qt::white);
+        layer.worldRect = QRectF(left, 0, 100, 100);
+        return layer;
+    };
+    masksTab()->setImageLayers({makeLayer(QStringLiteral("left"), Qt::red, 0),
+                                makeLayer(QStringLiteral("right"), Qt::blue, 100)},
+                               QRectF(0, 0, 200, 100));
+    SeamLines seams;
+    seams.frame = QSize(200, 100);
+    seams.lines = {QPolygonF({QPointF(100, 0), QPointF(100, 100)})};
+    canvas()->setSeamLines(seams);
+
+    auto *fused = masksTab()->findChild<QCheckBox *>(QStringLiteral("fusedMosaicCheck"));
+    auto *opacity = masksTab()->findChild<QSlider *>(QStringLiteral("globalOpacitySlider"));
+    auto *brightness = masksTab()->findChild<QCheckBox *>(QStringLiteral("brightnessCorrectionCheck"));
+    auto *seamCheck = masksTab()->findChild<QCheckBox *>(QStringLiteral("seamLinesCheck"));
+    ASSERT_NE(fused, nullptr);
+    ASSERT_NE(opacity, nullptr);
+    ASSERT_NE(brightness, nullptr);
+    ASSERT_NE(seamCheck, nullptr);
+    seamCheck->setChecked(false);
+    fused->setChecked(false);
+
+    const auto colorAt = [&](int offsetX) {
+        const QImage frame = canvas()->grab().toImage();
+        return frame.pixelColor(frame.width() / 2 + offsetX, frame.height() / 2);
+    };
+
+    // Dès le tracé de la sélection, la vue reste celle des calques.
+    canvas()->setZoom(100);
+    const QRect displayed = mosaicDisplayedRect();
+    canvas()->setCropToolActive(true);
+    setCropSelectionRect(displayed.adjusted(50, 0, -50, 0));
+    EXPECT_EQ(colorAt(-25), QColor(Qt::red));
+    EXPECT_EQ(colorAt(25), QColor(Qt::blue));
+
+    canvas()->applyCrop();
+    canvas()->setZoom(100);
+    ASSERT_TRUE(canvas()->isCropped());
+    ASSERT_EQ(mosaicDisplayedRect().size(), QSize(100, 100));
+    EXPECT_EQ(colorAt(-25), QColor(Qt::red));
+    EXPECT_EQ(colorAt(25), QColor(Qt::blue));
+    // Rien ne déborde de la zone recadrée.
+    const QColor background = colorAt(-canvas()->width() / 2 + 5);
+    EXPECT_EQ(colorAt(-60), background);
+    EXPECT_EQ(colorAt(60), background);
+
+    opacity->setValue(50);
+    EXPECT_NEAR(colorAt(-25).red(), (255 + background.red()) / 2.0, 2);
+    opacity->setValue(100);
+
+    brightness->setChecked(true);
+    EXPECT_EQ(colorAt(-25), QColor(Qt::white));
+    brightness->setChecked(false);
+
+    const QColor withoutSeam = colorAt(0);
+    seamCheck->setChecked(true);
+    EXPECT_NE(colorAt(0), withoutSeam);
+
+    // Coutures aussi sur la mosaïque fusionnée recadrée.
+    fused->setChecked(true);
+    EXPECT_NE(colorAt(0), QColor(Qt::black));
+    EXPECT_EQ(colorAt(-25), QColor(Qt::black));
+    seamCheck->setChecked(false);
+    EXPECT_EQ(colorAt(0), QColor(Qt::black));
 }
 
 // Lot 4 : un redimensionnement du canevas ne doit pas faire dériver le rectangle de sélection de recadrage.

@@ -505,7 +505,7 @@ TEST(AssemblyReportTest, MatchesOnlyTheMosaicCapturedInTheReport) {
     }
 }
 
-TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {
+TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffsetAndScale) {
     state.referenceImagePath = QStringLiteral("reference.png");
     state.referenceOffset = QPointF(10.5, -7.25);
     ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
@@ -513,4 +513,11 @@ TEST_F(ProjectSerializerTestClass, RoundTripsReferenceOffset) {
     ProjectData loaded;
     ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
     EXPECT_EQ(loaded.gridState.referenceOffset, state.referenceOffset);
+    EXPECT_EQ(loaded.gridState.referenceScale, 1.0);   // projet sans échelle enregistrée
+
+    state.referenceScale = 0.625;
+    ASSERT_TRUE(ProjectSerializer::saveToFile(projectPath(), QStringLiteral("Étude"),
+        QStringLiteral("Étude_3f9a2c1b"), {}, 3, state));
+    ASSERT_TRUE(ProjectSerializer::loadFromFile(projectPath(), &loaded));
+    EXPECT_EQ(loaded.gridState.referenceScale, state.referenceScale);
 }

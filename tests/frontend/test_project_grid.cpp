@@ -482,7 +482,12 @@ TEST_F(ProjectGridTest, ImportingReferenceKeepsValidationAndPipelineState)
     QObject::connect(&grid, &ProjectGrid::referenceImageLoaded,
                      [&loadedPaths](const QString &loadedPath) { loadedPaths.append(loadedPath); });
 
+    grid.setReferenceOffset(QPointF(5, 5));
+    grid.setReferenceScale(2.0);
     grid.importReferenceImage(path);
+    // Le calage d'une ancienne référence ne vaut pas pour la nouvelle.
+    EXPECT_TRUE(grid.state().referenceOffset.isNull());
+    EXPECT_EQ(grid.state().referenceScale, 1.0);
 
     EXPECT_EQ(grid.state().referenceImagePath, QFileInfo(path).absoluteFilePath());
     EXPECT_TRUE(grid.state().gridValidated);

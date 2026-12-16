@@ -116,6 +116,12 @@ public:
     void setReferenceMoveEnabled(bool enabled) { m_referenceMoveEnabled = enabled; }
     void setReferenceOffset(const QPointF &offset) { m_referenceOffset = offset; update(); }
     void resetReferenceOffset();
+    // Facteur appliqué à la référence autour de son centre ; 1 = ajustée au cadre de la mosaïque entière.
+    // Borné à ProjectGrid::kMinReferenceScale et kMaxReferenceScale.
+    void setReferenceScale(qreal scale);
+    qreal referenceScale() const { return m_referenceScale; }
+    // Même effet, pour une saisie de l'utilisateur : à enregistrer dans le projet et l'historique.
+    void editReferenceScale(qreal scale);
     bool hasReferenceImage() const { return !m_referenceImage.isNull(); }
     void setReferenceVisible(bool visible);
     bool isReferenceVisible() const { return referenceVisible; }
@@ -311,6 +317,9 @@ public:
 
     signals:
         void referenceOffsetEdited(QPointF offset);
+        void referenceScaleEdited(qreal scale);
+        // Toute nouvelle valeur, y compris annulée ou chargée : tient le champ de l'onglet Calques à jour.
+        void referenceScaleChanged(qreal scale);
         void zoomChanged(qreal zoomPercent);
         void importTilesRequested();
         // Clic (sans glisser) sur un lien, une zone de recouvrement ou une jonction de la vue d'ensemble de l'alignement.
@@ -460,6 +469,7 @@ private:
     QImage m_mosaicPreview;
     QImage m_referenceImage;
     QPointF m_referenceOffset;
+    qreal m_referenceScale = 1.0;
     bool m_referenceMoveEnabled = false;
     std::optional<QPointF> m_lastReferencePos;
     QPointF m_referenceDragDelta;
