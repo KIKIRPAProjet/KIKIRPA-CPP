@@ -244,6 +244,9 @@ bool ProjectSerializer::loadFromFile(const QString &path, ProjectData *projectDa
     const QJsonObject offset = project.value(QStringLiteral("referenceOffset")).toObject();
     gridState.referenceOffset = QPointF(offset.value(QStringLiteral("x")).toDouble(),
                                        offset.value(QStringLiteral("y")).toDouble());
+    gridState.referenceScale = qBound(ProjectGrid::kMinReferenceScale,
+                                      project.value(QStringLiteral("referenceScale")).toDouble(1.0),
+                                      ProjectGrid::kMaxReferenceScale);
     gridState.pipelineChoices = pipelineChoicesFromJson(project.value(QStringLiteral("pipeline")).toObject());
     for (const QJsonValue &tile : project.value(QStringLiteral("tiles")).toArray())
         gridState.tilePaths.append(tile.toString());
@@ -361,6 +364,8 @@ bool ProjectSerializer::saveToFile(const QString &path, const QString &projectNa
         project.insert(QStringLiteral("referenceOffset"),
                        QJsonObject{{QStringLiteral("x"), gridState.referenceOffset.x()},
                                    {QStringLiteral("y"), gridState.referenceOffset.y()}});
+    if (gridState.referenceScale != 1.0)
+        project.insert(QStringLiteral("referenceScale"), gridState.referenceScale);
     project.insert(QStringLiteral("pipeline"), pipelineChoicesToJson(gridState.pipelineChoices));
     if (backendScript.is_object())
         project.insert(QStringLiteral("backendScript"), QJsonDocument::fromJson(

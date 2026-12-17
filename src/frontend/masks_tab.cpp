@@ -2,11 +2,14 @@
 #include "mainwindow.h"
 #include "artworkcanvas.h"
 #include "frontendutils.h"
+#include "projectgrid.h"
+#include "undo_commands.h"
 
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFileInfo>
 #include <QGroupBox>
@@ -21,6 +24,9 @@ namespace {
 constexpr int MAX_OPACITY_PERCENT = 100;
 constexpr int LAYERS_LAYOUT_SPACING_PX = 8;
 constexpr int LAYER_FORM_VERTICAL_SPACING_PX = 8;
+constexpr double PERCENT_PER_UNIT = 100.0;
+constexpr int REFERENCE_SCALE_DECIMALS = 2;   // sur une mosaïque de 20 000 px, 0,01 % vaut 2 px
+constexpr double REFERENCE_SCALE_STEP_PERCENT = 0.5;
 }
 
 MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *parent)
@@ -54,15 +60,42 @@ MasksTab::MasksTab(MainWindow *mainWindow, ArtworkCanvas *canvas, QWidget *paren
     moveReference->setToolTip(tr("Glissez avec le bouton gauche hors recadrage. Le bouton central déplace la vue."));
     auto *resetReference = FrontendUtils::makeButton(tr("Recentrer la référence"), this);
     resetReference->setObjectName(QStringLiteral("resetReferenceButton"));
+    auto *referenceScaleRow = new QWidget(this);
+    auto *referenceScaleForm = FrontendUtils::makePanelFormLayout(referenceScaleRow);
+    referenceScaleForm->setContentsMargins(0, 0, 0, 0);
+    auto *referenceScale = new QDoubleSpinBox(referenceScaleRow);
+    referenceScale->setObjectName(QStringLiteral("referenceScaleSpin"));
+    referenceScale->setRange(ProjectGrid::kMinReferenceScale * PERCENT_PER_UNIT,
+                             ProjectGrid::kMaxReferenceScale * PERCENT_PER_UNIT);
+    referenceScale->setDecimals(REFERENCE_SCALE_DECIMALS);
+    referenceScale->setSingleStep(REFERENCE_SCALE_STEP_PERCENT);
+    referenceScale->setAccelerated(true);
+    referenceScale->setSuffix(tr(" %"));
+    referenceScale->setValue(m_canvas->referenceScale() * PERCENT_PER_UNIT);
+    referenceScale->setKeyboardTracking(false);
+    referenceScale->setToolTip(tr("Taille de la référence par rapport à la mosaïque, proportions conservées. "
+                                  "À 100 %, la référence est ajustée au cadre de la mosaïque."));
+    FrontendNs::installSpinBoxUndoForwarder(referenceScale);
+    FrontendUtils::applySpinBoxTextMargins(referenceScale);
+    referenceScaleForm->addRow(tr("Échelle de la référence"), referenceScale);
+
     const int referenceRow = layersLayout->indexOf(m_referenceCheck);
-    layersLayout->insertWidget(referenceRow + 1, moveReference);
-    layersLayout->insertWidget(referenceRow + 2, resetReference);
+    layersLayout->insertWidget(referenceRow + 1, referenceScaleRow);
+    layersLayout->insertWidget(referenceRow + 2, moveReference);
+    layersLayout->insertWidget(referenceRow + 3, resetReference);
+    connect(referenceScale, &QDoubleSpinBox::valueChanged, m_canvas,
+            [this](double percent) { m_canvas->editReferenceScale(percent / PERCENT_PER_UNIT); });
+    connect(m_canvas, &ArtworkCanvas::referenceScaleChanged, referenceScale, [referenceScale](qreal scale) {
+        const QSignalBlocker blocker(referenceScale);
+        referenceScale->setValue(scale * PERCENT_PER_UNIT);
+    });
     connect(moveReference, &QCheckBox::toggled, m_canvas, &ArtworkCanvas::setReferenceMoveEnabled);
     connect(resetReference, &QPushButton::clicked, m_canvas, &ArtworkCanvas::resetReferenceOffset);
-    const auto syncReferenceActions = [this, moveReference, resetReference]() {
+    const auto syncReferenceActions = [this, referenceScaleRow, moveReference, resetReference]() {
         const bool visible = m_canvas->isReferenceVisible();
         if (!visible)
             moveReference->setChecked(false);
+        referenceScaleRow->setVisible(visible);
         moveReference->setVisible(visible);
         resetReference->setVisible(visible);
     };

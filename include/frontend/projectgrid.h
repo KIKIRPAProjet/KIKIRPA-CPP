@@ -41,6 +41,9 @@ class ProjectGrid : public QObject
     Q_OBJECT
 
 public:
+    static constexpr double kMinReferenceScale = 0.01;
+    static constexpr double kMaxReferenceScale = 10.0;
+
     struct State
     {
         QString tileDirectory;
@@ -48,6 +51,7 @@ public:
         QVector<GridTile> gridTiles;
         QString referenceImagePath;
         QPointF referenceOffset;
+        double referenceScale = 1.0;   // 1 = référence ajustée au cadre de la mosaïque
         int gridRows = 3;
         int gridColumns = 2;
         int captureOrder = 0;
@@ -68,6 +72,7 @@ public:
                    && gridTiles == other.gridTiles
                    && referenceImagePath == other.referenceImagePath
                    && referenceOffset == other.referenceOffset
+                   && referenceScale == other.referenceScale
                    && gridRows == other.gridRows
                    && gridColumns == other.gridColumns
                    && captureOrder == other.captureOrder
@@ -94,6 +99,7 @@ public:
     const State &state() const;
     void setState(const State &state, bool scheduleMissingPyramids = false);
     void setReferenceOffset(const QPointF &offset) { gridState.referenceOffset = offset; }
+    void setReferenceScale(double scale) { gridState.referenceScale = scale; }
     void createNewProject(const QString &tileDirectory, const QStringList &tilePaths);
 
     struct ValidationResult {

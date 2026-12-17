@@ -1025,15 +1025,16 @@ void ArtworkCanvas::paintEvent(QPaintEvent *)
     };
 
     if (modeValue == kModeExport) {
-        // Calques superposés (onglet Calques), sauf si la mosaïque fusionnée est demandée ou pendant un recadrage,
-        // qui s'applique toujours à la mosaïque fusionnée.
-        const bool cropping = m_cropToolActive || m_isCropped;
-        if (!fusedMosaicVisible && !cropping && drawInView([&] { return drawAssemblyLayers(p); }))
-            return;
-        if (drawInView([&] { return drawMosaicPreview(p, seamVisible && !cropping); })) {
+        // Calques superposés (onglet Calques), sauf si la mosaïque fusionnée est demandée. Les deux vues partagent le
+        // repère de mosaicDisplayedRect : un recadrage, en cours ou validé, ne change pas celle qui est affichée.
+        const bool drawn = drawInView([&] {
+            return (!fusedMosaicVisible && drawAssemblyLayers(p)) || drawMosaicPreview(p, seamVisible);
+        });
+        if (drawn) {
             // Surcouche de recadrage dessinée à l'écran : poignées et textes gardent leur taille à tout zoom.
-            if (m_cropToolActive)
-                drawCropOverlay(p, viewTransform().mapRect(mosaicDisplayedRect()));
+            const QRect displayedRect = mosaicDisplayedRect();
+            if (m_cropToolActive && !displayedRect.isEmpty())
+                drawCropOverlay(p, viewTransform().mapRect(displayedRect));
             return;
         }
 
@@ -1149,6 +1150,22 @@ void ArtworkCanvas::resetReferenceOffset()
 {
     setReferenceOffset({});
     emit referenceOffsetEdited(m_referenceOffset);
+}
+
+void ArtworkCanvas::setReferenceScale(qreal scale)
+{
+    const qreal boundedScale = qBound(ProjectGrid::kMinReferenceScale, scale, ProjectGrid::kMaxReferenceScale);
+    if (m_referenceScale == boundedScale)
+        return;
+    m_referenceScale = boundedScale;
+    update();
+    emit referenceScaleChanged(m_referenceScale);
+}
+
+void ArtworkCanvas::editReferenceScale(qreal scale)
+{
+    setReferenceScale(scale);
+    emit referenceScaleEdited(m_referenceScale);
 }
 
 void ArtworkCanvas::setReferenceVisible(bool visible)

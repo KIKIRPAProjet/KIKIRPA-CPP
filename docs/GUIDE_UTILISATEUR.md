@@ -236,11 +236,12 @@ Dans une zone commune à deux tuiles, Polyptik favorise les détails les plus ne
 Dans la barre d'outils à gauche, l'outil **Main (H)** sert à déplacer la vue. Les outils **Zoom (Z)**, **Sélection (V)**, **Point (P)** et **Mesure (I)** sont également accessibles selon le mode.
 ### Caler l'image de référence
 
-1. Dans **Calques**, cochez **Image de référence**, puis **Déplacer la référence**.
-2. En dehors du mode de recadrage, maintenez le bouton gauche de la souris enfoncé et faites glisser la référence jusqu'à aligner un détail reconnaissable avec la mosaïque. Le bouton central déplace la vue entière.
-3. Vérifiez l'alignement sur un deuxième détail éloigné, puis décochez **Déplacer la référence**. **Recentrer la référence** rétablit sa position initiale.
+1. Dans **Calques**, cochez **Image de référence**. Elle apparaît par transparence, ajustée au cadre de la mosaïque.
+2. Si elle n'a pas la même taille que l'œuvre assemblée, réglez **Échelle de la référence** avec les flèches ou en tapant une valeur : 100 % correspond à la taille ajustée. Les proportions sont conservées.
+3. Cochez **Déplacer la référence**. En dehors du mode de recadrage, maintenez le bouton gauche de la souris enfoncé et faites glisser la référence jusqu'à aligner un détail reconnaissable avec la mosaïque. Le bouton central déplace la vue entière.
+4. Vérifiez l'alignement sur un deuxième détail éloigné. S'il est décalé, corrigez l'échelle, puis la position. Décochez ensuite **Déplacer la référence**. **Recentrer la référence** rétablit sa position initiale, sans changer l'échelle.
 
-Ce déplacement sert à la comparaison et ne modifie pas les positions des tuiles.
+L'échelle et la position sont enregistrées avec le projet. Elles servent à la comparaison et ne modifient pas les positions des tuiles.
 
 ### Recadrer l'image
 
@@ -250,6 +251,8 @@ Le recadrage est facultatif. Il délimite la partie de l'image à conserver pour
 2. Faites glisser la souris sur l'image pour dessiner un rectangle autour de la zone à conserver.
 3. Cliquez sur **Valider le recadrage** pour appliquer la sélection.
 4. Pour revenir à l'image complète, cliquez sur **Annuler le recadrage**.
+
+Les réglages de l'onglet **Calques** (opacité, lignes de couture, corrections de luminosité…) restent utilisables sur l'image recadrée.
 
 Vérifiez la zone retenue avant l'export : le recadrage appliqué est utilisé pour l'image exportée.
 

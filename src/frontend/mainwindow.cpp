@@ -97,6 +97,8 @@
 #endif
 
 namespace {
+// Identifiant de fusion de l'historique ; ceux de l'onglet Grille vont de 1001 à 1005 (grid_tab.cpp).
+constexpr int kMergeReferenceScale = 1006;
 
 bool samePipelineConfiguration(const nlohmann::json &current, const nlohmann::json &saved)
 {
@@ -2016,8 +2018,10 @@ void MainWindow::refreshProjectInfo(bool reloadReference)
                 masks->reloadReferenceImage(projectGrid->state().referenceImagePath);
             else
                 masks->setReferenceImagePath(projectGrid->state().referenceImagePath);
-            if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas()))
+            if (auto *canvasView = qobject_cast<ArtworkCanvas *>(workspaceUI->canvas())) {
                 canvasView->setReferenceOffset(projectGrid->state().referenceOffset);
+                canvasView->setReferenceScale(projectGrid->state().referenceScale);
+            }
         }
     }
 
@@ -3037,6 +3041,23 @@ void MainWindow::setupUndoConnections()
                 m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
                     tr("Déplacer la référence"), [apply, before]() { apply(before); },
                     [apply, after]() { apply(after); }));
+        });
+        connect(canvasView, &ArtworkCanvas::referenceScaleEdited, this, [this, canvasView](qreal after) {
+            const double before = projectGrid->state().referenceScale;
+            if (before == after)
+                return;
+            const auto apply = [this, canvasView](double scale) {
+                projectGrid->setReferenceScale(scale);
+                canvasView->setReferenceScale(scale);
+                if (!m_projectUndoStack)
+                    markProjectModified();
+            };
+            apply(after);
+            // Les pas successifs du champ forment une seule entrée d'historique.
+            if (m_projectUndoStack)
+                m_projectUndoStack->push(new FrontendNs::CallbackUndoCommandClass(
+                    tr("Modifier l'échelle de la référence"), [apply, before]() { apply(before); },
+                    [apply, after]() { apply(after); }, true, nullptr, kMergeReferenceScale));
         });
         connect(canvasView, &ArtworkCanvas::cropStateEdited, this,
                 [this, canvasView](const QString &description,
